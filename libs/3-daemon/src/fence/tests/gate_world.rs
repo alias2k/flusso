@@ -2119,8 +2119,10 @@ impl Pipeline {
             Arc::new(FenceObserver::new(fence.clone())) as Arc<dyn engine::Observer>,
             Arc::clone(&tap) as Arc<dyn engine::Observer>,
         ]));
+        // Lanes as a deployment's (`ChannelStream::from_config`): a world
+        // send never waits on a full one.
         let stream = Arc::new(ChannelStream::over(
-            256,
+            stream_channel::LANE_BACKSTOP,
             INDEXES.map(index),
             SINKS.map(sink),
         ));
@@ -2332,6 +2334,8 @@ impl World {
         let mut requests = self.stream.requests().unwrap().consumer;
         for _ in 0..4 {
             tokio::time::sleep(Duration::from_millis(20)).await;
+            // `None` is "nothing ready now": the receive is cancel-safe and
+            // the loop looks again after each sleep.
             while let Some(Ok(Some(delivery))) = requests.recv().now_or_never() {
                 let (request, handle) = delivery.into_parts();
                 match request {
@@ -2353,12 +2357,7 @@ impl World {
                             self.attached[lane].push(self.tick);
                             self.attached_at[lane].push((self.tick, self.horizon));
                         }
-                        if let Ok(lane) = self.stream.lane(&key) {
-                            let _ = lane
-                                .producer
-                                .publish(LaneItem::Attached { attempt })
-                                .now_or_never();
-                        }
+                        self.send(&key, LaneItem::Attached { attempt });
                     }
                     Request::Backfill {
                         index,
@@ -2478,15 +2477,13 @@ impl World {
             .lock()
             .unwrap()
             .insert(of.to_owned(), began);
-        if let Ok(at) = self.stream.lane(&self.lanes[lane]) {
-            let _ = at
-                .producer
-                .publish(LaneItem::SnapshotComplete {
-                    index: index(of),
-                    ticket,
-                })
-                .now_or_never();
-        }
+        self.send(
+            &self.lanes[lane],
+            LaneItem::SnapshotComplete {
+                index: index(of),
+                ticket,
+            },
+        );
     }
 
     /// Another process held the slot over `(from, to]`: it applied every
@@ -2723,12 +2720,6 @@ impl World {
         let change = self.source.emit(position);
         for sink_at in 0..2 {
             let key = &self.lanes[sink_at * 2 + at];
-            self.progress
-                .published(key, stream::ItemKey::new(change.seq), change, change);
-        }
-        self.progress.routed(change);
-        for sink_at in 0..2 {
-            let key = &self.lanes[sink_at * 2 + at];
             let item = LaneItem::Batch(Batch {
                 key: Some(stream::ItemKey::new(change.seq)),
                 position: Some(change),
@@ -2742,9 +2733,24 @@ impl World {
                 .into(),
                 ..Batch::default()
             });
-            if let Ok(lane) = self.stream.lane(key) {
-                let _ = lane.producer.publish(item).now_or_never();
-            }
+            // As the engine's `publish`: registered once its own send landed.
+            self.send(key, item);
+            self.progress
+                .published(key, stream::ItemKey::new(change.seq), change, change);
+        }
+        self.progress.routed(change);
+    }
+
+    /// Send `item` on `key`'s lane, as the ingest engine does: it lands, or
+    /// the world is wrong (the review of #498, round 3, F2: a send dropped
+    /// after its registration let the lane answer past a change it never
+    /// got). Unconstrained: a world step sends a whole replay in one poll,
+    /// and tokio's per-poll budget would answer a send with room pending.
+    fn send(&self, key: &LaneKey, item: LaneItem) {
+        let lane = self.stream.lane(key).unwrap();
+        match tokio::task::unconstrained(lane.producer.publish(item)).now_or_never() {
+            Some(Ok(())) => {}
+            other => panic!("the world's send on {key} did not land: {other:?}"),
         }
     }
 
@@ -3719,6 +3725,26 @@ fn a_backfill_turned_back_on_over_a_gap_rebuilds_into_a_new_generation() {
         ]),
         0
     );
+}
+
+/// The review of #498, round 3, F2: the audit sink's reads held for the whole
+/// run, so the slot stays where it was and the new process replays every
+/// change in one step. The world's stand-in for the ingest engine dropped the
+/// sends past tokio's per-poll budget after registering them, and the lane
+/// answered past a change it never got. Its sends now land, then register.
+/// The world on `main` had this too.
+#[test]
+fn a_replay_past_the_per_poll_budget_reaches_every_lane() {
+    let opens = Event::Open {
+        ok: true,
+        jump: 0,
+        drop: None,
+        rebuild: false,
+    };
+    let mut events = vec![Event::HoldReads { sink: 0 }, opens];
+    events.extend(std::iter::repeat_n(Event::Apply { index: 0 }, 66));
+    events.push(Event::NewProcess);
+    assert_eq!(replay_solo(events), 0);
 }
 
 /// The review of #498, round 2, B1 (its probe `probe_killed_then_skip_backfill`):
