@@ -213,6 +213,9 @@ struct Store {
     /// Each read of an index's records that got through, with the stream
     /// held when it began.
     reads: Mutex<Vec<(String, u64)>>,
+    /// Indexes whose detach record this process forgot at a reattach's
+    /// commit point (its gap kept, open), not yet noted by the world.
+    reattach_commits: Mutex<Vec<String>>,
     /// Every change written, as `(index, position, generation)`: the uuid
     /// of the generation that took it, `None` when none existed (issue #493:
     /// a write into a generation reads don't see holds nothing for them).
@@ -271,6 +274,7 @@ impl Store {
             completing: Mutex::default(),
             seeds: Mutex::default(),
             reads: Mutex::default(),
+            reattach_commits: Mutex::default(),
             written: Mutex::default(),
             violations: Mutex::default(),
             read_hold: Hold::default(),
@@ -894,6 +898,16 @@ impl sink::Records for Store {
         }
         self.write(of, true, |meta| meta.forget(of, version, stamp))
             .map_err(sink::SinkError::Write)?;
+        // A reattach's commit point: the gap kept open, then the record
+        // forgotten. What the gap holds is given up from here, attached or
+        // not (a process may end before its `Attached`, S3).
+        if matches!(
+            found.record,
+            Some(DetachRecord::Detached { live_only: true })
+        ) && self.peek(of).gaps.iter().any(|gap| gap.to.is_none())
+        {
+            self.reattach_commits.lock().unwrap().push(of.to_owned());
+        }
         Self::landed(fails, ())
     }
 
@@ -1858,6 +1872,10 @@ struct World {
     stops: usize,
     /// The next process starts with `--skip-backfill` (issue #493).
     skip_backfill: bool,
+    /// Per lane, the tick of each reattach that reached its commit point
+    /// with no attach seen yet: its open gap ends at the next opening, where
+    /// the read while the slot is held settles it.
+    committed: Vec<Vec<u64>>,
 }
 
 /// One process's pipeline over the stores.
@@ -1971,6 +1989,7 @@ impl World {
             asked: vec![None; 4],
             stops: 0,
             skip_backfill: false,
+            committed: vec![Vec::new(); 4],
         }
     }
 
@@ -2077,6 +2096,24 @@ impl World {
     /// stores, as an orchestrator restarts it, and settles in turn.
     async fn settle(&mut self) {
         while self.settle_once().await {}
+        self.note_reattach_commits();
+    }
+
+    /// Each reattach that reached its commit point since the last look gives
+    /// up what its lane missed before it, as an attach does: its gap is
+    /// kept, and the record that held the lane off is gone.
+    fn note_reattach_commits(&mut self) {
+        for sink in 0..2 {
+            let committed =
+                std::mem::take(&mut *self.stores[sink].reattach_commits.lock().unwrap());
+            for of in committed {
+                if let Some(at) = INDEXES.iter().position(|index| *index == of) {
+                    self.tick += 1;
+                    self.attached[sink * 2 + at].push(self.tick);
+                    self.committed[sink * 2 + at].push(self.tick);
+                }
+            }
+        }
     }
 
     /// One pass of [`settle`](Self::settle): whether this process stopped.
@@ -2099,6 +2136,8 @@ impl World {
                         if let Some(lane) = self.lane_of(&key)
                             && self.stores[Self::sink_of(lane)].live_only()
                         {
+                            // The attach ends the gap a commit point opened.
+                            self.committed[lane].clear();
                             self.tick += 1;
                             self.attached[lane].push(self.tick);
                             self.attached_at[lane].push((self.tick, self.horizon));
@@ -2683,6 +2722,15 @@ impl World {
             self.live = true;
             for (index, at) in std::mem::take(&mut self.replay) {
                 self.publish(index, at);
+            }
+        }
+        if opened.is_ok() {
+            // Settled at or before what this opening reached: the oracle errs
+            // on the strict side.
+            for lane in 0..4 {
+                for tick in std::mem::take(&mut self.committed[lane]) {
+                    self.attached_at[lane].push((tick, self.horizon));
+                }
             }
         }
         opened
@@ -4611,5 +4659,38 @@ fn a_write_lost_to_a_reused_generation_number_is_not_judged() {
             reattach: false,
         },
         Event::Block { lane: 0 },
+    ]);
+}
+
+/// Found by the final sweep (seed `3087972380560706234` of `gate_world` at
+/// 50,000 cases, shrunk), a model case: a reattach waiting on unreadable
+/// records reached its commit point (the gap kept open, the record deleted)
+/// just before the process was replaced, so no `Attached` came. The gap holds
+/// what the lane missed; the world now counts the commit point as giving it
+/// up, as an attach does.
+#[test]
+fn a_reattach_that_committed_gives_up_its_gap_before_any_attach() {
+    replay(vec![
+        Event::Open {
+            ok: true,
+            jump: 10,
+            drop: Some(2),
+            rebuild: true,
+        },
+        Event::Restart {
+            sink: 1,
+            unreadable: 3,
+        },
+        Event::HoldReadsAnswered { sink: 0 },
+        Event::ReindexThenNoBackfill {
+            lane: 2,
+            skip: false,
+        },
+        Event::RestartLost { lane: 2 },
+        Event::Missing { lane: 0 },
+        Event::HolderFinishes {
+            lane: 0,
+            reattach: false,
+        },
     ]);
 }
