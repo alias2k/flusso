@@ -2453,6 +2453,34 @@ async fn detached_live_only(
     (engine, task, control)
 }
 
+/// Issue #493: a lane detached while reads see another copy than the one it
+/// writes (a reindex's generation, before its seed) records no place where
+/// reads stood: its own place is past what reads see, and nothing recorded
+/// where the reindex began.
+#[tokio::test(start_paused = true)]
+async fn a_detach_during_a_rebuild_records_no_place_where_reads_stood() {
+    let rig = Rig::new(64);
+    rig.sink.reindexed.lock().unwrap().push(users().to_string());
+    let engine = rig.engine();
+    engine.stage(Continuity::Resumed).await.unwrap();
+    let (_task, control) = spawn(&engine);
+    rig.live(&users(), 1, 1).await;
+    eventually("users/1 lands", || rig.applied(&users()) == through(1)).await;
+    rig.sink.block(&users(), true);
+    control
+        .send(SinkControl::Detach { index: users() })
+        .await
+        .unwrap();
+    rig.live(&users(), 2, 2).await;
+    eventually("the lane detaches", || {
+        engine.lane_health(&lane(users())).is_detached()
+    })
+    .await;
+    let detaches = rig.sink.detaches();
+    let (_, detach) = detaches.last().unwrap();
+    assert_eq!(detach.through, None, "{detach:?}");
+}
+
 /// O16, §6a, S2 and S3: `reattach --accept-gap` on a live-only lane. The
 /// detach recorded where reads stood (`from`); the reattach ensures the
 /// index, keeps the gap with `to` unknown, deletes the record (the commit

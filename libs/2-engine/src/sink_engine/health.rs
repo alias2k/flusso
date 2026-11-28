@@ -306,6 +306,12 @@ pub(crate) struct LaneState {
     /// (a demotion, a detach) waited for the slot: the first read while the
     /// slot is held decides it as if attached (`decide`).
     pub(crate) undecided: bool,
+    /// Taken as detached at a process's start to put back a rebuild nothing
+    /// recorded, which waits for the slot (#493): the first read while the
+    /// slot is held puts it back while the records still keep nothing,
+    /// whatever the alias serves by then (a generation deleted by hand in
+    /// between, #492).
+    pub(crate) put_back: bool,
 }
 
 /// A reindex whose staging failed, waiting for its retry.
@@ -357,6 +363,7 @@ impl LaneState {
             reattach: None,
             rebuild_owed: false,
             undecided: false,
+            put_back: false,
         }
     }
 

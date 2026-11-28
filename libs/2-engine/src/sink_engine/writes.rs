@@ -3503,6 +3503,10 @@ impl<'a> Run<'a> {
                     Queue::Complete { .. } => None,
                 })
                 .unwrap_or_default();
+            let Some(key) = self.lanes.get(lane).map(|run| run.key.clone()) else {
+                continue;
+            };
+            let through = self.engine.detach_place(&key).await;
             let Some(run) = self.lanes.get(lane) else {
                 continue;
             };
@@ -3514,7 +3518,6 @@ impl<'a> Run<'a> {
             else {
                 continue;
             };
-            let through = self.engine.place(&run.key);
             let detach = sink::Detach::new(run.detach_due.clone().unwrap_or_default())
                 .refused_keys(keys)
                 .live_only(!self.engine.options.backfill)

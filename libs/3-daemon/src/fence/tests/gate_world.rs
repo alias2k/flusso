@@ -2560,7 +2560,7 @@ impl World {
                 continue;
             }
             return Err(format!(
-                "the change at {at} went into {:?}, but reads see {reads_see}",
+                "the change at {at} went into {:?}, but reads see {reads_see}; meta {:?}; targets {:?}",
                 store
                     .written
                     .lock()
@@ -2568,7 +2568,9 @@ impl World {
                     .iter()
                     .filter(|(index, written, _)| index == of && written == at)
                     .map(|(_, _, into)| into.clone())
-                    .collect::<Vec<_>>()
+                    .collect::<Vec<_>>(),
+                store.meta(),
+                store.targets.lock().unwrap(),
             ));
         }
         Ok(())
@@ -3148,8 +3150,9 @@ async fn run(events: Vec<Event>, solo: bool) -> std::result::Result<usize, TestC
         prop_assert!(
             reached,
             "{key}: readable, the slot held and settled, yet a wait for {newest} answered \
-             {answer:?}; health {:?}; rereads {:?}; reads {:?}; run finished {:?}",
+             {answer:?}; health {:?}; documents {:?}; rereads {:?}; reads {:?}; run finished {:?}",
             world.engines[World::sink_of(lane)].lane_health(&key),
+            world.stores[World::sink_of(lane)].meta().documents(of),
             world.rereads,
             world.stores[World::sink_of(lane)].reads.lock().unwrap(),
             world.runs[World::sink_of(lane)]
@@ -4475,6 +4478,115 @@ fn a_drop_under_a_kept_record_loses_only_what_the_lane_still_held() {
             whole_sink: false,
             searchable: false,
             at: 126,
+        },
+    ]);
+}
+
+/// Issue #493, found by the sweep (seeds `18326897525979228589` and
+/// `17614123550157451709` of `a_single_process_never_stops` at 50,000 cases,
+/// shrunk): a start with `backfill` off takes a lane detached to put back a
+/// reindex's rebuild once the slot is held; the generation reads see is
+/// deleted by hand before then. The read once the slot is held must still
+/// put it back, from the records alone, and not leave the lane detached
+/// with nothing recorded.
+#[test]
+fn a_put_back_waiting_for_the_slot_is_decided_from_the_records_alone() {
+    for (first, lane) in [
+        (Event::Readable { sink: 0 }, 3),
+        (Event::Release { sink: 0 }, 2),
+    ] {
+        assert_eq!(
+            replay_solo(vec![
+                first,
+                Event::HoldEnsure { sink: 1 },
+                Event::ReindexThenDetach { lane },
+                Event::Missing { lane },
+            ]),
+            0
+        );
+    }
+}
+
+/// Issue #493, found by this round's runs (seed `3781419970520853500` of
+/// `a_single_process_never_stops` at 50,000 cases, and a default run of
+/// `gate_world`, shrunk): a lane detached during a reindex, before its seed,
+/// recorded where it stood, past what reads saw. Once `backfill` was off its
+/// rebuild was put back, and a reattach's gap, starting there, left the
+/// changes between the reindex and the detach out: a wait inside them
+/// passed. A detach during a rebuild now records no place.
+#[test]
+fn a_detach_during_a_rebuild_records_no_place_reads_never_saw() {
+    assert_eq!(
+        replay_solo(vec![
+            Event::Unreadable { lane: 2 },
+            Event::ReindexThenNoBackfill {
+                lane: 2,
+                skip: true,
+            },
+            Event::RestartLost { lane: 2 },
+            Event::ReindexThenDetach { lane: 2 },
+            Event::Wait {
+                lane: 2,
+                whole_sink: false,
+                searchable: false,
+                at: 25,
+            },
+        ]),
+        0
+    );
+    replay(vec![
+        Event::Reindex { sink: 1, index: 1 },
+        Event::Open {
+            ok: true,
+            jump: 0,
+            drop: None,
+            rebuild: false,
+        },
+        Event::Apply { index: 1 },
+        Event::Apply { index: 1 },
+        Event::StreamEnds {
+            jump: 10,
+            drop: Some(1),
+            rebuild: true,
+        },
+        Event::Open {
+            ok: true,
+            jump: 0,
+            drop: None,
+            rebuild: false,
+        },
+        Event::Apply { index: 1 },
+        Event::Detach {
+            lane: 3,
+            fails: false,
+        },
+        Event::Apply { index: 1 },
+        Event::Elapse,
+        Event::FlipBackfill { sink: 1 },
+        Event::NewProcess,
+        Event::Open {
+            ok: true,
+            jump: 0,
+            drop: None,
+            rebuild: false,
+        },
+        Event::StreamEnds {
+            jump: 10,
+            drop: Some(3),
+            rebuild: false,
+        },
+        Event::Reattaches { lane: 3 },
+        Event::Open {
+            ok: true,
+            jump: 0,
+            drop: None,
+            rebuild: false,
+        },
+        Event::Wait {
+            lane: 2,
+            whole_sink: true,
+            searchable: false,
+            at: 95,
         },
     ]);
 }

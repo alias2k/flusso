@@ -599,6 +599,7 @@ impl SinkEngine {
         Acted::Unheld {
             why: why.to_owned(),
             through,
+            put_back: false,
         }
     }
 
@@ -627,8 +628,16 @@ impl SinkEngine {
                 ) || (matches!(found.record, Some(sink::DetachRecord::Detached { .. }))
                     && !matches!(found.marker, Some(sink::MarkerAt::Serving { .. })));
             let state = self.lane_state(&lane);
+            // A put-back a start took the lane detached for is decided from
+            // the records alone, as any undecided lane is (#493).
+            let at = match AtStaging::of(&found) {
+                AtStaging::AsBefore if state.put_back && found.record.is_none() => {
+                    AtStaging::UnrecordedRebuild
+                }
+                at => at,
+            };
             let decided = decide(
-                &AtStaging::of(&found),
+                &at,
                 written_rebuildable,
                 &state,
                 self.options.backfill,
@@ -715,7 +724,11 @@ impl SinkEngine {
                     let recorded = match self.erasing().detach(mapping, &detach).await {
                         Ok(recorded) => recorded,
                         Err(refused) => {
-                            return Ok(self.unheld(&lane, found, PUT_BACK, None, &refused));
+                            let mut acted = self.unheld(&lane, found, PUT_BACK, None, &refused);
+                            if let Acted::Unheld { put_back, .. } = &mut acted {
+                                *put_back = true;
+                            }
+                            return Ok(acted);
                         }
                     };
                     if recorded? != sink::Recorded::Kept {
@@ -727,6 +740,11 @@ impl SinkEngine {
                     }
                     tracing::warn!(%lane, "{PUT_BACK}");
                     put_back = true;
+                    let mut state = self.lane_state(&lane);
+                    if state.put_back {
+                        state.put_back = false;
+                        self.store_lane(&lane, &state, false);
+                    }
                     found = self.read_records(mapping).await?;
                 }
                 Decision::PutBack => {
@@ -753,7 +771,7 @@ impl SinkEngine {
         through: Option<String>,
         why: &str,
     ) -> sink::Result<Acted> {
-        let through = self.place(lane).or(through);
+        let through = self.detach_place(lane).await.or(through);
         let detach = sink::Detach::new(why)
             .live_only(!self.options.backfill)
             .through(through.clone());
@@ -1348,6 +1366,22 @@ impl SinkEngine {
 
     /// Where `lane` stands in the source's own text: what it applied, as the
     /// source answers it. `None` while the source can't say.
+    /// Where reads of `lane`'s index stood, for a detach to record: the
+    /// lane's place, unless reads see another copy than the one the lane
+    /// writes (a rebuild under way), or the sink can't say. Nothing recorded
+    /// where such a rebuild began, so the detach records nothing, and a
+    /// reattach's gap then starts at the first position (#493).
+    pub(super) async fn detach_place(&self, lane: &LaneKey) -> Option<String> {
+        match self.sink.is_rebuilding(&lane.index).await {
+            Ok(false) => self.place(lane),
+            Ok(true) => None,
+            Err(error) => {
+                tracing::warn!(%lane, %error, "can't tell whether reads see what the lane writes: the detach records no place where reads stood");
+                None
+            }
+        }
+    }
+
     pub(super) fn place(&self, lane: &LaneKey) -> Option<String> {
         let landed = self.progress.lane(lane, crate::Level::Applied)?;
         self.positions.as_ref()?.place(landed)
@@ -1953,11 +1987,16 @@ impl SinkEngine {
             // that record, and undecided: the first read while the slot is
             // held decides again from the same records (a change meanwhile
             // stops the deployment). A restage and a reindex wait instead.
-            Acted::Unheld { why, through } => {
+            Acted::Unheld {
+                why,
+                through,
+                put_back,
+            } => {
                 if matches!(step, Step::Ensure { .. }) {
                     let _ = self.staged_detached(&mapping.index, why.clone(), through.clone());
                     let mut state = self.lane_state(&lane);
                     state.undecided = true;
+                    state.put_back = put_back;
                     self.store_lane(&lane, &state, false);
                 }
                 return Ok(Staged::Unheld { why, through });
@@ -2734,6 +2773,8 @@ enum Acted {
     Unheld {
         why: String,
         through: Option<String>,
+        /// What waits is the put-back of a rebuild nothing recorded.
+        put_back: bool,
     },
     /// The rebuild this process runs.
     Ours,
