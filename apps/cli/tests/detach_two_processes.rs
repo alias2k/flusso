@@ -86,6 +86,8 @@ async fn a_process_waiting_for_the_slot_stops_at_the_detach_another_made_and_wri
         "A dropped them: {held:?}"
     );
     a.stop();
+    // A change B could write, once it holds the slot.
+    live::commit(&pool, "UPDATE t SET name = 'for B' WHERE id > 10").await;
 
     // B: `starting` until its read, then the stop; never vouched.
     let mut answers = Vec::new();
@@ -128,14 +130,23 @@ async fn a_process_waiting_for_the_slot_stops_at_the_detach_another_made_and_wri
     // B's restart decides from the records: detached, nothing written.
     let mut b = Flusso::start(&b_project, &[]).await;
     b.until_lane("detached").await;
-    live::commit(&pool, "UPDATE t SET name = 'after' WHERE id > 10").await;
+    let after = live::commit(&pool, "UPDATE t SET name = 'after' WHERE id > 10").await;
     let (code, body) = b.wait(&dropped, "applied").await;
     assert_eq!(
         (code, body["reason"].as_str()),
         (503, Some("detached")),
         "{body}"
     );
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    live::eventually(
+        "B confirms past the change",
+        Duration::from_secs(30),
+        || {
+            let pool = pool.clone();
+            let after = after.clone();
+            async move { live::confirmed_flush(&pool, "s_o29").await >= live::lsn_value(&after) }
+        },
+    )
+    .await;
     assert!(b.running(), "{}", b.stderr());
     assert_eq!(lane_writes(&proxy_b), 0, "B wrote nothing of the lane");
     assert_eq!(live::documents(&os_url, &alias).await, held);
@@ -389,6 +400,7 @@ async fn another_processs_rebuild_met_without_the_slot_stops_this_one_and_is_res
                 Act::Pass
             }
         });
+        let b_restarted_at = proxy_b.seen().len();
         let mut b = Flusso::start(&b_project, &[]).await;
         b.until_log(
             "a rebuild under way: the lane is attached and its walk resumes",
@@ -406,10 +418,25 @@ async fn another_processs_rebuild_met_without_the_slot_stops_this_one_and_is_res
         )
         .await;
         b.kill();
+        let written_by = |proxy: &OsProxy, from: usize| -> usize {
+            proxy
+                .seen()
+                .iter()
+                .skip(from)
+                .map(|seen| seen.indexed_into(&building))
+                .sum()
+        };
+        let rows = live::table(&admin).await.len();
+        let by_b = written_by(&proxy_b, b_restarted_at);
+        assert!(
+            by_b > 0 && by_b < rows,
+            "B resumed A's walk from its checkpoint: {by_b} written of {rows} rows"
+        );
         live::commit(&admin, "DELETE FROM t WHERE id BETWEEN 101 AND 120").await;
 
         // A third process takes it over and seeds.
-        let c_project = Project::new("handover", &live::as_role(&pg_url, "fa"), &os_url, "");
+        let proxy_c = OsProxy::start(&os_url).await;
+        let c_project = Project::new("handover", &live::as_role(&pg_url, "fa"), &proxy_c.url, "");
         let mut c = Flusso::start(&c_project, &[]).await;
         c.until_log(
             "a rebuild under way: the lane is attached and its walk resumes",
@@ -418,6 +445,12 @@ async fn another_processs_rebuild_met_without_the_slot_stops_this_one_and_is_res
         .await;
         c.until_seeded().await;
         c.until_lane("open").await;
+        let rows = live::table(&admin).await.len();
+        let by_c = written_by(&proxy_c, 0);
+        assert!(
+            by_c < rows,
+            "C resumed the walk from B's checkpoint: {by_c} written of {rows} rows"
+        );
         let last = live::commit(&admin, "UPDATE t SET name = 'last' WHERE id = 20000").await;
         let (code, body) = live::wait_at(c.public, &last, "searchable", 10_000).await;
         assert_eq!(code, 200, "{body}");

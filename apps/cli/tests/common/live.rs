@@ -1,22 +1,28 @@
 //! The live harness of the detach e2e binaries (ADR 0012 stage 10, slice 3):
 //! the real `flusso run` binary, one or two processes, over a Postgres and an
-//! OpenSearch container, with a proxy in front of each so a test can refuse,
-//! hold or freeze exactly the requests a promise is about.
+//! OpenSearch container, with a proxy in front of each so a test acts on
+//! exactly the request a promise is about.
 //!
-//! - [`OsProxy`]: HTTP/1.1 in front of OpenSearch; a rule picks, per request,
-//!   to forward it, answer `503`, hold it until released, or never answer.
-//! - [`PgProxy`]: TCP in front of Postgres; `freeze` stops every byte both
-//!   ways while keeping the sockets open, as a network that drops packets
-//!   does (the server's walsender then holds the slot until
-//!   `wal_sender_timeout`).
-//! - [`Project`] writes a one-index deployment over table `t`, [`Flusso`]
-//!   runs it, and the free functions read the meta index, `/status`,
-//!   `/wait` and the slot.
+//! - [`OsProxy`]: HTTP/1.1 in front of OpenSearch. A rule picks an [`Act`]
+//!   per request: forward it, answer `503`, answer any status and body, hold
+//!   it (or only its answer) until released, delay it, answer it late, answer
+//!   a `_bulk` as if its target were gone, or never answer. It records every
+//!   request and the status it was answered with.
+//! - [`PgProxy`]: TCP in front of Postgres; `sever` closes flusso's side of
+//!   every connection open then and keeps the server's side, so the server's
+//!   walsender holds the slot until `wal_sender_timeout`.
+//! - [`role`], [`deny_replication`], [`allow_replication`]: a Postgres role
+//!   per process; one whose `REPLICATION` is revoked stays off the slot while
+//!   its SQL works.
+//! - [`Project`] writes a deployment over table `t` (and `u`), [`Flusso`]
+//!   runs it, [`detach_while_running`] detaches a lane in a running process,
+//!   and the free functions read the meta index, `/status`, `/wait` and the
+//!   slot.
 
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -62,9 +68,6 @@ pub(crate) async fn pool(url: &str) -> PgPool {
         .unwrap()
 }
 
-// ---------------------------------------------------------------------------
-// OpenSearch proxy
-
 /// One request as the proxy saw it.
 #[derive(Debug, Clone)]
 pub(crate) struct Seen {
@@ -85,6 +88,16 @@ impl Seen {
     /// action lines).
     pub(crate) fn bulk_to(&self, index: &str) -> bool {
         self.path.starts_with("/_bulk") && self.body.contains(&format!("\"_index\":\"{index}\""))
+    }
+
+    /// The documents this `_bulk` writes to `index` (its index actions).
+    pub(crate) fn indexed_into(&self, index: &str) -> usize {
+        self.body
+            .lines()
+            .filter(|line| {
+                line.starts_with("{\"index\"") && line.contains(&format!("\"_index\":\"{index}\""))
+            })
+            .count()
     }
 
     /// Whether this request touches the meta index.
@@ -112,6 +125,8 @@ pub(crate) enum Act {
     /// Forward it at once and answer this many milliseconds later: the
     /// write lands, and a client with a shorter timeout loses its answer.
     LateAnswer(u64),
+    /// Answer it with this status and body, forwarding nothing.
+    Answer(u16, &'static str),
     /// Forward it at once and hold its answer until
     /// [`OsProxy::release`]: the client gets what OpenSearch said then,
     /// however things changed since.
@@ -296,9 +311,20 @@ async fn serve_http(
                 }
             }
             Act::Delay(millis) => tokio::time::sleep(Duration::from_millis(millis)).await,
-            Act::Pass | Act::Refuse | Act::Missing | Act::LateAnswer(_) | Act::HoldAnswer => {}
+            Act::Pass
+            | Act::Refuse
+            | Act::Missing
+            | Act::LateAnswer(_)
+            | Act::HoldAnswer
+            | Act::Answer(..) => {}
         }
-        let (status, reply_type, reply) = if act == Act::Missing {
+        let (status, reply_type, reply) = if let Act::Answer(status, body) = act {
+            (
+                status,
+                "application/json".to_owned(),
+                body.as_bytes().to_vec(),
+            )
+        } else if act == Act::Missing {
             (
                 200u16,
                 "application/json".to_owned(),
@@ -382,16 +408,11 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
-// ---------------------------------------------------------------------------
-// Postgres proxy
-
-/// A TCP proxy in front of Postgres that can go silent both ways, or close
-/// its clients' side while keeping the server's open.
+/// A TCP proxy in front of Postgres that can close its clients' side while
+/// keeping the server's open.
 #[derive(Clone)]
 pub(crate) struct PgProxy {
     pub(crate) port: u16,
-    frozen: Arc<AtomicBool>,
-    thawed: watch::Sender<u64>,
     severed: watch::Sender<u64>,
     kept: Arc<Mutex<Vec<TcpStream>>>,
 }
@@ -402,8 +423,6 @@ impl PgProxy {
         let port = listener.local_addr().unwrap().port();
         let proxy = Self {
             port,
-            frozen: Arc::new(AtomicBool::new(false)),
-            thawed: watch::channel(0).0,
             severed: watch::channel(0).0,
             kept: Arc::new(Mutex::new(Vec::new())),
         };
@@ -429,18 +448,15 @@ impl PgProxy {
         let mut up = [0u8; 16384];
         let mut down = [0u8; 16384];
         loop {
-            self.wait_thawed().await;
             tokio::select! {
                 read = client.read(&mut up) => {
                     let Ok(n) = read else { return };
                     if n == 0 { return; }
-                    self.wait_thawed().await;
                     if server.write_all(up.get(..n).unwrap()).await.is_err() { return; }
                 }
                 read = server.read(&mut down) => {
                     let Ok(n) = read else { return };
                     if n == 0 { return; }
-                    self.wait_thawed().await;
                     if client.write_all(down.get(..n).unwrap()).await.is_err() { return; }
                 }
                 _ = severed.changed() => {
@@ -457,36 +473,13 @@ impl PgProxy {
         format!("postgres://{user}@127.0.0.1:{}/postgres", self.port)
     }
 
-    /// Stop every byte both ways, sockets kept open.
-    pub(crate) fn freeze(&self) {
-        self.frozen.store(true, Ordering::SeqCst);
-    }
-
-    /// Let bytes through again.
-    pub(crate) fn thaw(&self) {
-        self.frozen.store(false, Ordering::SeqCst);
-        self.thawed.send_modify(|n| *n += 1);
-    }
-
     /// Close the client side of every connection open now; keep the
     /// server side open, so the server notices nothing until its own
     /// timeouts. New connections are relayed as usual.
     pub(crate) fn sever(&self) {
         self.severed.send_modify(|n| *n += 1);
     }
-
-    async fn wait_thawed(&self) {
-        let mut thawed = self.thawed.subscribe();
-        while self.frozen.load(Ordering::SeqCst) {
-            if thawed.changed().await.is_err() {
-                return;
-            }
-        }
-    }
 }
-
-// ---------------------------------------------------------------------------
-// The project and the process
 
 /// A one-index deployment over `t` in its own folder.
 #[derive(Debug, Clone)]
@@ -607,10 +600,6 @@ impl Flusso {
 
     pub(crate) fn stderr(&self) -> String {
         std::fs::read_to_string(&self.log).unwrap_or_default()
-    }
-
-    pub(crate) fn pid(&self) -> u32 {
-        self.child.id()
     }
 
     pub(crate) fn running(&mut self) -> bool {
@@ -819,9 +808,6 @@ pub(crate) fn lane_reason(status: &Value) -> String {
         .unwrap_or_default()
         .to_owned()
 }
-
-// ---------------------------------------------------------------------------
-// OpenSearch reads and the meta index
 
 /// The hash alias of index `t` (`t_<hash>`), from the generations it has.
 pub(crate) async fn hash_alias(os_url: &str) -> String {
@@ -1040,9 +1026,6 @@ pub(crate) async fn detach_while_running(
     position
 }
 
-// ---------------------------------------------------------------------------
-// Postgres
-
 /// A role a flusso process runs as, with `REPLICATION`, reading `t`: what a
 /// deployment's role holds. Revoking its `REPLICATION` keeps that process off
 /// the slot while its SQL still works.
@@ -1196,9 +1179,4 @@ where
         assert!(Instant::now() < deadline, "never {what}");
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-}
-
-/// The folder a project lives in.
-pub(crate) fn dir_of(project: &Project) -> &Path {
-    &project.dir
 }

@@ -2,8 +2,11 @@
 //! the role a deployment runs as (`LOGIN REPLICATION`, no superuser, no
 //! `pg_monitor`) reads `max_slot_wal_keep_size` and how much WAL its own slot
 //! may still retain (`pg_replication_slots.safe_wal_size`, `wal_status`), with
-//! no grant. The headroom runs to the end of a WAL segment, so it can pass the
-//! limit by up to one segment. The stage-10 note's §10 records what slice 4 reads.
+//! no grant. Under a limit the test bounds the headroom by the limit plus one
+//! WAL segment: Postgres counts it to the end of the segment the limit ends
+//! in, so it can pass the limit by part of a segment, depending on where the
+//! WAL stands in its segment. The stage-10 note's §10 records what slice 4
+//! reads.
 //!
 //! Requires Docker. Ignored by default; run with:
 //!
@@ -134,7 +137,8 @@ async fn the_deployments_role_reads_the_slots_wal_limit() {
         "{limited:?}"
     );
     // Postgres counts the headroom to the end of the WAL segment the slot's
-    // limit ends in, so it can pass the limit by up to one segment.
+    // limit ends in: bounded by the limit plus one segment, how far past the
+    // limit depending on where the WAL stands in its segment.
     let app = PgPoolOptions::new().connect(&app_url).await.unwrap();
     let segment: String = sqlx::query_scalar("SHOW wal_segment_size")
         .fetch_one(&app)

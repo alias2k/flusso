@@ -77,6 +77,14 @@ async fn a_detached_index_is_rebuilt_to_its_seed_and_reads_then_see_every_change
         code, 200,
         "the freeze is vouched for while detached: {body}"
     );
+    // Read and confirmed past by the process, the changes still reach no
+    // document.
+    live::eventually("the slot confirms past the changes", Duration::from_secs(30), || {
+        let pool = pool.clone();
+        let after = after.clone();
+        async move { live::confirmed_flush(&pool, "s_rebuild").await >= live::lsn_value(&after) }
+    })
+    .await;
     let read = live::documents(&os_url, &alias).await;
     assert_eq!(
         read.len(),
@@ -98,12 +106,11 @@ async fn a_detached_index_is_rebuilt_to_its_seed_and_reads_then_see_every_change
     });
     let (ok, out, err) = flusso.admin(&["reindex", "t"]);
     assert!(ok, "reindex: {out} {err}");
-    let rebuilding = flusso
+    flusso
         .until_status("rebuilding", Duration::from_secs(60), |s| {
             s["sinks"]["primary"]["lanes"]["t"]["rebuilding"].is_u64()
         })
         .await;
-    assert!(rebuilding["sinks"]["primary"]["lanes"]["t"]["rebuilding"].is_u64());
     live::eventually(
         "the rebuild writes its generation",
         Duration::from_secs(60),
@@ -146,16 +153,6 @@ async fn a_detached_index_is_rebuilt_to_its_seed_and_reads_then_see_every_change
     );
     assert_eq!(live::generations(&os_url, &alias).await, vec![building]);
     flusso.stop();
-}
-
-/// The documents a `_bulk` writes to `index` (its index actions).
-fn indexed_into(seen: &live::Seen, index: &str) -> usize {
-    seen.body
-        .lines()
-        .filter(|line| {
-            line.starts_with("{\"index\"") && line.contains(&format!("\"_index\":\"{index}\""))
-        })
-        .count()
 }
 
 /// Rebuild resumed at a restart. A rebuild killed mid-walk, with writes
@@ -203,11 +200,7 @@ async fn a_rebuild_killed_mid_walk_resumes_from_its_checkpoint_at_the_next_start
         })
         .await;
     flusso.kill();
-    let written_before: usize = proxy
-        .seen()
-        .iter()
-        .map(|s| indexed_into(s, &building))
-        .sum();
+    let written_before: usize = proxy.seen().iter().map(|s| s.indexed_into(&building)).sum();
     assert!(
         written_before < 20_000,
         "killed mid-walk: {written_before} written"
@@ -249,7 +242,7 @@ async fn a_rebuild_killed_mid_walk_resumes_from_its_checkpoint_at_the_next_start
         .seen()
         .iter()
         .skip(seen_before_restart)
-        .map(|s| indexed_into(s, &building))
+        .map(|s| s.indexed_into(&building))
         .sum();
     let rows = live::table(&pool).await.len();
     assert!(

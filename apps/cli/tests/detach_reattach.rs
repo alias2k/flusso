@@ -227,7 +227,21 @@ async fn a_reattach_killed_before_each_step_comes_back_detached_or_with_its_gap(
                 let alias = alias.clone();
                 let deleted = std::sync::Arc::clone(&deleted);
                 async move {
-                    proxy.seen().iter().any(|seen| {
+                    let seen = proxy.seen();
+                    if let Step::AfterTheDelete = step {
+                        // The delete answered, and a later meta request is
+                        // the one left unanswered.
+                        let Some(at) = seen.iter().position(|seen| {
+                            seen.path
+                                .starts_with(&format!("/flusso_meta/_doc/detach:{alias}"))
+                                && seen.body.contains("\"forgotten\"")
+                        }) else {
+                            return false;
+                        };
+                        return seen.get(at).is_some_and(|delete| delete.status.is_some())
+                            && seen.iter().skip(at + 1).any(live::Seen::meta);
+                    }
+                    seen.iter().any(|seen| {
                         step.kills(
                             seen,
                             &alias,

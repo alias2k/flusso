@@ -140,9 +140,6 @@ async fn a_seed_whose_record_delete_fails_deletes_it_later_and_a_reconnect_stops
     for _ in 0..2 {
         let opened = openings(&flusso);
         assert!(live::terminate_walsender(&pool, "s_forget").await);
-        flusso
-            .until_status("reopened", Duration::from_secs(30), |_| true)
-            .await;
         let deadline = Instant::now() + Duration::from_secs(30);
         while openings(&flusso) == opened {
             assert!(
@@ -344,7 +341,11 @@ async fn a_seed_owed_while_the_slot_is_lost_lands_once_it_is_held_again_with_no_
             .until_log("snapshot complete", Duration::from_secs(60))
             .await;
         live::deny_replication(&admin, "fa").await;
-        assert!(live::walsender(&admin, "s_owed").await.is_none());
+        live::eventually("the walsender is gone", Duration::from_secs(10), || {
+            let admin = admin.clone();
+            async move { live::walsender(&admin, "s_owed").await.is_none() }
+        })
+        .await;
         let alias = live::hash_alias(&os_url).await;
         // Every page lands; the seed waits for the slot.
         live::eventually("every page landed", Duration::from_secs(90), || {
@@ -495,9 +496,55 @@ async fn a_lost_answer_to_a_record_write_never_stops_the_process() {
     }
 }
 
+/// What OpenSearch answers to a records read of `alias` while the meta
+/// index is in `state` (a read block, or closed): measured on the real
+/// index, which is then put back.
+async fn real_answer(os_url: &str, alias: &str, state: &str) -> (u16, &'static str) {
+    let http = reqwest::Client::new();
+    let set = |value: bool| {
+        let http = http.clone();
+        async move {
+            if state == "closed" {
+                let action = if value {
+                    "_close"
+                } else {
+                    "_open?wait_for_active_shards=1"
+                };
+                http.post(format!("{os_url}/flusso_meta/{action}"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap();
+            } else {
+                http.put(format!("{os_url}/flusso_meta/_settings"))
+                    .json(&serde_json::json!({ "index.blocks.read": value }))
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap();
+            }
+        }
+    };
+    set(true).await;
+    let response = http
+        .post(format!("{os_url}/flusso_meta/_mget"))
+        .json(&serde_json::json!({ "ids": [alias, format!("detach:{alias}")] }))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let body = response.text().await.unwrap();
+    set(false).await;
+    (status, Box::leak(body.into_boxed_str()))
+}
+
 /// Meta index unreadable for one index across a reconnect. With `t`'s
-/// records refused, the stream reopened: `t`'s lane answers `starting`, its
-/// sibling `u` passes, and `t` recovers once its records are readable.
+/// records refused (as a shard not ready, a read block or a closed index
+/// answer, the last two as OpenSearch itself answered them), the stream
+/// reopened: `t`'s lane answers `starting`, its sibling `u` passes, and `t`
+/// recovers once its records are readable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires docker"]
 async fn one_index_whose_records_cant_be_read_answers_starting_while_its_sibling_passes() {
@@ -522,66 +569,87 @@ async fn one_index_whose_records_cant_be_read_answers_starting_while_its_sibling
         })
         .await;
     let alias = live::hash_alias(&os_url).await;
-    let ids = format!("\"detach:{alias}\"");
-    proxy.rule(move |seen| {
-        if seen.path.contains("_mget") && seen.body.contains(&ids) {
-            Act::Refuse
-        } else {
-            Act::Pass
-        }
-    });
-    let opened = openings(&flusso);
-    assert!(live::terminate_walsender(&pool, "s_unread").await);
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while openings(&flusso) == opened {
-        assert!(
-            Instant::now() < deadline,
-            "never reopened: {}",
-            flusso.stderr()
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-
-    live::commit(&pool, "UPDATE t SET name = 'later' WHERE id = 1").await;
-    let position = live::commit(&pool, "UPDATE u SET name = 'later' WHERE id = 1").await;
-    let public = flusso.public;
-    let ask = |index: &'static str, timeout: &'static str| {
-        let position = position.clone();
-        async move {
-            let response = reqwest::Client::new()
-                .get(format!("http://{public}/wait"))
-                .query(&[
-                    ("position", position.as_str()),
-                    ("until", "searchable"),
-                    ("index", index),
-                    ("timeout_ms", timeout),
-                ])
-                .send()
-                .await
-                .unwrap();
-            let code = response.status().as_u16();
-            (
-                code,
-                response
-                    .json::<serde_json::Value>()
-                    .await
-                    .unwrap_or_default(),
-            )
-        }
-    };
-    let (code, body) = ask("u", "10000").await;
-    assert_eq!(code, 200, "the sibling passes: {body}");
-    let (code, body) = ask("t", "2000").await;
-    assert_eq!(
-        (code, body["reason"].as_str()),
-        (503, Some("starting")),
-        "{body}"
+    let blocked = real_answer(&os_url, &alias, "blocked").await;
+    let closed = real_answer(&os_url, &alias, "closed").await;
+    // As OpenSearch answers them: a read block refuses each document (in a
+    // `200`), a closed index the whole request.
+    assert!(blocked.1.contains("cluster_block_exception"), "{blocked:?}");
+    assert!(closed.1.contains("index_closed_exception"), "{closed:?}");
+    let not_ready = (
+        503,
+        r#"{"error":{"type":"no_shard_available_action_exception","reason":"No shard available"},"status":503}"#,
     );
-    assert!(flusso.running(), "{}", flusso.stderr());
 
-    proxy.heal();
-    let (code, body) = ask("t", "30000").await;
-    assert_eq!(code, 200, "it recovers once readable: {body}");
+    for (round, (status, body)) in [not_ready, blocked, closed].into_iter().enumerate() {
+        let ids = format!("\"detach:{alias}\"");
+        proxy.rule(move |seen| {
+            if seen.path.contains("_mget") && seen.body.contains(&ids) {
+                Act::Answer(status, body)
+            } else {
+                Act::Pass
+            }
+        });
+        let opened = openings(&flusso);
+        assert!(live::terminate_walsender(&pool, "s_unread").await);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while openings(&flusso) == opened {
+            assert!(
+                Instant::now() < deadline,
+                "never reopened: {}",
+                flusso.stderr()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        live::commit(
+            &pool,
+            &format!("UPDATE t SET name = 'round {round}' WHERE id = 1"),
+        )
+        .await;
+        let position = live::commit(
+            &pool,
+            &format!("UPDATE u SET name = 'round {round}' WHERE id = 1"),
+        )
+        .await;
+        let public = flusso.public;
+        let ask = |index: &'static str, timeout: &'static str| {
+            let position = position.clone();
+            async move {
+                let response = reqwest::Client::new()
+                    .get(format!("http://{public}/wait"))
+                    .query(&[
+                        ("position", position.as_str()),
+                        ("until", "searchable"),
+                        ("index", index),
+                        ("timeout_ms", timeout),
+                    ])
+                    .send()
+                    .await
+                    .unwrap();
+                let code = response.status().as_u16();
+                (
+                    code,
+                    response
+                        .json::<serde_json::Value>()
+                        .await
+                        .unwrap_or_default(),
+                )
+            }
+        };
+        let (code, body) = ask("u", "10000").await;
+        assert_eq!(code, 200, "{status}: the sibling passes: {body}");
+        let (code, body) = ask("t", "2000").await;
+        assert_eq!(
+            (code, body["reason"].as_str()),
+            (503, Some("starting")),
+            "{status}: {body}"
+        );
+        assert!(flusso.running(), "{status}: {}", flusso.stderr());
+
+        proxy.heal();
+        let (code, body) = ask("t", "30000").await;
+        assert_eq!(code, 200, "{status}: it recovers once readable: {body}");
+    }
     live::assert_index_equals_table(&os_url, &alias, &pool).await;
     flusso.stop();
 }
@@ -690,25 +758,51 @@ async fn a_gap_write_is_refused_by_a_marker_write_that_came_between_its_read_and
     flusso.stop();
 }
 
-/// A stop during a failed reconnect. flusso's connections are cut on its
-/// side only (the server keeps the old walsender, which holds the slot until
-/// `wal_sender_timeout`), so its reconnects fail on a busy slot; a stop then
-/// drains what the lanes hold and exits at once, not at its deadline.
+/// A stop during a failed reconnect. A change is read but its write held
+/// (the lane's backlog); then flusso's connections are cut on its side only
+/// (the server keeps the old walsender, which holds the slot until
+/// `wal_sender_timeout`), so its reconnects fail on a busy slot. A stop then
+/// drains the backlog once its write is let through, and exits at once, not
+/// at its deadline: with code 1, since no stream takes its final position
+/// (#371's rule). The change is indexed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires docker"]
-async fn a_stop_during_a_failed_reconnect_exits_at_once() {
+async fn a_stop_during_a_failed_reconnect_drains_its_backlog_and_exits_at_once() {
     let (pg, pg_url) = live::postgres(&["wal_sender_timeout=120s"]).await;
     let (_os, os_url) = common::start_opensearch().await;
+    let proxy = OsProxy::start(&os_url).await;
     let pool = live::pool(&pg_url).await;
     live::insert(&pool, 1..=10, "before").await;
     let pg_port = pg.get_host_port_ipv4(5432).await.unwrap();
     let pg_proxy = live::PgProxy::start(pg_port).await;
-    let project = Project::new("sever", &pg_proxy.url("postgres:postgres"), &os_url, "");
+    let project = Project::new("sever", &pg_proxy.url("postgres:postgres"), &proxy.url, "");
     let mut flusso = Flusso::start(&project, &["--shutdown-timeout-secs", "30"]).await;
     flusso.until_seeded().await;
+    let alias = live::hash_alias(&os_url).await;
     let applied = live::commit(&pool, "UPDATE t SET name = 'applied' WHERE id = 1").await;
     let (code, body) = flusso.wait(&applied, "searchable").await;
     assert_eq!(code, 200, "{body}");
+
+    // The backlog: a change read, its write held.
+    let held = alias.clone();
+    proxy.rule(move |seen| {
+        if seen.bulk_to(&held) {
+            Act::Hold
+        } else {
+            Act::Pass
+        }
+    });
+    live::commit(&pool, "UPDATE t SET name = 'in the backlog' WHERE id = 2").await;
+    live::eventually(
+        "the change's write is held",
+        Duration::from_secs(30),
+        || {
+            let proxy = proxy.clone();
+            let alias = alias.clone();
+            async move { proxy.count(|seen| seen.bulk_to(&alias)) > 0 }
+        },
+    )
+    .await;
     let holder = live::walsender(&pool, "s_sever").await.unwrap();
 
     pg_proxy.sever();
@@ -722,13 +816,16 @@ async fn a_stop_during_a_failed_reconnect_exits_at_once() {
     );
     let stopping = Instant::now();
     flusso.signal("TERM");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    proxy.heal();
+    proxy.release();
     let status = flusso.exit_within(Duration::from_secs(60));
     let took = stopping.elapsed();
-    eprintln!("stopped in {took:?} with {status}");
     assert!(
         took < Duration::from_secs(10),
         "exited at once, not at its deadline: {took:?}\n{}",
         flusso.stderr()
     );
-    live::assert_index_equals_table(&os_url, &live::hash_alias(&os_url).await, &pool).await;
+    assert_eq!(status.code(), Some(1), "{}", flusso.stderr());
+    live::assert_index_equals_table(&os_url, &alias, &pool).await;
 }
