@@ -1390,10 +1390,14 @@ impl SinkEngine {
     /// `index`'s lane writes the copy reads see again: seeded, or its rebuild
     /// put back onto the generation reads see.
     pub(super) fn rebuild_over(&self, index: &IndexName) {
-        self.rebuilding
+        let was = self
+            .rebuilding
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(index);
+        if was {
+            self.observer.on_index_writes_seen(&self.name, index);
+        }
     }
 
     fn is_announced_rebuilding(&self, index: &IndexName) -> bool {

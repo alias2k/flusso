@@ -268,6 +268,9 @@ fn wall_clock(
 pub struct SinkStatus {
     phase: Mutex<SinkPhase>,
     indexes: Mutex<BTreeMap<IndexName, IndexState>>,
+    /// What each index read before it read `rebuilding`, for when its lane
+    /// writes what reads see again with no seed (a rebuild put back).
+    before_rebuilding: Mutex<BTreeMap<IndexName, IndexState>>,
     envelopes_applied: AtomicU64,
     batches: AtomicU64,
     documents_quarantined: AtomicU64,
@@ -286,6 +289,7 @@ impl SinkStatus {
                     .map(|index| (index.clone(), IndexState::Pending))
                     .collect(),
             ),
+            before_rebuilding: Mutex::new(BTreeMap::new()),
             envelopes_applied: AtomicU64::new(0),
             batches: AtomicU64::new(0),
             documents_quarantined: AtomicU64::new(0),
@@ -876,17 +880,35 @@ impl Status {
         self.recompute_phase();
     }
 
-    /// `index` on `sink` is being rebuilt: until a backfill of it is asked,
-    /// it reads `rebuilding`.
-    /// `index`'s lane on `sink` writes a copy reads don't see: a backfill
+    /// `index`'s lane on `sink` writes a copy reads don't see: it reads
+    /// `rebuilding` until a backfill of it is asked, its seed, or its rebuild
+    /// is put back ([`rebuilding_over`](Self::rebuilding_over)). A backfill
     /// already asked of it stays `backfilling`.
     pub(crate) fn mark_rebuilding(&self, sink: &SinkName, index: &IndexName) {
         if let Some(status) = self.sink(sink) {
             let mut map = lock(&status.indexes);
-            if map.get(index) != Some(&IndexState::Backfilling) {
-                map.insert(index.clone(), IndexState::Rebuilding);
+            match map.get(index) {
+                Some(IndexState::Backfilling | IndexState::Rebuilding) => {}
+                before => {
+                    let before = before.cloned().unwrap_or(IndexState::Pending);
+                    lock(&status.before_rebuilding).insert(index.clone(), before);
+                    map.insert(index.clone(), IndexState::Rebuilding);
+                }
             }
         }
+    }
+
+    /// `index`'s lane on `sink` writes what reads see again: one that still
+    /// reads `rebuilding` reads what it read before.
+    pub(crate) fn rebuilding_over(&self, sink: &SinkName, index: &IndexName) {
+        if let Some(status) = self.sink(sink) {
+            let before = lock(&status.before_rebuilding).remove(index);
+            let mut map = lock(&status.indexes);
+            if map.get(index) == Some(&IndexState::Rebuilding) {
+                map.insert(index.clone(), before.unwrap_or(IndexState::Pending));
+            }
+        }
+        self.recompute_phase();
     }
 
     pub(crate) fn mark_backfilling(&self, sink: &SinkName, indexes: &[IndexName]) {

@@ -157,6 +157,27 @@ fn a_backfilling_index_stays_backfilling_when_its_writes_go_unseen() {
     );
 }
 
+/// The review of #498, round 3, m1: a rebuild put back to detached (its lane
+/// writes what reads see again, with no seed) reads what it read before it
+/// read `rebuilding`.
+#[test]
+fn a_rebuild_put_back_reads_what_it_read_before() {
+    let (status, _) = status_over(&[primary()]);
+    let observer = StatusObserver::new(Arc::clone(&status));
+    observer.on_indexes_ensured(&primary(), 1);
+    observer.on_index_seeded(&primary(), &users());
+    observer.on_index_writes_unseen(&primary(), &users());
+    assert_eq!(
+        status.snapshot().indexes.get("users"),
+        Some(&IndexState::Rebuilding)
+    );
+    observer.on_index_writes_seen(&primary(), &users());
+    assert_eq!(
+        status.snapshot().indexes.get("users"),
+        Some(&IndexState::Seeded)
+    );
+}
+
 /// The observer drives the status surface through a full lifecycle — one
 /// ingest side, one sink — and the snapshot serializes to the `/status` shape.
 #[test]

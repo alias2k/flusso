@@ -691,6 +691,8 @@ struct Heard {
     rebuilding: Mutex<Vec<IndexName>>,
     /// Each index heard writing a copy reads don't see.
     unseen: Mutex<Vec<IndexName>>,
+    /// Each index heard writing what reads see again.
+    seen: Mutex<Vec<IndexName>>,
     /// Each list of gaps heard, with how many lane healths were heard before.
     gaps: Mutex<Vec<(LaneKey, Vec<sink::Gap>, usize)>>,
     /// How many probes were heard. A run that probes without yielding never
@@ -729,6 +731,10 @@ impl Observer for Heard {
 
     fn on_index_writes_unseen(&self, _: &kernel::SinkName, index: &IndexName) {
         self.unseen.lock().unwrap().push(index.clone());
+    }
+
+    fn on_index_writes_seen(&self, _: &kernel::SinkName, index: &IndexName) {
+        self.seen.lock().unwrap().push(index.clone());
     }
 
     fn on_lane_gaps(&self, lane: &LaneKey, gaps: &[sink::Gap]) {
@@ -2141,6 +2147,10 @@ async fn a_reindex_of_a_detached_index_rebuilds_it_to_the_seed() {
         rig.sink.kept.lock().unwrap().get("users").is_none(),
         "record gone"
     );
+    // The review of #498, round 3, m1: the mark the rebuild made is ended,
+    // once, so `/status` leaves `rebuilding`.
+    assert_eq!(rig.heard.unseen.lock().unwrap().as_slice(), [users()]);
+    assert_eq!(rig.heard.seen.lock().unwrap().as_slice(), [users()]);
     task.abort();
 }
 
