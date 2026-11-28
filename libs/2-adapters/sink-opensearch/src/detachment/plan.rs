@@ -362,6 +362,39 @@ pub fn reindex_moves(marker: Option<&Value>, serving: Option<u64>) -> bool {
     seeded || (on_serving && !read_gaps(marker).is_empty())
 }
 
+/// Whether the documents read may be a rebuild nothing recorded, before the
+/// alias is asked: no record (a tombstone counts as none), and an unseeded
+/// marker no detach moved. Only then does [`unrecorded_rebuild`] need the
+/// generation the alias serves, so an index never reindexed costs no read
+/// of it.
+pub fn may_be_unrecorded_rebuild(marker: Option<&Value>, record: Option<&Value>) -> bool {
+    let Some(marker) = marker else {
+        return false;
+    };
+    let seeded = marker
+        .get("seeded")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    record.is_none_or(is_tombstone) && !seeded && !is_moved(marker)
+}
+
+/// A rebuild nothing recorded (issue #493): [`may_be_unrecorded_rebuild`],
+/// and the marker names another generation than the one the alias serves.
+/// An operator's reindex or a rebuild over a gap leaves this until its seed:
+/// writes go to the marker's generation while reads see the alias's.
+pub fn unrecorded_rebuild(
+    marker: Option<&Value>,
+    record: Option<&Value>,
+    serving: Option<u64>,
+) -> bool {
+    let Some(serving) = serving else {
+        return false;
+    };
+    may_be_unrecorded_rebuild(marker, record)
+        && marker.and_then(|marker| marker.get("active_generation").and_then(Value::as_u64))
+            != Some(serving)
+}
+
 /// The partial update of the marker's gaps (an earlier single `gap` nulled).
 pub fn gaps_update(gaps: &[sink::Gap]) -> Value {
     json!({ "gaps": gaps_value(gaps), "gap": null })

@@ -1289,6 +1289,70 @@ fn by_another_process(record: &mut Detachment) {
     record.version = Some(RecordVersion::new("9:1"));
 }
 
+/// Issue #493: a rebuild nothing recorded (a reindex's marker on an unseeded
+/// generation reads don't see) on a sink that can't seed it is recorded as a
+/// live-only detach with no `through` and staged detached, never ensured;
+/// where a backfill can seed it, it is staged as before.
+#[tokio::test(start_paused = true)]
+async fn a_rebuild_nothing_recorded_is_put_back_where_no_backfill_can_seed_it() {
+    let unrecorded = || {
+        let mut kept = Detachment::default();
+        kept.unrecorded_rebuild = true;
+        kept
+    };
+    let rig = Rig::new(64);
+    rig.sink
+        .kept
+        .lock()
+        .unwrap()
+        .insert("users".to_owned(), unrecorded());
+    let engine = rig.live_only_engine();
+    engine.stage(Continuity::Resumed).await.unwrap();
+    let detaches = rig.sink.detaches();
+    assert_eq!(detaches.len(), 1, "{detaches:?}");
+    let (of, detach) = &detaches[0];
+    assert_eq!(of, "users");
+    assert!(detach.live_only, "{detach:?}");
+    assert_eq!(detach.through, None, "nothing recorded where reads stood");
+    assert!(engine.lane_health(&lane(users())).is_detached());
+    assert!(rig.progress.is_detached(&lane(users())));
+    assert!(
+        !rig.sink
+            .ensured
+            .lock()
+            .unwrap()
+            .contains(&"users".to_owned()),
+        "a detached index is not ensured"
+    );
+
+    for skip in [false, true] {
+        let rig = Rig::new(64);
+        rig.sink
+            .kept
+            .lock()
+            .unwrap()
+            .insert("users".to_owned(), unrecorded());
+        let engine = Arc::new(
+            rig.built("primary", Arc::clone(&rig.sink))
+                .skip_backfill(skip),
+        );
+        engine.stage(Continuity::Resumed).await.unwrap();
+        assert!(rig.sink.detaches().is_empty(), "skip_backfill = {skip}");
+        assert!(
+            !engine.lane_health(&lane(users())).is_detached(),
+            "skip_backfill = {skip}"
+        );
+        assert!(
+            rig.sink
+                .ensured
+                .lock()
+                .unwrap()
+                .contains(&"users".to_owned()),
+            "skip_backfill = {skip}"
+        );
+    }
+}
+
 /// What a staging does with each record and marker pair (§4): detached
 /// indexes are neither ensured nor backfilled and their lanes leave the
 /// minimum; a record a rebuild outlived is deleted; a record whose marker is

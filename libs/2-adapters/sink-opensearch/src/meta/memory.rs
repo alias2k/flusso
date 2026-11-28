@@ -163,9 +163,15 @@ impl MemoryMeta {
     }
 
     /// The sink's read of `alias`'s records, with its put-back of a marker a
-    /// detach left half moved, stamped `stamp`.
+    /// detach left half moved, stamped `stamp`, and whether the marker is on
+    /// a rebuild nothing recorded.
     pub fn read(&mut self, alias: &str, stamp: &Stamp) -> Result<Detachment, String> {
         let mut kept = self.peek(alias);
+        kept.unrecorded_rebuild = meta::unrecorded_rebuild(
+            self.doc(alias),
+            self.doc(&record_id(alias)),
+            self.serving(alias),
+        );
         match self.with_kept(alias, "", meta::put_back) {
             Ok(None) => {}
             Ok(Some((doc, generation))) => {

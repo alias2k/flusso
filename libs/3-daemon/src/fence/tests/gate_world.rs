@@ -537,14 +537,28 @@ impl Store {
             .any(|(index, written, _)| index == of && *written == at)
     }
 
-    /// Whether `of`'s change at `at` was written into the generation `uuid`.
-    fn wrote_in(&self, of: &str, at: u64, uuid: &str) -> bool {
+    /// Whether `of`'s change at `at` reaches reads of the generation `uuid`:
+    /// written into it, or into a generation deleted by hand since. What a
+    /// hand deletion took is not judged, as for the records (#492).
+    fn seen(&self, of: &str, at: u64, uuid: &str) -> bool {
+        let lost: BTreeSet<String> = self
+            .hand_deleted
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(index, ..)| index == of)
+            .map(|(.., deleted)| deleted.clone())
+            .collect();
         self.written
             .lock()
             .unwrap()
             .iter()
             .any(|(index, written, into)| {
-                index == of && *written == at && into.as_deref() == Some(uuid)
+                index == of
+                    && *written == at
+                    && into
+                        .as_deref()
+                        .is_none_or(|into| into == uuid || lost.contains(into))
             })
     }
 
@@ -2516,36 +2530,45 @@ impl World {
     }
 
     /// Issue #493: a lane vouches only for writes in the generation reads
-    /// see. Each change at or before `p` its store took went there, or a
-    /// seed whose walk began after it holds it; judged whether the index is
-    /// seeded or not, since a sink that asks no backfill never seeds a
-    /// rebuild it writes into.
+    /// see. Each change at or before `p` its store took went there, or is
+    /// held for reads as `holds` holds a change never written: a seed whose
+    /// walk began after it, or a reattach since that gave it up (the gap
+    /// the operator accepted). Judged whether the index is seeded or not,
+    /// since a sink that asks no backfill never seeds a rebuild it writes
+    /// into.
     fn writes_seen(&self, lane: usize, p: u64) -> std::result::Result<(), String> {
         let store = &self.stores[Self::sink_of(lane)];
         let of = Self::index_of(lane);
         let Some((_, reads_see)) = store.meta().read_by(of) else {
             return Ok(());
         };
-        let written: Vec<(u64, Option<String>)> = store
-            .written
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(index, at, _)| index == of && *at <= p)
-            .map(|(_, at, into)| (*at, into.clone()))
-            .collect();
-        for (at, into) in written {
-            let seeded = store
+        let seeded = |at: u64| {
+            store
                 .seeds
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|(index, began)| index == of && *began >= at);
-            if seeded || store.wrote_in(of, at, &reads_see) {
+                .any(|(index, began)| index == of && *began >= at)
+        };
+        let given_up = |when: u64| self.attached[lane].iter().any(|attach| *attach > when);
+        for (at, when) in self.changes[lane % 2].iter().filter(|(at, _)| *at <= p) {
+            if !store.wrote(of, *at)
+                || store.seen(of, *at, &reads_see)
+                || seeded(*at)
+                || (given_up(*when) && *at < p)
+            {
                 continue;
             }
             return Err(format!(
-                "the change at {at} went into {into:?}, but reads see {reads_see}"
+                "the change at {at} went into {:?}, but reads see {reads_see}",
+                store
+                    .written
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(index, written, _)| index == of && written == at)
+                    .map(|(_, _, into)| into.clone())
+                    .collect::<Vec<_>>()
             ));
         }
         Ok(())
@@ -2580,7 +2603,7 @@ impl World {
             // for them (issue #493).
             if reads_see
                 .as_deref()
-                .is_some_and(|uuid| store.wrote_in(of, *at, uuid))
+                .is_some_and(|uuid| store.seen(of, *at, uuid))
             {
                 continue;
             }

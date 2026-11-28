@@ -38,6 +38,7 @@ use serde_json::{Value, json};
 use sink::{DetachRecord, Detachment, MarkerAt, Result, SinkError, Stamp, StuckClock};
 
 use crate::OpensearchSink;
+use crate::generations::parse_generation;
 use crate::transport::request_error;
 
 /// One document of the `_mget`, when found.
@@ -122,9 +123,30 @@ impl OpensearchSink {
             };
             StuckClock::new(text("since"), text("seen_at"))
         });
+        let (marker_read, record_read) = (
+            marker.as_ref().map(|found| &found.source),
+            record.as_ref().map(|found| &found.source),
+        );
+        if plan::may_be_unrecorded_rebuild(marker_read, record_read) {
+            let active = marker_read
+                .and_then(|marker| marker.get("active_generation"))
+                .and_then(Value::as_u64);
+            let serving: Vec<u64> = self
+                .alias_holders(&hash_alias)
+                .await?
+                .iter()
+                .filter_map(|holder| parse_generation(&hash_alias, holder))
+                .collect();
+            let serving = serving
+                .iter()
+                .copied()
+                .find(|generation| Some(*generation) == active)
+                .or_else(|| serving.first().copied());
+            kept.unrecorded_rebuild = plan::unrecorded_rebuild(marker_read, record_read, serving);
+        }
         let shape = plan::Kept {
-            marker: marker.as_ref().map(|found| &found.source),
-            record: record.as_ref().map(|found| &found.source),
+            marker: marker_read,
+            record: record_read,
             serving: None,
             generations: &[],
             now: "",
