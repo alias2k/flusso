@@ -375,7 +375,13 @@ impl Store {
                     index == of && *deleted == generation && now.as_deref() != Some(uuid.as_str())
                 })
         });
-        let gone = named.is_some_and(|generation| !self.meta().exists(of, generation));
+        // Not a finished rebuild's leftover, beside a marker seeded on the
+        // generation reads see: that one recovers (`Decision::Forget`).
+        let finished = {
+            let meta = self.meta();
+            meta.is_seeded(of) && meta.active(of) == meta.serving(of)
+        };
+        let gone = !finished && named.is_some_and(|generation| !self.meta().exists(of, generation));
         found.record.is_some()
             && (freed
                 || gone
@@ -644,6 +650,36 @@ impl Store {
         self.kill.lock().unwrap().take()
     }
 
+    /// For an operation of one write (a reattach's gap, its forget): whether
+    /// the process dies before it lands (`Some(false)`) or once it landed
+    /// (`Some(true)`); `None`: it goes on, the kill counting it.
+    fn killing_one(&self) -> Option<bool> {
+        let mut kill = self.kill.lock().unwrap();
+        match *kill {
+            None => None,
+            Some(0) => {
+                kill.take();
+                Some(false)
+            }
+            Some(1) => {
+                kill.take();
+                Some(true)
+            }
+            Some(left) => {
+                *kill = Some(left - 1);
+                None
+            }
+        }
+    }
+
+    /// The call never returns: its process died there.
+    async fn hang(&self) -> ! {
+        self.hung.store(true, Ordering::SeqCst);
+        loop {
+            std::future::pending::<()>().await;
+        }
+    }
+
     /// Run `operation` with its first `after` writes landing, then die: the
     /// call never returns.
     async fn die<T>(
@@ -656,10 +692,7 @@ impl Store {
             meta.die_after(after);
             let _ = operation(meta);
         });
-        self.hung.store(true, Ordering::SeqCst);
-        loop {
-            std::future::pending::<()>().await;
-        }
+        self.hang().await
     }
 
     /// Whether this write fails, and when: `Some(true)` after it lands,
@@ -943,6 +976,10 @@ impl sink::Records for Store {
         if !finished {
             self.touch(of, "a delete");
         }
+        let killed = self.killing_one();
+        if killed == Some(false) {
+            self.hang().await;
+        }
         let fails = self.failing();
         if fails == Some(false) {
             return Err(Self::failed(false));
@@ -959,6 +996,9 @@ impl sink::Records for Store {
         {
             self.reattach_commits.lock().unwrap().push(of.to_owned());
         }
+        if killed == Some(true) {
+            self.hang().await;
+        }
         Self::landed(fails, ())
     }
 
@@ -969,6 +1009,10 @@ impl sink::Records for Store {
         stamp: &sink::Stamp,
     ) -> sink::Result<Vec<sink::Gap>> {
         let of = mapping.index.as_ref();
+        let killed = self.killing_one();
+        if killed == Some(false) {
+            self.hang().await;
+        }
         let fails = self.failing();
         if fails == Some(false) {
             return Err(Self::failed(false));
@@ -976,6 +1020,9 @@ impl sink::Records for Store {
         let gaps = self
             .write(of, true, |meta| meta.record_gaps(of, decide, stamp))
             .map_err(sink::SinkError::Write)?;
+        if killed == Some(true) {
+            self.hang().await;
+        }
         Self::landed(fails, gaps)
     }
 
@@ -1046,10 +1093,7 @@ impl sink::Records for Store {
                 let began = self.completing.lock().unwrap().remove(name).unwrap_or(0);
                 self.seeds.lock().unwrap().push((name.to_owned(), began));
             }
-            self.hung.store(true, Ordering::SeqCst);
-            loop {
-                std::future::pending::<()>().await;
-            }
+            self.hang().await;
         }
         // As OpenSearch: the record's delete is best effort; a failed one
         // leaves it beside the seeded marker, and the seed returns `Ok`.
@@ -1391,9 +1435,10 @@ enum Event {
     },
     /// The review of #498, round 2: this process dies inside an operation of
     /// several writes on `lane`'s index (`op`: 0 a detach, 1 a rebuild's
-    /// begin, 2 a demotion, 3 a seed, 4 an ensure creating its generation;
-    /// all but a detach on a `primary` lane), after `after` of them, with a
-    /// reindex under way first when `rebuilding`. The next process starts
+    /// begin, 2 a demotion, 3 a seed, 4 an ensure creating its generation,
+    /// all on a `primary` lane but a detach; 5 a reattach, its gap then its
+    /// forget, on an `audit` lane), after `after` of them, with a reindex
+    /// under way first when `rebuilding`. The next process starts
     /// as it was (`then` 0), with `--skip-backfill` (1) or with `backfill`
     /// flipped (2); a change and a wait on it follow, then a detach of the
     /// lane and a wait on the last change it wrote. Expanded before the run.
@@ -1623,7 +1668,11 @@ impl Event {
                 rebuilding,
                 then,
             } => {
-                let lane = if op == 0 { lane } else { 2 + lane % 2 };
+                let lane = match op {
+                    0 => lane,
+                    5 => lane % 2,
+                    _ => 2 + lane % 2,
+                };
                 let index = lane % 2;
                 let sink = lane / 2;
                 let kill = Event::KillAt { sink, after };
@@ -1678,7 +1727,16 @@ impl Event {
                         }
                         events.extend([kill, Event::Seed { lane }, Event::Elapse]);
                     }
-                    _ => events.extend([kill, Event::Reindex { sink, index }, Event::Elapse]),
+                    4 => events.extend([kill, Event::Reindex { sink, index }, Event::Elapse]),
+                    _ => {
+                        events.extend(detaches.clone());
+                        events.extend([
+                            Event::Unblock { lane },
+                            kill,
+                            Event::Reattach { sink, index },
+                            Event::Elapse,
+                        ]);
+                    }
                 }
                 events.push(Event::Unblock { lane });
                 match then {
@@ -2017,7 +2075,7 @@ fn event() -> impl Strategy<Value = Event> {
 
 /// A process killed inside an operation of several writes (`Event::Killed`).
 fn killed() -> impl Strategy<Value = Event> {
-    (0usize..4, 0u8..5, 0usize..4, any::<bool>(), 0u8..3).prop_map(
+    (0usize..4, 0u8..6, 0usize..4, any::<bool>(), 0u8..3).prop_map(
         |(lane, op, after, rebuilding, then)| Event::Killed {
             lane,
             op,
@@ -3821,19 +3879,26 @@ fn a_detach_after_a_kill_mid_rebuild_records_no_place_reads_never_saw() {
 /// never stops.
 #[test]
 fn a_process_killed_inside_any_operation_vouches_for_nothing_it_lost() {
-    for op in 0..5 {
-        for after in 0..4 {
-            for rebuilding in [true, false] {
-                for then in 0..3 {
-                    let lane = if op == 0 { 0 } else { 2 };
-                    let killed = Event::Killed {
-                        lane,
-                        op,
-                        after,
-                        rebuilding,
-                        then,
-                    };
-                    assert_eq!(replay_solo(vec![killed]), 0);
+    for op in 0..6 {
+        // A detach on both sinks, so also during a rebuild on `primary`.
+        let lanes: &[usize] = if op == 0 { &[0, 2, 3] } else { &[2] };
+        for &lane in lanes {
+            for after in 0..4 {
+                for rebuilding in [true, false] {
+                    for then in 0..3 {
+                        let killed = Event::Killed {
+                            lane,
+                            op,
+                            after,
+                            rebuilding,
+                            then,
+                        };
+                        assert_eq!(
+                            replay_solo(vec![killed]),
+                            0,
+                            "{op} {lane} {after} {rebuilding} {then}"
+                        );
+                    }
                 }
             }
         }
