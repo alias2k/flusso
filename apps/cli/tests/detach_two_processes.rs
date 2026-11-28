@@ -103,10 +103,13 @@ async fn a_process_waiting_for_the_slot_stops_at_the_detach_another_made_and_wri
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert_eq!(
-        answers,
-        vec![(503, "starting".to_owned())],
-        "{}",
+    // `starting` until its read, then `stopping` while it exits: never
+    // vouched.
+    let starting = (503, "starting".to_owned());
+    let stopping = (503, "stopping".to_owned());
+    assert!(
+        answers == vec![starting.clone()] || answers == vec![starting, stopping],
+        "{answers:?}: {}",
         b.stderr()
     );
     let status = b.exited(Duration::from_secs(5)).await;

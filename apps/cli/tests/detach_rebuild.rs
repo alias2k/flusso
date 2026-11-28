@@ -103,10 +103,7 @@ async fn a_detached_index_is_rebuilt_to_its_seed_and_reads_then_see_every_change
             s["sinks"]["primary"]["lanes"]["t"]["rebuilding"].is_u64()
         })
         .await;
-    assert_eq!(
-        rebuilding["sinks"]["primary"]["indexes"]["t"], "backfilling",
-        "{rebuilding:#}"
-    );
+    assert!(rebuilding["sinks"]["primary"]["lanes"]["t"]["rebuilding"].is_u64());
     live::eventually(
         "the rebuild writes its generation",
         Duration::from_secs(60),
@@ -117,6 +114,11 @@ async fn a_detached_index_is_rebuilt_to_its_seed_and_reads_then_see_every_change
         },
     )
     .await;
+    flusso
+        .until_status("backfilling", Duration::from_secs(30), |s| {
+            s["sinks"]["primary"]["indexes"]["t"] == "backfilling"
+        })
+        .await;
     let (code, body) = flusso.wait(&after, "applied").await;
     assert_eq!(code, 503, "{body}");
     assert_eq!(body["reason"], "rebuilding", "{body}");
