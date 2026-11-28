@@ -8,11 +8,11 @@ A detached index stays readable but frozen. A reindex rebuilds it on a sink that
 
 - **Reads still work.** The generation that served at the detach keeps serving through the same aliases, as it stood then.
 - **Nothing reaches it.** Changes made since aren't applied to that index on that sink. Its other sinks, and the sink's other indexes, carry on.
-- **Fences stop at the detach.** A [`/wait`](../reference/http.md#get-waitpositionposition) for a position the index had reached passes; one past it is answered at once with `503` and the reason `detached`.
+- **Fences stop at the detach.** A [`/wait`](../reference/http.md#get-waitpositionposition) for a position the index had reached passes; one past it is answered at once with `503` and the reason `detached`. A lane detached in the middle of a rebuild records no position (reads saw the old copy, not what the lane wrote), so after a restart every wait on it answers `detached`, and a later reattach's gap starts at the first position.
 - **It lasts.** The detach is recorded in the sink's [meta documents](../reference/sink-opensearch.md#the-meta-documents), and every start brings the index back detached.
 - **Alerts and readiness.** A detached lane is not parked: `flusso_lane_parked` has no series for it, so `FlussoLaneParked` doesn't fire, and [`/readyz`](../reference/http.md#get-readyz) stays `200`. Watch `/status`'s `detached` list.
 
-> ℹ️ **Info** — Nothing in 0.19 detaches an index on its own. A lane is detached only when the sink's `{prefix}flusso_meta` already holds a detach record for its index. This page is what to do then.
+> ℹ️ **Info** — In 0.19 an index is detached only when the sink's `{prefix}flusso_meta` already holds a detach record for it, or when a sink switched to `backfill = false` finds a rebuild it can't seed ([below](#a-rebuild-a-backfill--false-sink-cant-seed)). This page is what to do then.
 
 ## Steps
 
@@ -55,7 +55,7 @@ A detached index stays readable but frozen. A reindex rebuilds it on a sink that
 
 ## What a gap means
 
-A **gap** is the run of changes a reattach accepted as missing: from where reads stood at the detach (`from`) to where the lane was attached again (`to`), both in the source's own text.
+A **gap** is the run of changes a reattach accepted as missing: from where reads stood at the detach (`from`) to where the lane was attached again (`to`), both in the source's own text. A detach that recorded no position gives a gap with no `from`: it reaches back to the first position, so every wait at or before the attach answers `409`.
 
 - **Documents changed in the gap stay as they were** until their rows change again: flusso builds each document whole from the database, so the next change to a row brings its document up to date.
 - **Rows deleted in the gap** keep their documents: no later change names them.
@@ -75,6 +75,28 @@ A gap ends only when the index is seeded into a **new generation**. A backfill w
 
 A rebuild or reindex that hasn't seeded yet, a recreated generation, or `backfill` turned on and off again keeps every gap.
 
+## A rebuild a `backfill = false` sink can't seed
+
+A [reindex](reindex.md), or a rebuild over a [gap](#ending-a-gap), writes a new generation that reads see only once its backfill seeds it. A sink switched to `backfill = false` before that seed never will, so a start finds the rebuild and puts it back:
+
+- **The index is detached**, live only, on the generation reads see. That generation lacks every change since the rebuild began.
+- **The new generation is deleted**, and the seed marker goes back to the old one, unseeded.
+- **`/status`** shows the lane `detached`, its `reason` naming both ways out (the detach record keeps the same text, and the start logs it at `WARN`):
+
+  ```text
+  a rebuild of this index was under way (a reindex, or a rebuild over a gap) and this sink can't seed it (backfill = false): put back, detached, live only, on the generation reads see, which lacks every change since the rebuild began. Accept that loss with `flusso reattach users --sink audit --accept-gap`, or rebuild without loss: set `backfill = true` on sink audit, restart flusso, then run `flusso reindex users --sink audit`
+  ```
+
+- **`/wait`** on the index answers `503` `detached` for every position: the detach recorded none.
+- **Before the stream opens** the put-back waits for the slot: the log says `what the records ask waits` and `staged detached: nothing of the index is written, and reads of it are frozen at the detach; the other indexes go on`, and it happens once flusso holds the slot.
+
+Then either:
+
+1. **Accept the loss:** `flusso reattach users --sink audit --accept-gap`. Its gap has [no start](#what-a-gap-means).
+2. **Lose nothing:** set `backfill = true` on the sink, restart flusso, then run `flusso reindex users --sink audit`.
+
+Don't switch a sink to `backfill = false` while a reindex on it hasn't swapped yet.
+
 ## Options and variations
 
 - **A reindex naming no sink** rebuilds where it can and lists in `skipped` the lanes it didn't touch, with why. A detached lane on a `backfill = false` sink is one of them, its reason naming the `flusso reattach` command to run.
@@ -82,13 +104,12 @@ A rebuild or reindex that hasn't seeded yet, a recreated generation, or `backfil
 - **A rebuild that can't begin** leaves the lane detached, its reason `the rebuild could not begin: <why>; tried again in <d>`, and is tried again on the [`[backoff]`](../reference/config-toml.md#backoff) schedule.
 - **A restart during a rebuild** resumes it. A start that can't backfill (a `backfill = false` sink, or `--skip-backfill`) puts the index back to detached instead: reattach it, or reindex it again on a start that backfills.
 - **A reattach that is refused** answers `409` with the reason and what works instead: [the cases](../reference/http.md#a-reattach-that-is-refused). Where the reason says to restart flusso, a start on the `backfill = false` sink puts the record back so the reattach applies, and logs `a detach record written while this sink could rebuild, or beside a seed marker moved off the generation reads see, is put back to detached, live only, on that generation: flusso reattach --accept-gap applies`.
+- **`--skip-backfill` in the middle of a rebuild** keeps a recorded rebuild of a detached index from resuming: the index goes back to detached, as above. A rebuild nothing recorded (a plain [reindex](reindex.md)) is kept instead, unfinished: [the flag](../reference/cli.md#run).
 - **While flusso doesn't hold the slot** (a reconnect), a reattach is refused and a rebuild waits: see [Run one flusso per slot](one-process-per-slot.md#while-flusso-doesnt-hold-the-slot).
 
-## Known limits
+## A known limit
 
-**A generation deleted by hand.** After a generation index of a detached or rebuilding index is deleted by hand, its lane may not reattach or rebuild: the records can name a generation that is gone, or one whose number was taken again. A rebuild is then never taken as finished, so every start takes it over again, and a live-only lane is never reattached; restarting flusso doesn't change that. There is no way out from flusso yet: see [issue #492](https://github.com/alias2k/flusso/issues/492). Don't delete a generation index of a detached or rebuilding index by hand.
-
-**A start that can't backfill, during a rebuild.** A start with `--skip-backfill`, or with the sink switched to `backfill = false`, in the middle of a rebuild lets `/wait` answer for writes that reads can't see yet: see [issue #493](https://github.com/alias2k/flusso/issues/493). Don't start with `--skip-backfill`, or switch a sink to `backfill = false`, while an index is being rebuilt.
+After a generation index of a detached or rebuilding index is deleted by hand, its lane may not reattach or rebuild: the records can name a generation that is gone, or one whose number was taken again. A rebuild is then never taken as finished, so every start takes it over again, and a live-only lane is never reattached; restarting flusso doesn't change that. There is no way out from flusso yet: see [issue #492](https://github.com/alias2k/flusso/issues/492). Don't delete a generation index of a detached or rebuilding index by hand.
 
 ## Related
 

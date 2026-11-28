@@ -32,7 +32,7 @@
 - **A stuck index stops only itself**: with two or more indexes, the others keep being read and written while its changes wait as documents to build, up to `[concurrency] max_pending_documents`; the slot, and so the WAL, still waits for it: [A stuck index stops only itself](#a-stuck-index-stops-only-itself).
 - **Backfills of several indexes run at once**, within the same `builds` and Postgres connections; one stuck backfill no longer holds the others, and memory may pass `max_built_mib` by one backfill batch per index: [Backfills run at once](#backfills-run-at-once).
 - **One index's failure restarts only that index**: with two or more indexes, a failed build or a document failed under `on_error = "stop"` takes down its index alone, a failed backfill is retried alone while live changes flow, and the others keep indexing; with one index, a build that panics as it starts restarts the ingest engine instead of ending the deployment: [One index's failure restarts only that index](#one-indexs-failure-restarts-only-that-index).
-- **A detached index can be brought back**: `/status` shows detached lanes, a reindex rebuilds one, and the new `flusso reattach --accept-gap` reopens one on a `backfill = false` sink; nothing in 0.19 detaches an index on its own: [Detached indexes](#detached-indexes).
+- **A detached index can be brought back**: `/status` shows detached lanes, a reindex rebuilds one, and the new `flusso reattach --accept-gap` reopens one on a `backfill = false` sink; an index is detached only by a detach record already kept, or by a sink switched to `backfill = false` in the middle of a reindex: [Detached indexes](#detached-indexes).
 - **A reindex can be refused or skipped** (breaking for a script reading its answers): `409` while the index is being rebuilt, `skipped` in a `202`, and a stopping `503` with `reason` and `Retry-After`: [A reindex can be refused](#a-reindex-can-be-refused).
 - **`/wait` has new answers** (breaking for a client that treats every non-`200` alike): `409` inside a gap a reattach accepted, `503 detached` at once, and a brief `starting` after each opening of the slot: [Fences on detached indexes](#fences-on-detached-indexes).
 - **A completed backfill's seed, or a reindex, during a reconnect waits for the slot**, and lands once flusso holds it again: [Some writes wait for the slot](#some-writes-wait-for-the-slot).
@@ -469,14 +469,15 @@ Every other failure with one index restarts the ingest engine, as in 0.18. The w
 
 ## Detached indexes
 
-**What changed.** An `(index, sink)` lane can be **detached**: out of the replication slot's minimum, its index readable but frozen. Nothing in 0.19 detaches one on its own; a lane is detached only when the sink's meta index already holds a detach record for its index. What comes with it:
+**What changed.** An `(index, sink)` lane can be **detached**: out of the replication slot's minimum, its index readable but frozen. A lane is detached only when the sink's meta index already holds a detach record for its index, or when a start on a sink switched to `backfill = false` finds a rebuild of the index it can't seed ([that case](detached-index.md#a-rebuild-a-backfill--false-sink-cant-seed)). What comes with it:
 
 - **`/status`**: a top-level `detached` list, `detached_lanes` per sink, and per lane the `detached` health, `rebuilding`, `attaching` and `gaps` ([fields](../reference/http.md#get-status)).
 - **A reindex rebuilds a detached index** on a sink that can backfill.
 - **`flusso reattach <index> --sink <name> --accept-gap`**, new, with `POST /indexes/<name>/reattach`: reattaches one on a `backfill = false` sink, leaving a gap ([CLI](../reference/cli.md#reattach)).
 - **`flusso_lane_parked`** has no series for a detached lane.
+- **`rebuilding`**, a new index state in `/status` `indexes` and `sinks.<sink>.indexes`, beside `pending`, `backfilling` and `seeded`: a reindex whose staging is retried (it read `seeded` before), or one left by a start with `--skip-backfill` ([the states](../reference/http.md#get-status)).
 
-**Who is affected.** Nobody without detach records. **What to do.** Nothing; the runbook is [Bring back a detached index](detached-index.md).
+**Who is affected.** Nobody without detach records, except a sink switched to `backfill = false` before a reindex on it swapped. Tooling that matches `/status` index states should expect `rebuilding`. **What to do.** Nothing; the runbook is [Bring back a detached index](detached-index.md).
 
 ## A reindex can be refused
 
@@ -630,6 +631,7 @@ To tell: `file flusso.lock` says `with CRLF line terminators`, and the lock hold
 - **Order is per index** for an ordered sink (`Sink::ordered`). Across indexes, live items go in position order while every lane is written; a parked lane is overtaken by the other indexes' later items. Each index is built on its own, so an ordered sink gets no order across indexes: the stdout sink's `seq` never goes down within an index, may repeat, and has no order across indexes ([Batches are per index](#batches-are-per-index)).
 - **`Observer`** gains `on_lane_health` and `on_lane_probe`; `engine::LaneHealth`, `ParkReason` and `ProbeOutcome` are new and re-exported by `daemon`.
 - **`daemon::LaneSnapshot`** (a lane of `/status`) gains the public fields `health`, `parked_since`, `next_probe` and `reason`: code building one with a struct literal must set them. `Status::unhealthy_lanes`, `LaneHealthView` and `LaneHealthState` (`Open`, `Refused`, `Blocked`, `Restaging`; `name()` gives the word `/status` writes) are new.
+- **`daemon::IndexState`** gains `Rebuilding` (`"rebuilding"` in `/status`): a `match` over it needs the arm.
 - **Removed: `DaemonOptions::max_restart_backoff`.** The schedule comes from the config: `Config.backoff` (`config::BackoffConfig`, each key a `BackoffValue` with its `config::Origin`), resolved by `daemon::backoff(&Config)`. `Daemon::start` fails when `max_ms` is below `initial_ms`. A struct literal of `DaemonOptions` drops the field.
 - **New: `engine::Backoff`** (re-exported as `daemon::Backoff`): `Backoff::new(initial, max)` returns `Err(engine::BackoffError)` for a zero first wait or a cap below it; `initial()`, `max()`, `after(wait)` (doubled, capped); `Default` is 1 s / 60 s. `SinkEngine::with_backoff(Backoff)` sets a sink engine's probe and staging schedule. `config::parse_backoff_ms` parses a flag's or a variable's value.
 - **`Sink::ensure_index`** returns `sink::Ensured { target: Option<TargetId>, created }` instead of `()` (build one with `Ensured::existing(target)` or `Ensured::created(target)`; it is `#[non_exhaustive]`). New `sink::TargetId` names a target; a sink that can tell its targets apart gives one created anew a new id. The default implementation names none.
