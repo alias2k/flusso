@@ -181,13 +181,15 @@ impl MemoryMeta {
             }
         }
         for generation in &plan.best_effort {
+            steps.next()?;
             self.remove(alias, *generation);
         }
         Ok(())
     }
 
-    /// The next operation of several writes (a plan, a seed, an ensure that
-    /// creates its generation) stops after `steps` of them: a process that
+    /// The next operation of several writes (a plan, its best-effort deletes
+    /// included, a seed, an ensure that creates its generation) stops after
+    /// `steps` of them: a process that
     /// died part way. A plan and a seed then fail; an ensure answers as if
     /// it had created its generation, for nobody to read.
     pub fn die_after(&mut self, steps: usize) {
