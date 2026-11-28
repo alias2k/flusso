@@ -2137,7 +2137,9 @@ The review (`target/review-498/`) found no blocking issue; one fix round.
 | m3 the PR said both item-4 holes are on `main` | Corrected: only `detach_place`'s; the put-back from the alias was a bug of this PR's first fix commit | — |
 | m7, m8 the world's hand-deletion exemption by index; a failed-detach clear counted as a reattach's commit point | Follow-up issues; the world is unchanged | — |
 
-**Runs** on the fix round's code (fresh seeds, the regression file set aside, 50,000 cases): SWEEPS_PLACEHOLDER
+**Runs** on the fix round's code (fresh seeds, the regression file set aside, 50,000 cases):
+- The first sweep stopped once, on seed `3105793137239102906` of `gate_world`, a model case: the world's other process, dropping a lane while its marker stood on a rebuild's generation, recorded where the lane stood, as `main`'s detach did. It now records no place there, as a process of this version does (`another_process_mid_rebuild_records_no_place_where_reads_stood`). It failed on the engine before the fix round too. With the whole engine fix reverted, the corrected world still fails 4 of 4 at 5,000 cases (seeds `8191`, `524287`, both properties).
+- **On `35f74091`, everything passes:** `gate_world` `2702757787003529945`, `2641564696358796017`; `a_single_process_never_stops` `14289047027478841441`, `1104392052282235638`.
 
 ### Decided by the owner on 2026-11-26, from the review of step 2
 
