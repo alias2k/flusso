@@ -165,40 +165,65 @@ impl OpensearchSink {
         self.meta_read(|| self.get_meta_once(id)).await
     }
 
-    /// Run `read`, a read of the meta index, once more after waiting for
-    /// its primary when the shard is not ready yet (just created by a write
-    /// elsewhere, or recovering: a write waits for the primary, a read is
-    /// refused at once). Its failure is [`SinkError::Read`], never a write
-    /// (the reviews of round 13, H, and of round 15's CI). Every read of the
-    /// meta index goes through it.
+    /// Run `read`, a read of the meta index, until it succeeds while its
+    /// shard is not ready yet (just created by a write elsewhere, or
+    /// recovering: a write waits for the primary, a read is refused at once).
+    /// Each try first waits for an active primary; the tries share one
+    /// deadline, [`meta_primary_wait`], past which the read fails naming the
+    /// meta shard. Its failure is [`SinkError::Read`], never a write (the
+    /// reviews of round 13, H, and of round 15's CI). Every read of the meta
+    /// index goes through it.
+    ///
+    /// The wait asks for an active primary, not only a status: OpenSearch
+    /// answers `yellow` at once for an index just created whose primary is
+    /// still initializing (#500), so a health answer can come early and a
+    /// read after it be refused again.
     pub(crate) async fn meta_read<T, F, Fut>(&self, read: F) -> Result<T>
     where
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
     {
-        match read().await.map_err(as_read) {
-            Err(refused) if shard_not_ready(&refused) => {
-                self.wait_for_meta_primary().await?;
-                read().await.map_err(as_read)
+        let mut refused = match read().await.map_err(as_read) {
+            Err(refused) if shard_not_ready(&refused) => refused,
+            read => return read,
+        };
+        let bound = meta_primary_wait(self.timeout);
+        let deadline = tokio::time::Instant::now() + bound;
+        let mut pause = std::time::Duration::from_millis(100);
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() || !self.wait_for_meta_primary(left).await? {
+                return Err(SinkError::Read(format!(
+                    "the meta index's primary shard ({} shard 0) was not ready within {}s: {refused}",
+                    self.meta_index(),
+                    bound.as_secs_f64()
+                )));
             }
-            read => read,
+            match read().await.map_err(as_read) {
+                Err(again) if shard_not_ready(&again) => refused = again,
+                read => return read,
+            }
+            // Ready by its health, refused again: a moment before the next try.
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            tokio::time::sleep(pause.min(left)).await;
+            pause = (pause * 2).min(std::time::Duration::from_secs(1));
         }
     }
 
-    /// Wait until the meta index's primary shard is active, at most
-    /// [`meta_primary_wait`]: OpenSearch's cluster health at `yellow` for it.
-    /// A read: its failure is [`SinkError::Read`].
-    async fn wait_for_meta_primary(&self) -> Result<()> {
+    /// Wait up to `left` for the meta index's primary shard to be active:
+    /// OpenSearch's cluster health for it at `yellow` with one active shard.
+    /// Whether it became so; a failed request is [`SinkError::Read`].
+    async fn wait_for_meta_primary(&self, left: std::time::Duration) -> Result<bool> {
         let context = "waiting for the meta index's primary shard failed";
         let read = |error: SinkError| match error {
             SinkError::Write(text) => SinkError::Read(text),
             other => other,
         };
         let url = format!(
-            "{}/_cluster/health/{}?wait_for_status=yellow&timeout={}ms",
+            "{}/_cluster/health/{}?wait_for_status=yellow&wait_for_active_shards=1&timeout={}ms",
             self.base_url,
             self.meta_index(),
-            meta_primary_wait(self.timeout).as_millis()
+            left.as_millis().max(1)
         );
         let response = self
             .maybe_auth(self.client.get(&url))
@@ -214,10 +239,13 @@ impl OpensearchSink {
             .ok()
             .and_then(|body| body.get("timed_out").and_then(Value::as_bool))
             .unwrap_or(false);
-        if !status.is_success() || timed_out {
+        if status == reqwest::StatusCode::REQUEST_TIMEOUT || timed_out {
+            return Ok(false);
+        }
+        if !status.is_success() {
             return Err(SinkError::Read(format!("{context}: HTTP {status}: {text}")));
         }
-        Ok(())
+        Ok(true)
     }
 
     async fn get_meta_once(&self, id: &str) -> Result<Option<Value>> {

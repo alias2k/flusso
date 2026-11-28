@@ -2000,9 +2000,12 @@ is the one concrete piece.
   only on the marker still naming it, by a conditional write (m-B, `record_uuid`). A start refreshes
   the generation the alias serves whatever its seeded flag (m-C). Every meta-index read goes through
   one helper, `generations.rs`'s `meta_read` (`get_meta`, `read_kept`): on a shard not ready, and only
-  then (m-D), it waits for the meta index's primary (cluster health `yellow`, a fifth under the
-  client's `timeout_secs`, 0.5–30 s) and reads once more; any failure is a `SinkError::Read`, never
-  "write failed" (H, and CI's `many_indexes_staged_at_once_each_get_their_own_generation`). A
+  then (m-D), it waits for the meta index's primary and reads again, until the read succeeds or one
+  deadline passes (a fifth under the client's `timeout_secs`, 0.5–30 s; then a `SinkError::Read` naming
+  the meta shard). The wait asks cluster health for `wait_for_active_shards=1` beside `yellow`:
+  OpenSearch answers `yellow` at once for an index just created whose primary is still initializing
+  (#500), so a status alone ended the wait early. Any failure is a `SinkError::Read`, never "write
+  failed" (H, and CI's `many_indexes_staged_at_once_each_get_their_own_generation`). A
   live-only detach tolerates a failed generation listing (its deletes are best effort; m-4). A detach over a record already detached or rebuilding keeps its `through` (and a detached
   one its `since`): the serving generation lacks every change from the first drop. A read is the same when
   each document carries this writer or is exactly what was last read (the record: presence, version,
