@@ -2788,8 +2788,17 @@ async fn a_reattach_is_refused_where_it_does_not_apply() {
         .get_mut("users")
         .unwrap()
         .marker = Some(MarkerAt::Newer { seeded: false });
-    control.send(reattach(users())).await.unwrap();
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        verdict(&control).await,
+        crate::ReattachVerdict::Refused(
+            "the seed marker is not on the generation reads see (a demotion not finished); \
+             restart flusso: a start on this backfill = false sink puts the records back to \
+             detached, live only, on the generation reads see; then reattach again. If a start \
+             leaves it so (the generation the record names is gone), set backfill = true on \
+             sink primary and restart flusso: the start rebuilds the index"
+                .to_owned()
+        )
+    );
     assert!(quiet(&rig), "records that don't allow it");
     assert!(engine.lane_health(&lane(users())).is_detached());
     assert!(engine.lane_state(&lane(users())).attaching.is_none());

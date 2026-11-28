@@ -5192,6 +5192,45 @@ fn a_seed_killed_after_its_alias_moved_beside_a_rebuild_record_stays_detached() 
     );
 }
 
+/// The review of #498, round 3, m6: the dead end above ends the way its
+/// refusal now says: `backfill = true` on the sink and a start, which
+/// rebuilds the index (no reindex needed).
+#[test]
+fn the_dead_end_of_a_seed_killed_after_its_alias_moved_ends_with_backfill_on_and_a_start() {
+    let killed = |op, after, then| Event::Killed {
+        lane: 2,
+        op,
+        after,
+        rebuilding: false,
+        then,
+    };
+    let opens = Event::Open {
+        ok: true,
+        jump: 0,
+        drop: None,
+        rebuild: false,
+    };
+    let mut events = vec![
+        killed(0, 0, 1),
+        killed(3, 1, 0),
+        Event::ReindexThenNoBackfill {
+            lane: 2,
+            skip: false,
+        },
+        Event::FlipBackfill { sink: 1 },
+        Event::NewProcess,
+        opens,
+    ];
+    events.extend(std::iter::repeat_n(Event::Elapse, 6));
+    events.extend([
+        Event::Apply { index: 0 },
+        Event::Elapse,
+        Event::Elapse,
+        Event::WaitNewest { lane: 2 },
+    ]);
+    assert_eq!(replay_solo(events), 0);
+}
+
 /// The review of #498, round 2, found by the kill events: a reattach held
 /// at its ensure reaches its commit point as the liveness phase lets the
 /// hold go, while its process is being stopped. The next process's opening

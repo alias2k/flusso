@@ -907,9 +907,16 @@ impl SinkEngine {
             (None, _, _) => {
                 Some("the sink keeps no detach record of the index: it is not detached".to_owned())
             }
+            // A start finishes a demotion; it can't when the record names
+            // a generation that is gone (a seed killed after its alias
+            // move), and then only a rebuild ends it (the review of #498,
+            // round 3, m6).
             (Some(sink::DetachRecord::Detached { live_only: true }), _, _) => Some(format!(
                 "the seed marker is not on the generation reads see (a demotion not \
-                 finished); {restart}"
+                 finished); {restart}. If a start leaves it so (the generation the record \
+                 names is gone), set backfill = true on sink {sink} and restart flusso: the \
+                 start rebuilds the index",
+                sink = self.name
             )),
             (Some(sink::DetachRecord::Detached { live_only: false }), _, _) => Some(format!(
                 "the record was written while this sink could rebuild; {restart}"
