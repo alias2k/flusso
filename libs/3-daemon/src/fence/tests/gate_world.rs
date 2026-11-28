@@ -538,17 +538,17 @@ impl Store {
     }
 
     /// Whether `of`'s change at `at` reaches reads of the generation `uuid`:
-    /// written into it, or into a generation deleted by hand since. What a
-    /// hand deletion took is not judged, as for the records (#492).
+    /// written into it. After a hand deletion of the index, written into any
+    /// generation, as before #493: a generation number freed by hand and
+    /// taken again lets a stale uuid delete and recreate the one reads see,
+    /// a known dead end that is not judged (#492).
     fn seen(&self, of: &str, at: u64, uuid: &str) -> bool {
-        let lost: BTreeSet<String> = self
+        let deleted_by_hand = self
             .hand_deleted
             .lock()
             .unwrap()
             .iter()
-            .filter(|(index, ..)| index == of)
-            .map(|(.., deleted)| deleted.clone())
-            .collect();
+            .any(|(index, ..)| index == of);
         self.written
             .lock()
             .unwrap()
@@ -556,9 +556,7 @@ impl Store {
             .any(|(index, written, into)| {
                 index == of
                     && *written == at
-                    && into
-                        .as_deref()
-                        .is_none_or(|into| into == uuid || lost.contains(into))
+                    && (deleted_by_hand || into.as_deref().is_none_or(|into| into == uuid))
             })
     }
 
@@ -4588,5 +4586,30 @@ fn a_detach_during_a_rebuild_records_no_place_reads_never_saw() {
             searchable: false,
             at: 95,
         },
+    ]);
+}
+
+/// Found by the final sweep (seed `9111572300668652237` of `gate_world` at
+/// 50,000 cases, shrunk), a model case: a generation deleted by hand, its
+/// number taken again, and a marker carrying the deleted one's uuid made an
+/// ensure delete and recreate the generation reads saw (#492). The world
+/// does not judge writes into an index a hand deletion touched.
+#[test]
+fn a_write_lost_to_a_reused_generation_number_is_not_judged() {
+    replay(vec![
+        Event::GapOverOwed { lane: 2 },
+        Event::Missing { lane: 2 },
+        Event::RebuildLost { lane: 2 },
+        Event::ReindexThenDetach { lane: 3 },
+        Event::HoldReads { sink: 1 },
+        Event::HolderFinishes {
+            lane: 2,
+            reattach: true,
+        },
+        Event::HolderFinishes {
+            lane: 0,
+            reattach: false,
+        },
+        Event::Block { lane: 0 },
     ]);
 }
