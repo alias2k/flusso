@@ -5176,3 +5176,33 @@ fn an_ensure_never_deletes_the_generation_reads_see_under_a_number_taken_again()
         0
     );
 }
+
+/// The review of #498, round 3, F1: the served generation deleted by hand,
+/// a rebuild taking its number again, its seed killed after the alias move,
+/// then a start with `backfill` off. The live-only demotion once put the
+/// marker back seeded under the deleted generation's uuid, the read after it
+/// forgot the record, and the lane, taken detached at the start, kept
+/// dropping with no record while the slot confirmed. The demotion now takes
+/// nothing a number alone names, and a lane is never left dropping with no
+/// record.
+#[test]
+fn a_demotion_over_a_number_taken_again_drops_nothing_unrecorded() {
+    replay(vec![
+        Event::SeedLeavesRecord { lane: 2 },
+        Event::Open {
+            ok: false,
+            jump: 0,
+            drop: None,
+            rebuild: false,
+        },
+        Event::GapOverOwed { lane: 2 },
+        Event::RestartLost { lane: 2 },
+        Event::Killed {
+            lane: 0,
+            op: 3,
+            after: 1,
+            rebuilding: false,
+            then: 2,
+        },
+    ]);
+}

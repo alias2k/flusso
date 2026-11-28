@@ -143,6 +143,11 @@ struct Gate {
     read_first: Mutex<bool>,
     /// The next demotion fails before writing anything.
     demote_fails: Mutex<bool>,
+    /// A demotion leaves the record `rebuilding` beside a marker seeded on a
+    /// newer generation: what reads as a finished rebuild (the review of
+    /// #498, round 3, F1: a marker put back with another generation's seeded
+    /// state).
+    demote_reads_finished: Mutex<bool>,
     /// The last version this sink gave a record or a tombstone: every write
     /// gets a new one, as OpenSearch's sequence numbers do.
     versions: Mutex<u64>,
@@ -621,6 +626,10 @@ impl sink::Records for Gate {
             } else {
                 MarkerAt::Newer { seeded: false }
             });
+            if *self.demote_reads_finished.lock().unwrap() {
+                record.record = Some(DetachRecord::Rebuilding { live_only });
+                record.marker = Some(MarkerAt::Newer { seeded: true });
+            }
             self.stamp_marker(index, Some(stamp));
             self.store(index, record, Some(stamp));
         }
@@ -4973,6 +4982,55 @@ async fn a_start_staging_before_the_stream_opens_demotes_nothing() {
         *rig.sink.demoted.lock().unwrap() == [("users".to_owned(), true)]
     })
     .await;
+    task.abort();
+}
+
+/// The review of #498, round 3, F1: a start took the lane as detached while
+/// its demotion waited for the slot, and the lane has dropped what reached
+/// it since. Once the slot is held the demotion lands, and the records read
+/// after it say the rebuild finished. The lane is never left dropping with
+/// no record: the detach is recorded where its fence froze, and the lane
+/// stays detached for a rebuild or a reattach to end.
+#[tokio::test(start_paused = true)]
+async fn a_lane_a_start_took_detached_is_never_left_dropping_with_no_record() {
+    let rig = Rig::new(64);
+    rig.rereads.will_open();
+    let mut record = Detachment::recorded(
+        DetachRecord::Rebuilding { live_only: true },
+        Some(MarkerAt::Newer { seeded: false }),
+        version(),
+    );
+    record.attempts = Some(1);
+    record.through = Some("1".to_owned());
+    rig.sink
+        .kept
+        .lock()
+        .unwrap()
+        .insert("users".to_owned(), record);
+    *rig.sink.demote_reads_finished.lock().unwrap() = true;
+    let engine = rig.live_only_engine();
+    engine.stage(Continuity::Resumed).await.unwrap();
+    assert!(engine.lane_health(&lane(users())).is_detached());
+    let (task, _control) = spawn(&engine);
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    eventually("the read once the slot is held decides", || {
+        read_all(&rig) && !rig.sink.demoted.lock().unwrap().is_empty()
+    })
+    .await;
+    assert!(
+        rig.sink.forgotten.lock().unwrap().is_empty(),
+        "the record is kept: the lane drops"
+    );
+    let detaches = rig.sink.detaches();
+    let (index, detach) = detaches.last().expect("the detach is recorded");
+    assert_eq!(index, "users");
+    assert!(detach.live_only);
+    assert_eq!(detach.through.as_deref(), Some("1"), "{detach:?}");
+    assert!(
+        engine.lane_health(&lane(users())).is_detached(),
+        "{:?}",
+        engine.lane_health(&lane(users()))
+    );
     task.abort();
 }
 
