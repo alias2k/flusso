@@ -112,6 +112,10 @@ pub(crate) enum Act {
     /// Forward it at once and answer this many milliseconds later: the
     /// write lands, and a client with a shorter timeout loses its answer.
     LateAnswer(u64),
+    /// Forward it at once and hold its answer until
+    /// [`OsProxy::release`]: the client gets what OpenSearch said then,
+    /// however things changed since.
+    HoldAnswer,
 }
 
 type Rule = Box<dyn Fn(&Seen) -> Act + Send + Sync>;
@@ -292,7 +296,7 @@ async fn serve_http(
                 }
             }
             Act::Delay(millis) => tokio::time::sleep(Duration::from_millis(millis)).await,
-            Act::Pass | Act::Refuse | Act::Missing | Act::LateAnswer(_) => {}
+            Act::Pass | Act::Refuse | Act::Missing | Act::LateAnswer(_) | Act::HoldAnswer => {}
         }
         let (status, reply_type, reply) = if act == Act::Missing {
             (
@@ -328,6 +332,15 @@ async fn serve_http(
         }
         if let Act::LateAnswer(millis) = act {
             tokio::time::sleep(Duration::from_millis(millis)).await;
+        }
+        if act == Act::HoldAnswer {
+            let mut released = state.released.subscribe();
+            let at = *released.borrow();
+            while *released.borrow() == at {
+                if released.changed().await.is_err() {
+                    return Ok(());
+                }
+            }
         }
         let head = format!(
             "HTTP/1.1 {status} X\r\ncontent-type: {reply_type}\r\ncontent-length: {}\r\n\r\n",

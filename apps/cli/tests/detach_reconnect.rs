@@ -165,25 +165,18 @@ async fn a_seed_whose_record_delete_fails_deletes_it_later_and_a_reconnect_stops
     flusso.stop();
 }
 
-/// Whether `seen` writes something of the index behind `alias`: anything but
-/// a read of it (an `_mget` of its records, a search, a `GET`).
-fn writes_of(seen: &live::Seen, alias: &str) -> bool {
-    let touches = seen.path.contains(alias) || seen.body.contains(alias);
-    let reads = seen.method == "GET"
-        || seen.path.contains("_mget")
-        || seen.path.contains("_search")
-        || seen.path.contains("_refresh")
-        || seen.path.contains("_count");
-    touches && !reads
-}
-
-/// B-1 live. An index restaging (its target deleted) whose restage is in
-/// flight across a replication reconnect reads its records again under the
-/// new stream before it writes anything of the index; after the reconnect,
-/// the healthy index's lane passes `/wait` within a few seconds.
+/// B-1 live. An index restaging (its target answered as gone) whose
+/// restage is in flight across a replication reconnect reads its records
+/// again under the new stream before it writes anything of the index. The
+/// restage's read is answered "no record"; before that answer comes back,
+/// the record changes (a detach of this process's own, as one whose answer
+/// was lost leaves it) and the stream reopens. The restage acts on the read
+/// made under the new stream: the lane is detached and nothing of the index
+/// is written. Meanwhile the healthy index's lane passes `/wait` within a
+/// few seconds of the reopen.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires docker"]
-async fn a_restage_in_flight_across_a_reconnect_reads_its_records_before_it_writes() {
+async fn a_restage_in_flight_across_a_reconnect_acts_on_the_records_read_under_the_new_stream() {
     let (_pg, pg_url) = live::postgres(&[]).await;
     let (_os, os_url) = common::start_opensearch().await;
     let proxy = OsProxy::start(&os_url).await;
@@ -205,25 +198,56 @@ async fn a_restage_in_flight_across_a_reconnect_reads_its_records_before_it_writ
         })
         .await;
     let alias = live::hash_alias(&os_url).await;
+    let writer = live::meta_doc(&os_url, &alias).await.unwrap()["stamp"]["writer"]
+        .as_str()
+        .unwrap()
+        .to_owned();
 
-    // The target goes; the next write of `t` finds it gone and restages,
-    // its first read held until the stream has reopened.
+    // The next write of `t` finds its target gone and restages; the
+    // restage's read is answered "no record", that answer held.
     let ids = format!("\"detach:{alias}\"");
+    let target = alias.clone();
+    let gone = Arc::new(AtomicBool::new(false));
+    let once = Arc::clone(&gone);
     proxy.rule(move |seen| {
-        if seen.path.contains("_mget") && seen.body.contains(&ids) {
-            Act::Hold
+        if seen.path.starts_with("/_bulk")
+            && seen.body.contains(&target)
+            && !once.swap(true, Ordering::SeqCst)
+        {
+            Act::Missing
+        } else if seen.path.contains("_mget") && seen.body.contains(&ids) {
+            Act::HoldAnswer
         } else {
             Act::Pass
         }
     });
-    let deleted = reqwest::Client::new()
-        .delete(format!("{os_url}/{alias}_1"))
-        .send()
-        .await
-        .unwrap();
-    assert!(deleted.status().is_success());
-    live::commit(&pool, "UPDATE t SET name = 'after the delete' WHERE id = 1").await;
+    live::commit(
+        &pool,
+        "UPDATE t SET name = 'after the restage' WHERE id = 1",
+    )
+    .await;
     flusso.until_lane("restaging").await;
+    live::eventually(
+        "the restage's read is answered and held",
+        Duration::from_secs(30),
+        || {
+            let proxy = proxy.clone();
+            let alias = alias.clone();
+            async move {
+                proxy.count(|seen| {
+                    seen.path.contains("_mget")
+                        && seen.body.contains(&format!("\"detach:{alias}\""))
+                }) > 0
+            }
+        },
+    )
+    .await;
+
+    // The record changes, then the stream reopens; only then does the held
+    // answer come back.
+    let mut record = live::hand_record(1, false);
+    record["stamp"] = serde_json::json!({ "writer": writer, "seq": 1000 });
+    live::put_meta(&os_url, &format!("detach:{alias}"), &record).await;
     let opened = openings(&flusso);
     assert!(live::terminate_walsender(&pool, "s_restage").await);
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -264,19 +288,28 @@ async fn a_restage_in_flight_across_a_reconnect_reads_its_records_before_it_writ
         reopened.elapsed()
     );
 
-    flusso.until_lane("open").await;
-    let after: Vec<live::Seen> = proxy.seen().into_iter().skip(reopened_at).collect();
-    let first_write = after.iter().position(|seen| writes_of(seen, &alias));
-    let first_read = after.iter().position(|seen| {
-        seen.path.contains("_mget") && seen.body.contains(&format!("\"detach:{alias}\""))
-    });
+    // `t` acted on the fresh read: detached, nothing of it written.
+    flusso.until_lane("detached").await;
+    let after = live::commit(&pool, "UPDATE t SET name = 'while detached' WHERE id = 2").await;
+    live::eventually("the slot confirms past the change", Duration::from_secs(30), || {
+        let pool = pool.clone();
+        let after = after.clone();
+        async move { live::confirmed_flush(&pool, "s_restage").await >= live::lsn_value(&after) }
+    })
+    .await;
+    let written: Vec<String> = proxy
+        .seen()
+        .into_iter()
+        .skip(reopened_at)
+        .filter(|seen| seen.bulk_to(&alias) || seen.bulk_to(&format!("{alias}_1")))
+        .map(|seen| seen.line())
+        .collect();
     assert!(
-        matches!((first_read, first_write), (Some(read), Some(write)) if read < write),
-        "the records are read again before the first write: read {first_read:?}, write {first_write:?}: {:#?}",
-        after.iter().map(live::Seen::line).collect::<Vec<_>>()
+        written.is_empty(),
+        "nothing of `t` written after the reopen: {written:?}"
     );
-    flusso.until_seeded().await;
-    live::assert_index_equals_table(&os_url, &alias, &pool).await;
+    let held = live::documents(&os_url, &alias).await;
+    assert_eq!(held.get(&1), Some(&Some("before".to_owned())), "{held:?}");
     assert!(flusso.running(), "{}", flusso.stderr());
     flusso.stop();
 }
