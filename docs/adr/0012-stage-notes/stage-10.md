@@ -2100,7 +2100,19 @@ Found by the round-15 review of #482. A sink engine told the fence an index was 
 | A put-back waiting for the slot was decided again from the alias | `LaneState.put_back`: decided from the records alone | world `a_put_back_waiting_for_the_slot_is_decided_from_the_records_alone` (fails with it reverted) |
 | #493 a marker left on a generation a `backfill = false` sink never seeds | Put back live only, detached (`PutBack`) | engine `a_rebuild_nothing_recorded_is_put_back_where_no_backfill_can_seed_it`; plan `a_rebuild_nothing_recorded_is_an_unseeded_unmoved_marker_off_serving`; model `a_rebuild_nothing_recorded_is_read_until_it_is_seeded_or_put_back`; adapter `a_rebuild_nothing_recorded_is_told_by_the_alias`; world `a_start_mid_rebuild_with_no_backfill_vouches_for_nothing_reads_miss`; Docker `a_start_mid_reindex_that_asks_no_backfill_vouches_for_nothing_reads_miss` (reindex, `--skip-backfill`, fence, one read; the seed after; then `backfill = false`: detached, the partial gone) |
 
-**Runs.** With the whole engine fix reverted, both world properties fail 3 of 3 fresh seeds at 5,000 cases (`7301`, `88412`, `190557`); `gate_world` shrinks to `GapThroughRebuild { lane: 0, moved: false }`: #493's other road, a rebuild over a gap, then `backfill` off. RUNS_PLACEHOLDER
+**Runs.** With the whole engine fix reverted, both world properties fail 3 of 3 fresh seeds at 5,000 cases (`7301`, `88412`, `190557`); `gate_world` shrinks to `GapThroughRebuild { lane: 0, moved: false }`: #493's other road, a rebuild over a gap, then `backfill` off. The same 6 of 6 with the whole fix reverted on the final code (seeds `4417`, `62203`, `908115`, and again after the world's last change, `2711`, `40993`, `615877`). With only the put-back removed (announcements kept), both fail 3 of 3 on liveness. `detach_place` and the owed put-back reverted each fail their pinned case.
+
+The sweeps stopped three times before they passed, each pinned:
+- seed `9961624377074004993` of `gate_world` and `18326897525979228589`, `17614123550157451709` of the solo property, at 50,000 cases: the put-back decided again from the alias (fixed in the engine);
+- seed `3781419970520853500` of the solo property: the detach during a rebuild (fixed in the engine);
+- seed `9111572300668652237` of `gate_world`, a model case: a generation number freed by hand and taken again let a stale uuid on the marker make an ensure delete and recreate the generation reads saw (#492). The world judges no write into an index a hand deletion touched (`a_write_lost_to_a_reused_generation_number_is_not_judged`);
+- seed `3087972380560706234` of `gate_world`, a model case: a reattach reached its commit point (the gap kept open, the record deleted) and the process was replaced before its `Attached`; the world counted a change as given up only at an attach it answered. A commit point now gives up the gap, ending at the next opening, the strict side (`a_reattach_that_committed_gives_up_its_gap_before_any_attach`).
+
+**On `5129f494`, everything passes** (fresh seeds, the regression files set aside, one test binary):
+- `gate_world` at 50,000 cases: `13479145430108920865`, `6185339656524385048`, `11903229629547176583`;
+- `a_single_process_never_stops` at 50,000 cases: `4902040969824969397`, `7831149006128108384`, `10667332340105953053`.
+
+The fence e2e found its own harness gap: its seed-refusing wrapper forwarded no `Sink::records()`, so nothing could be put back there; the wrapper now keeps the records, as the sink `flusso run` builds does.
 
 ### Decided by the owner on 2026-11-26, from the review of step 2
 
