@@ -74,6 +74,11 @@ pub(crate) struct Seen {
 }
 
 impl Seen {
+    /// `METHOD path`, for a failure message.
+    pub(crate) fn line(&self) -> String {
+        format!("{} {}", self.method, self.path)
+    }
+
     /// Whether this is a `_bulk` that writes to `index` (by name in its
     /// action lines).
     pub(crate) fn bulk_to(&self, index: &str) -> bool {
@@ -330,24 +335,27 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 // ---------------------------------------------------------------------------
 // Postgres proxy
 
-/// A TCP proxy in front of Postgres that can go silent both ways.
+/// A TCP proxy in front of Postgres that can go silent both ways, or close
+/// its clients' side while keeping the server's open.
 #[derive(Clone)]
 pub(crate) struct PgProxy {
     pub(crate) port: u16,
     frozen: Arc<AtomicBool>,
     thawed: watch::Sender<u64>,
+    severed: watch::Sender<u64>,
+    kept: Arc<Mutex<Vec<TcpStream>>>,
 }
 
 impl PgProxy {
     pub(crate) async fn start(target_port: u16) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let frozen = Arc::new(AtomicBool::new(false));
-        let thawed = watch::channel(0).0;
         let proxy = Self {
             port,
-            frozen,
-            thawed,
+            frozen: Arc::new(AtomicBool::new(false)),
+            thawed: watch::channel(0).0,
+            severed: watch::channel(0).0,
+            kept: Arc::new(Mutex::new(Vec::new())),
         };
         let accepting = proxy.clone();
         tokio::spawn(async move {
@@ -357,23 +365,46 @@ impl PgProxy {
                     let Ok(server) = TcpStream::connect(("127.0.0.1", target_port)).await else {
                         return;
                     };
-                    let (client_read, client_write) = client.into_split();
-                    let (server_read, server_write) = server.into_split();
-                    let up = tokio::spawn(pump(client_read, server_write, proxy.clone()));
-                    let down = tokio::spawn(pump(server_read, client_write, proxy));
-                    let _ = tokio::join!(up, down);
+                    proxy.relay(client, server).await;
                 });
             }
         });
         proxy
     }
 
-    /// The URL of the proxied database.
-    pub(crate) fn url(&self) -> String {
-        format!(
-            "postgres://postgres:postgres@127.0.0.1:{}/postgres",
-            self.port
-        )
+    /// Forward both ways until either side closes, or a sever: then the
+    /// client's side is closed and the server's kept open, unread.
+    async fn relay(&self, mut client: TcpStream, mut server: TcpStream) {
+        let mut severed = self.severed.subscribe();
+        let mut up = [0u8; 16384];
+        let mut down = [0u8; 16384];
+        loop {
+            self.wait_thawed().await;
+            tokio::select! {
+                read = client.read(&mut up) => {
+                    let Ok(n) = read else { return };
+                    if n == 0 { return; }
+                    self.wait_thawed().await;
+                    if server.write_all(up.get(..n).unwrap()).await.is_err() { return; }
+                }
+                read = server.read(&mut down) => {
+                    let Ok(n) = read else { return };
+                    if n == 0 { return; }
+                    self.wait_thawed().await;
+                    if client.write_all(down.get(..n).unwrap()).await.is_err() { return; }
+                }
+                _ = severed.changed() => {
+                    drop(client);
+                    self.kept.lock().unwrap().push(server);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// The URL of the proxied database, as `user`.
+    pub(crate) fn url(&self, user: &str) -> String {
+        format!("postgres://{user}@127.0.0.1:{}/postgres", self.port)
     }
 
     /// Stop every byte both ways, sockets kept open.
@@ -387,33 +418,19 @@ impl PgProxy {
         self.thawed.send_modify(|n| *n += 1);
     }
 
+    /// Close the client side of every connection open now; keep the
+    /// server side open, so the server notices nothing until its own
+    /// timeouts. New connections are relayed as usual.
+    pub(crate) fn sever(&self) {
+        self.severed.send_modify(|n| *n += 1);
+    }
+
     async fn wait_thawed(&self) {
         let mut thawed = self.thawed.subscribe();
         while self.frozen.load(Ordering::SeqCst) {
             if thawed.changed().await.is_err() {
                 return;
             }
-        }
-    }
-}
-
-async fn pump(
-    mut from: tokio::net::tcp::OwnedReadHalf,
-    mut to: tokio::net::tcp::OwnedWriteHalf,
-    proxy: PgProxy,
-) {
-    let mut chunk = [0u8; 16384];
-    loop {
-        proxy.wait_thawed().await;
-        let Ok(n) = from.read(&mut chunk).await else {
-            return;
-        };
-        if n == 0 {
-            return;
-        }
-        proxy.wait_thawed().await;
-        if to.write_all(chunk.get(..n).unwrap()).await.is_err() {
-            return;
         }
     }
 }
@@ -450,16 +467,28 @@ impl Project {
 
     /// Write the config again with these settings (same slot and names).
     pub(crate) fn write(&self, name: &str, pg_url: &str, os_url: &str, sink_extra: &str) {
+        let mut config = format!(
+            "[source]\ntype = \"postgres\"\nconnection_url = \"{pg_url}\"\nslot = \"s_{name}\"\n\
+             publication = \"p_{name}\"\n\n[sinks.primary]\ntype = \"opensearch\"\n\
+             url = \"{os_url}\"\nnumber_of_replicas = 0\n{sink_extra}\n\n[[index]]\n\
+             name = \"t\"\nschema = \"t.schema.yml\"\nenabled = true\n"
+        );
+        if self.dir.join("u.schema.yml").exists() {
+            config
+                .push_str("\n[[index]]\nname = \"u\"\nschema = \"u.schema.yml\"\nenabled = true\n");
+        }
+        std::fs::write(self.dir.join("flusso.toml"), config).unwrap();
+    }
+
+    /// A second index, `u` over table `u` (same columns as `t`), beside `t`.
+    pub(crate) fn with_u(self, name: &str, pg_url: &str, os_url: &str, sink_extra: &str) -> Self {
         std::fs::write(
-            self.dir.join("flusso.toml"),
-            format!(
-                "[source]\ntype = \"postgres\"\nconnection_url = \"{pg_url}\"\nslot = \"s_{name}\"\n\
-                 publication = \"p_{name}\"\n\n[sinks.primary]\ntype = \"opensearch\"\n\
-                 url = \"{os_url}\"\nnumber_of_replicas = 0\n{sink_extra}\n\n[[index]]\n\
-                 name = \"t\"\nschema = \"t.schema.yml\"\nenabled = true\n"
-            ),
+            self.dir.join("u.schema.yml"),
+            "version: 1\ntable: u\nprimary_key: id\nfields:\n  - integer: id\n    required: true\n  - keyword: name\n    required: false\n",
         )
         .unwrap();
+        self.write(name, pg_url, os_url, sink_extra);
+        self
     }
 }
 
@@ -963,6 +992,83 @@ pub(crate) async fn detach_while_running(
 
 // ---------------------------------------------------------------------------
 // Postgres
+
+/// A role a flusso process runs as, with `REPLICATION`, reading `t`: what a
+/// deployment's role holds. Revoking its `REPLICATION` keeps that process off
+/// the slot while its SQL still works.
+pub(crate) async fn role(pool: &PgPool, name: &str) {
+    for statement in [
+        format!("CREATE ROLE {name} LOGIN REPLICATION PASSWORD 'flusso'"),
+        format!("GRANT SELECT ON t TO {name}"),
+        format!("GRANT CREATE ON DATABASE postgres TO {name}"),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(statement))
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+}
+
+/// What a role-run project needs made up front: the publication and the
+/// replica identity, which a role that owns neither can't set.
+pub(crate) async fn publish(pool: &PgPool, project_name: &str) {
+    for statement in [
+        format!(
+            "CREATE PUBLICATION p_{project_name} FOR TABLE t WITH (publish_via_partition_root = true)"
+        ),
+        "ALTER TABLE t REPLICA IDENTITY FULL".to_owned(),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(statement))
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+}
+
+/// `url` as `role`.
+pub(crate) fn as_role(url: &str, role: &str) -> String {
+    url.replacen("postgres:postgres@", &format!("{role}:flusso@"), 1)
+}
+
+/// Take `role`'s `REPLICATION` away and end its walsenders: its process
+/// loses the slot and can't take it again until [`allow_replication`].
+pub(crate) async fn deny_replication(pool: &PgPool, role: &str) {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "ALTER ROLE {role} NOREPLICATION"
+    )))
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+         WHERE usename = $1 AND backend_type = 'walsender'",
+    )
+    .bind(role)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+pub(crate) async fn allow_replication(pool: &PgPool, role: &str) {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "ALTER ROLE {role} REPLICATION"
+    )))
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// The role whose walsender holds `slot`, if one does.
+pub(crate) async fn slot_holder(pool: &PgPool, slot: &str) -> Option<String> {
+    sqlx::query_scalar(
+        "SELECT a.usename::text FROM pg_replication_slots s \
+         JOIN pg_stat_activity a ON a.pid = s.active_pid WHERE s.slot_name = $1",
+    )
+    .bind(slot)
+    .fetch_optional(pool)
+    .await
+    .unwrap()
+}
 
 pub(crate) async fn current_lsn(pool: &PgPool) -> String {
     sqlx::query_scalar("SELECT pg_current_wal_lsn()::text")
