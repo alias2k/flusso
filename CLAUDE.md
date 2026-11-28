@@ -1127,8 +1127,9 @@ is the one concrete piece.
   (beside its `Furthest`, same mutex) is set by the sink engine's events through `FenceObserver`:
   `on_sink_started` serves a `Pending` lane, `on_backfill_requested` makes it `Backfilling` (a
   `Rebuilding` lane stays), `on_index_rebuilding` (emitted in the `Rebuild` staging step **before**
-  `Sink::reindex`, and at staging for an unseeded index the sink reports `Sink::is_rebuilding`: a
-  restart in the middle of a rebuild) makes it `Rebuilding`, freezing what a lane that served its writes had reached
+  `Sink::reindex`, and at every staging (a start, a restage, an ensure again) for an unseeded index
+  the sink reports `Sink::is_rebuilding`: a restart in the middle of a rebuild, backfill asked or not,
+  #493) makes it `Rebuilding`, freezing what a lane that served its writes had reached
   (the old generation gets nothing new after it: the on-demand reindex runs with no write in
   flight), else `None` (a `Fresh` start vouches for nothing), `on_index_seeded` (after
   `mark_seeded` refreshed and moved the alias) serves it. A wait needing an unserved lane holds and
@@ -1136,7 +1137,8 @@ is the one concrete piece.
   `rebuilding` + `lanes`. Guards: `fence::tests`' `a_backfilling_index_*`, `a_reindex_*`,
   `a_rebuild_after_a_fresh_source_vouches_for_nothing`, `a_recreated_index_*`,
   `a_wait_naming_only_healthy_indexes_*`, the engine's
-  `an_index_is_announced_rebuilding_before_the_sink_moves_its_writes`, `http::tests`'
+  `an_index_is_announced_rebuilding_before_the_sink_moves_its_writes`,
+  `a_sink_that_asks_no_backfill_still_announces_a_rebuild_it_starts_in`, `http::tests`'
   `a_wait_on_an_index_being_seeded_or_rebuilt_*`, the `fence` e2e. Guards: the Postgres adapter's
   `a_split_transaction_is_not_confirmed_until_its_last_change`,
   `a_keepalive_during_a_flight_does_not_pin_the_resume_point`,
@@ -1878,7 +1880,21 @@ is the one concrete piece.
   lane `rebuilding`, its backfill asked, its walk resuming from its mark), or under `--skip-backfill` /
   `backfill = false` `Records::demote` and staged detached (O26); a `rebuilding` record beside a marker
   seeded on a newer generation is a finished rebuild (`Finished`: record deleted); unreadable beside a
-  newer unseeded marker → staged as before. A lane the process holds detached stays so at any later
+  newer unseeded marker → staged as before; **no record** with the marker on an unseeded generation the
+  alias doesn't serve (`Detachment::unrecorded_rebuild`: a reindex or a rebuild over a gap before its
+  seed; the OpenSearch sink asks the alias only for an unseeded marker no detach moved) →
+  `AtStaging::UnrecordedRebuild`: as before where a backfill can seed it (under `--skip-backfill` the
+  rebuild keeps taking live writes, announced `rebuilding`), and on a `backfill = false` sink
+  `Decision::PutBack`: a live-only `Records::detach` with no `through` (gated like any detach), then
+  the live-only demotion puts the marker back on the generation reads see and drops the partial, the
+  lane detached (#493; guards `a_rebuild_nothing_recorded_is_put_back_where_no_backfill_can_seed_it`,
+  the world's `a_start_mid_rebuild_with_no_backfill_vouches_for_nothing_reads_miss`, whose `Store`
+  records the generation each write went into: a lane vouches only for writes reads see). The lane
+  remembers a put-back it was taken detached for (`LaneState.put_back`), so the read once the slot is
+  held decides it from the records alone, whatever the alias serves by then. A detach records where
+  **reads** stood (`SinkEngine::detach_place`): the lane's place only while `Sink::is_rebuilding` says
+  reads see what it writes, else nothing (a reattach's gap then starts at the first position; guard
+  `a_detach_during_a_rebuild_records_no_place_where_reads_stood`). A lane the process holds detached stays so at any later
   staging; a staging during a run says itself it found the index detached (`Outcome::Restage(Ok(true))`,
   `Reindexed.detached`) and the run adopts the lane. **The detach** (R4–R6):
   `SinkControl::Detach` sets `LaneState.detach_asked`; the lane detaches at its next probe the
