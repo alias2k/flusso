@@ -1011,8 +1011,21 @@ impl Sink for GatedSink {
 struct SeedGated {
     inner: OpensearchSink,
     open: watch::Receiver<bool>,
-    /// A seed while the gate is closed is refused, not held.
+    /// A seed while the gate is closed is refused, not held, and the sink
+    /// keeps its detach records as the one `flusso run` builds does.
     refused: bool,
+}
+
+impl SeedGated {
+    /// The refusal a seed meets while the gate is closed, when `refused`.
+    fn refusal(&self, index: &IndexName) -> Option<sink::SinkError> {
+        (self.refused && !*self.open.borrow()).then(|| sink::SinkError::RetireBlocked {
+            new: format!("{index}'s new generation"),
+            old: format!("{index}'s serving generation"),
+            block: "the test holds the seed back".to_owned(),
+            deletable: false,
+        })
+    }
 }
 
 #[async_trait]
@@ -1058,13 +1071,8 @@ impl Sink for SeedGated {
     }
 
     async fn mark_seeded(&self, index: &IndexName) -> sink::Result<()> {
-        if self.refused && !*self.open.borrow() {
-            return Err(sink::SinkError::RetireBlocked {
-                new: format!("{index}'s new generation"),
-                old: format!("{index}'s serving generation"),
-                block: "the test holds the seed back".to_owned(),
-                deletable: false,
-            });
+        if let Some(refused) = self.refusal(index) {
+            return Err(refused);
         }
         let mut open = self.open.clone();
         let _ = open.wait_for(|open| *open).await;
@@ -1077,6 +1085,89 @@ impl Sink for SeedGated {
 
     fn ordered(&self) -> bool {
         self.inner.ordered()
+    }
+
+    fn records(&self) -> Option<&dyn sink::Records> {
+        self.refused.then_some(self as &dyn sink::Records)
+    }
+}
+
+/// The OpenSearch sink's records, its stamped seed refused while the gate is
+/// closed, as `mark_seeded` is.
+#[async_trait]
+impl sink::Records for SeedGated {
+    async fn ensure_index_as(
+        &self,
+        mapping: &kernel::IndexMapping,
+        stamp: &sink::Stamp,
+    ) -> sink::Result<sink::Ensured> {
+        self.inner.ensure_index_as(mapping, stamp).await
+    }
+
+    async fn detachment(
+        &self,
+        mapping: &kernel::IndexMapping,
+        stamp: &sink::Stamp,
+    ) -> sink::Result<sink::Detachment> {
+        self.inner.detachment(mapping, stamp).await
+    }
+
+    async fn detach(
+        &self,
+        mapping: &kernel::IndexMapping,
+        detach: &sink::Detach,
+    ) -> sink::Result<sink::Recorded> {
+        sink::Records::detach(&self.inner, mapping, detach).await
+    }
+
+    async fn forget_detachment(
+        &self,
+        mapping: &kernel::IndexMapping,
+        version: &sink::RecordVersion,
+        stamp: &sink::Stamp,
+    ) -> sink::Result<()> {
+        self.inner.forget_detachment(mapping, version, stamp).await
+    }
+
+    async fn record_gaps(
+        &self,
+        mapping: &kernel::IndexMapping,
+        decide: &sink::DecideGaps<'_>,
+        stamp: &sink::Stamp,
+    ) -> sink::Result<Vec<sink::Gap>> {
+        self.inner.record_gaps(mapping, decide, stamp).await
+    }
+
+    async fn begin_rebuild(
+        &self,
+        mapping: &kernel::IndexMapping,
+        stamp: &sink::Stamp,
+    ) -> sink::Result<u64> {
+        self.inner.begin_rebuild(mapping, stamp).await
+    }
+
+    async fn demote(
+        &self,
+        mapping: &kernel::IndexMapping,
+        live_only: bool,
+        stamp: &sink::Stamp,
+    ) -> sink::Result<()> {
+        self.inner.demote(mapping, live_only, stamp).await
+    }
+
+    async fn mark_seeded_as(&self, index: &IndexName, stamp: &sink::Stamp) -> sink::Result<()> {
+        if let Some(refused) = self.refusal(index) {
+            return Err(refused);
+        }
+        self.inner.mark_seeded_as(index, stamp).await
+    }
+
+    async fn reindex_as(
+        &self,
+        mapping: &kernel::IndexMapping,
+        stamp: &sink::Stamp,
+    ) -> sink::Result<()> {
+        self.inner.reindex_as(mapping, stamp).await
     }
 }
 
