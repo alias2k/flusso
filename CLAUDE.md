@@ -1128,8 +1128,10 @@ is the one concrete piece.
   `on_sink_started` serves a `Pending` lane, `on_backfill_requested` makes it `Backfilling` (a
   `Rebuilding` lane stays), `on_index_rebuilding` (emitted in the `Rebuild` staging step **before**
   `Sink::reindex`, and at every staging (a start, a restage, an ensure again) for an unseeded index
-  the sink reports `Sink::is_rebuilding`: a restart in the middle of a rebuild, backfill asked or not,
-  #493) makes it `Rebuilding`, freezing what a lane that served its writes had reached
+  whose reads see another copy than the one written, `SinkEngine::reads_see_another_copy`: on a sink
+  that keeps records its last records read or a rebuild the engine announced since, else
+  `Sink::is_rebuilding`; a restart in the middle of a rebuild, backfill asked or not, #493; `/status`
+  shows such an index `rebuilding` until a backfill of it is asked) makes it `Rebuilding`, freezing what a lane that served its writes had reached
   (the old generation gets nothing new after it: the on-demand reindex runs with no write in
   flight), else `None` (a `Fresh` start vouches for nothing), `on_index_seeded` (after
   `mark_seeded` refreshed and moved the alias) serves it. A wait needing an unserved lane holds and
@@ -1882,7 +1884,10 @@ is the one concrete piece.
   seeded on a newer generation is a finished rebuild (`Finished`: record deleted); unreadable beside a
   newer unseeded marker → staged as before; **no record** with the marker on an unseeded generation the
   alias doesn't serve (`Detachment::unrecorded_rebuild`: a reindex or a rebuild over a gap before its
-  seed; the OpenSearch sink asks the alias only for an unseeded marker no detach moved) →
+  seed; the OpenSearch sink asks the alias only for an unseeded marker no detach moved, with no record,
+  past the first generation: a rebuild's marker names a generation past every one that existed, so a
+  first backfill, a never-rebuilt `backfill = false` sink and a seeded index make no alias request;
+  the read's failure is `SinkError::Read`, failing that index's staging like any records read) →
   `AtStaging::UnrecordedRebuild`: as before where a backfill can seed it (under `--skip-backfill` the
   rebuild keeps taking live writes, announced `rebuilding`), and on a `backfill = false` sink
   `Decision::PutBack`: a live-only `Records::detach` with no `through` (gated like any detach), then
@@ -1892,9 +1897,11 @@ is the one concrete piece.
   records the generation each write went into: a lane vouches only for writes reads see). The lane
   remembers a put-back it was taken detached for (`LaneState.put_back`), so the read once the slot is
   held decides it from the records alone, whatever the alias serves by then. A detach records where
-  **reads** stood (`SinkEngine::detach_place`): the lane's place only while `Sink::is_rebuilding` says
-  reads see what it writes, else nothing (a reattach's gap then starts at the first position; guard
-  `a_detach_during_a_rebuild_records_no_place_where_reads_stood`). A lane the process holds detached stays so at any later
+  **reads** stood (`SinkEngine::detach_place`): the lane's place unless the engine announced the index
+  rebuilding and it wasn't seeded since, else nothing (a reattach's gap then starts at the first
+  position); decided from what the engine heard, reading nothing, so no lane waits on the destination
+  (guard `a_detach_during_a_rebuild_records_no_place_where_reads_stood`, over a sink whose
+  `is_rebuilding` never answers; `a_sink_keeping_records_is_asked_nothing_more_at_staging`). A lane the process holds detached stays so at any later
   staging; a staging during a run says itself it found the index detached (`Outcome::Restage(Ok(true))`,
   `Reindexed.detached`) and the run adopts the lane. **The detach** (R4–R6):
   `SinkControl::Detach` sets `LaneState.detach_asked`; the lane detaches at its next probe the
