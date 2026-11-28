@@ -656,3 +656,46 @@ async fn a_gap_write_is_refused_by_a_marker_write_that_came_between_its_read_and
     assert!(flusso.running(), "{}", flusso.stderr());
     flusso.stop();
 }
+
+/// A stop during a failed reconnect. flusso's connections are cut on its
+/// side only (the server keeps the old walsender, which holds the slot until
+/// `wal_sender_timeout`), so its reconnects fail on a busy slot; a stop then
+/// drains what the lanes hold and exits at once, not at its deadline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires docker"]
+async fn a_stop_during_a_failed_reconnect_exits_at_once() {
+    let (pg, pg_url) = live::postgres(&["wal_sender_timeout=120s"]).await;
+    let (_os, os_url) = common::start_opensearch().await;
+    let pool = live::pool(&pg_url).await;
+    live::insert(&pool, 1..=10, "before").await;
+    let pg_port = pg.get_host_port_ipv4(5432).await.unwrap();
+    let pg_proxy = live::PgProxy::start(pg_port).await;
+    let project = Project::new("sever", &pg_proxy.url("postgres:postgres"), &os_url, "");
+    let mut flusso = Flusso::start(&project, &["--shutdown-timeout-secs", "30"]).await;
+    flusso.until_seeded().await;
+    let applied = live::commit(&pool, "UPDATE t SET name = 'applied' WHERE id = 1").await;
+    let (code, body) = flusso.wait(&applied, "searchable").await;
+    assert_eq!(code, 200, "{body}");
+    let holder = live::walsender(&pool, "s_sever").await.unwrap();
+
+    pg_proxy.sever();
+    flusso
+        .until_log("is in use by Postgres backend", Duration::from_secs(60))
+        .await;
+    assert_eq!(
+        live::walsender(&pool, "s_sever").await,
+        Some(holder),
+        "the old walsender holds the slot"
+    );
+    let stopping = Instant::now();
+    flusso.signal("TERM");
+    let status = flusso.exit_within(Duration::from_secs(60));
+    let took = stopping.elapsed();
+    eprintln!("stopped in {took:?} with {status}");
+    assert!(
+        took < Duration::from_secs(10),
+        "exited at once, not at its deadline: {took:?}\n{}",
+        flusso.stderr()
+    );
+    live::assert_index_equals_table(&os_url, &live::hash_alias(&os_url).await, &pool).await;
+}
