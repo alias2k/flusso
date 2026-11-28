@@ -1138,7 +1138,9 @@ is the one concrete piece.
   `mark_seeded` refreshed and moved the alias) serves it. Apart from the fence's word, the engine
   marks a lane that **writes a copy reads don't see** (`SinkEngine::writes_unseen`, heard as
   `Observer::on_index_writes_unseen`, which `/status` shows as `rebuilding` until a backfill is
-  asked or the seed): only once the marker moved (a records read says so, or the `Rebuild` step's
+  asked, the seed, or the rebuild put back, `Observer::on_index_writes_seen`, which `rebuild_over`
+  sends only for an index it had marked and which puts back what the index read before: the review
+  of #498, round 3, m1): only once the marker moved (a records read says so, or the `Rebuild` step's
   ensure created the generation), never for a reindex owed whose staging moved nothing (the review
   of #498, round 2, m2; guards `an_owed_reindex_that_moved_nothing_leaves_a_detach_its_place`,
   `a_read_again_that_finds_a_rebuild_tells_the_fence`,
@@ -1921,7 +1923,14 @@ is the one concrete piece.
   reattach's gap then starts at the first position); decided from what the engine heard, reading
   nothing, so no lane waits on the destination
   (guard `a_detach_during_a_rebuild_records_no_place_where_reads_stood`, over a sink whose
-  `is_rebuilding` never answers; `a_sink_keeping_records_is_asked_nothing_more_at_staging`). A lane the process holds detached stays so at any later
+  `is_rebuilding` never answers; `a_sink_keeping_records_is_asked_nothing_more_at_staging`). **A lane
+  is never left dropping with no record** (the review of #498, round 3, F1): a lane a start took as
+  detached while what its records asked waited for the slot (`undecided`) drops what reaches it, so
+  records the read once the slot is held would leave as before (`AsBefore`, or a finished rebuild's
+  `Forget`) get its detach recorded where its fence froze instead (`record_detach`, live only on a
+  `backfill = false` sink), the lane staying detached for a rebuild or a reattach to end; attaching it
+  would accept a loss nobody accepted (O16; guard
+  `a_lane_a_start_took_detached_is_never_left_dropping_with_no_record`). A lane the process holds detached stays so at any later
   staging; a staging during a run says itself it found the index detached (`Outcome::Restage(Ok(true))`,
   `Reindexed.detached`) and the run adopts the lane. **The detach** (R4–R6):
   `SinkControl::Detach` sets `LaneState.detach_asked`; the lane detaches at its next probe the
@@ -2047,10 +2056,16 @@ is the one concrete piece.
   `detaching_from` reads as moved, never on serving, whatever its number (a generation deleted from
   under it lets the next take the same number). No plan deletes the generation the alias serves (E).
   **The marker's `uuid` always names the generation in its `active_generation`, or is absent**, and
-  `seeded` and `walked` too (the review of round 13, F): a live-only demotion takes `seeded` and `uuid`
-  from `detaching_from` only when it names the serving generation, else from the marker itself standing
-  there, else goes back unseeded with no uuid; a uuid naming another generation makes the next
-  `ensure_index` delete the generation as "not the one flusso created". A generation's uuid is recorded
+  `seeded` and `walked` too (the review of round 13, F; of #498, round 3, m2): a live-only demotion
+  (`plan.rs`'s `restored`) takes `seeded` and `uuid` from the marker itself when it stands on the
+  serving generation under no other uuid than the live one, else from a `detaching_from` naming the
+  serving generation only when its uuid is the live one (`Kept.serving_uuid`, read on a live-only
+  demotion only: a number is taken again once a detach or a hand deletion freed it, so a number alone
+  proves nothing), else goes back unseeded with no uuid; the gaps come back from both places either
+  way (guards `a_demotion_over_a_number_taken_again_takes_only_what_names_the_live_generation`, the
+  world's `a_demotion_over_a_number_taken_again_drops_nothing_unrecorded`). A uuid naming another
+  generation makes the next `ensure_index` delete the generation as "not the one flusso created",
+  unless the alias serves it (`adopt_uuid`, the second line of defence). A generation's uuid is recorded
   only on the marker still naming it, by a conditional write (m-B, `record_uuid`). A start refreshes
   the generation the alias serves whatever its seeded flag (m-C). Every meta-index read goes through
   one helper, `generations.rs`'s `meta_read` (`get_meta`, `read_kept`): on a shard not ready, and only
@@ -2111,14 +2126,22 @@ is the one concrete piece.
   reattach's gap ended before the wait (B-1), and that a `backfill = false` sink's detached lane comes
   back by a reattach, or a start and a reattach. **The world kills a process inside an operation of
   several writes** (the review of #498, round 2; `Event::Killed`, drawn often): a detach, a rebuild's
-  begin, a demotion, a seed or an ensure creating its generation lands its first writes
-  (`MemoryMeta::die_after` cuts each, the plans and the seed's alias move, marker and record delete
-  alike), the call then never returns, and the next process starts as it was, with
-  `--skip-backfill` or with `backfill` flipped (pinned: `a_detach_killed_mid_rebuild_*`,
-  `a_process_killed_inside_any_operation_*`). A record left naming the generation a killed seed
-  dropped beside a rebuild's marker is a dead end reported, not fixed: a demotion keeps the record
-  naming it, every reattach is refused (`a_seed_killed_after_its_alias_moved_*`, skipped by the
-  liveness checks as #492's). The engine's `Gate` (`tests::detach`) keeps what it is
+  begin, a demotion, a seed, an ensure creating its generation, or a reattach (its gap, then the
+  forget that is its commit point) lands its first writes (`MemoryMeta::die_after` cuts each: a
+  plan's steps and best-effort deletes, the seed's alias move, marker and record delete; the world's
+  `Store::killing_one` a reattach's single writes), the call then never returns, and the next
+  process starts as it was, with `--skip-backfill` or with `backfill` flipped (pinned:
+  `a_detach_killed_mid_rebuild_*`, `a_process_killed_inside_any_operation_*`, which kills a detach
+  on both sinks, so during a rebuild). A record left naming the generation a killed seed dropped
+  beside a rebuild's marker is a dead end reported, not fixed: a demotion keeps the record naming
+  it, and the reattach refusal says the way out, `backfill = true` and a restart, which rebuilds it
+  (`a_seed_killed_after_its_alias_moved_*`, `the_dead_end_of_*`; skipped by the liveness checks as
+  #492's, but for a finished rebuild's leftover record beside a marker seeded on what reads see,
+  which must recover). **The world's sends land, then register** (the review of #498, round 3, F2;
+  the world on `main` had this too): `World::send` runs each lane send unconstrained by tokio's
+  per-poll budget and requires it to land (a world step sends a whole replay in one poll), an item is
+  registered in `Progress` only once its lane took it, as `ingest/commit.rs`'s `publish` does, and the
+  lanes are a deployment's size (`LANE_BACKSTOP`); guard `a_replay_past_the_per_poll_budget_reaches_every_lane`. The engine's `Gate` (`tests::detach`) keeps what it is
   asked and nothing more (item 1). A staging that finds the index seeded on another target than its outstanding backfill
   asked for is foreign too. Every read tells the fence its gap list, empty included (a created
   generation drops the gaps). Open (#490, an owner lease, and reconciliation if ever): a sink call

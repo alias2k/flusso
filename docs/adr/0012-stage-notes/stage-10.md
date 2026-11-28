@@ -2177,6 +2177,28 @@ The call then never returns, and the next process starts as it was, with `--skip
   - `every_lane_vouches_only_for_what_it_holds`: `11817095270580496133`, `18290653925888811529`, `6115113649744985968`;
   - `a_single_process_never_stops`: `17219099106333539232`, `13979523749681357133`, `3338887650833189999`.
 
+### After the third review of #498
+
+The third review (`target/review-498-round-3/`) confirmed B1 closed at the cause and `adopt_uuid` safe, and found both world properties failing at 50,000 cases.
+
+**F2 was the world's, not the engine's** (and the world on `main` had it too). `World::publish` stands in for the ingest engine. It registered each item in `Progress`, then sent it with `now_or_never()` and dropped the result.
+- A replay is sent in one poll of the test task. Past tokio's per-poll budget (128 operations, 64 changes × 2 lanes), a send with room answers pending and was lost, while `Progress` already counted it on the lane.
+- The lane then answered past a change it never got. In the reviewer's run that was 325 on `orders/audit`, held back because `HoldReads { sink: 0 }` was never released, so every new process replayed everything since 5.
+- Four kinds of event reproduce it, on `main` (`b7510b057`) as here: hold the audit sink's reads, open, apply 66 changes, start a new process. Making the send unconstrained cleared it on both. The real engine sends first, then registers (`ingest/commit.rs`'s `publish`).
+- **Fix (world):** every world send runs unconstrained and must land (a send that doesn't is the world's error), an item registers only once its lane took it, and the lanes are a deployment's size. Pinned: `a_replay_past_the_per_poll_budget_reaches_every_lane`.
+
+| Found | Outcome | Guard |
+| --- | --- | --- |
+| m2: `restored()` took `seeded`/`uuid` from `detaching_from` by number; a number is taken again after a detach or a hand deletion freed it (F1's first defect, now shown to lose data) | The marker standing on serving is preferred (unless its uuid isn't the live one); `detaching_from` only when its uuid is the served generation's live one (`Kept.serving_uuid`, one `GET …/_settings/index.uuid` on a live-only demotion only); else unseeded with no uuid. Gaps come back from both places. `adopt_uuid` stays the second line of defence | plan `a_demotion_over_a_number_taken_again_takes_only_what_names_the_live_generation`, `a_demotion_carries_no_details_of_another_generation`; adapter `an_ensure_keeps_the_generation_reads_see_under_another_uuid` (now pins its warn text) |
+| F1's second defect: a lane a start took detached (undecided) kept dropping after the read once the slot was held decided `Forget`/`AsBefore`, its record forgotten | The detach is recorded where the lane's fence froze and the lane stays detached (attaching it would accept a loss nobody accepted, O16) | engine `a_lane_a_start_took_detached_is_never_left_dropping_with_no_record` (fails before the fix); world `a_demotion_over_a_number_taken_again_drops_nothing_unrecorded` (the reviewer's five events) |
+| m1: `/status` kept `rebuilding` after a demotion | `rebuild_over` sends `Observer::on_index_writes_seen` for an index it had marked; `/status` puts back what the index read before | daemon `a_rebuild_put_back_reads_what_it_read_before`; engine `a_reindex_of_a_detached_index_rebuilds_it_to_the_seed` (marked once, ended once) |
+| m3: the exhaustive kill test killed a detach on `audit` only | It kills a detach on both sinks, so during a rebuild on `primary`; it fails with B1's fix reverted. The m2/`adopt_uuid` road needs several kills and a number taken again, which one kill can't reach; it is pinned by the two world cases above, and `an_ensure_never_deletes_…` fails with both reverted | world `a_process_killed_inside_any_operation_vouches_for_nothing_it_lost` |
+| m4: the model never cut a plan's best-effort deletes, nor a reattach's writes | `die_after` cuts the best-effort deletes too; the world's kill counts a reattach's gap and its forget (`Killed` op 5) | the kill test and the properties |
+| m5: the `gone` liveness skip hid a finished rebuild's leftover record | Narrowed: a record beside a marker seeded on what reads see is checked | the properties' liveness phase |
+| m6: the reattach refusal said "restart flusso, then reattach again", which loops when a start can't finish the demotion | It adds: if a start leaves it so (the generation the record names is gone), `backfill = true` on the sink and a restart rebuild the index | engine `a_reattach_is_refused_where_it_does_not_apply` (exact text); world `the_dead_end_of_a_seed_killed_after_its_alias_moved_ends_with_backfill_on_and_a_start` |
+
+**Runs** on `d7a94909` (50,000 cases, committed regression files): all pass. `every_lane_vouches_only_for_what_it_holds`: fresh `16516071857726387819`, `8022959306072357318`, `1569877525415676467`, and the review's `2026112831`, `2026112832`; `a_single_process_never_stops`: fresh `1199290264499838914`, `3048151744906105693`, `2647398944435999140`, and the review's `2026112833`, `2026112834`.
+
 ### Decided by the owner on 2026-11-26, from the review of step 2
 
 **O29: can a process that staged before another one's detach keep the lane attached? (S3)**
