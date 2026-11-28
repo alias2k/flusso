@@ -569,6 +569,56 @@ async fn a_rebuild_nothing_recorded_is_told_by_the_alias() {
     assert_eq!(stub.lines(), ["POST /flusso_meta/_mget"]);
 }
 
+/// The review of #498, round 2, B1: a detach of a rebuild that died after
+/// moving the marker leaves `detaching_from` naming the rebuild's unseeded
+/// generation. The read puts the marker back there, and reports what it
+/// left: a rebuild nothing recorded while the alias serves another
+/// generation, none while it serves that one.
+#[tokio::test]
+async fn a_marker_put_back_on_a_rebuild_is_read_as_the_rebuild() {
+    for (serves, rebuild) in [
+        (
+            json!({ "users_00000001_1": { "aliases": { ALIAS: {} } } }),
+            true,
+        ),
+        (
+            json!({ "users_00000001_2": { "aliases": { ALIAS: {} } } }),
+            false,
+        ),
+    ] {
+        let alias = serves.to_string();
+        let (stub, read) = read(move |line, _| {
+            if line.starts_with("POST /flusso_meta/_mget") {
+                let marker = found(
+                    ALIAS,
+                    json!({
+                        "active_generation": 3, "seeded": false, "walked": null, "uuid": null,
+                        "detaching_from": { "generation": 2, "seeded": false, "uuid": "u2" },
+                    }),
+                );
+                mget([marker, missing(DETACH), missing(STUCK)])
+            } else if line.starts_with("GET /_alias/") {
+                (200, alias.clone())
+            } else {
+                (200, json!({ "result": "updated" }).to_string())
+            }
+        })
+        .await;
+        let read = read.unwrap();
+        assert_eq!(read.restored, Some(2), "{serves}");
+        assert_eq!(read.unrecorded_rebuild, rebuild, "{serves}");
+        assert_eq!(
+            stub.lines(),
+            [
+                "POST /flusso_meta/_mget".to_owned(),
+                "GET /_alias/users_00000001".to_owned(),
+                format!("PUT /flusso_meta/_doc/{ALIAS}?if_seq_no=7&if_primary_term=2"),
+            ],
+            "{serves}"
+        );
+    }
+}
+
 /// The review of #498, M1: a marker on the first generation names no
 /// rebuild, so a sink that never seeds (`backfill = false`) or a first
 /// backfill reads its records in the one `_mget` it always did, and a seeded

@@ -220,6 +220,14 @@ struct Store {
     /// of the generation that took it, `None` when none existed (issue #493:
     /// a write into a generation reads don't see holds nothing for them).
     written: Mutex<BTreeSet<(String, u64, Option<String>)>>,
+    /// The process dies inside the next operation of several record or
+    /// marker writes it makes (a detach, a rebuild's begin, a demotion, a
+    /// seed, an ensure that creates its generation): the first this many of
+    /// its writes land, then the call never returns (the review of #498,
+    /// round 2). The next process starts over what they left.
+    kill: Mutex<Option<usize>>,
+    /// A call hangs where its process died: only a new process goes on.
+    hung: std::sync::atomic::AtomicBool,
     violations: Mutex<Vec<String>>,
     read_hold: Hold,
     ensure_hold: Hold,
@@ -276,6 +284,8 @@ impl Store {
             reads: Mutex::default(),
             reattach_commits: Mutex::default(),
             written: Mutex::default(),
+            kill: Mutex::default(),
+            hung: std::sync::atomic::AtomicBool::new(false),
             violations: Mutex::default(),
             read_hold: Hold::default(),
             ensure_hold: Hold::default(),
@@ -622,6 +632,30 @@ impl Store {
         sink::Stamp::new("another process", *others)
     }
 
+    /// The writes the operation starting now makes before its process dies:
+    /// taken once.
+    fn killing(&self) -> Option<usize> {
+        self.kill.lock().unwrap().take()
+    }
+
+    /// Run `operation` with its first `after` writes landing, then die: the
+    /// call never returns.
+    async fn die<T>(
+        &self,
+        of: &str,
+        after: usize,
+        operation: impl FnOnce(&mut MemoryMeta) -> T,
+    ) -> ! {
+        self.write(of, true, |meta| {
+            meta.die_after(after);
+            let _ = operation(meta);
+        });
+        self.hung.store(true, Ordering::SeqCst);
+        loop {
+            std::future::pending::<()>().await;
+        }
+    }
+
     /// Whether this write fails, and when: `Some(true)` after it lands,
     /// `Some(false)` before. Taken once.
     fn failing(&self) -> Option<bool> {
@@ -804,6 +838,9 @@ impl sink::Records for Store {
             meta.active(of)
                 .is_none_or(|generation| !meta.exists(of, generation))
         };
+        if creates && let Some(after) = self.killing() {
+            self.die(of, after, |meta| meta.ensure(of, stamp)).await;
+        }
         let fails = creates.then(|| self.failing()).flatten();
         if fails == Some(false) {
             return Err(Self::failed(false));
@@ -866,6 +903,10 @@ impl sink::Records for Store {
         }
         if detach.stamp.is_none() {
             return Err(sink::SinkError::Write("an unstamped detach".to_owned()));
+        }
+        if let Some(after) = self.killing() {
+            self.die(of, after, |meta| meta.detach(of, detach, "now"))
+                .await;
         }
         self.write(of, true, |meta| meta.detach(of, detach, "now"))
             .map_err(sink::SinkError::Write)?;
@@ -939,6 +980,10 @@ impl sink::Records for Store {
     ) -> sink::Result<u64> {
         let of = mapping.index.as_ref();
         self.touch(of, "a rebuild");
+        if let Some(after) = self.killing() {
+            self.die(of, after, |meta| meta.begin_rebuild(of, stamp, "now"))
+                .await;
+        }
         let fails = self.failing();
         if fails == Some(false) {
             return Err(Self::failed(false));
@@ -957,6 +1002,10 @@ impl sink::Records for Store {
     ) -> sink::Result<()> {
         let of = mapping.index.as_ref();
         self.touch(of, "a demotion");
+        if let Some(after) = self.killing() {
+            self.die(of, after, |meta| meta.demote(of, live_only, stamp, "now"))
+                .await;
+        }
         let fails = self.failing();
         if fails == Some(false) {
             return Err(Self::failed(false));
@@ -976,6 +1025,17 @@ impl sink::Records for Store {
             return Err(Self::failed(false));
         }
         self.judge(name, None);
+        if let Some(after) = self.killing() {
+            // What a seed leaves holds every row, as a seed that completed.
+            self.write_as(name, true, true, |meta| {
+                meta.die_after(after);
+                let _ = meta.seed(name, stamp, true);
+            });
+            self.hung.store(true, Ordering::SeqCst);
+            loop {
+                std::future::pending::<()>().await;
+            }
+        }
         // As OpenSearch: the record's delete is best effort; a failed one
         // leaves it beside the seeded marker, and the seed returns `Ok`.
         let forget = !std::mem::take(&mut *self.seed_keeps_record.lock().unwrap());
@@ -1302,6 +1362,28 @@ enum Event {
     SeedLeavesRecord {
         lane: usize,
     },
+    /// The next operation of several record or marker writes `sink` makes
+    /// lands its first `after` writes, and the process dies inside it. Made
+    /// by `Killed`, never drawn alone.
+    KillAt {
+        sink: usize,
+        after: usize,
+    },
+    /// The review of #498, round 2: this process dies inside an operation of
+    /// several writes on `lane`'s index (`op`: 0 a detach, 1 a rebuild's
+    /// begin, 2 a demotion, 3 a seed, 4 an ensure creating its generation;
+    /// all but a detach on a `primary` lane), after `after` of them, with a
+    /// reindex under way first when `rebuilding`. The next process starts
+    /// as it was (`then` 0), with `--skip-backfill` (1) or with `backfill`
+    /// flipped (2); a change and a wait on it follow, then a detach of the
+    /// lane and a wait on the change it held. Expanded before the run.
+    Killed {
+        lane: usize,
+        op: u8,
+        after: usize,
+        rebuilding: bool,
+        then: u8,
+    },
     /// G8 drawn often: a backfill of `lane`'s index asked, the stream ends
     /// with another process dropping `lane`, the backfill completes with no
     /// stream held (owed), the other process keeps its drop as a gap, then
@@ -1511,6 +1593,92 @@ impl Event {
                     Event::Apply { index },
                     Event::Elapse,
                     Event::WaitNewest { lane },
+                ]);
+                return events;
+            }
+            Event::Killed {
+                lane,
+                op,
+                after,
+                rebuilding,
+                then,
+            } => {
+                let lane = if op == 0 { lane } else { 2 + lane % 2 };
+                let index = lane % 2;
+                let sink = lane / 2;
+                let kill = Event::KillAt { sink, after };
+                let detaches = [
+                    Event::Detach { lane, fails: false },
+                    Event::Apply { index },
+                    Event::Elapse,
+                    Event::Elapse,
+                ];
+                let mut events = vec![opens.clone()];
+                if rebuilding && sink == 1 && op != 1 {
+                    events.extend([
+                        Event::Reindex { sink, index },
+                        Event::Elapse,
+                        Event::Apply { index },
+                        Event::Elapse,
+                    ]);
+                }
+                match op {
+                    0 => {
+                        events.push(kill);
+                        events.extend(detaches.clone());
+                    }
+                    1 => {
+                        events.extend(detaches.clone());
+                        events.extend([
+                            Event::Unblock { lane },
+                            kill,
+                            Event::Reindex { sink, index },
+                            Event::Elapse,
+                        ]);
+                    }
+                    2 => {
+                        // A rebuild found at a start of a sink that can't
+                        // seed it is put back to detached.
+                        events.extend(detaches.clone());
+                        events.extend([
+                            Event::Unblock { lane },
+                            Event::Reindex { sink, index },
+                            Event::Elapse,
+                            Event::FlipBackfill { sink },
+                            Event::NewProcess,
+                            kill,
+                            opens.clone(),
+                            Event::Elapse,
+                            Event::FlipBackfill { sink },
+                        ]);
+                    }
+                    3 => {
+                        if !rebuilding {
+                            events.extend([Event::Reindex { sink, index }, Event::Elapse]);
+                        }
+                        events.extend([kill, Event::Seed { lane }, Event::Elapse]);
+                    }
+                    _ => events.extend([kill, Event::Reindex { sink, index }, Event::Elapse]),
+                }
+                events.push(Event::Unblock { lane });
+                match then {
+                    1 => events.push(Event::SkipBackfill),
+                    2 => events.push(Event::FlipBackfill { sink }),
+                    _ => {}
+                }
+                events.extend([
+                    Event::NewProcess,
+                    opens,
+                    Event::Elapse,
+                    Event::Apply { index },
+                    Event::Elapse,
+                    Event::WaitNewest { lane },
+                ]);
+                events.extend(detaches);
+                events.extend([
+                    Event::Elapse,
+                    Event::WaitNewest { lane },
+                    Event::Unblock { lane },
                 ]);
                 return events;
             }
@@ -1822,7 +1990,21 @@ fn event() -> impl Strategy<Value = Event> {
         2 => (2usize..4).prop_map(|lane| Event::ReindexThenDetach { lane }),
         2 => (0usize..4).prop_map(|lane| Event::SameDetachElsewhere { lane }),
         2 => (2usize..4, any::<bool>()).prop_map(|(lane, skip)| Event::ReindexThenNoBackfill { lane, skip }),
+        4 => killed(),
     ]
+}
+
+/// A process killed inside an operation of several writes (`Event::Killed`).
+fn killed() -> impl Strategy<Value = Event> {
+    (0usize..4, 0u8..5, 0usize..4, any::<bool>(), 0u8..3).prop_map(
+        |(lane, op, after, rebuilding, then)| Event::Killed {
+            lane,
+            op,
+            after,
+            rebuilding,
+            then,
+        },
+    )
 }
 
 type Run = (JoinHandle<engine::Result<()>>, mpsc::Sender<SinkControl>);
@@ -2016,6 +2198,10 @@ impl World {
     async fn new_process(&mut self) {
         for at in 0..2 {
             self.stop(at).await;
+        }
+        for store in &self.stores {
+            store.kill.lock().unwrap().take();
+            store.hung.store(false, Ordering::SeqCst);
         }
         let confirmed = self.confirmed;
         let mut replay: Vec<(usize, u64)> = (0..2)
@@ -2904,6 +3090,9 @@ async fn run(events: Vec<Event>, solo: bool) -> std::result::Result<usize, TestC
                 store.live_only.store(!store.live_only(), Ordering::SeqCst);
             }
             Event::SkipBackfill => world.skip_backfill = !world.skip_backfill,
+            Event::KillAt { sink: at, after } => {
+                *world.stores[at].kill.lock().unwrap() = Some(after);
+            }
             Event::Reindex {
                 sink: on,
                 index: at,
@@ -2939,6 +3128,7 @@ async fn run(events: Vec<Event>, solo: bool) -> std::result::Result<usize, TestC
             | Event::RebuildFromLiveOnly { .. }
             | Event::LiveOnlyBesideMoved { .. }
             | Event::ReindexThenDetach { .. }
+            | Event::Killed { .. }
             | Event::ReindexThenNoBackfill { .. } => {
                 unreachable!("expanded before the run")
             }
@@ -3041,6 +3231,17 @@ async fn run(events: Vec<Event>, solo: bool) -> std::result::Result<usize, TestC
         *store.reads_answered_first.lock().unwrap() = false;
         store.read_hold.release();
         store.ensure_hold.release();
+    }
+    // A process hung where it died is gone: a new one starts.
+    if world
+        .stores
+        .iter()
+        .any(|store| store.hung.load(Ordering::SeqCst))
+    {
+        world.new_process().await;
+    }
+    for store in &world.stores {
+        store.kill.lock().unwrap().take();
     }
     // A process started with `--skip-backfill` is restarted without it, as
     // an operator does once the start is done (issue #493).
@@ -3259,6 +3460,7 @@ fn solo_event() -> impl Strategy<Value = Event> {
         2 => (0usize..2, any::<bool>()).prop_map(|(lane, flip_back)| Event::RebuildFromLiveOnly { lane, flip_back }),
         2 => (2usize..4).prop_map(|lane| Event::ReindexThenDetach { lane }),
         2 => (2usize..4, any::<bool>()).prop_map(|(lane, skip)| Event::ReindexThenNoBackfill { lane, skip }),
+        4 => killed(),
     ]
 }
 
@@ -3472,6 +3674,56 @@ fn a_backfill_turned_back_on_over_a_gap_rebuilds_into_a_new_generation() {
         ]),
         0
     );
+}
+
+/// The review of #498, round 2, B1 (its probe `probe_killed_then_skip_backfill`):
+/// during a reindex, this process dies inside a detach of the lane, after
+/// the marker moved and before the record; the next start, with
+/// `--skip-backfill` (or as it was, or with `backfill` turned off), puts the
+/// marker back on the rebuild's generation. No wait may pass on what the
+/// lane writes there, and a detach of it records no place reads never saw.
+#[test]
+fn a_detach_killed_mid_rebuild_leaves_no_start_vouching_for_what_reads_miss() {
+    for then in [1, 0, 2] {
+        for after in 0..3 {
+            for lane in [2, 3] {
+                let killed = Event::Killed {
+                    lane,
+                    op: 0,
+                    after,
+                    rebuilding: true,
+                    then,
+                };
+                assert_eq!(replay_solo(vec![killed]), 0);
+            }
+        }
+    }
+}
+
+/// The review of #498, round 2: a process killed after each write of each
+/// operation of several writes, a reindex under way or not, and a new one
+/// started as it was, with `--skip-backfill` or with `backfill` flipped:
+/// every lane still vouches only for what it holds, and a single process
+/// never stops.
+#[test]
+fn a_process_killed_inside_any_operation_vouches_for_nothing_it_lost() {
+    for op in 0..5 {
+        for after in 0..4 {
+            for rebuilding in [true, false] {
+                for then in 0..3 {
+                    let lane = if op == 0 { 0 } else { 2 };
+                    let killed = Event::Killed {
+                        lane,
+                        op,
+                        after,
+                        rebuilding,
+                        then,
+                    };
+                    assert_eq!(replay_solo(vec![killed]), 0);
+                }
+            }
+        }
+    }
 }
 
 /// Issue #493: a start in the middle of a reindex that asks no backfill

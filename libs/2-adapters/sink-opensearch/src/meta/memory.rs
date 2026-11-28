@@ -42,6 +42,28 @@ pub struct MemoryMeta {
     stop_after: Option<usize>,
 }
 
+/// The writes of one operation, counted: [`Steps::next`] fails once the
+/// process died.
+#[derive(Debug)]
+struct Steps {
+    stop: Option<usize>,
+    done: usize,
+}
+
+impl Steps {
+    /// The next write may go out: `Err` once the process died before it.
+    fn next(&mut self) -> Result<(), String> {
+        if self.stop == Some(self.done) {
+            return Err(format!(
+                "the process died after {} of the operation's writes",
+                self.done
+            ));
+        }
+        self.done += 1;
+        Ok(())
+    }
+}
+
 fn record_id(alias: &str) -> String {
     format!("detach:{alias}")
 }
@@ -129,14 +151,21 @@ impl MemoryMeta {
         with(&kept)
     }
 
+    /// The steps of the operation starting now, cut where [`die_after`]
+    /// says.
+    ///
+    /// [`die_after`]: Self::die_after
+    fn steps(&mut self) -> Steps {
+        Steps {
+            stop: self.stop_after.take(),
+            done: 0,
+        }
+    }
+
     fn apply(&mut self, alias: &str, plan: &Plan, stamp: Option<&Stamp>) -> Result<(), String> {
-        let stop_after = self.stop_after.take();
-        for (done, step) in plan.steps.iter().enumerate() {
-            if stop_after == Some(done) {
-                return Err(format!(
-                    "the process died after {done} of the plan's writes"
-                ));
-            }
+        let mut steps = self.steps();
+        for step in &plan.steps {
+            steps.next()?;
             match step {
                 Step::Delete(generation) => self.remove(alias, *generation),
                 Step::Marker(doc) => self.put(alias, doc.clone(), stamp),
@@ -149,7 +178,10 @@ impl MemoryMeta {
         Ok(())
     }
 
-    /// The next plan stops after `steps` of its writes and fails.
+    /// The next operation of several writes (a plan, a seed, an ensure that
+    /// creates its generation) stops after `steps` of them: a process that
+    /// died part way. A plan and a seed then fail; an ensure answers as if
+    /// it had created its generation, for nobody to read.
     pub fn die_after(&mut self, steps: usize) {
         self.stop_after = Some(steps);
     }
@@ -323,16 +355,27 @@ impl MemoryMeta {
         }
         let first = !self.serving.contains_key(alias);
         if !exists {
+            let mut steps = self.steps();
+            let created = |target: Option<String>| Ensured::created(target.map(TargetId::new));
+            if steps.next().is_err() {
+                return created(None);
+            }
             self.put(
                 alias,
                 meta::rewritten(marker.as_ref(), generation, None),
                 Some(stamp),
             );
+            if steps.next().is_err() {
+                return created(None);
+            }
             let uuid = self.create(alias, generation);
             if first {
                 self.serving.insert(alias.to_owned(), generation);
             }
             between(self);
+            if steps.next().is_err() {
+                return created(Some(uuid));
+            }
             self.record_uuid(alias, generation, &uuid);
             live = Some(uuid);
         } else if marker.is_none() {
@@ -371,10 +414,13 @@ impl MemoryMeta {
         let uuid = self.uuid(alias, active).map(str::to_owned);
         let in_place = self.serving.get(alias) == Some(&active);
         let current = self.doc(alias).cloned();
+        let mut steps = self.steps();
+        steps.next()?;
         self.serving.insert(alias.to_owned(), active);
         if let Some(made) = self.generations.get_mut(alias) {
             made.retain(|generation, _| *generation == active);
         }
+        steps.next()?;
         self.put(
             alias,
             meta::seeded(current.as_ref(), active, uuid.as_deref(), in_place),
@@ -386,6 +432,7 @@ impl MemoryMeta {
                 .doc(&record)
                 .is_some_and(|record| !meta::is_tombstone(record))
         {
+            steps.next()?;
             self.put(&record, meta::tombstone(), Some(stamp));
         }
         Ok(())
@@ -604,6 +651,71 @@ mod tests {
         assert_eq!(meta.read_by("users"), serving);
         assert_eq!(meta.active("users"), Some(1));
         assert!(!meta.exists("users", 2), "the unseeded generation is gone");
+    }
+
+    /// The review of #498, round 2, B1: what a read reports describes the
+    /// documents as it left them. A read that puts the marker back answers
+    /// as a second read of what it left does, for every marker, record and
+    /// generation the alias serves.
+    #[test]
+    fn a_read_that_puts_the_marker_back_answers_as_a_read_of_what_it_left() {
+        let moved = |generation: u64, seeded: bool| {
+            json!({
+                "active_generation": 4, "seeded": false,
+                "detaching_from": { "generation": generation, "seeded": seeded, "uuid": format!("uuid-{generation}") },
+            })
+        };
+        let mut markers = vec![None];
+        for generation in 1..=3 {
+            for seeded in [true, false] {
+                markers.push(Some(json!({
+                    "active_generation": generation, "seeded": seeded, "uuid": format!("uuid-{generation}"),
+                })));
+                markers.push(Some(moved(generation, seeded)));
+            }
+        }
+        markers.push(Some(
+            json!({ "active_generation": 4, "detaching_from": { "generation": "x" } }),
+        ));
+        let records = [
+            None,
+            Some(meta::tombstone()),
+            Some(json!({ "state": "detached", "live_only": false, "serving": 1, "attempts": 0 })),
+            Some(json!({ "state": "detached", "live_only": true, "serving": 2, "attempts": 0 })),
+            Some(json!({ "state": "rebuilding", "live_only": false, "serving": 1, "attempts": 1 })),
+        ];
+        let mut put_back = 0;
+        for marker in &markers {
+            for record in &records {
+                for serving in [None, Some(1), Some(2), Some(3)] {
+                    let mut meta = MemoryMeta::default();
+                    for generation in 1..=4 {
+                        meta.create("users", generation);
+                    }
+                    if let Some(serving) = serving {
+                        meta.serving.insert("users".to_owned(), serving);
+                    }
+                    if let Some(marker) = marker {
+                        meta.put("users", marker.clone(), Some(&stamp()));
+                    }
+                    if let Some(record) = record {
+                        meta.put(&record_id("users"), record.clone(), Some(&stamp()));
+                    }
+                    let first = meta.read("users", &stamp()).unwrap();
+                    let again = meta.read("users", &stamp()).unwrap();
+                    assert_eq!(again.restored, None, "{marker:?} {record:?} {serving:?}");
+                    put_back += usize::from(first.restored.is_some());
+                    let mut left = first.clone();
+                    left.restored = None;
+                    assert_eq!(
+                        left, again,
+                        "{marker:?} {record:?} served {serving:?}: the first read put back {:?}",
+                        first.restored
+                    );
+                }
+            }
+        }
+        assert!(put_back > 0, "some read puts the marker back");
     }
 
     /// B-1: a seed of the generation the alias already served keeps the
