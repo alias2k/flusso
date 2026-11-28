@@ -120,6 +120,8 @@ struct ProxyState {
     seen: Mutex<Vec<Seen>>,
     rule: Mutex<Option<Rule>>,
     released: watch::Sender<u64>,
+    /// Held requests are answered as refused whole when released.
+    fail_held: AtomicBool,
 }
 
 /// An HTTP/1.1 proxy in front of OpenSearch. Enough HTTP for flusso's
@@ -139,6 +141,7 @@ impl OsProxy {
             seen: Mutex::new(Vec::new()),
             rule: Mutex::new(None),
             released: watch::channel(0).0,
+            fail_held: AtomicBool::new(false),
         });
         let client = reqwest::Client::new();
         let target = target.to_owned();
@@ -169,6 +172,14 @@ impl OsProxy {
 
     /// Forward every request held so far.
     pub(crate) fn release(&self) {
+        self.state.fail_held.store(false, Ordering::SeqCst);
+        self.state.released.send_modify(|n| *n += 1);
+    }
+
+    /// Answer every request held so far `400`, refused whole (a flush-wide
+    /// failure), forwarding none of them.
+    pub(crate) fn release_failing(&self) {
+        self.state.fail_held.store(true, Ordering::SeqCst);
         self.state.released.send_modify(|n| *n += 1);
     }
 
@@ -268,6 +279,16 @@ async fn serve_http(
                     if released.changed().await.is_err() {
                         return Ok(());
                     }
+                }
+                if state.fail_held.load(Ordering::SeqCst) {
+                    let reply = br#"{"error":{"type":"illegal_argument_exception","reason":"refused by the test's proxy"},"status":400}"#;
+                    let head = format!(
+                        "HTTP/1.1 400 X\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+                        reply.len()
+                    );
+                    stream.write_all(head.as_bytes()).await?;
+                    stream.write_all(reply).await?;
+                    continue;
                 }
             }
             Act::Delay(millis) => tokio::time::sleep(Duration::from_millis(millis)).await,
