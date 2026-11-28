@@ -2141,6 +2141,42 @@ The review (`target/review-498/`) found no blocking issue; one fix round.
 - The first sweep stopped once, on seed `3105793137239102906` of `gate_world`, a model case: the world's other process, dropping a lane while its marker stood on a rebuild's generation, recorded where the lane stood, as `main`'s detach did. It now records no place there, as a process of this version does (`another_process_mid_rebuild_records_no_place_where_reads_stood`). It failed on the engine before the fix round too. With the whole engine fix reverted, the corrected world still fails 4 of 4 at 5,000 cases (seeds `8191`, `524287`, both properties).
 - **On `35f74091`, everything passes:** `gate_world` `2702757787003529945`, `2641564696358796017`; `a_single_process_never_stops` `14289047027478841441`, `1104392052282235638`.
 
+### After the second review of #498
+
+The second review (`target/review-498-round-2/`) found one blocking issue the fix round introduced.
+
+**B1.** The records read decided "a rebuild nothing recorded" on the seed marker as read. A detach of a rebuild killed between its marker move and its record leaves the marker moved (`detaching_from` naming the rebuild's generation), so the read answered "no rebuild" and then put the marker back there. The engine took that answer for the whole staging; a `--skip-backfill` start then vouched for writes into a generation reads don't see. Round 1 asked `is_rebuilding` there and caught it.
+- **The rule, now stated in `plan.rs`:** what a read reports describes the documents as the read left them. `plan::reading` decides on the marker as put back; the sink's read and `MemoryMeta`'s both go through it.
+- **The read again after an opening** that finds a rebuild on an attached lane now tells the fence (m1, `SinkEngine::heard_rebuild`). Either fix alone closes B1 in the world; the mutation reverts both.
+
+**The lane that writes a copy reads don't see** (m2) is its own mark now (`SinkEngine::writes_unseen`, `Observer::on_index_writes_unseen`, which `/status` reads). It is made only once the marker moved: a records read says so, or the `Rebuild` step's ensure created the generation. The fence still hears `on_index_rebuilding` before the marker moves and for a reindex owed (as on `main`), so:
+- a reindex owed whose staging moved nothing leaves `/status` as it was and a later detach records the lane's place;
+- a backfill asked stays `backfilling`.
+
+**The world kills a process inside an operation of several writes** (`Event::Killed`). `MemoryMeta::die_after` cuts every such operation:
+- a detach, a rebuild's begin and a demotion, after each plan step;
+- a seed after its alias move, its marker and its record's delete;
+- an ensure that creates its generation, after its marker rewrite, the create and the uuid record.
+
+The call then never returns, and the next process starts as it was, with `--skip-backfill` or with `backfill` flipped. What the kills found:
+
+| Found | Outcome | Guard |
+| --- | --- | --- |
+| B1, reached | Fixed (above) | `a_detach_killed_mid_rebuild_leaves_no_start_vouching_for_what_reads_miss`, `a_detach_after_a_kill_mid_rebuild_records_no_place_reads_never_saw`, `a_process_killed_inside_any_operation_vouches_for_nothing_it_lost`; adapter `a_marker_put_back_on_a_rebuild_is_read_as_the_rebuild`; plan `a_read_answers_as_a_read_of_what_it_left`; memory `a_read_that_puts_the_marker_back_answers_as_a_read_of_what_it_left` |
+| A detach deletes an unserved generation; a rebuild takes its number again; the seed is killed after its alias move. The marker keeps the old uuid in `detaching_from`, a live-only demotion puts it back, and the next `ensure_index` took the generation reads see for an auto-created impostor and **deleted it** | Fixed: the impostor rule never deletes the generation the hash alias serves (no write auto-creates one with the alias on it); it is kept and its uuid recorded (`adopt_uuid`) | adapter `an_ensure_keeps_the_generation_reads_see_under_another_uuid`; world `an_ensure_never_deletes_the_generation_reads_see_under_a_number_taken_again` |
+| A seed killed after its alias move, beside a rebuild's record: a demotion keeps the record naming the dropped generation, and on a `backfill = false` sink every reattach is refused ("the seed marker is not on the generation reads see") | Reported, not fixed: nothing is lost and no wait passes on the lane, which stays detached. The way out is `backfill = true` and a reindex. The liveness checks skip it, as #492's | world `a_seed_killed_after_its_alias_moved_beside_a_rebuild_record_stays_detached` |
+| A reattach held at its ensure reached its commit point while its process was being stopped; the world noted it only after the next opening | The world's ledger, fixed: commits are noted at an opening too | world `a_reattach_committed_as_its_process_stops_gives_up_its_gap` |
+| A seed killed after its alias move recorded nothing of what it covered | The world's ledger, fixed | — |
+
+**Runs** (fresh seeds, the regression file set aside for the mutation):
+- **B1's fix reverted** (`plan::reading` deciding on the marker as read, and no `heard_rebuild`): both properties fail on 3 of 3 fresh seeds at 5,000 cases, each with B1's message ("the change at 5 went into uuid-3, but reads see uuid-1"):
+  - `every_lane_vouches_only_for_what_it_holds`: `15295844145164667143`, `12062370252865839051`, `7094682782247313006`;
+  - `a_single_process_never_stops`: `10212506584472045594`, `7549178110602229502`, `2969271421322826972`.
+- **The adapter fix alone reverted** passes the pinned test: m1 closes B1 in the world too.
+- **On `e4521c90`, everything passes** at 50,000 cases, with the committed regression files:
+  - `every_lane_vouches_only_for_what_it_holds`: `11817095270580496133`, `18290653925888811529`, `6115113649744985968`;
+  - `a_single_process_never_stops`: `17219099106333539232`, `13979523749681357133`, `3338887650833189999`.
+
 ### Decided by the owner on 2026-11-26, from the review of step 2
 
 **O29: can a process that staged before another one's detach keep the lane attached? (S3)**
