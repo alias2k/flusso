@@ -197,6 +197,18 @@ impl Store {
                     }
                 }
             }
+            ("GET", path) if path.ends_with("/_settings/index.uuid") => {
+                let index = path.trim_start_matches('/').split('/').next().unwrap();
+                let uuid = format!("u{}", index.rsplit('_').next().unwrap());
+                if self.generations.contains(index) {
+                    (
+                        200,
+                        json!({ index: { "settings": { "index": { "uuid": uuid } } } }).to_string(),
+                    )
+                } else {
+                    (404, "{}".to_owned())
+                }
+            }
             ("DELETE", path) => {
                 let index = path.trim_start_matches('/');
                 if self.generations.remove(index) {
@@ -1414,6 +1426,26 @@ async fn a_live_only_demotion_after_a_detach_during_a_reindex_keeps_the_serving_
 /// auto-created impostor. It is kept, and its uuid recorded on the marker.
 #[tokio::test]
 async fn an_ensure_keeps_the_generation_reads_see_under_another_uuid() {
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let logs = Captured::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer({
+            let logs = logs.clone();
+            move || logs.clone()
+        })
+        .finish();
+    let _logging = tracing::subscriber::set_default(subscriber);
     let mut store = Store::seeded();
     store.put(
         ALIAS,
@@ -1470,6 +1502,15 @@ async fn an_ensure_keeps_the_generation_reads_see_under_another_uuid() {
         store.lock().unwrap().doc(ALIAS).unwrap()["uuid"],
         "u3",
         "ensure {ensured:?}: {lines:?}"
+    );
+    let logged = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+    assert!(
+        logged.contains(
+            "WARN os.ensure_index{index=\"users\"}: sink_opensearch::sink_impl: the generation reads \
+             see has another index.uuid than the seed marker recorded; keeping it and recording its \
+             uuid index=\"users_00000001_3\""
+        ),
+        "{logged}"
     );
 }
 

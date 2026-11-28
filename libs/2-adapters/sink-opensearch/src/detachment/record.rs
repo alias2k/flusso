@@ -66,6 +66,7 @@ struct Read {
     marker: Option<Found>,
     record: Option<Found>,
     serving: Option<u64>,
+    serving_uuid: Option<String>,
     generations: Vec<u64>,
 }
 
@@ -75,6 +76,7 @@ impl Read {
             marker: self.marker.as_ref().map(|found| &found.source),
             record: self.record.as_ref().map(|found| &found.source),
             serving: self.serving,
+            serving_uuid: self.serving_uuid.as_deref(),
             generations: &self.generations,
             now,
         }
@@ -114,6 +116,7 @@ impl OpensearchSink {
             marker,
             record,
             serving,
+            serving_uuid: None,
             generations,
         })
     }
@@ -344,7 +347,14 @@ impl OpensearchSink {
     ) -> Result<()> {
         let hash_alias = self.hash_alias(mapping.index.as_ref(), &mapping.hash.to_string());
         for _ in 0..CONFLICT_ROUNDS {
-            let read = self.read_for_plan(&hash_alias).await?;
+            let mut read = self.read_for_plan(&hash_alias).await?;
+            // What proves a document read describes the generation the
+            // marker goes back on: one read, a live-only demotion's only.
+            if live_only && let Some(serving) = read.serving {
+                read.serving_uuid = self
+                    .index_uuid(&generation_name(&hash_alias, serving))
+                    .await?;
+            }
             let now = now();
             let Some(plan) = plan::demote(&read.kept(&now), live_only) else {
                 return Ok(());

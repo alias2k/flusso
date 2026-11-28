@@ -51,6 +51,7 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "ne
 testcontainers-modules = { workspace = true, features = ["http_wait"] }
 criterion.workspace = true
 rustls = { workspace = true, features = ["ring", "std"] }
+tracing-subscriber.workspace = true
 
 # Component bench: bulk indexing throughput against a live OpenSearch, for
 # attribution. Spins up OpenSearch in a container, so requires Docker.

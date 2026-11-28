@@ -147,10 +147,12 @@ impl MemoryMeta {
     fn with_kept<T>(&self, alias: &str, now: &str, with: impl FnOnce(&Kept<'_>) -> T) -> T {
         let generations = self.generations_of(alias);
         let record = record_id(alias);
+        let serving = self.serving.get(alias).copied();
         let kept = Kept {
             marker: self.doc(alias),
             record: self.doc(&record),
-            serving: self.serving.get(alias).copied(),
+            serving,
+            serving_uuid: serving.and_then(|serving| self.uuid(alias, serving)),
             generations: &generations,
             now,
         };
