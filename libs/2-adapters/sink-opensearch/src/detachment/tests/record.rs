@@ -1790,3 +1790,106 @@ async fn every_meta_read_waits_for_a_shard_not_ready_then_fails_as_a_read() {
         }
     }
 }
+
+/// #500: OpenSearch answers `_cluster/health/{index}?wait_for_status=yellow`
+/// at once for an index just created, whose primary is still initializing
+/// (an empty-store primary reads yellow, not red): the answer measured on a
+/// starved cluster, below. One re-read after it met the same recovering
+/// primary and failed the staging. The wait asks for an active primary
+/// (`wait_for_active_shards=1`) and keeps reading until the read succeeds,
+/// or the bound passes and the read fails naming the meta shard.
+#[tokio::test]
+async fn a_meta_read_is_not_ended_by_a_health_answer_given_before_the_primary_is_active() {
+    let early = json!({
+        "status": "yellow",
+        "timed_out": false,
+        "active_primary_shards": 0,
+        "initializing_shards": 1,
+        "unassigned_shards": 1,
+    })
+    .to_string();
+    for kind in ["get", "mget"] {
+        for comes_up in [true, false] {
+            let store = Arc::new(Mutex::new(Store::seeded()));
+            let routed = Arc::clone(&store);
+            let refusals = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counted = Arc::clone(&refusals);
+            let early = early.clone();
+            let stub = Stub::start(move |line, body| {
+                let (method, target) = line.split_once(' ').unwrap();
+                let path = target.split_once('?').map_or(target, |(path, _)| path);
+                let read = match kind {
+                    "get" => method == "GET" && path.starts_with("/flusso_meta/_doc/"),
+                    _ => path == "/flusso_meta/_mget",
+                };
+                if read
+                    && (!comes_up || counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 3)
+                {
+                    return (
+                        503,
+                        json!({ "error": {
+                            "type": "no_shard_available_action_exception",
+                            "caused_by": { "type": "illegal_index_shard_state_exception",
+                                "reason": "CurrentState[RECOVERING] operations only allowed when shard state is one of [POST_RECOVERY, STARTED]" },
+                        }, "status": 503 })
+                        .to_string(),
+                    );
+                }
+                if line.starts_with("GET /_cluster/health/flusso_meta") {
+                    return (200, early.clone());
+                }
+                if method == "GET" && path.starts_with("/flusso_meta/_doc/") {
+                    let id = path.trim_start_matches("/flusso_meta/_doc/");
+                    return match routed.lock().unwrap().doc(id) {
+                        Some(source) => (200, json!({ "_id": id, "found": true, "_source": source }).to_string()),
+                        None => (404, json!({ "found": false }).to_string()),
+                    };
+                }
+                routed.lock().unwrap().answer(line, body)
+            })
+            .await;
+            let sink = stub.sink();
+            let started = std::time::Instant::now();
+            let read = match kind {
+                "get" => sink.read_index_meta(ALIAS).await.map(|_| ()),
+                _ => sink.detachment(&mapping(), &stamp()).await.map(|_| ()),
+            };
+            let took = started.elapsed();
+            let health: Vec<String> = stub
+                .lines()
+                .into_iter()
+                .filter(|line| line.starts_with("GET /_cluster/health/flusso_meta"))
+                .collect();
+            assert!(!health.is_empty(), "{kind}: it waits");
+            assert!(
+                health
+                    .iter()
+                    .all(|line| line.contains("wait_for_active_shards=1")),
+                "{kind}: the wait asks for an active primary: {health:?}"
+            );
+            if comes_up {
+                assert!(
+                    read.is_ok(),
+                    "{kind}: read once the primary is up: {read:?}"
+                );
+            } else {
+                let error = read.unwrap_err();
+                assert!(
+                    matches!(error, sink::SinkError::Read(_)),
+                    "{kind}: {error:?}"
+                );
+                let text = error.to_string();
+                assert!(
+                    text.contains("flusso_meta") && text.contains("primary shard"),
+                    "{kind}: names the meta shard: {text}"
+                );
+                // The stub sink's bound: its 5 s timeout less a second.
+                assert!(
+                    took >= std::time::Duration::from_secs(3)
+                        && took < std::time::Duration::from_secs(6),
+                    "{kind}: ends at the bound: {took:?}"
+                );
+            }
+        }
+    }
+}
