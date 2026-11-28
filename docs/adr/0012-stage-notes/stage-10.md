@@ -503,12 +503,12 @@ Per index, `detach = false` beside `on_error`. It goes in the lock, **written on
 
 | Spike | Proves | Gates |
 | --- | --- | --- |
-| S1 | the write check writes no document and is refused under: a write block, `read_only`, `read_only_allow_delete`, closed, a cluster block, a `fail` or `drop` pipeline, the alias form, a deleted generation, the NUL `_id`. Also that the refusal names its block (the `cluster_block_exception`'s reason), so the probe can tell `read_only_allow_delete` from the others, which O19 depends on | slice 4 (run in slice 3) |
+| S1 | the write check writes no document and is refused under: a write block, `read_only`, `read_only_allow_delete`, closed, a cluster block, a `fail` or `drop` pipeline, the alias form, a deleted generation, the NUL `_id`. Also that the refusal names its block (the `cluster_block_exception`'s reason), so the probe can tell `read_only_allow_delete` from the others, which O19 depends on | slice 4 (run in slice 3: done, "Slice 3 as built") |
 | S2 | `mark_seeded` drops an old generation that is `read_only`, closed or write-blocked. If the call fails, the seed fails and full backfills loop. **Reachable on `main` today** through an operator `reindex` of a seeded index whose generation is blocked | issue #479; done: `read_only` and `read_only_allow_delete` refuse the `_aliases` call, and #483 parks the seed (§10a) |
 | S5 | `Landed::Free` against Postgres: every lane detached, a transaction held for visibility (the `visibility` e2e's standby), and only keepalives arriving. The slot follows the horizon and never passes the held commit | slice 2 (its first test) |
 | S6 | engine level, injected failures: an ingest run dying between `Progress::attach` and `Attached` (H2); a sink run killed while a discard's acknowledgement is pending (H3) | slice 2 (its first test) |
-| S3 | `write_serving` through the alias against a deleted, closed or blocked serving generation | slice 4 (run in slice 3) |
-| S4 | `max_slot_wal_keep_size` read as the deployment's role, and where the meta index's shard sits under flood stage | slice 4 (run in slice 3) |
+| S3 | `write_serving` through the alias against a deleted, closed or blocked serving generation | slice 4 (run in slice 3: done) |
+| S4 | `max_slot_wal_keep_size` read as the deployment's role, and where the meta index's shard sits under flood stage | slice 4 (run in slice 3: done) |
 
 ### Slices
 
@@ -530,33 +530,110 @@ The owner accepted this order on 2026-11-24. Each slice is safe if nothing after
    - **`clear_failed_detach` deletes any `Detached` record it finds,** conditional only on the version it just read. Since the fifth re-check it runs only while this process holds the slot, so no other process can have written one meanwhile; naming the attempt in the record would still make it exact.
    - **Record operations between the first read again and the grant.** Settled by the fifth re-check's narrowing: every record write is gated on the slot or safe without it (§10a, "After the fifth re-check", the table).
    - **m-3: a lane held detached in memory never learns that another process reattached or rebuilt it** (the fourth re-check). Since the cut (2026-11-27) it learns at its next read while held, or at a `reattach`, and stops: the record is left as the other process wrote it. On the live checklist below.
+   - **Re-run "O29 with two real processes" with a threshold detaching the lane** (carried in from slice 3), so A's side is real too: slice 3 starts A's detach from a record written by hand, which A adopts under its held opening.
    - **m-4: `check` and `--strict` (#486) read no index state.** A detached index shows in `flusso indexes`. For the docs agent, on the manual's `check` page once this slice makes detach reachable: "`check` doesn't read index state; a detached index shows in `flusso indexes`."
 
    **To prove live before slice 4 ships** (the fourth re-check's checklist, verbatim):
 
-   A checklist for the issue. Each item is a Postgres and OpenSearch e2e (or a scripted run of the real binary), not a stand-in.
-   - [ ] **Rebuild to seed.** Detach an index (a hand-written record), `reindex` it. `/wait` answers `rebuilding` and vouches only up to its freeze while the new generation fills. After the seed, reads see every change, and the record is gone.
-   - [ ] **Rebuild resumed at a restart.** Kill mid-walk. The next start finds `rebuilding`, resumes the walk from its checkpoint, seeds, and the index equals the table.
-   - [ ] **Reattach with a gap.** On a `backfill = false` sink: `reattach --accept-gap`. The gap's `_update` lands on the seed marker; `/wait` inside it is `409 gap`, before and after a restart; after it is vouched; a seed ends it.
-   - [ ] **A reattach killed before each step** comes back detached, or with its gap.
-   - [ ] **O29 with two real processes.** A holds the slot, B staged and waits (busy slot). A detaches a lane, drops, confirms, exits. B opens: the lane answers `starting` until B's read, then `detached`, and nothing of it is written by B.
-   - [ ] **O29 with a reattach in between.** A reattaches while B waits. If B read the records before, B stops at its read once it holds the slot (exit 1, the message naming the index), and its restart reads the gap and refuses inside it. If B first reads after the reattach, it reads the gap and refuses inside it.
-   - [ ] **B-2 live.** A process dies mid-rebuild, another takes the slot, then a third starts. With B-2's fix, no seed lands over dropped changes.
-   - [ ] **B-1 live.** A restaging index (its target deleted) whose restage is in flight across a replication reconnect (drop the walsender with `pg_terminate_backend`) gets its records read before it writes. After the reconnect, every healthy lane passes `/wait` within a few seconds.
-   - [ ] **No seed without the slot** (the fifth and sixth re-checks). A backfill whose stream ends before its `SnapshotComplete` (drop the walsender mid-backfill): no seed is written until the slot is held again, then the owed seed lands with no second walk. With another process's detach record or gap written meanwhile, that record survives and B stops; its restart backfills.
-   - [ ] **Another process's rebuild met without the slot** (the sixth and seventh re-checks, the cut). B restarts a sink's run while A holds the slot and walks a rebuild: A's partial generation and checkpoint survive, and B holds the lane detached, undecided. If A finishes first, B stops at its read once it holds the slot; otherwise B demotes then.
-   - [ ] **The stop** (the cut). Two real processes; A changes B's records while B doesn't hold the slot. B exits 1 with the message naming the index and the sink, `/status` shows the error until then, the slot's `confirmed_flush_lsn` is no further than B's stream start, and B's restart converges with every change indexed.
-   - [ ] **A lost answer never stops one process** (the review of the cut). Drop flusso's network to OpenSearch (or delay its responses past the client's timeout) while a reindex of a detached index begins its rebuild, and while a reattach deletes its record; then restart Postgres's walsender. flusso goes on: no exit 1, the rebuild or the reattach finishes.
-   - [ ] **A seed whose record delete fails** (block `DELETE` on the meta index for one request while a rebuild seeds): the record is deleted at the seed's read back or the next staging, and a later reconnect stops nothing.
-   - [ ] **A stop during a failed reconnect** (the old walsender still holds the slot until `wal_sender_timeout`): the stop drains the lanes' backlog and exits at once, not at its deadline.
-   - [ ] **A process that can't reach Postgres at its start** while another holds the slot: a `reattach` is refused, a `reindex` waits (restaging, with the reason), and no record changes.
-   - [ ] **A reconnect on a quiet database.** After `pg_terminate_backend` of the walsender, `/wait` for an already-applied position passes within about 1 s of the reopen (the wake), at both levels.
-   - [ ] **Meta index unreadable for one index** (blocked or closed) across a reconnect. That lane answers `starting`, its siblings pass, and it recovers when readable.
-   - [ ] **Server-side slot release.** The slot taken by another process after B's walsender is killed: B's `Held` guard drops `holding`, and no gap end is settled while it isn't held.
-   - [ ] **A lane held detached in one process, reattached or rebuilt by another** (m-3). B stops at its next read while held, or at its `reattach`, and leaves A's records as they are.
-   - [ ] **The gap write's condition** (`record_gaps` conditional on the marker read) under a concurrent marker write.
+   A checklist for the issue. Each item is a Postgres and OpenSearch e2e (or a scripted run of the real binary), not a stand-in. Slice 3 wrote one for every item ("Live:" names it, "Slice 3 as built" below says what it found); a box is ticked once CI has passed its test.
+   - [ ] **Rebuild to seed.** Detach an index (a hand-written record), `reindex` it. `/wait` answers `rebuilding` and vouches only up to its freeze while the new generation fills. After the seed, reads see every change, and the record is gone. Live: `detach_rebuild`'s `a_detached_index_is_rebuilt_to_its_seed_and_reads_then_see_every_change`.
+   - [ ] **Rebuild resumed at a restart.** Kill mid-walk. The next start finds `rebuilding`, resumes the walk from its checkpoint, seeds, and the index equals the table. Live: `detach_rebuild`'s `a_rebuild_killed_mid_walk_resumes_from_its_checkpoint_at_the_next_start`.
+   - [ ] **Reattach with a gap.** On a `backfill = false` sink: `reattach --accept-gap`. The gap's `_update` lands on the seed marker; `/wait` inside it is `409 gap`, before and after a restart; after it is vouched; a seed ends it. Live: `detach_reattach`'s `a_reattach_keeps_its_gap_until_a_seed_refusing_waits_inside_it_across_a_restart`.
+   - [ ] **A reattach killed before each step** comes back detached, or with its gap. Live: `detach_reattach`'s `a_reattach_killed_before_each_step_comes_back_detached_or_with_its_gap`.
+   - [ ] **O29 with two real processes.** A holds the slot, B staged and waits (busy slot). A detaches a lane, drops, confirms, exits. B opens: the lane answers `starting` until B's read, then `detached`, and nothing of it is written by B. Live: `detach_two_processes`'s `a_process_waiting_for_the_slot_stops_at_the_detach_another_made_and_writes_nothing_of_it`. B's side proven live; A's detach is staged from a hand-written record under A's stamp (A adopts the record under its held opening and runs its own `Sink::detach`, triggered by that record). Since the cut, B stops at its read (exit 1) instead of answering `detached`; its restart does.
+   - [ ] **O29 with a reattach in between.** A reattaches while B waits. If B read the records before, B stops at its read once it holds the slot (exit 1, the message naming the index), and its restart reads the gap and refuses inside it. If B first reads after the reattach, it reads the gap and refuses inside it. Live: `detach_two_processes`'s `a_reattach_made_while_another_process_waits_is_read_as_a_gap_or_stops_it`.
+   - [ ] **B-2 live.** A process dies mid-rebuild, another takes the slot, then a third starts. With B-2's fix, no seed lands over dropped changes. Live: `detach_two_processes`'s `another_processs_rebuild_met_without_the_slot_stops_this_one_and_is_resumed_by_the_next`: since the cut a process meeting another's rebuild stops, and a start with backfill takes it over, so the walk is resumed (by B, then by a third process after B dies) and nothing is dropped. The demote-then-drop path needs a start with backfill off, #493's area: not run.
+   - [ ] **B-1 live.** A restaging index (its target deleted) whose restage is in flight across a replication reconnect (drop the walsender with `pg_terminate_backend`) gets its records read before it writes. After the reconnect, every healthy lane passes `/wait` within a few seconds. Live: `detach_reconnect`'s `a_restage_in_flight_across_a_reconnect_reads_its_records_before_it_writes`.
+   - [ ] **No seed without the slot** (the fifth and sixth re-checks). A backfill whose stream ends before its `SnapshotComplete` (drop the walsender mid-backfill): no seed is written until the slot is held again, then the owed seed lands with no second walk. With another process's detach record or gap written meanwhile, that record survives and B stops; its restart backfills. Live: `detach_reconnect`'s `a_seed_owed_while_the_slot_is_lost_lands_once_it_is_held_again_with_no_second_walk` (with a gap written meanwhile by another writer).
+   - [ ] **Another process's rebuild met without the slot** (the sixth and seventh re-checks, the cut). B restarts a sink's run while A holds the slot and walks a rebuild: A's partial generation and checkpoint survive, and B holds the lane detached, undecided. If A finishes first, B stops at its read once it holds the slot; otherwise B demotes then. Live: the same test as B-2 live: since the cut B stops at its read without the slot (exit 1) instead of holding the lane undecided; A's partial generation, checkpoint and record survive.
+   - [ ] **The stop** (the cut). Two real processes; A changes B's records while B doesn't hold the slot. B exits 1 with the message naming the index and the sink, `/status` shows the error until then, the slot's `confirmed_flush_lsn` is no further than B's stream start, and B's restart converges with every change indexed. Live: `detach_two_processes`'s `a_process_whose_records_another_changed_stops_confirming_nothing_past_its_start`; `/status` does not show the error before the exit (finding F2 below).
+   - [ ] **A lost answer never stops one process** (the review of the cut). Drop flusso's network to OpenSearch (or delay its responses past the client's timeout) while a reindex of a detached index begins its rebuild, and while a reattach deletes its record; then restart Postgres's walsender. flusso goes on: no exit 1, the rebuild or the reattach finishes. Live: `detach_reconnect`'s `a_lost_answer_to_a_record_write_never_stops_the_process` (answers past the client's timeout).
+   - [ ] **A seed whose record delete fails** (block `DELETE` on the meta index for one request while a rebuild seeds): the record is deleted at the seed's read back or the next staging, and a later reconnect stops nothing. Live: `detach_reconnect`'s `a_seed_whose_record_delete_fails_deletes_it_later_and_a_reconnect_stops_nothing`.
+   - [ ] **A stop during a failed reconnect** (the old walsender still holds the slot until `wal_sender_timeout`): the stop drains the lanes' backlog and exits at once, not at its deadline. Live: `detach_reconnect`'s `a_stop_during_a_failed_reconnect_exits_at_once` (exit 1 within 0.1 s).
+   - [ ] **A process that can't reach Postgres at its start** while another holds the slot: a `reattach` is refused, a `reindex` waits (restaging, with the reason), and no record changes. Live: `detach_two_processes`'s `a_process_without_the_slot_waits_its_reindex_and_changes_no_record`, kept off the slot by its holder: the lane stays `detached`, its reason saying the rebuild waits for the slot. The `reattach` half fails: finding F1 below, kept out of the tree.
+   - [ ] **A reconnect on a quiet database.** After `pg_terminate_backend` of the walsender, `/wait` for an already-applied position passes within about 1 s of the reopen (the wake), at both levels. Live: `detach_reconnect`'s `after_a_reconnect_on_a_quiet_database_an_applied_position_passes_within_a_second`.
+   - [ ] **Meta index unreadable for one index** (blocked or closed) across a reconnect. That lane answers `starting`, its siblings pass, and it recovers when readable. Live: `detach_reconnect`'s `one_index_whose_records_cant_be_read_answers_starting_while_its_sibling_passes` (its reads refused through the proxy).
+   - [ ] **Server-side slot release.** The slot taken by another process after B's walsender is killed: B's `Held` guard drops `holding`, and no gap end is settled while it isn't held. Live: `detach_two_processes`'s `no_gap_end_is_settled_while_the_slot_is_not_held_and_a_released_slot_is_let_go`.
+   - [ ] **A lane held detached in one process, reattached or rebuilt by another** (m-3). B stops at its next read while held, or at its `reattach`, and leaves A's records as they are. Live: `detach_two_processes`'s `a_lane_held_detached_here_and_reattached_elsewhere_stops_this_process` (reattached; rebuilt is the stop's test).
+   - [ ] **The gap write's condition** (`record_gaps` conditional on the marker read) under a concurrent marker write. Live: `detach_reconnect`'s `a_gap_write_is_refused_by_a_marker_write_that_came_between_its_read_and_it`.
 5. **Runbook split and manual pages;** a docs agent writes the user pages.
 6. **O10,** later, if measured worth it.
+
+### Slice 3 as built: the spikes and the live checklist
+
+Measured on 2026-11-28, on OpenSearch 2.19.7 (`opensearchproject/opensearch:2`) and Postgres 16.15 (`test_postgres::image()`). Every spike and checklist item stays in the tree as an `#[ignore]`d live test: `sink-opensearch`'s and `source-postgres`'s `detach_spikes`, and `flusso-cli`'s `detach_rebuild`, `detach_reattach`, `detach_two_processes` and `detach_reconnect` (CI part "OpenSearch e2e: detach"). Slice 4's design questions these open are listed at the end; nothing of slice 4 was changed here.
+
+#### S1, the write check
+
+The request, as §6 has it: one `_bulk` index op through the hash alias, `require_alias: true`, `if_seq_no: 0`, `if_primary_term: 1`, `_id` `"\u0000flusso-probe"`, an empty document.
+
+| Condition | Answer | Read as |
+| --- | --- | --- |
+| healthy generation | item `409` `version_conflict_engine_exception` (the U+0000 id is accepted; nothing written) | lands |
+| `index.blocks.write` | item `403` `cluster_block_exception`, `FORBIDDEN/8/index write (api)` | refused |
+| `index.blocks.read_only` | item `403`, `FORBIDDEN/5/index read-only (api)` | refused |
+| `index.blocks.read_only_allow_delete` | item **`429`**, `TOO_MANY_REQUESTS/12/disk usage exceeded flood-stage watermark, index has read-only-allow-delete block` | flood stage |
+| closed | item `400` `index_closed_exception`, reason `closed` | refused |
+| `cluster.blocks.read_only` | the whole request `403`, `FORBIDDEN/6/cluster read-only (api)` | refused |
+| `cluster.blocks.read_only_allow_delete` | the whole request `403`, `FORBIDDEN/13/cluster read-only / allow delete (api)` | refused |
+| `fail` pipeline (default or final) | item `500` `fail_processor_exception` | refused |
+| `drop` pipeline (default or final) | item `200`, `result: noop`, `errors: false` | refused (no conflict) |
+| deleted generation | item `404` `index_not_found_exception`, "`[require_alias]` request flag is `[true]` and `[…]` is not an alias"; no index created | refused |
+| a concrete index named like the alias | the same `404` | refused |
+| an alias over two generations, no write index | item `400` `illegal_argument_exception`, "no write index is defined" | refused |
+
+What holds: no condition writes a document; every block is met before the shard's version check; each refusal names its block, and `read_only_allow_delete` is told from the rest by its block id `12`.
+
+What slice 4 must change:
+
+- **The answer can't be read by `read_bulk_response`**, as §6 says. That reader takes any item at `429` for busy (to resend) before it looks at the error, so a flood-stage refusal would come back as "busy", never as a refusal naming its block; and a `drop` pipeline's `noop` with `errors: false` reads as no rejection at all. The probe has to read its one item itself: it lands only on `version_conflict_engine_exception`; flood stage is a `cluster_block_exception` whose reason holds `TOO_MANY_REQUESTS/12/`; anything else is a refusal. It also has to read a whole-request error (a cluster block answers `403` with no items).
+- **A `read_only_allow_delete` set by hand reads exactly as flood stage** (same block, same text). O19 would take an operator's block for a full disk.
+
+#### S3, `write_serving`
+
+A document written alone through the alias with `require_alias`: a deleted serving generation answers item `404` `index_not_found_exception` and nothing is created in its place; a closed one `400` `index_closed_exception`; each index block the statuses and reasons of S1; a healthy generation writes it. The design holds. One change: under a `drop` pipeline it answers `noop` with `errors: false`, which `read_bulk_response` reads as written while nothing was. The refused-row probe needs the write check to land as well (§6), which catches it; `write_serving` alone must never count as a landing.
+
+#### S4, flood stage and the meta index (OpenSearch)
+
+One node, its watermarks forced past (`cluster.info.update.interval` can't go below `10s`):
+
+- Every index with a shard on the node gets `index.blocks.read_only_allow_delete`, the meta index too, within one or two disk-monitor rounds.
+- On the meta index, a record write is refused (`429`, block `12`). **So is a document delete**: a record's `DELETE`, and a tombstone sent in a `_bulk`. `read_only_allow_delete` allows deleting an index, not a document; deleting a whole index goes through.
+- With every node past the flood stage, OpenSearch also sets `cluster.blocks.create_index` (`FORBIDDEN/10/cluster create-index blocked`), a round later: no index can be created.
+- Under the watermarks again, every block is lifted by OpenSearch itself (about a minute and a half, the create block last).
+
+What slice 4 must change:
+
+- **§6 "it is never a delete, which `read_only_allow_delete` allows" and A4 "a tombstone lands even under flood stage"** are wrong on 2.19: a tombstone is refused like a write. Nothing in the design may count on a delete landing under flood stage.
+- **The meta index on the full node refuses every record write.** A detach during flood stage can't record itself there, nor a rebuild begin, a gap be kept or a record be forgotten; §7's "flood stage covers the meta index only when its shard sits on a full node" holds, and that case is the whole sink, not one lane.
+- **`cluster.blocks.create_index` stops a rebuild before its generation exists** while every node is past the flood stage: a rebuild after flood stage waits for that block too, or fails at its ensure.
+
+#### S4, the WAL limit (Postgres)
+
+As a role with `LOGIN REPLICATION` and nothing else (no superuser, no `pg_monitor`): `SHOW max_slot_wal_keep_size`, `current_setting('max_slot_wal_keep_size')` and `pg_settings` (`setting`, `unit`) all read it (`-1`/`MB` unlimited; `64MB`, or `64` and `MB`, once set), and `pg_replication_slots` shows the role's slot `wal_status = 'reserved'` and `safe_wal_size`: `NULL` while unlimited, 78,675,872 bytes under a 64 MB limit. **`safe_wal_size` runs to the end of the WAL segment the limit ends in**, so it can pass the limit by up to one `wal_segment_size` (16 MB here, readable as the role too). Slice 4 needs no grant to read either; a threshold on `safe_wal_size` must allow for that segment.
+
+#### The live checklist
+
+Each item above names its test. What the tests found, and where they assert something other than the item's text:
+
+- **Detaching in a running process.** Nothing in the binary sends `SinkControl::Detach` in this slice. A test writes a `detached` record by hand beside the marker on the serving generation, then answers one write of the lane as if its target were gone. The lane restages and reads the record. The process adopts it, since no other process writes while it holds the slot (`known.rs`), and detaches itself with its own `Sink::detach` (`DetachAgain`). So A's detach in "O29 with two real processes" is A's own, under A's stamp, triggered by a record written by hand; the test asserts that A staged the lane detached, dropped and confirmed past the changes, and did not stop. Slice 4 re-runs the item with a threshold detaching the lane (its carried-in list).
+- **The cut supersedes three items' text.** "O29 with two real processes" (B answers `detached`), "another process's rebuild met without the slot" (B holds the lane undecided, then demotes) and "B-2 live" (B demotes and drops) were written before the cut of 2026-11-27. Since it, a read that finds another process's change stops the deployment, slot or not. The tests assert that: B stops at its read (exit 1) and touches nothing. A rebuild a dead process left is taken over by the next start with backfill, from its checkpoint, by B and then by a third process after B dies too, and the index ends equal to the table. A demotion now comes only from a start with backfill off, #493's area: the demote-then-drop variant of B-2 is not run.
+- **"A process that can't reach Postgres at its start"** is run as a process kept off the slot by its holder (its SQL reaches Postgres). Its `reindex` of the detached index waits with the lane `detached`, not `restaging`, its reason "the rebuild could not begin: write failed: the rebuild waits: this process doesn't hold the slot …" (the stray `write failed:` layer is #494).
+- **"Server-side slot release"**: B's let-go is observed from outside, as its `/wait` answering `starting`, its `reattach` refused, and no record changed, after its walsender was killed and the slot taken by A. "No gap end settled while not held" is a gap whose end a killed reattach left unknown, read by a process that holds no slot: unchanged for five seconds, settled once it holds the slot.
+- **"A lost answer"** is run as answers past the client's timeout (`timeout_secs = 2`, the answer after 5 s): the write lands, its answer is lost.
+- **The harness** runs each process as its own Postgres role: revoking that role's `REPLICATION` (and ending its walsenders) keeps one process off the slot while its SQL works, so the slot changes hands deterministically. A Postgres proxy can cut flusso's side of every connection while the server keeps its walsender.
+
+Findings, none of which can lose data or vouch wrongly:
+
+| | Finding | Sequence | Kept |
+| --- | --- | --- | --- |
+| F1 | A `reattach` refused for want of the slot still writes its gap on the seed marker, under its own stamp. | `backfill = false`. A holds the slot, its lane detached; B starts and waits (slot busy); `flusso reattach t --sink primary --accept-gap` against B. B answers the refusal, and the marker now holds `gaps: [{from: null, to: null}]` stamped by B. | Out of the tree (`a_process_without_the_slot_…_refuses_its_reattach_and_changes_no_record`'s reattach half). The item's "no record changes" fails. The holder adopts the write while it holds the slot; read under a new opening it would stop the holder; a later reattach reuses the gap |
+| F2 | `/status` never shows the stop's error. | "The stop": B reads A's change and exits within about 5 ms; sampled every 10 ms, B's `/status` shows only the earlier `last_error` ("replication slot … is in use"). | Out of the tree; the rest of the item is in |
+| F3 | `/wait`'s `503` for a detached lane carries `"position": ""`. | Any wait on a lane detached at a start. | Reported only |
+| F4 | Just after `backfill` is turned back on over a kept gap, `/status` shows the index `seeded` and the lane `open` with no reason, until the owed rebuild is staged (within a second here). The fence refuses inside the gap meanwhile. | "Reattach with a gap", its last step. | Reported only |
+| — | A process that never held a stream exits `1` on `SIGTERM` (its final position can't be handed over; #371's rule). | B kept off the slot, then stopped. | Reported only |
+
+Slice 4's open design questions, for the owner: how the probe reads its answer (its own item reader, not `read_bulk_response`); whether a hand-set `read_only_allow_delete` may be taken for flood stage (O19); what a detach, a rebuild and a record forget do when the meta index itself is blocked; whether a rebuild after flood stage waits for `cluster.blocks.create_index`; the `safe_wal_size` margin of one segment; and F1, whether a reattach without the slot may write its gap.
 
 ## 10a. Slice 2: what its opening settles
 
@@ -2065,7 +2142,7 @@ Decided by the owner on 2026-11-24. Each row gives the decision and one line on 
 
 ## 12. Not verified
 
-- **The spikes:** S1–S4.
+- **The spikes:** S1, S3 and S4 were measured in slice 3 (§10, "Slice 3 as built"); S2 in #479.
 - **The quiesce:** the builder has no "stop granting" state today. Slice 3 adds it beside the budget's refusal. That a slot blocked on another sink's full lane bounds the pause by that lane is read from `publish_to`, not tested.
 - **`routed_ever`:** that seeding `newest` with it never claims a change not yet emitted. The argument is that a position is routed only after its change was read; the existing `is_last_emitted` check is relied on, not re-read.
 - **`flusso check`:** that it reads no sink state.
