@@ -878,9 +878,14 @@ impl Status {
 
     /// `index` on `sink` is being rebuilt: until a backfill of it is asked,
     /// it reads `rebuilding`.
+    /// `index`'s lane on `sink` writes a copy reads don't see: a backfill
+    /// already asked of it stays `backfilling`.
     pub(crate) fn mark_rebuilding(&self, sink: &SinkName, index: &IndexName) {
         if let Some(status) = self.sink(sink) {
-            lock(&status.indexes).insert(index.clone(), IndexState::Rebuilding);
+            let mut map = lock(&status.indexes);
+            if map.get(index) != Some(&IndexState::Backfilling) {
+                map.insert(index.clone(), IndexState::Rebuilding);
+            }
         }
     }
 

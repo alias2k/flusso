@@ -1071,7 +1071,9 @@ impl<'a> Run<'a> {
     fn reindex_failed(&mut self, failed: Vec<(IndexName, String)>) {
         let now = Instant::now();
         for (index, reason) in failed {
-            self.engine.announce_rebuilding(&index);
+            self.engine
+                .observer
+                .on_index_rebuilding(&self.engine.name, &index);
             let Some(run) = self.lanes.iter_mut().find(|run| run.key.index == index) else {
                 continue;
             };
@@ -3300,6 +3302,7 @@ impl<'a> Run<'a> {
                             .known_gaps(mapping, gaps, true)
                             .await
                             .map_err(failed)?;
+                        self.engine.heard_rebuild(&index);
                     }
                 }
                 super::Acted::Detached { why, through } => {

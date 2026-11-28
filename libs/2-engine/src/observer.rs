@@ -406,6 +406,15 @@ pub trait Observer: std::fmt::Debug + Send + Sync {
         let _ = (sink, index);
     }
 
+    /// `index`'s lane on `sink` writes a copy reads don't see (a rebuild
+    /// whose marker moved), until [`on_index_seeded`](Self::on_index_seeded)
+    /// or a backfill asked. Heard after
+    /// [`on_index_rebuilding`](Self::on_index_rebuilding), never for a
+    /// reindex owed that moved nothing.
+    fn on_index_writes_unseen(&self, sink: &SinkName, index: &IndexName) {
+        let _ = (sink, index);
+    }
+
     /// A sink engine asked for a snapshot of `indexes` into its lane.
     fn on_backfill_requested(&self, sink: &SinkName, indexes: &[IndexName]) {
         let _ = (sink, indexes);
@@ -625,6 +634,12 @@ impl Observer for FanOut {
     fn on_index_rebuilding(&self, sink: &SinkName, index: &IndexName) {
         for observer in &self.observers {
             observer.on_index_rebuilding(sink, index);
+        }
+    }
+
+    fn on_index_writes_unseen(&self, sink: &SinkName, index: &IndexName) {
+        for observer in &self.observers {
+            observer.on_index_writes_unseen(sink, index);
         }
     }
 

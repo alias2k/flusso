@@ -98,7 +98,7 @@ fn a_detached_lane_or_a_gap_leaves_the_deployment_ready() {
     assert!(status.is_ready(), "an attached lane with a gap");
 }
 
-/// The review of #498, m5: an index announced rebuilding with no backfill
+/// The review of #498, m5: an index whose writes go unseen with no backfill
 /// asked (a start with `--skip-backfill` mid-rebuild) reads `rebuilding` on
 /// its sink and in `indexes`, and the deployment is live; a backfill asked
 /// makes it `backfilling`, its seed `seeded`.
@@ -108,6 +108,12 @@ fn an_index_rebuilt_with_no_backfill_reads_rebuilding() {
     let observer = StatusObserver::new(Arc::clone(&status));
     observer.on_indexes_ensured(&primary(), 1);
     observer.on_index_rebuilding(&primary(), &users());
+    assert_eq!(
+        status.snapshot().indexes.get("users"),
+        Some(&IndexState::Pending),
+        "the fence alone hears a rebuild announced before the marker moved"
+    );
+    observer.on_index_writes_unseen(&primary(), &users());
     observer.on_sink_started(&primary());
     observer.on_live_started();
     let snap = status.snapshot();
@@ -131,6 +137,23 @@ fn an_index_rebuilt_with_no_backfill_reads_rebuilding() {
     assert_eq!(
         status.snapshot().indexes.get("users"),
         Some(&IndexState::Seeded)
+    );
+}
+
+/// The review of #498, round 2, m2: an index whose backfill was asked stays
+/// `backfilling` when its writes go unseen (a reindex during its first
+/// backfill).
+#[test]
+fn a_backfilling_index_stays_backfilling_when_its_writes_go_unseen() {
+    let (status, _) = status_over(&[primary()]);
+    let observer = StatusObserver::new(Arc::clone(&status));
+    observer.on_indexes_ensured(&primary(), 1);
+    observer.on_backfill_requested(&primary(), &[users()]);
+    observer.on_index_rebuilding(&primary(), &users());
+    observer.on_index_writes_unseen(&primary(), &users());
+    assert_eq!(
+        status.snapshot().indexes.get("users"),
+        Some(&IndexState::Backfilling)
     );
 }
 

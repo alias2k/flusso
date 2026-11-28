@@ -1314,23 +1314,48 @@ impl SinkEngine {
                 .await
                 .map_err(|error| staging_failed(index, error));
         }
-        let read = self
-            .records_rebuilding
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(index)
-            .copied();
-        Ok(read.unwrap_or(false) || self.is_announced_rebuilding(index))
+        Ok(self.records_say_rebuilding(index) || self.is_announced_rebuilding(index))
     }
 
-    /// Tell the fence `index` is being rebuilt: reads see another copy than
-    /// the one its lane writes, until its seed (#379).
+    /// Tell the fence `index` is being rebuilt, and remember that its lane
+    /// writes a copy reads don't see ([`writes_unseen`](Self::writes_unseen)).
     pub(super) fn announce_rebuilding(&self, index: &IndexName) {
+        self.observer.on_index_rebuilding(&self.name, index);
+        self.writes_unseen(index);
+    }
+
+    /// `index`'s lane writes a copy reads don't see, until its seed or its
+    /// rebuild is put back: a detach records no place where reads stood
+    /// ([`detach_place`](Self::detach_place)), and `/status` says
+    /// `rebuilding`. Only once the marker moved (a records read says so, or
+    /// a reindex created the generation): a reindex owed that moved nothing
+    /// leaves reads seeing what the lane wrote (the review of #498, round 2,
+    /// m2).
+    fn writes_unseen(&self, index: &IndexName) {
         self.rebuilding
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(index.clone());
-        self.observer.on_index_rebuilding(&self.name, index);
+        self.observer.on_index_writes_unseen(&self.name, index);
+    }
+
+    /// A records read once the slot is held says `index` is being rebuilt,
+    /// with no staging since to say so: the fence hears it, once (the review
+    /// of #498, round 2, m1).
+    pub(super) fn heard_rebuild(&self, index: &IndexName) {
+        if self.records_say_rebuilding(index) && !self.is_announced_rebuilding(index) {
+            self.announce_rebuilding(index);
+        }
+    }
+
+    /// Whether the last records read of `index` said it is being rebuilt.
+    fn records_say_rebuilding(&self, index: &IndexName) -> bool {
+        self.records_rebuilding
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(index)
+            .copied()
+            .unwrap_or(false)
     }
 
     /// `index`'s lane writes the copy reads see again: seeded, or its rebuild
@@ -2117,7 +2142,8 @@ impl SinkEngine {
             Step::Rebuild { ask_seeded, fresh } => {
                 // Before the sink moves its writes: a fence must stop vouching
                 // for this index first (#379).
-                self.announce_rebuilding(&mapping.index);
+                self.observer
+                    .on_index_rebuilding(&self.name, &mapping.index);
                 if fresh {
                     self.erasing().reindex_at_a_fresh_start(mapping).await?;
                 } else {
@@ -2132,6 +2158,13 @@ impl SinkEngine {
         };
         let ensured = self.sink.ensure_index(mapping).await?;
         self.check_target(&mapping.index, &ensured, restaged);
+        // The reindex created its generation, or the records say a rebuild
+        // was under way: the lane now writes a copy reads don't see.
+        if matches!(step, Step::Rebuild { .. })
+            && (ensured.created || self.records_say_rebuilding(&mapping.index))
+        {
+            self.writes_unseen(&mapping.index);
+        }
         let target = ensured.target;
         if !ask_seeded {
             return Ok(Staged::Unseeded {
