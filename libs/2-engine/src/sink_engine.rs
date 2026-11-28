@@ -682,6 +682,21 @@ impl SinkEngine {
                 self.skip_backfill,
                 start,
             );
+            // A lane this process holds detached drops what reaches it (a
+            // start took it so while its records asked for what waits on the
+            // slot). It is never left dropping with no record: records that
+            // would leave it as before get its detach, where its fence froze
+            // (the review of #498, round 3, F1). Attaching it would accept a
+            // loss nobody accepted (O16).
+            if let (
+                LaneHealth::Detached { through, .. },
+                Decision::AsBefore | Decision::Forget(_),
+            ) = (&state.health, &decided)
+            {
+                return self
+                    .record_detach(mapping, &lane, found, through.clone(), DROPPING_UNRECORDED)
+                    .await;
+            }
             match decided {
                 Decision::Demote { live_only } if round == 0 => {
                     let demoted = match self.erasing().demote(mapping, live_only).await {
@@ -813,6 +828,20 @@ impl SinkEngine {
         why: &str,
     ) -> sink::Result<Acted> {
         let through = self.detach_place(lane).or(through);
+        self.record_detach(mapping, lane, found, through, why).await
+    }
+
+    /// Record `lane`'s detach for `why`, frozen at `through`, as the lane is
+    /// taken: kept, or the step fails; waiting for the slot, the lane stays
+    /// as it is (`Acted::Unheld`).
+    async fn record_detach(
+        &self,
+        mapping: &IndexMapping,
+        lane: &LaneKey,
+        found: sink::Detachment,
+        through: Option<String>,
+        why: &str,
+    ) -> sink::Result<Acted> {
         let detach = sink::Detach::new(why)
             .live_only(!self.options.backfill)
             .through(through.clone());
@@ -2871,6 +2900,13 @@ fn decide(
         AtStaging::DetachAgain => Decision::DetachAgain,
     }
 }
+
+/// Why a lane held detached is recorded detached when its records no longer
+/// say so.
+const DROPPING_UNRECORDED: &str = "this process took the index detached at its start, while what its \
+     records asked waited for the slot, and has dropped what reached it since; the records read \
+     once the slot is held no longer say so, so the detach is recorded where reads stood: a \
+     rebuild (a reindex, on a sink that can backfill) or a reattach ends it";
 
 /// What [`SinkEngine::act_on_records`] did, for its caller to apply to the
 /// lane.
