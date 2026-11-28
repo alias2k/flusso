@@ -1,7 +1,9 @@
 //! ADR 0012 stage 10's spikes S1, S3 and S4's OpenSearch half, against a live
 //! OpenSearch: what the cluster answers to the requests slice 4's probe will
 //! send, before any of it is built. The stage-10 note's §10 records what each
-//! one found and what it changes in slice 4.
+//! one found and what it changes in slice 4. Measured on OpenSearch 2.19.7,
+//! what the `opensearchproject/opensearch:2` tag pulled on 2026-11-28; the
+//! tests pin the major only, so they guard each later 2.x.
 //!
 //! - **S1, the write check** (§6): a one-item `_bulk` index op through the
 //!   hash alias, `require_alias`, `if_seq_no: 0`, `if_primary_term: 1`, an

@@ -106,7 +106,13 @@ PARTS = (
     Part(
         "opensearch-detach",
         "OpenSearch e2e: detach",
-        ("flusso-sink-opensearch::detach_spikes",),
+        (
+            "flusso-sink-opensearch::detach_spikes",
+            "flusso-cli::detach_rebuild",
+            "flusso-cli::detach_reattach",
+            "flusso-cli::detach_two_processes",
+            "flusso-cli::detach_reconnect",
+        ),
         group="opensearch",
         cargo=False,
     ),

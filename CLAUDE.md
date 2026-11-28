@@ -269,6 +269,17 @@ Postgres wrote: a mapped number field is an item-level rejection `on_error` deci
   the pinned sink still refuses), then the checks run with no process-default rustls provider and
   again with `ring` installed. The refusal must name the certificate: the sink renders a transport error's whole
   source chain (`transport.rs`'s `request_error`).
+  ADR 0012 stage 10's spikes and live checklist (slice 3) stay as live guards: `sink-opensearch`'s
+  and `source-postgres`'s `detach_spikes` (S1/S3/S4: what OpenSearch answers the probe's write check
+  and `write_serving`, flood stage on the meta index, the WAL limit read as the deployment's role;
+  results and what they change in slice 4 are the stage-10 note's "Slice 3 as built"), and
+  `flusso-cli`'s `detach_rebuild`, `detach_reattach`, `detach_two_processes`, `detach_reconnect` (the
+  real binary, one or two processes; harness `apps/cli/tests/common/live.rs`: a proxy per container
+  that refuses, holds, delays, answers late or as missing exactly the request a promise is about, and a
+  Postgres role per process whose revoked `REPLICATION` keeps it off the slot; a lane is detached in a
+  running process by a record written by hand plus one write answered as missing, which the process
+  adopts under its held opening and acts on with its own `Sink::detach`). The `opensearch` group's
+  binaries also need a CI part in `.github/scripts/test-parts.py` ("OpenSearch e2e: detach" holds these).
   New e2e binaries must be added to the filtersets in `.config/nextest.toml` (both profiles) to get
   the docker/opensearch group caps and retries.
   It is the only test that catches a live change rebuilt as the *wrong* op (e.g. an update

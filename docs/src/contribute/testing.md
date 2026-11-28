@@ -105,6 +105,7 @@ Two tests need one version whatever the run's tag, and name it with a `test_post
 | `source-postgres` | `partitions` | Postgres | a partitioned root and child: leaf changes arrive under the parent's name and resolve, a deleted child's pre-image reaches its old parent, backfill reads the partitions |
 | `source-postgres` | `continuity` | Postgres | `continuity()` is read-only and `Fresh` exactly while the slot is missing; `prepare()` creates it |
 | `source-postgres` | `record_pgoutput` | Postgres | not a test: re-records the decode bench's fixture (see [Benchmarks](benchmarks.md#re-recording-the-pgoutput-fixture)) |
+| `source-postgres` | `detach_spikes` | Postgres | ADR 0012 stage 10's spike S4: the deployment's role, with no grant beyond `REPLICATION`, reads `max_slot_wal_keep_size` and its slot's `safe_wal_size` |
 | `engine` | `wal` | Postgres | which op the engine emits per change, against a recording sink, including none for an update of columns no document reads |
 | `engine` | `wal_release` | Postgres | the slot releases WAL that produces no document, confirms within 5 s of the last flush, and a stalled sink pins it while a `backfill = false` sink does not |
 | `engine` | `backfill` | Postgres | a backfill of indexes that read each other's root tables runs no reverse lookup and writes every document once, equal to its `build` |
@@ -114,11 +115,16 @@ Two tests need one version whatever the run's tag, and name it with a `test_post
 | `sink-opensearch` | `map_keys` | OpenSearch | map keys take their `values` type under the strict root and inside a `nested` array; an `indexed: false` subtree is stored but matches no query |
 | `sink-opensearch` | `tls` | OpenSearch | over `https://` with an untrusted CA: `tls_verify = true` refuses promptly without retrying, `ca_file` makes it trusted, `false` writes anyway |
 | `sink-opensearch` | `document_ids` | OpenSearch | ids OpenSearch refuses before running `_bulk` (over 512 bytes and the like) don't take the rest of the request down |
+| `sink-opensearch` | `detach_spikes` | OpenSearch | stage 10's spikes S1, S3 and S4: what OpenSearch answers to the detach probe's write check and `write_serving` under every block, a closed or deleted generation, a pipeline and the alias forms, and what flood stage does to the meta index |
 | `daemon` | `fence` | both | the real daemon: one unpolled read after a fence sees the commit (applied and searchable), across unwatched WAL, split transactions, concurrent writers and a stalled sibling sink |
 | `flusso-cli` | `duplicate_names` | both | the live matrix behind the `duplicate_field_name` warning: every pair of field kinds sharing a name, built and written for real |
 | `flusso-cli` | `shutdown` | both | the real binary drains on `SIGTERM` under steady writes (everything read is indexed and confirmed, a restart rewrites nothing), gives up at the deadline naming the sink when OpenSearch is paused, and naming the lane when an index is write-blocked (both converge after a restart), answers a fence across a restart, treats a repeat signal within 1 s as the same stop, leaves a half-open request after its bound, stops on `SIGHUP` and with `--exit-with-parent`; a second start names the flusso holding the address and the slot |
 | `flusso-cli` | `strict_start` | Postgres | `run --strict` refuses an error `check` fails on, from a config and from a `--locked` lock; a plain start goes on, logs it at `error` and sets `flusso.index.schema_errors` |
 | `flusso-cli` | `time_columns` | both | a `time`/`timetz` column under a `timestamp` or `date` field: which cases index and which `validate_indexes` reports |
+| `flusso-cli` | `detach_rebuild` | both | stage 10's live checklist, the real binary: a detached index rebuilt to its seed (`/wait` vouches up to the freeze meanwhile), and a rebuild killed mid-walk resumed from its checkpoint |
+| `flusso-cli` | `detach_reattach` | both | `reattach --accept-gap` keeps its gap (`409 gap` across a restart) until a seed ends it; a reattach killed before each step comes back detached or with its gap |
+| `flusso-cli` | `detach_two_processes` | both | two real processes over one slot: one meeting the other's detach, reattach or rebuild stops at its read (the cut) and touches nothing; a rebuild left by a dead process is resumed; a process off the slot changes no record; a slot released server-side is let go |
+| `flusso-cli` | `detach_reconnect` | both | one process across replication reconnects: an applied position passes within a second, a restage acts on the records read under the new stream, not the old one, an owed seed lands with no second walk, a lost answer stops nothing, unreadable records hold back one lane only, a gap write is conditional, a stop mid-reconnect exits at once |
 | `flusso-query-e2e` | `combined_search` | OpenSearch | generation-suffix normalization against a real cluster |
 | `flusso-query-e2e` | `cursor_paging` | OpenSearch | page cursors: a live walk follows a reindex, a pinned walk reads one view, a streamed walk closes its point-in-time |
 | `flusso-query-e2e` | `map_keys` | OpenSearch | every cross-key map query matches the per-key `or`, adversarial values included; sorting a map by key |
@@ -127,6 +133,8 @@ Two tests need one version whatever the run's tag, and name it with a `test_post
 | `flusso-query-e2e` | `geo_points` | OpenSearch | `GeoPoint` reads every point form a `text` or `jsonb` column can hold with the coordinates OpenSearch indexed |
 
 The full source-to-sink e2e lives in `engine`, not in a source crate: a leaf source must not dev-depend on the engine or it can't be published first.
+
+The `detach_*` binaries of `flusso-cli` share a harness, `apps/cli/tests/common/live.rs`. It puts a proxy in front of each container, so a test refuses, holds, delays or answers late exactly the request its promise is about, and runs each process as its own Postgres role: revoking that role's `REPLICATION` keeps the process off the slot while its SQL still works. A lane is detached in a running process by a record written by hand plus one write answered as if its target were gone: the restage reads the record and the process detaches itself.
 
 ### Other majors
 
