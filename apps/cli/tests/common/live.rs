@@ -71,6 +71,8 @@ pub(crate) struct Seen {
     pub(crate) method: String,
     pub(crate) path: String,
     pub(crate) body: String,
+    /// The status it was answered with, once answered.
+    pub(crate) status: Option<u16>,
 }
 
 impl Seen {
@@ -107,6 +109,9 @@ pub(crate) enum Act {
     Missing,
     /// Forward it this many milliseconds late.
     Delay(u64),
+    /// Forward it at once and answer this many milliseconds later: the
+    /// write lands, and a client with a shorter timeout loses its answer.
+    LateAnswer(u64),
 }
 
 type Rule = Box<dyn Fn(&Seen) -> Act + Send + Sync>;
@@ -239,6 +244,7 @@ async fn serve_http(
             method: method.clone(),
             path: path.clone(),
             body: String::from_utf8_lossy(&body).into_owned(),
+            status: None,
         };
         let act = state
             .rule
@@ -246,7 +252,11 @@ async fn serve_http(
             .unwrap()
             .as_ref()
             .map_or(Act::Pass, |rule| rule(&seen));
-        state.seen.lock().unwrap().push(seen);
+        let at = {
+            let mut all = state.seen.lock().unwrap();
+            all.push(seen);
+            all.len() - 1
+        };
         match act {
             Act::Hang => {
                 std::future::pending::<()>().await;
@@ -261,7 +271,7 @@ async fn serve_http(
                 }
             }
             Act::Delay(millis) => tokio::time::sleep(Duration::from_millis(millis)).await,
-            Act::Pass | Act::Refuse | Act::Missing => {}
+            Act::Pass | Act::Refuse | Act::Missing | Act::LateAnswer(_) => {}
         }
         let (status, reply_type, reply) = if act == Act::Missing {
             (
@@ -292,6 +302,12 @@ async fn serve_http(
             let reply = response.bytes().await.map_err(std::io::Error::other)?;
             (status, reply_type, reply.to_vec())
         };
+        if let Some(seen) = state.seen.lock().unwrap().get_mut(at) {
+            seen.status = Some(status);
+        }
+        if let Act::LateAnswer(millis) = act {
+            tokio::time::sleep(Duration::from_millis(millis)).await;
+        }
         let head = format!(
             "HTTP/1.1 {status} X\r\ncontent-type: {reply_type}\r\ncontent-length: {}\r\n\r\n",
             reply.len()

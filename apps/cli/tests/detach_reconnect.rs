@@ -280,3 +280,379 @@ async fn a_restage_in_flight_across_a_reconnect_reads_its_records_before_it_writ
     assert!(flusso.running(), "{}", flusso.stderr());
     flusso.stop();
 }
+
+/// No seed without the slot. A first backfill whose stream ends after the
+/// walk was read but before the sink reached its end (its writes slowed)
+/// writes no seed until the slot is held again; then the owed seed lands
+/// with no second walk. With a gap written meanwhile by someone else, that
+/// gap survives and the process stops at its read; its restart backfills.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires docker"]
+async fn a_seed_owed_while_the_slot_is_lost_lands_once_it_is_held_again_with_no_second_walk() {
+    for someone_else in [false, true] {
+        let (_pg, pg_url) = live::postgres(&[]).await;
+        let (_os, os_url) = common::start_opensearch().await;
+        let proxy = OsProxy::start(&os_url).await;
+        let admin = live::pool(&pg_url).await;
+        live::insert(&admin, 1..=3000, "before").await;
+        live::role(&admin, "fa").await;
+        live::publish(&admin, "owed").await;
+        let project = Project::new("owed", &live::as_role(&pg_url, "fa"), &proxy.url, "");
+        proxy.rule(|seen| {
+            if seen.path.starts_with("/_bulk") {
+                Act::Delay(700)
+            } else {
+                Act::Pass
+            }
+        });
+
+        let mut flusso = Flusso::start(&project, &[]).await;
+        flusso
+            .until_log("snapshot complete", Duration::from_secs(60))
+            .await;
+        live::deny_replication(&admin, "fa").await;
+        assert!(live::walsender(&admin, "s_owed").await.is_none());
+        let alias = live::hash_alias(&os_url).await;
+        // Every page lands; the seed waits for the slot.
+        live::eventually("every page landed", Duration::from_secs(90), || {
+            let os_url = os_url.clone();
+            let alias = alias.clone();
+            async move { live::documents(&os_url, &format!("{alias}_1")).await.len() == 3000 }
+        })
+        .await;
+        proxy.heal();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let marker = live::meta_doc(&os_url, &alias).await.unwrap();
+        assert_eq!(
+            marker["seeded"], false,
+            "no seed without the slot: {marker}"
+        );
+        if someone_else {
+            reqwest::Client::new()
+                .post(format!("{os_url}/flusso_meta/_update/{alias}?refresh=true"))
+                // As another process writes a gap: its own stamp with it.
+                .json(&serde_json::json!({"doc": {
+                    "gaps": [{"from": "0/1", "to": "0/2"}],
+                    "stamp": {"writer": "another process", "seq": 1},
+                }}))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+        }
+        live::allow_replication(&admin, "fa").await;
+
+        if someone_else {
+            let status = flusso.exited(Duration::from_secs(60)).await;
+            assert_eq!(status.code(), Some(1), "{}", flusso.stderr());
+            let marker = live::meta_doc(&os_url, &alias).await.unwrap();
+            assert_eq!(marker["seeded"], false, "{marker}");
+            assert_eq!(
+                marker["gaps"][0]["from"], "0/1",
+                "the gap survives: {marker}"
+            );
+            let mut restarted = Flusso::start(&project, &[]).await;
+            restarted.until_seeded().await;
+            live::assert_index_equals_table(&os_url, &alias, &admin).await;
+            restarted.stop();
+        } else {
+            flusso.until_seeded().await;
+            assert_eq!(
+                flusso.stderr().matches("starting snapshot").count(),
+                1,
+                "no second walk: {}",
+                flusso.stderr()
+            );
+            live::assert_index_equals_table(&os_url, &alias, &admin).await;
+            flusso.stop();
+        }
+    }
+}
+
+/// A lost answer never stops one process. The write that begins a rebuild
+/// (on a sink that can rebuild) and the delete that commits a reattach (on
+/// one that can't) land, but their answers come past the client's timeout;
+/// then the walsender is terminated. flusso goes on (no exit) and the rebuild
+/// or the reattach finishes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires docker"]
+async fn a_lost_answer_to_a_record_write_never_stops_the_process() {
+    for rebuild in [true, false] {
+        let (_pg, pg_url) = live::postgres(&[]).await;
+        let (_os, os_url) = common::start_opensearch().await;
+        let proxy = OsProxy::start(&os_url).await;
+        let pool = live::pool(&pg_url).await;
+        live::insert(&pool, 1..=20, "before").await;
+        let sink = if rebuild {
+            "timeout_secs = 2"
+        } else {
+            "timeout_secs = 2\nbackfill = false"
+        };
+        let project = Project::new("lost", &pg_url, &proxy.url, sink);
+        let mut flusso = Flusso::start(&project, &[]).await;
+        if rebuild {
+            flusso.until_seeded().await;
+        } else {
+            flusso.until_lane("open").await;
+        }
+        let alias = live::hash_alias(&os_url).await;
+        live::detach_while_running(&mut flusso, &proxy, &os_url, &pool, 1000).await;
+        let dropped = live::commit(&pool, "UPDATE t SET name = 'dropped' WHERE id <= 5").await;
+
+        let lost = Arc::new(AtomicBool::new(false));
+        let (target, once) = (
+            format!("/flusso_meta/_doc/detach:{alias}"),
+            Arc::clone(&lost),
+        );
+        let state = if rebuild {
+            "\"rebuilding\""
+        } else {
+            "\"forgotten\""
+        };
+        proxy.rule(move |seen| {
+            if seen.path.starts_with(&target)
+                && seen.body.contains(state)
+                && !once.swap(true, Ordering::SeqCst)
+            {
+                Act::LateAnswer(5_000)
+            } else {
+                Act::Pass
+            }
+        });
+        let asked = if rebuild {
+            flusso.admin(&["reindex", "t"])
+        } else {
+            flusso.admin(&["reattach", "t", "--sink", "primary", "--accept-gap"])
+        };
+        live::eventually(
+            "the write's answer was lost",
+            Duration::from_secs(60),
+            || {
+                let lost = Arc::clone(&lost);
+                async move { lost.load(Ordering::SeqCst) }
+            },
+        )
+        .await;
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert!(live::terminate_walsender(&pool, "s_lost").await);
+        if rebuild {
+            flusso.until_seeded().await;
+            flusso.until_lane("open").await;
+            let (code, body) = live::wait_at(flusso.public, &dropped, "searchable", 10_000).await;
+            assert_eq!(code, 200, "the rebuild finished: {body}");
+            live::assert_index_equals_table(&os_url, &alias, &pool).await;
+        } else {
+            flusso.until_lane("open").await;
+            let (code, body) = flusso.wait(&dropped, "applied").await;
+            assert_eq!(
+                (code, body["reason"].as_str()),
+                (409, Some("gap")),
+                "the reattach finished: {body}"
+            );
+        }
+        assert!(live::record_gone(&os_url, &alias).await);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(
+            flusso.running(),
+            "rebuild {rebuild}: asked {asked:?}: {}",
+            flusso.stderr()
+        );
+        flusso.stop();
+    }
+}
+
+/// Meta index unreadable for one index across a reconnect. With `t`'s
+/// records refused, the stream reopened: `t`'s lane answers `starting`, its
+/// sibling `u` passes, and `t` recovers once its records are readable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires docker"]
+async fn one_index_whose_records_cant_be_read_answers_starting_while_its_sibling_passes() {
+    let (_pg, pg_url) = live::postgres(&[]).await;
+    let (_os, os_url) = common::start_opensearch().await;
+    let proxy = OsProxy::start(&os_url).await;
+    let pool = live::pool(&pg_url).await;
+    live::commit(&pool, "CREATE TABLE u (id int PRIMARY KEY, name text)").await;
+    live::insert(&pool, 1..=10, "before").await;
+    live::commit(
+        &pool,
+        "INSERT INTO u SELECT g, 'before' FROM generate_series(1, 10) g",
+    )
+    .await;
+    let project =
+        Project::new("unread", &pg_url, &proxy.url, "").with_u("unread", &pg_url, &proxy.url, "");
+    let mut flusso = Flusso::start(&project, &[]).await;
+    flusso
+        .until_status("both seeded", Duration::from_secs(90), |s| {
+            s["sinks"]["primary"]["indexes"]["t"] == "seeded"
+                && s["sinks"]["primary"]["indexes"]["u"] == "seeded"
+        })
+        .await;
+    let alias = live::hash_alias(&os_url).await;
+    let ids = format!("\"detach:{alias}\"");
+    proxy.rule(move |seen| {
+        if seen.path.contains("_mget") && seen.body.contains(&ids) {
+            Act::Refuse
+        } else {
+            Act::Pass
+        }
+    });
+    let opened = openings(&flusso);
+    assert!(live::terminate_walsender(&pool, "s_unread").await);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while openings(&flusso) == opened {
+        assert!(
+            Instant::now() < deadline,
+            "never reopened: {}",
+            flusso.stderr()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    live::commit(&pool, "UPDATE t SET name = 'later' WHERE id = 1").await;
+    let position = live::commit(&pool, "UPDATE u SET name = 'later' WHERE id = 1").await;
+    let public = flusso.public;
+    let ask = |index: &'static str, timeout: &'static str| {
+        let position = position.clone();
+        async move {
+            let response = reqwest::Client::new()
+                .get(format!("http://{public}/wait"))
+                .query(&[
+                    ("position", position.as_str()),
+                    ("until", "searchable"),
+                    ("index", index),
+                    ("timeout_ms", timeout),
+                ])
+                .send()
+                .await
+                .unwrap();
+            let code = response.status().as_u16();
+            (
+                code,
+                response
+                    .json::<serde_json::Value>()
+                    .await
+                    .unwrap_or_default(),
+            )
+        }
+    };
+    let (code, body) = ask("u", "10000").await;
+    assert_eq!(code, 200, "the sibling passes: {body}");
+    let (code, body) = ask("t", "2000").await;
+    assert_eq!(
+        (code, body["reason"].as_str()),
+        (503, Some("starting")),
+        "{body}"
+    );
+    assert!(flusso.running(), "{}", flusso.stderr());
+
+    proxy.heal();
+    let (code, body) = ask("t", "30000").await;
+    assert_eq!(code, 200, "it recovers once readable: {body}");
+    live::assert_index_equals_table(&os_url, &alias, &pool).await;
+    flusso.stop();
+}
+
+/// The gap write's condition. A reattach's gap write is conditional on the
+/// marker it read: with another writer's marker write landing between that
+/// read and the gap write, OpenSearch refuses the gap write (409); the
+/// reattach reads again (adopted: this process holds the slot) and writes
+/// its gap over the new version, so the other write survives and the lane is
+/// attached with its gap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires docker"]
+async fn a_gap_write_is_refused_by_a_marker_write_that_came_between_its_read_and_it() {
+    let (_pg, pg_url) = live::postgres(&[]).await;
+    let (_os, os_url) = common::start_opensearch().await;
+    let proxy = OsProxy::start(&os_url).await;
+    let pool = live::pool(&pg_url).await;
+    let project = Project::new("condition", &pg_url, &proxy.url, "backfill = false");
+    let mut flusso = Flusso::start(&project, &[]).await;
+    flusso.until_lane("open").await;
+    live::commit(
+        &pool,
+        "INSERT INTO t SELECT g, 'live' FROM generate_series(1, 10) g",
+    )
+    .await;
+    let alias = live::hash_alias(&os_url).await;
+    live::detach_while_running(&mut flusso, &proxy, &os_url, &pool, 100).await;
+    let inside = live::commit(&pool, "UPDATE t SET name = 'in the gap' WHERE id <= 5").await;
+
+    let gap_write = format!("/flusso_meta/_update/{alias}");
+    let held = Arc::new(AtomicBool::new(false));
+    let once = Arc::clone(&held);
+    proxy.rule(move |seen| {
+        if seen.path.starts_with(&gap_write)
+            && seen.body.contains("\"gaps\"")
+            && !once.swap(true, Ordering::SeqCst)
+        {
+            Act::Hold
+        } else {
+            Act::Pass
+        }
+    });
+    let reattach = {
+        let private = flusso.private.to_string();
+        std::thread::spawn(move || {
+            std::process::Command::new(env!("CARGO_BIN_EXE_flusso"))
+                .args([
+                    "reattach",
+                    "t",
+                    "--sink",
+                    "primary",
+                    "--accept-gap",
+                    "--server",
+                    &private,
+                ])
+                .output()
+                .unwrap()
+        })
+    };
+    live::eventually("the gap write is held", Duration::from_secs(60), || {
+        let held = Arc::clone(&held);
+        async move { held.load(Ordering::SeqCst) }
+    })
+    .await;
+    reqwest::Client::new()
+        .post(format!("{os_url}/flusso_meta/_update/{alias}?refresh=true"))
+        .json(&serde_json::json!({"doc": {"between": true, "stamp": {"writer": "another process", "seq": 1}}}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    proxy.release();
+    let answered = reattach.join().unwrap();
+    assert!(answered.status.success(), "{answered:?}");
+    flusso.until_lane("open").await;
+    let gap_writes: Vec<Option<u16>> = proxy
+        .seen()
+        .iter()
+        .filter(|seen| {
+            seen.path
+                .starts_with(&format!("/flusso_meta/_update/{alias}"))
+                && seen.body.contains("\"gaps\"")
+        })
+        .map(|seen| seen.status)
+        .collect();
+    assert_eq!(
+        gap_writes,
+        vec![Some(409), Some(200)],
+        "the first gap write was refused on the version it read; the next stood on a new read"
+    );
+    let marker = live::meta_doc(&os_url, &alias).await.unwrap();
+    assert_eq!(
+        marker["between"], true,
+        "the other write survives: {marker}"
+    );
+    assert_eq!(marker["gaps"].as_array().map(Vec::len), Some(1), "{marker}");
+    assert!(live::record_gone(&os_url, &alias).await);
+    let (code, body) = flusso.wait(&inside, "applied").await;
+    assert_eq!(
+        (code, body["reason"].as_str()),
+        (409, Some("gap")),
+        "{body}"
+    );
+    assert!(flusso.running(), "{}", flusso.stderr());
+    flusso.stop();
+}
