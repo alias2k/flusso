@@ -648,8 +648,12 @@ impl Store {
 
     /// Another process detached `of` from `through` (where its reads stood,
     /// as the adapter records it) and dropped its changes, through the
-    /// sink's own detach.
+    /// sink's own detach. A process of this version records no `through`
+    /// while the marker is off the generation reads see: its lane wrote a
+    /// rebuild, so its own place is past what reads saw (#493,
+    /// `SinkEngine::detach_place`).
     fn dropped(&self, of: &str, through: Option<String>) {
+        let through = through.filter(|_| !self.marker_moved(of));
         let detach = sink::Detach::new("another process's writes were refused")
             .live_only(self.live_only())
             .through(through)
@@ -4691,6 +4695,40 @@ fn a_reattach_that_committed_gives_up_its_gap_before_any_attach() {
         Event::HolderFinishes {
             lane: 0,
             reattach: false,
+        },
+    ]);
+}
+
+/// Found by the fix round's sweep (seed `3105793137239102906` of `gate_world`
+/// at 50,000 cases, shrunk), a model case: another process dropped a lane
+/// while its marker stood on a rebuild's generation and recorded where the
+/// lane stood, as `main` did. A process of this version records nothing
+/// there (`detach_place`); the world's other process now does as it does.
+#[test]
+fn another_process_mid_rebuild_records_no_place_where_reads_stood() {
+    replay(vec![
+        Event::BackfillFlips { lane: 0 },
+        Event::RebuildLost { lane: 2 },
+        Event::Horizon { by: 1 },
+        Event::HolderFinishes {
+            lane: 2,
+            reattach: true,
+        },
+        Event::Reindex { sink: 1, index: 1 },
+        Event::GapThroughRebuild {
+            lane: 1,
+            moved: false,
+        },
+        Event::HolderFinishes {
+            lane: 3,
+            reattach: true,
+        },
+        Event::ReindexThenDetach { lane: 3 },
+        Event::Wait {
+            lane: 3,
+            whole_sink: false,
+            searchable: false,
+            at: 66,
         },
     ]);
 }
