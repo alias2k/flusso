@@ -571,7 +571,7 @@ fn shard_not_ready(refused: &SinkError) -> bool {
 }
 
 /// A failure of a read as [`SinkError::Read`]: nothing was written.
-fn as_read(error: SinkError) -> SinkError {
+pub(crate) fn as_read(error: SinkError) -> SinkError {
     match error {
         SinkError::Write(text) => SinkError::Read(text),
         other => other,

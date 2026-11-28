@@ -568,3 +568,46 @@ async fn a_rebuild_nothing_recorded_is_told_by_the_alias() {
     );
     assert_eq!(stub.lines(), ["POST /flusso_meta/_mget"]);
 }
+
+/// The review of #498, M1: a marker on the first generation names no
+/// rebuild, so a sink that never seeds (`backfill = false`) or a first
+/// backfill reads its records in the one `_mget` it always did, and a seeded
+/// marker too.
+#[tokio::test]
+async fn a_marker_on_the_first_generation_or_seeded_asks_no_alias() {
+    for marker in [
+        json!({ "active_generation": 1, "seeded": false, "uuid": "u1" }),
+        json!({ "active_generation": 3, "seeded": true, "uuid": "u3" }),
+    ] {
+        let found_marker = found(ALIAS, marker.clone());
+        let (stub, read) = read(move |line, _| {
+            assert!(!line.starts_with("GET /_alias/"), "{line}");
+            mget([found_marker.clone(), missing(DETACH), missing(STUCK)])
+        })
+        .await;
+        assert!(!read.unwrap().unrecorded_rebuild, "{marker}");
+        assert_eq!(stub.lines(), ["POST /flusso_meta/_mget"], "{marker}");
+    }
+}
+
+/// The review of #498, m2: the alias asked beside the records fails as a
+/// read, like every other failure of the records read.
+#[tokio::test]
+async fn an_alias_that_cannot_be_read_fails_the_records_read_as_a_read() {
+    let (_, read) = read(|line, _| {
+        if line.starts_with("GET /_alias/") {
+            (500, json!({ "error": "boom" }).to_string())
+        } else {
+            mget([
+                found(
+                    ALIAS,
+                    json!({ "active_generation": 2, "seeded": false, "uuid": "u2" }),
+                ),
+                missing(DETACH),
+                missing(STUCK),
+            ])
+        }
+    })
+    .await;
+    assert!(matches!(read, Err(sink::SinkError::Read(_))), "{read:?}");
+}

@@ -1071,9 +1071,7 @@ impl<'a> Run<'a> {
     fn reindex_failed(&mut self, failed: Vec<(IndexName, String)>) {
         let now = Instant::now();
         for (index, reason) in failed {
-            self.engine
-                .observer
-                .on_index_rebuilding(&self.engine.name, &index);
+            self.engine.announce_rebuilding(&index);
             let Some(run) = self.lanes.iter_mut().find(|run| run.key.index == index) else {
                 continue;
             };
@@ -3506,7 +3504,7 @@ impl<'a> Run<'a> {
             let Some(key) = self.lanes.get(lane).map(|run| run.key.clone()) else {
                 continue;
             };
-            let through = self.engine.detach_place(&key).await;
+            let through = self.engine.detach_place(&key);
             let Some(run) = self.lanes.get(lane) else {
                 continue;
             };
@@ -4364,6 +4362,7 @@ impl SinkEngine {
                 .sink(&self.name)
                 .index(index),
         );
+        self.rebuild_over(index);
         self.observer.on_index_seeded(&self.name, index);
         self.settle(index, ticket);
         tracing::info!(%index, "backfill complete");

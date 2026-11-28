@@ -111,6 +111,9 @@ struct Gate {
     read_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     /// Each index a reindex moved to a new generation.
     reindexed: Mutex<Vec<String>>,
+    /// While set, `is_rebuilding` never answers: a destination that hangs
+    /// on the read (the review of #498, M1 and m1).
+    rebuilding_hangs: Mutex<bool>,
     /// `forget_detachment` deletes the record, then fails (a timeout after
     /// the delete landed).
     forget_lands_then_fails: Mutex<bool>,
@@ -342,6 +345,9 @@ impl Sink for Gate {
     /// A reindex moved the index's writes to a new generation, which reads
     /// don't see until its seed.
     async fn is_rebuilding(&self, index: &IndexName) -> sink::Result<bool> {
+        if *self.rebuilding_hangs.lock().unwrap() {
+            std::future::pending::<()>().await;
+        }
         Ok(self.reindexed.lock().unwrap().contains(&index.to_string()))
     }
 
@@ -1314,7 +1320,19 @@ async fn a_rebuild_nothing_recorded_is_put_back_where_no_backfill_can_seed_it() 
     assert_eq!(of, "users");
     assert!(detach.live_only, "{detach:?}");
     assert_eq!(detach.through, None, "nothing recorded where reads stood");
-    assert!(engine.lane_health(&lane(users())).is_detached());
+    let LaneHealth::Detached { reason, .. } = engine.lane_health(&lane(users())) else {
+        panic!("detached: {:?}", engine.lane_health(&lane(users())));
+    };
+    assert_eq!(
+        reason,
+        "a rebuild of this index was under way (a reindex, or a rebuild over a gap) and this \
+         sink can't seed it (backfill = false): put back, detached, live only, on the \
+         generation reads see, which lacks every change since the rebuild began. Accept that \
+         loss with `flusso reattach users --sink primary --accept-gap`, or rebuild without \
+         loss: set `backfill = true` on sink primary, restart flusso, then run \
+         `flusso reindex users --sink primary`"
+    );
+    assert_eq!(detach.why, reason, "the record keeps the same reason");
     assert!(rig.progress.is_detached(&lane(users())));
     assert!(
         !rig.sink
@@ -2460,9 +2478,25 @@ async fn detached_live_only(
 #[tokio::test(start_paused = true)]
 async fn a_detach_during_a_rebuild_records_no_place_where_reads_stood() {
     let rig = Rig::new(64);
-    rig.sink.reindexed.lock().unwrap().push(users().to_string());
+    let mut kept = Detachment::default();
+    kept.unrecorded_rebuild = true;
+    rig.sink
+        .kept
+        .lock()
+        .unwrap()
+        .insert("users".to_owned(), kept);
+    rig.sink.unseeded.lock().unwrap().insert("users".to_owned());
+    *rig.sink.rebuilding_hangs.lock().unwrap() = true;
     let engine = rig.engine();
-    engine.stage(Continuity::Resumed).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), engine.stage(Continuity::Resumed))
+        .await
+        .expect("staging asks the sink nothing past its records read")
+        .unwrap();
+    assert_eq!(
+        rig.heard.rebuilding.lock().unwrap().as_slice(),
+        [users()],
+        "announced from the records read"
+    );
     let (_task, control) = spawn(&engine);
     rig.live(&users(), 1, 1).await;
     eventually("users/1 lands", || rig.applied(&users()) == through(1)).await;
@@ -2472,13 +2506,43 @@ async fn a_detach_during_a_rebuild_records_no_place_where_reads_stood() {
         .await
         .unwrap();
     rig.live(&users(), 2, 2).await;
-    eventually("the lane detaches", || {
-        engine.lane_health(&lane(users())).is_detached()
-    })
+    eventually(
+        "the lane detaches, asking the sink nothing on the way",
+        || engine.lane_health(&lane(users())).is_detached(),
+    )
     .await;
     let detaches = rig.sink.detaches();
     let (_, detach) = detaches.last().unwrap();
     assert_eq!(detach.through, None, "{detach:?}");
+}
+
+/// The review of #498, M1: a sink that keeps records is answered by its
+/// records read, so staging asks it no more (`is_rebuilding` never answers
+/// here): a never-seeded `backfill = false` sink, a seeded `backfill = true`
+/// one, and the same restaged and ensured again.
+#[tokio::test(start_paused = true)]
+async fn a_sink_keeping_records_is_asked_nothing_more_at_staging() {
+    for live_only in [true, false] {
+        let rig = Rig::new(64);
+        if live_only {
+            rig.sink.unseeded.lock().unwrap().insert("users".to_owned());
+        }
+        *rig.sink.rebuilding_hangs.lock().unwrap() = true;
+        let engine = if live_only {
+            rig.live_only_engine()
+        } else {
+            rig.engine()
+        };
+        let case = format!("backfill = {}", !live_only);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            engine.stage(Continuity::Resumed).await.unwrap();
+            engine.restage(&users()).await.unwrap();
+            engine.ensure_again(&users()).await.unwrap();
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{case}: staging asked is_rebuilding"));
+        assert!(rig.heard.rebuilding.lock().unwrap().is_empty(), "{case}");
+    }
 }
 
 /// O16, §6a, S2 and S3: `reattach --accept-gap` on a live-only lane. The

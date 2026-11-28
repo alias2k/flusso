@@ -98,6 +98,42 @@ fn a_detached_lane_or_a_gap_leaves_the_deployment_ready() {
     assert!(status.is_ready(), "an attached lane with a gap");
 }
 
+/// The review of #498, m5: an index announced rebuilding with no backfill
+/// asked (a start with `--skip-backfill` mid-rebuild) reads `rebuilding` on
+/// its sink and in `indexes`, and the deployment is live; a backfill asked
+/// makes it `backfilling`, its seed `seeded`.
+#[test]
+fn an_index_rebuilt_with_no_backfill_reads_rebuilding() {
+    let (status, _) = status_over(&[primary()]);
+    let observer = StatusObserver::new(Arc::clone(&status));
+    observer.on_indexes_ensured(&primary(), 1);
+    observer.on_index_rebuilding(&primary(), &users());
+    observer.on_sink_started(&primary());
+    observer.on_live_started();
+    let snap = status.snapshot();
+    assert_eq!(snap.indexes.get("users"), Some(&IndexState::Rebuilding));
+    assert_eq!(
+        snap.sinks["primary"].indexes.get("users"),
+        Some(&IndexState::Rebuilding)
+    );
+    assert_eq!(snap.sinks["primary"].phase, SinkPhase::Live);
+    assert_eq!(snap.phase, Phase::Live);
+    assert!(status.is_ready());
+    let json = serde_json::to_value(&snap).unwrap();
+    assert_eq!(json["indexes"]["users"], "rebuilding", "{json}");
+
+    observer.on_backfill_requested(&primary(), &[users()]);
+    assert_eq!(
+        status.snapshot().indexes.get("users"),
+        Some(&IndexState::Backfilling)
+    );
+    observer.on_index_seeded(&primary(), &users());
+    assert_eq!(
+        status.snapshot().indexes.get("users"),
+        Some(&IndexState::Seeded)
+    );
+}
+
 /// The observer drives the status surface through a full lifecycle — one
 /// ingest side, one sink — and the snapshot serializes to the `/status` shape.
 #[test]

@@ -40,6 +40,10 @@ impl Observer for StatusObserver {
         self.status.mark_backfilling(sink, indexes);
     }
 
+    fn on_index_rebuilding(&self, sink: &SinkName, index: &IndexName) {
+        self.status.mark_rebuilding(sink, index);
+    }
+
     fn on_index_seeded(&self, sink: &SinkName, index: &IndexName) {
         self.status.mark_seeded(sink, index);
         self.status

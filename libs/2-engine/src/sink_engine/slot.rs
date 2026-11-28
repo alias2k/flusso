@@ -134,6 +134,12 @@ impl Plain {
         self.0.seeding(index).await
     }
 
+    /// Whether the sink keeps detach records (`Sink::records`): its records
+    /// read then says whether a rebuild is under way.
+    pub(super) fn keeps_records(&self) -> bool {
+        self.0.records().is_some()
+    }
+
     pub(super) async fn is_rebuilding(&self, index: &IndexName) -> sink::Result<bool> {
         self.0.is_rebuilding(index).await
     }

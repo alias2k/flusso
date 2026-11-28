@@ -2116,6 +2116,56 @@ async fn a_sink_that_asks_no_backfill_still_announces_a_rebuild_it_starts_in() {
     }
 }
 
+/// The review of #498, m5: a start with `--skip-backfill` names each index
+/// it finds mid-rebuild and says its reads stay as of the reindex; the
+/// others stay unseeded as before.
+#[tokio::test]
+async fn a_skipped_backfill_names_each_index_mid_rebuild() {
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let lines = Captured::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer({
+            let lines = lines.clone();
+            move || lines.clone()
+        })
+        .finish();
+    let _logging = tracing::subscriber::set_default(subscriber);
+    let sink = RecordingSink::seeded(false);
+    sink.rebuilding.store(true, Ordering::SeqCst);
+    let stream = Arc::new(ChannelStream::over(64, [users()], [sink_name("primary")]));
+    let engine = SinkEngine::new(
+        sink_name("primary"),
+        Arc::new(sink),
+        stream as Arc<dyn Stream>,
+        vec![mapping()],
+        Arc::new(Progress::of([users()], [sink_name("primary")])),
+    )
+    .skip_backfill(true);
+    engine.stage(Continuity::Resumed).await.unwrap();
+    let logged = String::from_utf8_lossy(&lines.0.lock().unwrap()).into_owned();
+    assert!(
+        logged.contains(
+            "skipping backfill (skip_backfill set) of users, which is mid-rebuild: its writes go \
+             to the new copy, so reads stay as of the reindex until a start without \
+             skip_backfill (or `flusso reindex users`) seeds the rebuild index=users \
+             sink=primary"
+        ),
+        "{logged}"
+    );
+    assert!(!logged.contains("these indexes stay unseeded"), "{logged}");
+}
+
 /// Issue #493's control: an index reads see as it is written (never
 /// reindexed, never detached) is announced nothing on a sink that asks for
 /// no backfill, at any staging, exactly as before.

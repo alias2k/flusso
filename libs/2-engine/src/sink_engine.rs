@@ -255,12 +255,31 @@ impl<T> PartialEq for Reply<T> {
 
 impl<T> Eq for Reply<T> {}
 
-/// Why a rebuild nothing recorded is put back on a sink that can't seed it
-/// (issue #493): logged, and the reason its lane is detached with.
-const PUT_BACK: &str = "a rebuild of this index was under way (a reindex, or a rebuild over a \
-                        gap) and this sink can't seed it (backfill = false): put back, detached, \
-                        live only, on the generation reads see, which lacks every change since \
-                        the rebuild began; flusso reattach --accept-gap applies";
+/// Why a rebuild nothing recorded is put back on `lane`'s sink, which can't
+/// seed it (issue #493), naming both ways out: logged, and the reason its
+/// lane is detached with.
+fn put_back(lane: &LaneKey) -> String {
+    let LaneKey { index, sink } = lane;
+    format!(
+        "a rebuild of this index was under way (a reindex, or a rebuild over a gap) and this \
+         sink can't seed it (backfill = false): put back, detached, live only, on the generation \
+         reads see, which lacks every change since the rebuild began. Accept that loss with \
+         `flusso reattach {index} --sink {sink} --accept-gap`, or rebuild without loss: set \
+         `backfill = true` on sink {sink}, restart flusso, then run \
+         `flusso reindex {index} --sink {sink}`"
+    )
+}
+
+/// What a start with `--skip-backfill` says of `index`, mid-rebuild: its
+/// rebuild waits, and reads stay on the copy the reindex left (the review
+/// of #498, m5).
+fn skipped_rebuild(index: &IndexName) -> String {
+    format!(
+        "skipping backfill (skip_backfill set) of {index}, which is mid-rebuild: its writes go to \
+         the new copy, so reads stay as of the reindex until a start without skip_backfill (or \
+         `flusso reindex {index}`) seeds the rebuild"
+    )
+}
 
 /// Why an index is rebuilt into a new generation before its backfill: it
 /// keeps a gap on the generation reads see (the review of round 14, B-1).
@@ -359,6 +378,13 @@ pub struct SinkEngine {
     /// Indexes whose backfill waits for a rebuild into a new generation:
     /// their marker keeps a gap on the generation reads see (B-1).
     over_a_gap: Mutex<BTreeSet<IndexName>>,
+    /// Indexes announced to the fence as rebuilding and not seeded since:
+    /// reads see another copy than the one the lane writes (#493).
+    rebuilding: Mutex<BTreeSet<IndexName>>,
+    /// Per index, whether its last records read says a rebuild is under way,
+    /// on a sink that keeps records: staging decides from it, so it asks the
+    /// sink nothing more (the review of #498, M1).
+    records_rebuilding: Mutex<BTreeMap<IndexName, bool>>,
     /// Whether `pending_reindex` holds one: the run asks every turn, so
     /// the answer is read without the lock.
     reindex_waiting: AtomicBool,
@@ -446,6 +472,8 @@ impl SinkEngine {
             blame: Mutex::new(Blame::Everyone),
             pending_reindex: Mutex::new(None),
             over_a_gap: Mutex::default(),
+            rebuilding: Mutex::default(),
+            records_rebuilding: Mutex::default(),
             reindex_waiting: AtomicBool::new(false),
             health: Mutex::new(std::collections::BTreeMap::new()),
             backoff: crate::Backoff::default(),
@@ -534,7 +562,17 @@ impl SinkEngine {
             .known
             .judge(&mapping.index, &found, read_at, same_opening)
         {
-            known::Change::Same => Ok(found),
+            known::Change::Same => {
+                if self.sink.keeps_records() {
+                    let rebuilding = found.unrecorded_rebuild
+                        || matches!(found.marker, Some(sink::MarkerAt::Newer { seeded: false }));
+                    self.records_rebuilding
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(mapping.index.clone(), rebuilding);
+                }
+                Ok(found)
+            }
             known::Change::Foreign(what) => Err(self.foreign_change(&mapping.index, what)),
         }
     }
@@ -660,6 +698,7 @@ impl SinkEngine {
                         }
                     };
                     demoted?;
+                    self.rebuild_over(&mapping.index);
                     tracing::warn!(%lane, skip_backfill = self.skip_backfill, "the records say another process began a rebuild: put back to detached before anything of the lane is dropped (O29)");
                     found = self.read_records(mapping).await?;
                 }
@@ -692,10 +731,11 @@ impl SinkEngine {
                             }
                         };
                         demoted?;
+                        self.rebuild_over(&mapping.index);
                         tracing::warn!(%lane, "a detach record written while this sink could rebuild, or beside a seed marker moved off the generation reads see, is put back to detached, live only, on that generation: flusso reattach --accept-gap applies");
                     }
                     self.read_detachment(&mapping.index, found);
-                    let why = if put_back { PUT_BACK.to_owned() } else { why };
+                    let why = if put_back { self::put_back(&lane) } else { why };
                     return Ok(Acted::Detached { why, through });
                 }
                 Decision::KeepDetached => {
@@ -720,11 +760,12 @@ impl SinkEngine {
                     // Reads stood at the reindex, which nothing recorded: no
                     // `through`, so the fence vouches for nothing of the
                     // index until a reattach accepts the gap.
-                    let detach = sink::Detach::new(PUT_BACK).live_only(true).through(None);
+                    let why = self::put_back(&lane);
+                    let detach = sink::Detach::new(why.clone()).live_only(true).through(None);
                     let recorded = match self.erasing().detach(mapping, &detach).await {
                         Ok(recorded) => recorded,
                         Err(refused) => {
-                            let mut acted = self.unheld(&lane, found, PUT_BACK, None, &refused);
+                            let mut acted = self.unheld(&lane, found, &why, None, &refused);
                             if let Acted::Unheld { put_back, .. } = &mut acted {
                                 *put_back = true;
                             }
@@ -738,7 +779,7 @@ impl SinkEngine {
                             mapping.index
                         )));
                     }
-                    tracing::warn!(%lane, "{PUT_BACK}");
+                    tracing::warn!(%lane, "{why}");
                     put_back = true;
                     let mut state = self.lane_state(&lane);
                     if state.put_back {
@@ -771,7 +812,7 @@ impl SinkEngine {
         through: Option<String>,
         why: &str,
     ) -> sink::Result<Acted> {
-        let through = self.detach_place(lane).await.or(through);
+        let through = self.detach_place(lane).or(through);
         let detach = sink::Detach::new(why)
             .live_only(!self.options.backfill)
             .through(through.clone());
@@ -1240,22 +1281,72 @@ impl SinkEngine {
             .map(|()| Restaged::Staged)
     }
 
-    /// Tell the fence of each of `indexes` the sink reports rebuilding: reads
-    /// see another copy than the one written, so no fence vouches for it
+    /// Tell the fence of each of `indexes` whose reads see another copy than
+    /// the one written (`reads_see_another_copy`): no fence vouches for it
     /// until its seed (#379), whether this staging asks for that backfill or
-    /// not (#493).
-    async fn announce_rebuilds(&self, indexes: &[IndexName]) -> Result<()> {
+    /// not (#493). One already announced is not announced again. The indexes
+    /// rebuilding.
+    async fn announce_rebuilds(&self, indexes: &[IndexName]) -> Result<Vec<IndexName>> {
+        let mut announced = Vec::new();
         for index in indexes {
-            if self
+            if self.reads_see_another_copy(index).await? {
+                if !self.is_announced_rebuilding(index) {
+                    self.announce_rebuilding(index);
+                }
+                announced.push(index.clone());
+            }
+        }
+        Ok(announced)
+    }
+
+    /// Whether reads of `index` see another copy than the one its lane
+    /// writes: a rebuild under way. A sink that keeps records is answered by
+    /// its last records read, which every staging step makes first, or by a
+    /// rebuild this engine announced since (a reindex moves the marker after
+    /// that read); any other is asked `Sink::is_rebuilding`. So staging reads
+    /// the destination for it at most once per index and step, in the
+    /// records read (the review of #498, M1).
+    async fn reads_see_another_copy(&self, index: &IndexName) -> Result<bool> {
+        if !self.sink.keeps_records() {
+            return self
                 .sink
                 .is_rebuilding(index)
                 .await
-                .map_err(|error| staging_failed(index, error))?
-            {
-                self.observer.on_index_rebuilding(&self.name, index);
-            }
+                .map_err(|error| staging_failed(index, error));
         }
-        Ok(())
+        let read = self
+            .records_rebuilding
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(index)
+            .copied();
+        Ok(read.unwrap_or(false) || self.is_announced_rebuilding(index))
+    }
+
+    /// Tell the fence `index` is being rebuilt: reads see another copy than
+    /// the one its lane writes, until its seed (#379).
+    pub(super) fn announce_rebuilding(&self, index: &IndexName) {
+        self.rebuilding
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(index.clone());
+        self.observer.on_index_rebuilding(&self.name, index);
+    }
+
+    /// `index`'s lane writes the copy reads see again: seeded, or its rebuild
+    /// put back onto the generation reads see.
+    pub(super) fn rebuild_over(&self, index: &IndexName) {
+        self.rebuilding
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(index);
+    }
+
+    fn is_announced_rebuilding(&self, index: &IndexName) -> bool {
+        self.rebuilding
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(index)
     }
 
     /// `indexes` were cut: staged into a target their outstanding backfill
@@ -1364,24 +1455,21 @@ impl SinkEngine {
         self
     }
 
-    /// Where `lane` stands in the source's own text: what it applied, as the
-    /// source answers it. `None` while the source can't say.
     /// Where reads of `lane`'s index stood, for a detach to record: the
-    /// lane's place, unless reads see another copy than the one the lane
-    /// writes (a rebuild under way), or the sink can't say. Nothing recorded
-    /// where such a rebuild began, so the detach records nothing, and a
-    /// reattach's gap then starts at the first position (#493).
-    pub(super) async fn detach_place(&self, lane: &LaneKey) -> Option<String> {
-        match self.sink.is_rebuilding(&lane.index).await {
-            Ok(false) => self.place(lane),
-            Ok(true) => None,
-            Err(error) => {
-                tracing::warn!(%lane, %error, "can't tell whether reads see what the lane writes: the detach records no place where reads stood");
-                None
-            }
+    /// lane's place, unless its index was announced rebuilding and not
+    /// seeded since, so reads see another copy than the one the lane writes.
+    /// Nothing recorded where such a rebuild began, so the detach records
+    /// nothing, and a reattach's gap then starts at the first position
+    /// (#493). Decided from what this engine heard: nothing is read.
+    pub(super) fn detach_place(&self, lane: &LaneKey) -> Option<String> {
+        if self.is_announced_rebuilding(&lane.index) {
+            return None;
         }
+        self.place(lane)
     }
 
+    /// Where `lane` stands in the source's own text: what it applied, as the
+    /// source answers it. `None` while the source can't say.
     pub(super) fn place(&self, lane: &LaneKey) -> Option<String> {
         let landed = self.progress.lane(lane, crate::Level::Applied)?;
         self.positions.as_ref()?.place(landed)
@@ -1638,15 +1726,21 @@ impl SinkEngine {
         // so a fence must vouch for nothing of it (#379), backfilled or not
         // (#493).
         let indexes: Vec<IndexName> = unseeded.iter().map(|(index, _, _)| index.clone()).collect();
-        self.announce_rebuilds(&indexes).await?;
+        let rebuilding = self.announce_rebuilds(&indexes).await?;
         if self.skip_backfill {
-            if !unseeded.is_empty() {
+            let stay: Vec<&str> = indexes
+                .iter()
+                .filter(|index| !rebuilding.contains(index))
+                .map(AsRef::as_ref)
+                .collect();
+            if !stay.is_empty() {
                 tracing::warn!(
-                    indexes = ?unseeded.iter().map(|(i, _, _)| i.as_ref()).collect::<Vec<_>>(),
-                    "skipping backfill (skip_backfill set); these indexes stay unseeded, and one \
-                     mid-rebuild keeps reads on its old copy, vouched for by no fence, until a \
-                     start without it"
+                    indexes = ?stay,
+                    "skipping backfill (skip_backfill set); these indexes stay unseeded"
                 );
+            }
+            for index in &rebuilding {
+                tracing::warn!(%index, sink = %self.name, "{}", skipped_rebuild(index));
             }
         } else if !unseeded.is_empty() {
             self.request_backfill(unseeded).await?;
@@ -2007,8 +2101,7 @@ impl SinkEngine {
                 // O2: reads see the old generation until the seed; the fence
                 // hears it before the backfill is asked (review of step 4,
                 // m1).
-                self.observer
-                    .on_index_rebuilding(&self.name, &mapping.index);
+                self.announce_rebuilding(&mapping.index);
                 let mut state = self.lane_state(&lane);
                 state.rebuilding = Some(attempts);
                 tracing::info!(%lane, attempts, "a rebuild under way: the lane is attached and its walk resumes");
@@ -2024,8 +2117,7 @@ impl SinkEngine {
             Step::Rebuild { ask_seeded, fresh } => {
                 // Before the sink moves its writes: a fence must stop vouching
                 // for this index first (#379).
-                self.observer
-                    .on_index_rebuilding(&self.name, &mapping.index);
+                self.announce_rebuilding(&mapping.index);
                 if fresh {
                     self.erasing().reindex_at_a_fresh_start(mapping).await?;
                 } else {
@@ -2100,13 +2192,7 @@ impl SinkEngine {
             // exist, so a row deleted in the gap keeps its document in the
             // generation reads see. Its backfill is asked once a reindex has
             // staged a new generation; the gap stays until that seed.
-            if self.gaps_kept(&index)
-                && !self
-                    .sink
-                    .is_rebuilding(&index)
-                    .await
-                    .map_err(|error| staging_failed(&index, error))?
-            {
+            if self.gaps_kept(&index) && !self.reads_see_another_copy(&index).await? {
                 tracing::warn!(%index, sink = %self.name, "{REBUILD_OVER_A_GAP}");
                 rebuilds.push(index);
                 continue;
@@ -2409,8 +2495,7 @@ impl SinkEngine {
             .await
             .map_err(|refused| sink::SinkError::Write(format!("the rebuild waits: {refused}")))??;
         let ensured = self.sink.ensure_index(mapping).await?;
-        self.observer
-            .on_index_rebuilding(&self.name, &mapping.index);
+        self.announce_rebuilding(&mapping.index);
         Ok((attempts, ensured.target))
     }
 

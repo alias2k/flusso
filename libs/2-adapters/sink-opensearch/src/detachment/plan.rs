@@ -364,9 +364,13 @@ pub fn reindex_moves(marker: Option<&Value>, serving: Option<u64>) -> bool {
 
 /// Whether the documents read may be a rebuild nothing recorded, before the
 /// alias is asked: no record (a tombstone counts as none), and an unseeded
-/// marker no detach moved. Only then does [`unrecorded_rebuild`] need the
-/// generation the alias serves, so an index never reindexed costs no read
-/// of it.
+/// marker no detach moved, past the first generation. A rebuild's marker
+/// names a generation past every one that existed (the reindex's
+/// `next_after`), so past the one reads see; a marker on the first
+/// generation names no rebuild. Only then does [`unrecorded_rebuild`] need
+/// the generation the alias serves: a seeded index, or one on its first
+/// generation (a first backfill, a `backfill = false` sink that was never
+/// rebuilt), costs no read of it (the review of #498, M1).
 pub fn may_be_unrecorded_rebuild(marker: Option<&Value>, record: Option<&Value>) -> bool {
     let Some(marker) = marker else {
         return false;
@@ -375,7 +379,11 @@ pub fn may_be_unrecorded_rebuild(marker: Option<&Value>, record: Option<&Value>)
         .get("seeded")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    record.is_none_or(is_tombstone) && !seeded && !is_moved(marker)
+    let past_the_first = marker
+        .get("active_generation")
+        .and_then(Value::as_u64)
+        .is_some_and(|generation| generation > 1);
+    record.is_none_or(is_tombstone) && !seeded && !is_moved(marker) && past_the_first
 }
 
 /// A rebuild nothing recorded (issue #493): [`may_be_unrecorded_rebuild`],
@@ -871,5 +879,11 @@ mod tests {
             "a detach's, put back"
         );
         assert!(!may_be_unrecorded_rebuild(None, None));
+        let first = json!({ "active_generation": 1, "seeded": false });
+        assert!(
+            !may_be_unrecorded_rebuild(Some(&first), None),
+            "a marker on the first generation names no rebuild"
+        );
+        assert!(!unrecorded_rebuild(Some(&first), None, Some(2)));
     }
 }

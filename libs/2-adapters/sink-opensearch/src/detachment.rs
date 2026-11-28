@@ -38,7 +38,7 @@ use serde_json::{Value, json};
 use sink::{DetachRecord, Detachment, MarkerAt, Result, SinkError, Stamp, StuckClock};
 
 use crate::OpensearchSink;
-use crate::generations::parse_generation;
+use crate::generations::{as_read, parse_generation};
 use crate::transport::request_error;
 
 /// One document of the `_mget`, when found.
@@ -133,7 +133,8 @@ impl OpensearchSink {
                 .and_then(Value::as_u64);
             let serving: Vec<u64> = self
                 .alias_holders(&hash_alias)
-                .await?
+                .await
+                .map_err(as_read)?
                 .iter()
                 .filter_map(|holder| parse_generation(&hash_alias, holder))
                 .collect();

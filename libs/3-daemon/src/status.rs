@@ -71,6 +71,10 @@ pub enum IndexState {
     Backfilling,
     /// The sink holds a complete snapshot.
     Seeded,
+    /// The sink writes a new copy that reads don't see yet, and no backfill
+    /// of it runs: a rebuild under way at a start with `--skip-backfill`, or
+    /// one whose staging is retried. Reads stay on the old copy (#493).
+    Rebuilding,
 }
 
 /// The live status of one deployment.
@@ -863,11 +867,21 @@ impl Status {
             };
             if !backfilling {
                 for state in lock(&status.indexes).values_mut() {
-                    *state = IndexState::Seeded;
+                    if *state != IndexState::Rebuilding {
+                        *state = IndexState::Seeded;
+                    }
                 }
             }
         }
         self.recompute_phase();
+    }
+
+    /// `index` on `sink` is being rebuilt: until a backfill of it is asked,
+    /// it reads `rebuilding`.
+    pub(crate) fn mark_rebuilding(&self, sink: &SinkName, index: &IndexName) {
+        if let Some(status) = self.sink(sink) {
+            lock(&status.indexes).insert(index.clone(), IndexState::Rebuilding);
+        }
     }
 
     pub(crate) fn mark_backfilling(&self, sink: &SinkName, indexes: &[IndexName]) {
@@ -891,7 +905,10 @@ impl Status {
         if let Some(status) = self.sink(sink) {
             let mut map = lock(&status.indexes);
             map.insert(index.clone(), IndexState::Seeded);
-            if map.values().all(|s| *s == IndexState::Seeded) {
+            if map
+                .values()
+                .all(|s| matches!(s, IndexState::Seeded | IndexState::Rebuilding))
+            {
                 *lock(&status.phase) = SinkPhase::Live;
             }
         }
@@ -1102,6 +1119,8 @@ impl Status {
                     .collect();
                 let state = if states.contains(&IndexState::Backfilling) {
                     IndexState::Backfilling
+                } else if states.contains(&IndexState::Rebuilding) {
+                    IndexState::Rebuilding
                 } else if !states.is_empty() && states.iter().all(|s| *s == IndexState::Seeded) {
                     IndexState::Seeded
                 } else {
