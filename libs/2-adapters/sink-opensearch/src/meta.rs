@@ -8,9 +8,9 @@
 //! on it decides exactly as the sink does.
 
 pub use crate::detachment::plan::{
-    Kept, Plan, Step, begin_rebuild, demote, detach, gaps_update, is_tombstone,
-    may_be_unrecorded_rebuild, put_back, read, reindex_moves, rewritten, seeded, tombstone,
-    unrecorded_rebuild, whole_marker,
+    Kept, Plan, Reading, Step, begin_rebuild, demote, detach, gaps_update, is_tombstone,
+    may_be_unrecorded_rebuild, put_back, read, reading, reindex_moves, rewritten, seeded,
+    tombstone, whole_marker,
 };
 
 #[cfg(feature = "testing")]

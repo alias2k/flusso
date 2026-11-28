@@ -407,6 +407,35 @@ impl OpensearchSink {
         uuid: &str,
         stamp: Option<&Stamp>,
     ) -> Result<()> {
+        self.set_uuid(hash_alias, generation, uuid, None, stamp)
+            .await
+    }
+
+    /// Record `uuid` in place of `stale`, the uuid the marker named for
+    /// `generation` when it was read, as [`record_uuid`](Self::record_uuid)
+    /// does: the generation the hash alias serves under another uuid than
+    /// the marker's (its number reused since the marker's uuid was taken)
+    /// is the one reads see, never an impostor.
+    pub(crate) async fn adopt_uuid(
+        &self,
+        hash_alias: &str,
+        generation: u64,
+        uuid: &str,
+        stale: &str,
+        stamp: Option<&Stamp>,
+    ) -> Result<()> {
+        self.set_uuid(hash_alias, generation, uuid, Some(stale), stamp)
+            .await
+    }
+
+    async fn set_uuid(
+        &self,
+        hash_alias: &str,
+        generation: u64,
+        uuid: &str,
+        stale: Option<&str>,
+        stamp: Option<&Stamp>,
+    ) -> Result<()> {
         for _ in 0..CONFLICT_ROUNDS {
             let Kept { marker, .. } = self.read_kept(hash_alias).await?;
             let Some(found) = marker.as_ref() else {
@@ -420,8 +449,9 @@ impl OpensearchSink {
             let recorded = found
                 .source
                 .get("uuid")
-                .is_some_and(|recorded| !recorded.is_null());
-            if !names || recorded {
+                .filter(|recorded| !recorded.is_null())
+                .and_then(Value::as_str);
+            if !names || recorded.is_some_and(|recorded| Some(recorded) != stale) {
                 return Ok(());
             }
             let mut doc = found.source.clone();

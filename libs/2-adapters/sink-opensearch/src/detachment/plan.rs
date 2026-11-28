@@ -12,8 +12,8 @@
 //! Stamps are not part of a plan: the writer of each document adds the
 //! caller's, so no whole write can go out without one.
 //!
-//! Three rules hold for every plan (the review of the closing round, A and E;
-//! of round 13, F):
+//! Four rules hold for every plan (the review of the closing round, A and E;
+//! of round 13, F; of #498, round 2, B1):
 //!
 //! - **A gap is dropped only by the seed of a generation created after it**
 //!   (the review of round 14, B-1): a marker on serving keeps its gaps; a
@@ -34,6 +34,11 @@
 //!   generation reads as "not the one flusso created" at the next
 //!   `ensure_index`, which deletes the generation: the one reads see, for a
 //!   demotion.
+//! - **What a read reports describes the documents as the read left them**
+//!   ([`reading`]): a read that puts the marker back answers as a second
+//!   read of what it put back would, so nothing a read does hides what the
+//!   documents now say (a marker put back on a rebuild's generation is a
+//!   rebuild nothing recorded).
 //!
 //! ```
 //! use serde_json::json;
@@ -154,6 +159,70 @@ pub fn read(marker: Option<&Value>, record: Option<&Value>, version: Option<&str
     }
     kept.gaps = marker.map(read_gaps).unwrap_or_default();
     kept
+}
+
+/// A read of the records, decided on the documents as it leaves them: the
+/// marker put back ([`put_back`]) when a detach left it half moved, else as
+/// read. The sink asks the alias only when [`Reading::asks_serving`] says,
+/// writes [`Reading::put_back`], and completes the read with
+/// [`Reading::serving`].
+#[derive(Debug)]
+pub struct Reading {
+    detachment: Detachment,
+    /// The marker to write back, conditionally on the marker read.
+    pub put_back: Option<Value>,
+    asks: Option<u64>,
+}
+
+impl Reading {
+    /// The generation the marker left names, when it may be a rebuild
+    /// nothing recorded ([`may_be_unrecorded_rebuild`]): only then is the
+    /// generation the alias serves needed.
+    pub fn asks_serving(&self) -> Option<u64> {
+        self.asks
+    }
+
+    /// What the read reports, given the generation the alias serves (`None`
+    /// when it was not asked, or serves nothing).
+    pub fn serving(mut self, serving: Option<u64>) -> Detachment {
+        self.detachment.unrecorded_rebuild = self
+            .asks
+            .zip(serving)
+            .is_some_and(|(marker, serving)| marker != serving);
+        self.detachment
+    }
+}
+
+/// The records read (`marker`, `record`, the record's `version`), as a read
+/// leaves them: see [`Reading`].
+pub fn reading(marker: Option<&Value>, record: Option<&Value>, version: Option<&str>) -> Reading {
+    let mut detachment = read(marker, record, version);
+    let shape = Kept {
+        marker,
+        record,
+        serving: None,
+        generations: &[],
+        now: "",
+    };
+    let mut doc = None;
+    match put_back(&shape) {
+        Ok(None) => {}
+        Ok(Some((back, generation))) => {
+            detachment.restored = Some(generation);
+            detachment.gaps = read_gaps(&back);
+            doc = Some(back);
+        }
+        Err(why) => detachment.unreadable_marker = Some(why),
+    }
+    let left = doc.as_ref().or(marker);
+    let asks = may_be_unrecorded_rebuild(left, record)
+        .then(|| left.and_then(|marker| marker.get("active_generation").and_then(Value::as_u64)))
+        .flatten();
+    Reading {
+        detachment,
+        put_back: doc,
+        asks,
+    }
 }
 
 /// The read's put-back (H5): a marker a detach moved (`detaching_from`)
@@ -367,7 +436,7 @@ pub fn reindex_moves(marker: Option<&Value>, serving: Option<u64>) -> bool {
 /// marker no detach moved, past the first generation. A rebuild's marker
 /// names a generation past every one that existed (the reindex's
 /// `next_after`), so past the one reads see; a marker on the first
-/// generation names no rebuild. Only then does [`unrecorded_rebuild`] need
+/// generation names no rebuild. Only then does a read ([`Reading`]) need
 /// the generation the alias serves: a seeded index, or one on its first
 /// generation (a first backfill, a `backfill = false` sink that was never
 /// rebuilt), costs no read of it (the review of #498, M1).
@@ -384,23 +453,6 @@ pub fn may_be_unrecorded_rebuild(marker: Option<&Value>, record: Option<&Value>)
         .and_then(Value::as_u64)
         .is_some_and(|generation| generation > 1);
     record.is_none_or(is_tombstone) && !seeded && !is_moved(marker) && past_the_first
-}
-
-/// A rebuild nothing recorded (issue #493): [`may_be_unrecorded_rebuild`],
-/// and the marker names another generation than the one the alias serves.
-/// An operator's reindex or a rebuild over a gap leaves this until its seed:
-/// writes go to the marker's generation while reads see the alias's.
-pub fn unrecorded_rebuild(
-    marker: Option<&Value>,
-    record: Option<&Value>,
-    serving: Option<u64>,
-) -> bool {
-    let Some(serving) = serving else {
-        return false;
-    };
-    may_be_unrecorded_rebuild(marker, record)
-        && marker.and_then(|marker| marker.get("active_generation").and_then(Value::as_u64))
-            != Some(serving)
 }
 
 /// The partial update of the marker's gaps (an earlier single `gap` nulled).
@@ -849,34 +901,53 @@ mod tests {
         assert_eq!(written[0]["seeded"], true);
     }
 
+    /// Whether the read of `marker` and `record`, the alias serving
+    /// `serving`, reports a rebuild nothing recorded.
+    fn rebuild(marker: &Value, record: Option<&Value>, serving: Option<u64>) -> bool {
+        reading(Some(marker), record, None)
+            .serving(serving)
+            .unrecorded_rebuild
+    }
+
     /// Issue #493: a rebuild nothing recorded is an unseeded marker no detach
     /// moved, with no record (a tombstone is none), off the generation the
-    /// alias serves; anything else is not.
+    /// alias serves; anything else is not. A marker a detach left half moved
+    /// is judged as the read puts it back (the review of #498, round 2, B1).
     #[test]
     fn a_rebuild_nothing_recorded_is_an_unseeded_unmoved_marker_off_serving() {
         let marker = json!({ "active_generation": 2, "seeded": false });
         let tombstone = tombstone();
         let record = json!({ "state": "detached", "serving": 1 });
-        assert!(unrecorded_rebuild(Some(&marker), None, Some(1)));
-        assert!(unrecorded_rebuild(Some(&marker), Some(&tombstone), Some(1)));
-        assert!(!unrecorded_rebuild(Some(&marker), Some(&record), Some(1)));
-        assert!(
-            !unrecorded_rebuild(Some(&marker), None, Some(2)),
-            "on serving"
-        );
-        assert!(
-            !unrecorded_rebuild(Some(&marker), None, None),
-            "nothing serves"
-        );
+        assert!(rebuild(&marker, None, Some(1)));
+        assert!(rebuild(&marker, Some(&tombstone), Some(1)));
+        assert!(!rebuild(&marker, Some(&record), Some(1)));
+        assert!(!rebuild(&marker, None, Some(2)), "on serving");
+        assert!(!rebuild(&marker, None, None), "nothing serves");
         let seeded = json!({ "active_generation": 2, "seeded": true });
         assert!(!may_be_unrecorded_rebuild(Some(&seeded), None));
-        let moved = json!({
-            "active_generation": 2, "seeded": false,
-            "detaching_from": { "generation": 1, "seeded": true },
-        });
+        assert!(!rebuild(&seeded, None, Some(1)));
+        let moved_from = |generation: u64, seeded: bool| {
+            json!({
+                "active_generation": 3, "seeded": false,
+                "detaching_from": { "generation": generation, "seeded": seeded },
+            })
+        };
         assert!(
-            !may_be_unrecorded_rebuild(Some(&moved), None),
-            "a detach's, put back"
+            !may_be_unrecorded_rebuild(Some(&moved_from(1, true)), None),
+            "moved, as read"
+        );
+        assert!(
+            !rebuild(&moved_from(1, true), None, Some(1)),
+            "a detach from serving, put back on it"
+        );
+        assert!(
+            rebuild(&moved_from(2, false), None, Some(1)),
+            "a detach of a rebuild, put back on it"
+        );
+        assert!(!rebuild(&moved_from(2, false), None, Some(2)));
+        assert!(
+            !rebuild(&moved_from(2, false), Some(&record), Some(1)),
+            "not put back beside a record"
         );
         assert!(!may_be_unrecorded_rebuild(None, None));
         let first = json!({ "active_generation": 1, "seeded": false });
@@ -884,6 +955,56 @@ mod tests {
             !may_be_unrecorded_rebuild(Some(&first), None),
             "a marker on the first generation names no rebuild"
         );
-        assert!(!unrecorded_rebuild(Some(&first), None, Some(2)));
+        assert!(!rebuild(&first, None, Some(2)));
+    }
+
+    /// The review of #498, round 2, B1: what a read reports describes the
+    /// documents as it left them. Over every marker, record and generation
+    /// the alias serves the plan tests use, a read that puts the marker back
+    /// answers as a read of the marker it put back.
+    #[test]
+    fn a_read_answers_as_a_read_of_what_it_left() {
+        let mut markers = Vec::new();
+        for generation in 1..=3 {
+            for seeded in [true, false] {
+                markers.push(
+                    json!({ "active_generation": generation, "seeded": seeded, "uuid": "u" }),
+                );
+                markers.push(json!({
+                    "active_generation": 4, "seeded": false, "gaps": gaps(),
+                    "detaching_from": { "generation": generation, "seeded": seeded, "uuid": "u", "gaps": gaps() },
+                }));
+            }
+        }
+        markers.push(json!({ "active_generation": 4, "detaching_from": { "generation": "x" } }));
+        let records = [
+            None,
+            Some(tombstone()),
+            Some(record("detached", false, 1)),
+            Some(record("detached", true, 2)),
+            Some(record("rebuilding", false, 1)),
+        ];
+        let mut put_back = 0;
+        for marker in &markers {
+            for record in &records {
+                for serving in [None, Some(1), Some(2), Some(3)] {
+                    let mut first = reading(Some(marker), record.as_ref(), Some("7:1"));
+                    let Some(left) = first.put_back.take() else {
+                        continue;
+                    };
+                    put_back += 1;
+                    let again = reading(Some(&left), record.as_ref(), Some("7:1"));
+                    assert!(again.put_back.is_none(), "{marker} {record:?}");
+                    let mut first = first.serving(serving);
+                    first.restored = None;
+                    assert_eq!(
+                        first,
+                        again.serving(serving),
+                        "{marker} {record:?} served {serving:?}"
+                    );
+                }
+            }
+        }
+        assert!(put_back > 0);
     }
 }

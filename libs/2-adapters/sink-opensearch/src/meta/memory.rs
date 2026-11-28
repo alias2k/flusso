@@ -103,12 +103,18 @@ impl MemoryMeta {
     /// it still names `generation` and records no uuid (m-B); else nothing,
     /// and the next ensure records the live uuid of what the marker names.
     fn record_uuid(&mut self, alias: &str, generation: u64, uuid: &str) {
+        self.set_uuid(alias, generation, uuid, None);
+    }
+
+    /// `uuid` recorded in place of `stale`, as the adapter's `adopt_uuid`.
+    fn set_uuid(&mut self, alias: &str, generation: u64, uuid: &str, stale: Option<&str>) {
         let names = self.active(alias) == Some(generation);
         let recorded = self
             .doc(alias)
             .and_then(|marker| marker.get("uuid"))
-            .is_some_and(|uuid| !uuid.is_null());
-        if names && !recorded {
+            .filter(|uuid| !uuid.is_null())
+            .and_then(Value::as_str);
+        if names && recorded.is_none_or(|recorded| Some(recorded) == stale) {
             self.update_marker(alias, "uuid", Value::from(uuid));
         }
     }
@@ -198,21 +204,15 @@ impl MemoryMeta {
     /// detach left half moved, stamped `stamp`, and whether the marker is on
     /// a rebuild nothing recorded.
     pub fn read(&mut self, alias: &str, stamp: &Stamp) -> Result<Detachment, String> {
-        let mut kept = self.peek(alias);
-        kept.unrecorded_rebuild = meta::unrecorded_rebuild(
-            self.doc(alias),
-            self.doc(&record_id(alias)),
-            self.serving(alias),
-        );
-        match self.with_kept(alias, "", meta::put_back) {
-            Ok(None) => {}
-            Ok(Some((doc, generation))) => {
-                kept.gaps = meta::read(Some(&doc), None, None).gaps;
-                self.put(alias, doc, Some(stamp));
-                kept.restored = Some(generation);
-                kept.marker_stamp = Some(stamp.clone());
-            }
-            Err(why) => kept.unreadable_marker = Some(why),
+        let record = record_id(alias);
+        let version = self.docs.get(&record).map(|(_, seq)| format!("{seq}:1"));
+        let mut reading = meta::reading(self.doc(alias), self.doc(&record), version.as_deref());
+        let serving = reading.asks_serving().and_then(|_| self.serving(alias));
+        let put_back = reading.put_back.take();
+        let mut kept = reading.serving(serving);
+        if let Some(doc) = put_back {
+            self.put(alias, doc, Some(stamp));
+            kept.marker_stamp = Some(stamp.clone());
         }
         Ok(kept)
     }
@@ -297,7 +297,8 @@ impl MemoryMeta {
     /// generation the marker names, or with no marker the one the alias holds,
     /// else one past every generation. An unseeded generation whose uuid is
     /// not the one the marker recorded is not the one flusso created: it is
-    /// deleted and created again (a seeded one is kept). A generation that
+    /// deleted and created again (a seeded one is kept, and so is the one the
+    /// alias serves, its uuid recorded). A generation that
     /// doesn't exist is created, its marker rewritten first (gaps and
     /// `detaching_from` carried) and its uuid recorded after; a marker naming
     /// a generation that's gone loses `seeded`. The hash alias moves to the
@@ -342,12 +343,17 @@ impl MemoryMeta {
             ),
         };
         let mut live = self.uuid(alias, generation).map(str::to_owned);
+        let mut adopted = None;
         if let (Some(found), Some(made)) = (&live, &recorded)
             && found != made
             && !seeded
         {
-            self.remove(alias, generation);
-            live = None;
+            if self.serving.get(alias) == Some(&generation) {
+                adopted = Some(made.clone());
+            } else {
+                self.remove(alias, generation);
+                live = None;
+            }
         }
         let exists = live.is_some();
         if !exists {
@@ -384,6 +390,8 @@ impl MemoryMeta {
                 meta::rewritten(None, generation, live.as_deref()),
                 Some(stamp),
             );
+        } else if let (Some(stale), Some(uuid)) = (&adopted, live.clone()) {
+            self.set_uuid(alias, generation, &uuid, Some(stale));
         } else if recorded.is_none()
             && let Some(uuid) = live.clone()
         {

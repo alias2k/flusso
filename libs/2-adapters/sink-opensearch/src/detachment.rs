@@ -108,11 +108,30 @@ impl OpensearchSink {
             .as_ref()
             .and_then(Found::version)
             .map(|(seq_no, term)| format!("{seq_no}:{term}"));
-        let mut kept = plan::read(
+        let mut reading = plan::reading(
             marker.as_ref().map(|found| &found.source),
             record.as_ref().map(|found| &found.source),
             version.as_deref(),
         );
+        let serving = match reading.asks_serving() {
+            Some(active) => {
+                let serving: Vec<u64> = self
+                    .alias_holders(&hash_alias)
+                    .await
+                    .map_err(as_read)?
+                    .iter()
+                    .filter_map(|holder| parse_generation(&hash_alias, holder))
+                    .collect();
+                serving
+                    .iter()
+                    .copied()
+                    .find(|generation| *generation == active)
+                    .or_else(|| serving.first().copied())
+            }
+            None => None,
+        };
+        let put_back = reading.put_back.take();
+        let mut kept = reading.serving(serving);
         kept.stuck = stuck.map(|stuck| {
             let text = |key: &str| {
                 stuck
@@ -123,46 +142,9 @@ impl OpensearchSink {
             };
             StuckClock::new(text("since"), text("seen_at"))
         });
-        let (marker_read, record_read) = (
-            marker.as_ref().map(|found| &found.source),
-            record.as_ref().map(|found| &found.source),
-        );
-        if plan::may_be_unrecorded_rebuild(marker_read, record_read) {
-            let active = marker_read
-                .and_then(|marker| marker.get("active_generation"))
-                .and_then(Value::as_u64);
-            let serving: Vec<u64> = self
-                .alias_holders(&hash_alias)
-                .await
-                .map_err(as_read)?
-                .iter()
-                .filter_map(|holder| parse_generation(&hash_alias, holder))
-                .collect();
-            let serving = serving
-                .iter()
-                .copied()
-                .find(|generation| Some(*generation) == active)
-                .or_else(|| serving.first().copied());
-            kept.unrecorded_rebuild = plan::unrecorded_rebuild(marker_read, record_read, serving);
-        }
-        let shape = plan::Kept {
-            marker: marker_read,
-            record: record_read,
-            serving: None,
-            generations: &[],
-            now: "",
-        };
-        match plan::put_back(&shape) {
-            Ok(None) => {}
-            Ok(Some((doc, generation))) => {
-                if let Some(marker) = &marker {
-                    self.put_back(&hash_alias, marker, &doc, stamp).await?;
-                }
-                kept.restored = Some(generation);
-                kept.marker_stamp = Some(stamp.clone());
-                kept.gaps = read_gaps(&doc);
-            }
-            Err(why) => kept.unreadable_marker = Some(why),
+        if let (Some(doc), Some(marker)) = (put_back, &marker) {
+            self.put_back(&hash_alias, marker, &doc, stamp).await?;
+            kept.marker_stamp = Some(stamp.clone());
         }
         Ok(kept)
     }

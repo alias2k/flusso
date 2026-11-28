@@ -1407,6 +1407,72 @@ async fn a_live_only_demotion_after_a_detach_during_a_reindex_keeps_the_serving_
     );
 }
 
+/// The review of #498, round 2: a seed killed between its alias move and
+/// its marker leaves a marker on a generation number taken again since its
+/// uuid was recorded. The next `ensure_index` finds the generation the hash
+/// alias serves under another uuid: that is the one reads see, never an
+/// auto-created impostor. It is kept, and its uuid recorded on the marker.
+#[tokio::test]
+async fn an_ensure_keeps_the_generation_reads_see_under_another_uuid() {
+    let mut store = Store::seeded();
+    store.put(
+        ALIAS,
+        json!({ "active_generation": 3, "seeded": false, "uuid": "u-stale" }),
+    );
+    let store = Arc::new(Mutex::new(store));
+    let routed = Arc::clone(&store);
+    let stub = Stub::start(move |line, body| {
+        let (method, target) = line.split_once(' ').unwrap();
+        let path = target.split_once('?').map_or(target, |(path, _)| path);
+        if method == "GET" && path.starts_with("/flusso_meta/_doc/") {
+            let id = path.trim_start_matches("/flusso_meta/_doc/");
+            return match routed.lock().unwrap().doc(id) {
+                Some(source) => (
+                    200,
+                    json!({ "_id": id, "found": true, "_source": source }).to_string(),
+                ),
+                None => (404, json!({ "found": false }).to_string()),
+            };
+        }
+        if method == "HEAD" {
+            return (404, String::new());
+        }
+        if method == "GET" && path.ends_with("/_settings/index.uuid") {
+            let index = path.trim_start_matches('/').split('/').next().unwrap();
+            let uuid = format!("u{}", index.rsplit('_').next().unwrap());
+            return if routed.lock().unwrap().generations.contains(index) {
+                (
+                    200,
+                    json!({ index: { "settings": { "index": { "uuid": uuid } } } }).to_string(),
+                )
+            } else {
+                (404, "{}".to_owned())
+            };
+        }
+        let known = path.starts_with("/flusso_meta/")
+            || path.starts_with("/_alias/")
+            || path.starts_with("/_cat/indices/")
+            || method == "DELETE";
+        if known {
+            routed.lock().unwrap().answer(line, body)
+        } else {
+            (200, "{}".to_owned())
+        }
+    })
+    .await;
+    let ensured = sink::Records::ensure_index_as(&stub.sink(), &mapping(), &stamp()).await;
+    let lines = stub.lines();
+    assert!(
+        !lines.iter().any(|line| line.starts_with("DELETE ")),
+        "ensure {ensured:?}: {lines:?}"
+    );
+    assert_eq!(
+        store.lock().unwrap().doc(ALIAS).unwrap()["uuid"],
+        "u3",
+        "ensure {ensured:?}: {lines:?}"
+    );
+}
+
 /// The review of round 13, H: a marker rewrite (before a generation create
 /// or a reindex) reads the meta index; just created by a write elsewhere,
 /// its shard may still be recovering, and the read is refused. The rewrite
