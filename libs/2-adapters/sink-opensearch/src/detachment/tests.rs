@@ -518,3 +518,53 @@ async fn a_prefixed_sink_reads_its_own_meta_index() {
         json!({ "ids": ["dev_users_00000001", "detach:dev_users_00000001", "stuck:dev_users_00000001"] })
     );
 }
+
+/// Issue #493: an unseeded marker no detach moved, with no record, is a
+/// rebuild nothing recorded exactly while the alias serves another
+/// generation; only then is the alias asked, so a seeded marker, a record or
+/// a moved marker costs the one `_mget` it always did.
+#[tokio::test]
+async fn a_rebuild_nothing_recorded_is_told_by_the_alias() {
+    let unseeded = || {
+        found(
+            ALIAS,
+            json!({ "active_generation": 2, "seeded": false, "uuid": "u2" }),
+        )
+    };
+    for (serves, rebuild) in [
+        (
+            json!({ "users_00000001_1": { "aliases": { ALIAS: {} } } }),
+            true,
+        ),
+        (
+            json!({ "users_00000001_2": { "aliases": { ALIAS: {} } } }),
+            false,
+        ),
+        (json!({}), false),
+    ] {
+        let alias = serves.to_string();
+        let (stub, read) = read(move |line, _| {
+            if line.starts_with("GET /_alias/") {
+                let status = if alias == "{}" { 404 } else { 200 };
+                (status, alias.clone())
+            } else {
+                mget([unseeded(), missing(DETACH), missing(STUCK)])
+            }
+        })
+        .await;
+        assert_eq!(read.unwrap().unrecorded_rebuild, rebuild, "{serves}");
+        assert_eq!(
+            stub.lines(),
+            ["POST /flusso_meta/_mget", "GET /_alias/users_00000001"],
+            "{serves}"
+        );
+    }
+
+    let record = found(DETACH, json!({ "state": "detached", "serving": 1 }));
+    let (stub, read) = read(move |_, _| mget([unseeded(), record.clone(), missing(STUCK)])).await;
+    assert!(
+        !read.unwrap().unrecorded_rebuild,
+        "a record says what it is"
+    );
+    assert_eq!(stub.lines(), ["POST /flusso_meta/_mget"]);
+}

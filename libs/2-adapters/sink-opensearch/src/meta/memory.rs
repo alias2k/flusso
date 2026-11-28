@@ -579,6 +579,33 @@ mod tests {
         assert_eq!(meta.read_by("users"), Some(serving));
     }
 
+    /// Issue #493: a reindex leaves a rebuild nothing recorded until its
+    /// seed; a live-only detach and its demotion put the marker back on the
+    /// generation reads see and drop the unseeded one.
+    #[test]
+    fn a_rebuild_nothing_recorded_is_read_until_it_is_seeded_or_put_back() {
+        let mut meta = MemoryMeta::default();
+        meta.ensure("users", &stamp());
+        meta.seed("users", &stamp(), true).unwrap();
+        assert!(!meta.read("users", &stamp()).unwrap().unrecorded_rebuild);
+        meta.reindex("users", &stamp());
+        meta.ensure("users", &stamp());
+        assert!(meta.read("users", &stamp()).unwrap().unrecorded_rebuild);
+
+        let mut seeded = meta.clone();
+        seeded.seed("users", &stamp(), true).unwrap();
+        assert!(!seeded.read("users", &stamp()).unwrap().unrecorded_rebuild);
+
+        let serving = meta.read_by("users");
+        let detach = sink::Detach::new("put back").live_only(true).stamp(stamp());
+        meta.detach("users", &detach, "now").unwrap();
+        assert!(!meta.read("users", &stamp()).unwrap().unrecorded_rebuild);
+        meta.demote("users", true, &stamp(), "now").unwrap();
+        assert_eq!(meta.read_by("users"), serving);
+        assert_eq!(meta.active("users"), Some(1));
+        assert!(!meta.exists("users", 2), "the unseeded generation is gone");
+    }
+
     /// B-1: a seed of the generation the alias already served keeps the
     /// gaps; a seed of a generation created since drops them.
     #[test]

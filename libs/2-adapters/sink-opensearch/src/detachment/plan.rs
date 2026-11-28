@@ -840,4 +840,36 @@ mod tests {
         assert_eq!(written[0]["uuid"], "u3");
         assert_eq!(written[0]["seeded"], true);
     }
+
+    /// Issue #493: a rebuild nothing recorded is an unseeded marker no detach
+    /// moved, with no record (a tombstone is none), off the generation the
+    /// alias serves; anything else is not.
+    #[test]
+    fn a_rebuild_nothing_recorded_is_an_unseeded_unmoved_marker_off_serving() {
+        let marker = json!({ "active_generation": 2, "seeded": false });
+        let tombstone = tombstone();
+        let record = json!({ "state": "detached", "serving": 1 });
+        assert!(unrecorded_rebuild(Some(&marker), None, Some(1)));
+        assert!(unrecorded_rebuild(Some(&marker), Some(&tombstone), Some(1)));
+        assert!(!unrecorded_rebuild(Some(&marker), Some(&record), Some(1)));
+        assert!(
+            !unrecorded_rebuild(Some(&marker), None, Some(2)),
+            "on serving"
+        );
+        assert!(
+            !unrecorded_rebuild(Some(&marker), None, None),
+            "nothing serves"
+        );
+        let seeded = json!({ "active_generation": 2, "seeded": true });
+        assert!(!may_be_unrecorded_rebuild(Some(&seeded), None));
+        let moved = json!({
+            "active_generation": 2, "seeded": false,
+            "detaching_from": { "generation": 1, "seeded": true },
+        });
+        assert!(
+            !may_be_unrecorded_rebuild(Some(&moved), None),
+            "a detach's, put back"
+        );
+        assert!(!may_be_unrecorded_rebuild(None, None));
+    }
 }
