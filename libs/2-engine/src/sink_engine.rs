@@ -1096,7 +1096,7 @@ impl SinkEngine {
                 return Ok(());
             }
         };
-        self.lock_refused_ends().remove(&lane.index);
+        self.forget_refused_end(&lane.index, &attached.from);
         tracing::warn!(%lane, ?gaps, "reattached: written as usual from here; a fence refuses every position inside an accepted gap");
         Ok(())
     }
@@ -1791,6 +1791,18 @@ impl SinkEngine {
                 Some(start.clone())
             }
             _ => to,
+        }
+    }
+
+    /// Forget the end remembered for `index`'s gap starting at `from`: its
+    /// attach's end is written. Other gaps' ends stay remembered.
+    fn forget_refused_end(&self, index: &IndexName, from: &Option<String>) {
+        let mut refused = self.lock_refused_ends();
+        if let Some(ends) = refused.get_mut(index) {
+            ends.retain(|end| end.from != *from);
+            if ends.is_empty() {
+                refused.remove(index);
+            }
         }
     }
 
