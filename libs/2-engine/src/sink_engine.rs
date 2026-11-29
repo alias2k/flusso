@@ -1802,6 +1802,12 @@ impl SinkEngine {
         }
     }
 
+    /// Every lane stored open while unread is in the run's read again: no
+    /// further one is due for them.
+    pub(super) fn unread_taken_in(&self) {
+        self.opened_unread.store(false, Ordering::Release);
+    }
+
     /// A read while the slot is held is under way: it settles every gap
     /// end it can.
     pub(super) fn settling_gaps(&self) {
