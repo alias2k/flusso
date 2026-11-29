@@ -42,13 +42,14 @@
 //!   [`crate::EngineError::ForeignChange`],
 //!   which the daemon doesn't restart. One deployment never meets it.
 //! - **What the records say is read again once the slot is held.** After
-//!   every opening, and only while the slot is held, the run reads each
-//!   lane's records (`Run::read_again`), every lane still to read in one
+//!   every opening the run reads each lane's records (`Run::read_again`): a
+//!   pass begins only while the slot is held, and reads every lane it took
+//!   in even once the stream ended, every lane startable at once in one
 //!   batch, each decided from its own answer with the same function staging
 //!   uses (`decide`, executed by `act_on_records`) when that lane's read
 //!   lands. Nothing of a lane starts before its own read, even once the
-//!   stream ended during it (the read may find another process's change, as
-//!   `main`'s read, which held the run, did), and nothing else
+//!   stream ended during it (the read may find another process's change),
+//!   and nothing else
 //!   waits for it: a slow read holds only its lane, and a failed one stages
 //!   that lane again on its own, unless no lane's read got through, which
 //!   fails the sink's run (#502). A lane stored open while its records count only for
@@ -592,7 +593,7 @@ impl SinkEngine {
         let found = found?;
         // No other process could write while this one held the slot, from
         // the opening the read began under to its return (or with nothing
-        // here ever opening a stream: a sink engine on its own, as `main`).
+        // here ever opening a stream: a sink engine on its own).
         let same_opening = self.rereads.held_or_alone() && self.rereads.read_begins() == read_at;
         match self
             .known
@@ -658,9 +659,11 @@ impl SinkEngine {
     }
 
     /// What `act_on_records` answers when what the records ask (a demotion,
-    /// a detach) waits for the slot. Only a process's start meets it in
-    /// earnest (`stage_inner`); a read again runs only while the slot is
-    /// held.
+    /// a detach) waits for the slot: at a process's start (`stage_inner`),
+    /// and on a read again that lands with no slot held. A pass of the read
+    /// again begins only while the slot is held, but one under way reads its
+    /// due lanes whether it is held or not; such a read decides nothing that
+    /// needs the slot.
     fn unheld(
         &self,
         lane: &LaneKey,
@@ -1096,7 +1099,7 @@ impl SinkEngine {
                 return Ok(());
             }
         };
-        self.lock_refused_ends().remove(&lane.index);
+        self.forget_refused_end(&lane.index, &attached.from);
         tracing::warn!(%lane, ?gaps, "reattached: written as usual from here; a fence refuses every position inside an accepted gap");
         Ok(())
     }
@@ -1152,32 +1155,47 @@ impl SinkEngine {
             }
             _ => place.clone(),
         };
+        // An end this process refused at its attach is written as the
+        // attach's place: the gate let this write out only with the records
+        // as this process knows them, so no other process dropped or settled
+        // anything of the lane since its delete (the second review of #503,
+        // F1). Any other unknown end is where the lane stands now. Until it
+        // is written, the fence hears the remembered end: this process
+        // vouched for what it applied past it.
+        let remembered = self
+            .lock_refused_ends()
+            .get(&mapping.index)
+            .cloned()
+            .unwrap_or_default();
+        let remembered_end = |gap: &sink::Gap| {
+            remembered
+                .iter()
+                .find(|ours| ours.from == gap.from && readable(&ours.to))
+                .and_then(|ours| ours.to.clone())
+        };
+        let heard = |gaps: &[sink::Gap]| -> Vec<sink::Gap> {
+            gaps.iter()
+                .map(|gap| {
+                    let mut gap = gap.clone();
+                    if !readable(&gap.to)
+                        && let Some(end) = remembered_end(&gap)
+                    {
+                        gap.to = Some(end);
+                    }
+                    gap
+                })
+                .collect()
+        };
         let Some(place) = place.filter(|_| unsettled(&gaps)) else {
             // Left for the next read while the slot is held; one made then
             // whose source can't place the lane leaves it (no loop).
             if unsettled(&gaps) && !held {
                 self.gaps_unsettled.store(true, Ordering::Release);
             }
-            self.observer.on_lane_gaps(&lane, &gaps);
+            self.observer.on_lane_gaps(&lane, &heard(&gaps));
             return Ok(());
         };
-        // An end this process refused at its attach is written as the
-        // attach's place: the gate let this write out only with the records
-        // as this process knows them, so no other process dropped or settled
-        // anything of the lane since its delete (the second review of #503,
-        // F1). Any other unknown end is where the lane stands now.
-        let refused = self
-            .lock_refused_ends()
-            .get(&mapping.index)
-            .cloned()
-            .unwrap_or_default();
-        let end_of = |gap: &sink::Gap| {
-            refused
-                .iter()
-                .find(|ours| ours.from == gap.from && readable(&ours.to))
-                .and_then(|ours| ours.to.clone())
-                .unwrap_or_else(|| place.clone())
-        };
+        let end_of = |gap: &sink::Gap| remembered_end(gap).unwrap_or_else(|| place.clone());
         let settling = self
             .erasing()
             .record_gaps(mapping, &|kept| {
@@ -1206,7 +1224,7 @@ impl SinkEngine {
                 let why = refused.reason();
                 tracing::info!(%lane, "a gap's end is not settled now ({why}); the next read while this process holds the slot settles it");
                 self.gaps_unsettled.store(true, Ordering::Release);
-                self.observer.on_lane_gaps(&lane, &gaps);
+                self.observer.on_lane_gaps(&lane, &heard(&gaps));
                 return Ok(());
             }
         };
@@ -1726,9 +1744,11 @@ impl SinkEngine {
         self.read_at.fetch_max(read_at, Ordering::AcqRel);
     }
 
-    /// Whether the slot opened since the last full read of the records.
-    /// Only while it is held: with no slot the read decides nothing, and is
-    /// due again once an opening returns (the cut of 2026-11-27).
+    /// Whether a pass of the read again should begin: the slot opened since
+    /// the last full read of the records. Only while it is held (the cut of
+    /// 2026-11-27): with no slot no pass begins, and one is due again once an
+    /// opening returns. A pass under way reads its due lanes whether the slot
+    /// is held or not.
     pub(super) fn reread_due(&self) -> bool {
         (self.rereads.may_erase_records()
             && (self.rereads.is_due(self.read_at.load(Ordering::Acquire))
@@ -1776,6 +1796,18 @@ impl SinkEngine {
                 Some(start.clone())
             }
             _ => to,
+        }
+    }
+
+    /// Forget the end remembered for `index`'s gap starting at `from`: its
+    /// attach's end is written. Other gaps' ends stay remembered.
+    fn forget_refused_end(&self, index: &IndexName, from: &Option<String>) {
+        let mut refused = self.lock_refused_ends();
+        if let Some(ends) = refused.get_mut(index) {
+            ends.retain(|end| end.from != *from);
+            if ends.is_empty() {
+                refused.remove(index);
+            }
         }
     }
 

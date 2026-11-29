@@ -220,10 +220,11 @@ async fn a_request_refused_whole_is_read_again_index_by_index() {
     assert_eq!(mgets(&stub).len(), 4, "the batch, then each index alone");
 }
 
-/// A request that fails for every index alike (the destination refusing
-/// the login) fails every index, each with the request's error.
+/// A request the destination refuses for the sink, not for an index (the
+/// login refused), fails every index at once, each with the request's
+/// error: no index is read alone, and no later request is sent.
 #[tokio::test]
-async fn a_refusal_of_every_request_fails_every_index() {
+async fn a_refused_login_fails_every_index_at_once() {
     let stub = Stub::start(|_, _| {
         (
             401,
@@ -231,9 +232,96 @@ async fn a_refusal_of_every_request_fails_every_index() {
         )
     })
     .await;
-    let answers = read(&stub, mappings(3)).await;
+    let answers = read(&stub, mappings(250)).await;
     for answer in &answers {
         let refused = answer.as_ref().unwrap_err().to_string();
         assert!(refused.contains("401"), "{refused}");
     }
+    assert_eq!(stub.lines().len(), 1, "one request");
+}
+
+/// A request that gets no answer (the connection closed, as a timeout
+/// ends one) fails every index at once: reading each alone, eight at once,
+/// would take as many rounds of the timeout again against a destination
+/// that never answers.
+#[tokio::test]
+async fn a_request_that_gets_no_answer_fails_every_index_at_once() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = std::sync::Arc::clone(&accepted);
+    tokio::spawn(async move {
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            drop(socket);
+        }
+    });
+    let sink = Stub::sink_at(&url);
+    let mut read = sink.detachments(mappings(250), stamp());
+    let mut failed = 0;
+    while let Some((_, answer)) = read.next().await {
+        let refused = answer.unwrap_err().to_string();
+        assert!(
+            refused.contains("reading the detach records failed"),
+            "{refused}"
+        );
+        failed += 1;
+    }
+    assert_eq!(failed, 250, "every index answered");
+    assert_eq!(
+        accepted.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "one request"
+    );
+}
+
+/// A request the destination refuses for want of permissions (403) fails
+/// every index at once, as a refused login does.
+#[tokio::test]
+async fn a_refused_permission_fails_every_index_at_once() {
+    let stub = Stub::start(|_, _| {
+        (
+            403,
+            json!({ "error": { "type": "security_exception" }, "status": 403 }).to_string(),
+        )
+    })
+    .await;
+    let answers = read(&stub, mappings(250)).await;
+    for answer in &answers {
+        let refused = answer.as_ref().unwrap_err().to_string();
+        assert!(refused.contains("403"), "{refused}");
+    }
+    assert_eq!(stub.lines().len(), 1, "one request");
+}
+
+/// A refused login on the second `_mget` of a pass keeps the first's
+/// answers and fails only the indexes still to read, with no third request.
+#[tokio::test]
+async fn a_refused_login_after_a_chunk_keeps_its_answers() {
+    let stub = Stub::start(|line, body| {
+        if line.contains("/_mget") {
+            if body.contains("index0_00000001") {
+                return documents(body, None);
+            }
+            return (401, json!({ "error": "unauthorized" }).to_string());
+        }
+        (500, "{}".to_owned())
+    })
+    .await;
+    let answers = read(&stub, mappings(250)).await;
+    assert_eq!(
+        answers.iter().filter(|answer| answer.is_ok()).count(),
+        100,
+        "the first request's answers are kept"
+    );
+    assert!(
+        answers[100..].iter().all(|answer| answer
+            .as_ref()
+            .unwrap_err()
+            .to_string()
+            .contains("401")),
+        "the rest fail with the refusal"
+    );
+    assert_eq!(mgets(&stub).len(), 2, "no third request");
 }

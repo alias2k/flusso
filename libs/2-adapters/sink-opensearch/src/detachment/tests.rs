@@ -85,8 +85,13 @@ impl Stub {
     }
 
     fn sink(&self) -> OpensearchSink {
+        Self::sink_at(&self.url)
+    }
+
+    /// The sink the tests use, writing to `url`.
+    fn sink_at(url: &str) -> OpensearchSink {
         let config = OpensearchConfig {
-            url: kernel::Secret::Value(self.url.clone()),
+            url: kernel::Secret::Value(url.to_owned()),
             username: None,
             password: None,
             tls_verify: true,

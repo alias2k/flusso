@@ -2189,15 +2189,25 @@ is the one concrete piece.
   already begun when the stream ends (`mark_seeded` refreshes the whole generation and drops others
   before its marker write; `begin_rebuild`/`demote` delete generations before their conditional
   writes), and the time before this process notices Postgres dropped its walsender. **The read
-  again:** after every opening, only while the slot is held, `Run::read_again` reads each lane's
-  records in one batch per pass (`start_reads` → `SinkEngine::read_records_many` →
+  again:** after every opening `Run::read_again` reads each lane's records; a pass begins only while
+  the slot is held and reads every lane it took in even once the stream ended (a lane held back by
+  its own record write is read once that write lands: #513, guards
+  `a_lane_due_behind_its_seed_is_read_and_written_once_the_seed_lands_with_no_slot`,
+  `a_stop_during_a_failed_reconnect_drains_a_lane_due_behind_its_seed`). Every lane startable at
+  once is read in one batch (`start_reads` → `SinkEngine::read_records_many` →
   `Records::detachments`: one flight drives the request, `Outcome::BatchDone`, and each lane waits
   for its own answer in a flight of its own, `Outcome::Read`; no write slot) and decides each when it
   lands (`read_landed`) with the function staging uses
   (`decide`/`act_on_records`); another process's rebuild is taken over only at a process's first
-  staging. The OpenSearch sink answers a batch in one `_mget` per 100 indexes, each index decided from
-  its own documents, one meta-shard wait shared by the indexes whose documents say it isn't ready,
-  and a request refused whole read again index by index, at most `sink::READS_AT_ONCE` (8) at once;
+  staging. A lane that can start only later (its own record write out, or opened unread since) is
+  read in a batch of its own when it can, with its own meta-shard wait: waiting for the running
+  batch would hold it behind a sibling's slow read (#502). The OpenSearch sink answers a batch in one
+  `_mget` per 100 indexes, each index decided from its own documents, one meta-shard wait shared by
+  the indexes whose documents say it isn't ready; a request the destination answered and refused
+  whole is read again index by index, at most `sink::READS_AT_ONCE` (8) at once, but one that gets no
+  answer (a connection failure, a timeout) or whose login or permissions are refused fails every index
+  still to read at once, with no further request (`detachment.rs`'s `Refused`; guards
+  `a_request_that_gets_no_answer_fails_every_index_at_once`, `a_refused_login_fails_every_index_at_once`);
   the port's default for other sinks reads each index alone, at most 8 at once. A batch still out for
   an earlier opening is given up (`give_up_reads_before`, aborted; its lanes land as
   `Outcome::GaveUp`, or as `Read` when the answer was handed over first, dropped alike: `abandoned`
@@ -2206,24 +2216,27 @@ is the one concrete piece.
   one's answer can predate this process's own writes since (guard
   `a_read_given_up_for_a_newer_opening_stops_nothing_whatever_it_found`). Nothing of a lane is
   granted, seeded or substituted until its own read under the held opening, nor while its read is
-  due or out, even once the stream ended meanwhile, as `main`'s read held the run (`Run::unread`,
+  due or out, even once the stream ended meanwhile, since that read may find another process's change (`Run::unread`,
   checked in `pick`, `runnable_complete` and `awaits_a_substitute`; guards
   `a_lanes_writes_wait_for_its_read_when_the_stream_ends_during_it` and the world's
   `a_lanes_writes_wait_for_its_read_once_the_stream_ends`), and its owed seed, detach, clear,
   reattach and owed rebuild wait for it too (`waits_for_its_read`), so one index's slow read holds
   only its lane (#502). Read failures are decided when the read again ends (`read_again_done`): a
-  failed lane is restaged alone with ensure's rules (`left_unread`, #471's rule), but when every
-  lane's read failed (no read of the pass got through: the destination down, a refused login) the
-  sink's run fails, as before #502, for the daemon's backoff and `last_error`, its error naming the
-  sink and how many indexes failed; so a one-index sink fails its run on any read failure after a
-  reopen, as `main` did; a detached lane's failure leaves it unread (`given_up`). A lane's read starts only once no write of its
+  failed lane is restaged alone with ensure's rules (`left_unread`, #471's rule), but when no index's
+  records could be read (no read of the pass got through: the destination down, a refused login) the
+  sink's run fails, for the daemon's backoff and `last_error`, its error naming the sink and how many
+  indexes failed; so a one-index sink fails its run on any read failure after a reopen; a detached
+  lane's failure leaves it unread (`given_up`). A lane's read starts only once no write of its
   records is out (`records_in_flight`; a checkpoint starting while it is out is harmless, the read
   being judged by who wrote), and its restage and `Attached` wait for its read (`lane_reading`,
   `waits_for_its_read`: the attach's end is a gated gap write and stands on it). Where #499 and #502
   meet: a reattach and an `Attached` wait for their lane's read after an opening; an attach end the
   gate refused (`refused_ends`) survives the lane's per-lane restage and is written at the attach's
-  place by the read after it; a reattach waiting when every lane's read fails alike is answered as
-  the sink's run fails (guards: `a_reattach_waits_for_its_lanes_read_after_an_opening`,
+  place by the read after it, and until then the fence hears that remembered end, not the open one
+  read (`known_gaps`' `heard`, guard `a_read_landing_with_no_slot_hands_the_fence_the_remembered_attach_end`),
+  an attach end written forgetting only its own (`forget_refused_end`,
+  `an_attach_end_written_forgets_only_its_own_remembered_end`); a reattach waiting when no index's
+  records could be read is answered as the sink's run fails (guards: `a_reattach_waits_for_its_lanes_read_after_an_opening`,
   `an_attached_waits_for_its_lanes_read_after_an_opening`,
   `a_reattach_waiting_when_the_sink_fails_is_answered`,
   `an_attach_end_refused_for_unreadable_records_is_written_once_they_read`, the world's
