@@ -659,9 +659,11 @@ impl SinkEngine {
     }
 
     /// What `act_on_records` answers when what the records ask (a demotion,
-    /// a detach) waits for the slot. Only a process's start meets it in
-    /// earnest (`stage_inner`); a read again runs only while the slot is
-    /// held.
+    /// a detach) waits for the slot: at a process's start (`stage_inner`),
+    /// and on a read again that lands with no slot held. A pass of the read
+    /// again begins only while the slot is held, but one under way reads its
+    /// due lanes whether it is held or not; such a read decides nothing that
+    /// needs the slot.
     fn unheld(
         &self,
         lane: &LaneKey,
@@ -1178,7 +1180,7 @@ impl SinkEngine {
                     if !readable(&gap.to)
                         && let Some(end) = remembered_end(&gap)
                     {
-                        gap.to = Some(at_or_past(&gap.from, &end));
+                        gap.to = Some(end);
                     }
                     gap
                 })
@@ -1742,9 +1744,11 @@ impl SinkEngine {
         self.read_at.fetch_max(read_at, Ordering::AcqRel);
     }
 
-    /// Whether the slot opened since the last full read of the records.
-    /// Only while it is held: with no slot the read decides nothing, and is
-    /// due again once an opening returns (the cut of 2026-11-27).
+    /// Whether a pass of the read again should begin: the slot opened since
+    /// the last full read of the records. Only while it is held (the cut of
+    /// 2026-11-27): with no slot no pass begins, and one is due again once an
+    /// opening returns. A pass under way reads its due lanes whether the slot
+    /// is held or not.
     pub(super) fn reread_due(&self) -> bool {
         (self.rereads.may_erase_records()
             && (self.rereads.is_due(self.read_at.load(Ordering::Acquire))

@@ -7884,3 +7884,52 @@ async fn an_attach_end_written_forgets_only_its_own_remembered_end() {
         "the first gap ends at its own attach"
     );
 }
+
+/// #513: a lane read with no slot held, once its seed landed, is not current
+/// for the next opening: it is read again under it, and nothing of it is
+/// written before that read lands.
+#[tokio::test(start_paused = true)]
+async fn an_unheld_read_is_read_again_at_the_next_opening() {
+    let rig = Rig::new(64);
+    let engine = rig.engine();
+    let task = due_behind_its_seed_when_the_stream_ends(&rig, &engine).await;
+    eventually("users is written once its read lands", || {
+        written(&rig).contains(&"users/3".to_owned())
+    })
+    .await;
+    rig.sink.unread_writes.lock().unwrap().clear();
+    rig.sink
+        .slow_reads
+        .lock()
+        .unwrap()
+        .insert("users".to_owned(), Duration::from_secs(20));
+    let opened = Instant::now();
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    assert!(
+        !rig.rereads.current(&lane(users())),
+        "not current for the new opening"
+    );
+    rig.live(&users(), 5, 5).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(
+        !written(&rig).contains(&"users/5".to_owned()),
+        "users/5 waits for users' read under the new opening"
+    );
+    eventually("users read again", || rig.rereads.current(&lane(users()))).await;
+    eventually("users/5 written", || {
+        written(&rig).contains(&"users/5".to_owned())
+    })
+    .await;
+    assert!(
+        reads_of(&rig, "users", opened)
+            .iter()
+            .any(|(_, current)| !current),
+        "a read of users began under the new opening"
+    );
+    let unread = rig.sink.unread_writes.lock().unwrap().clone();
+    assert!(
+        !unread.iter().any(|id| id.starts_with("users/")),
+        "nothing of users written unread: {unread:?}"
+    );
+    task.abort();
+}

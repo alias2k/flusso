@@ -275,3 +275,53 @@ async fn a_request_that_gets_no_answer_fails_every_index_at_once() {
         "one request"
     );
 }
+
+/// A request the destination refuses for want of permissions (403) fails
+/// every index at once, as a refused login does.
+#[tokio::test]
+async fn a_refused_permission_fails_every_index_at_once() {
+    let stub = Stub::start(|_, _| {
+        (
+            403,
+            json!({ "error": { "type": "security_exception" }, "status": 403 }).to_string(),
+        )
+    })
+    .await;
+    let answers = read(&stub, mappings(250)).await;
+    for answer in &answers {
+        let refused = answer.as_ref().unwrap_err().to_string();
+        assert!(refused.contains("403"), "{refused}");
+    }
+    assert_eq!(stub.lines().len(), 1, "one request");
+}
+
+/// A refused login on the second `_mget` of a pass keeps the first's
+/// answers and fails only the indexes still to read, with no third request.
+#[tokio::test]
+async fn a_refused_login_after_a_chunk_keeps_its_answers() {
+    let stub = Stub::start(|line, body| {
+        if line.contains("/_mget") {
+            if body.contains("index0_00000001") {
+                return documents(body, None);
+            }
+            return (401, json!({ "error": "unauthorized" }).to_string());
+        }
+        (500, "{}".to_owned())
+    })
+    .await;
+    let answers = read(&stub, mappings(250)).await;
+    assert_eq!(
+        answers.iter().filter(|answer| answer.is_ok()).count(),
+        100,
+        "the first request's answers are kept"
+    );
+    assert!(
+        answers[100..].iter().all(|answer| answer
+            .as_ref()
+            .unwrap_err()
+            .to_string()
+            .contains("401")),
+        "the rest fail with the refusal"
+    );
+    assert_eq!(mgets(&stub).len(), 2, "no third request");
+}
