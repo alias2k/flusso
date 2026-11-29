@@ -805,6 +805,12 @@ impl<'a> Run<'a> {
         if !self.unacknowledged_held.is_empty() {
             self.acknowledge_held().await?;
         }
+        // The reads after an opening start before anything of a lane is
+        // taken up this turn (an `Attached`, a reattach, an owed rebuild),
+        // which waits for its own lane's read.
+        if self.reads_pending() {
+            self.read_again().await?;
+        }
         if !self.attached.is_empty() {
             self.take_attached().await?;
         }
@@ -3302,7 +3308,7 @@ impl<'a> Run<'a> {
         for lane in 0..self.lanes.len() {
             // Its records are to be read, or being read: the reattach reads
             // them itself, once that read returned.
-            if self.lane_reading(lane) || self.waits_for_its_read(lane) {
+            if self.waits_for_its_read(lane) {
                 self.reattaches = true;
                 continue;
             }
@@ -3811,7 +3817,7 @@ impl<'a> Run<'a> {
         // (#502), and the attach's end, a gated gap write, stands on it.
         let (reading, taking): (Vec<_>, Vec<_>) = std::mem::take(&mut self.attached)
             .into_iter()
-            .partition(|(lane, ..)| self.lane_reading(*lane) || self.waits_for_its_read(*lane));
+            .partition(|(lane, ..)| self.waits_for_its_read(*lane));
         self.attached = reading;
         for (lane, seq, handle) in taking {
             debug_assert!(
@@ -4217,7 +4223,7 @@ impl<'a> Run<'a> {
                     .lanes
                     .iter()
                     .position(|run| run.key.index == *index)
-                    .is_some_and(|lane| self.lane_reading(lane) || self.waits_for_its_read(lane))
+                    .is_some_and(|lane| self.waits_for_its_read(lane))
             })
             .collect();
         for index in due {

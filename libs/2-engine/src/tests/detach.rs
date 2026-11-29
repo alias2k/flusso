@@ -7427,6 +7427,9 @@ async fn an_owed_rebuild_waits_for_its_lanes_read_after_an_opening() {
     .await;
     rig.rereads.closed();
     rig.sink.dead.lock().unwrap().clear();
+    // Past the rebuild's backoff: it begins on the first turn the slot is
+    // held again.
+    tokio::time::sleep(Duration::from_secs(300)).await;
     rig.sink
         .slow_reads
         .lock()
