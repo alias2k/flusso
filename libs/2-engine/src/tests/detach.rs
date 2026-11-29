@@ -127,6 +127,9 @@ struct Gate {
     /// Records reads of these indexes take this long: a meta shard not
     /// ready for them alone (#502).
     slow_reads: Mutex<BTreeMap<String, Duration>>,
+    /// A records read of one of these indexes opens the slot again before
+    /// it answers, once: its answer lands for an opening already gone.
+    reopen_on_read: Mutex<BTreeSet<String>>,
     /// Records requests open now (a `detachment` call, or a `detachments`
     /// stream until dropped), and the most ever open at once.
     requests_open: std::sync::atomic::AtomicUsize,
@@ -219,6 +222,14 @@ impl Gate {
             .copied();
         if let Some(slow) = slow {
             tokio::time::sleep(slow).await;
+        }
+        let reopen = self
+            .reopen_on_read
+            .lock()
+            .unwrap()
+            .remove(mapping.index.as_ref());
+        if reopen && let Some(rereads) = self.rereads.get() {
+            rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
         }
         {
             let mut fails = self.reads_fail.lock().unwrap();
@@ -7395,6 +7406,81 @@ async fn a_read_given_up_for_a_newer_opening_counts_nothing() {
         0,
         "the given-up request is gone"
     );
+    task.abort();
+}
+
+/// A read given up for a newer opening after its answer was handed over
+/// (the batch's request answered, the newer opening seen before the lane's
+/// own answer) counts for nothing and leaves nothing behind: the run goes on
+/// writing every lane.
+#[tokio::test(start_paused = true)]
+async fn a_read_answered_as_its_opening_is_given_up_leaves_the_run_writing() {
+    let rig = Rig::new(64);
+    let engine = rig.engine();
+    engine.stage(Continuity::Resumed).await.unwrap();
+    let (task, _control) = spawn(&engine);
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    eventually("both lanes read", || read_all(&rig)).await;
+    for (at, index) in [orders(), users()].into_iter().enumerate() {
+        rig.sink
+            .reopen_on_read
+            .lock()
+            .unwrap()
+            .insert(index.to_string());
+        rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+        eventually("both lanes read under the last opening", || {
+            read_all(&rig) && rig.sink.reopen_on_read.lock().unwrap().is_empty()
+        })
+        .await;
+        let position = 100 * (at as u64 + 1);
+        rig.live(&orders(), 1, position).await;
+        rig.live(&users(), 1, position).await;
+        eventually("both lanes are written", || {
+            rig.applied(&orders()) == through(position)
+                && rig.applied(&users()) == through(position)
+        })
+        .await;
+        assert!(!task.is_finished(), "the run goes on");
+    }
+    task.abort();
+}
+
+/// A lane's read begun under an opening holds its writes until it lands,
+/// even once the stream ended meanwhile, as `main`'s read did: the read
+/// finds what another process did while this one held nothing before
+/// anything of the lane goes out. A sibling already read is written.
+#[tokio::test(start_paused = true)]
+async fn a_lanes_writes_wait_for_its_read_when_the_stream_ends_during_it() {
+    let rig = Rig::new(64);
+    let engine = rig.engine();
+    engine.stage(Continuity::Resumed).await.unwrap();
+    let (task, _control) = spawn(&engine);
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    eventually("both lanes read", || read_all(&rig)).await;
+    rig.sink
+        .slow_reads
+        .lock()
+        .unwrap()
+        .insert("orders".to_owned(), Duration::from_secs(30));
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    eventually("users is read again", || {
+        rig.rereads.current(&lane(users()))
+    })
+    .await;
+    rig.rereads.closed();
+    rig.live(&orders(), 1, 100).await;
+    rig.live(&users(), 1, 100).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(rig.applied(&users()), through(100), "users is written");
+    assert_ne!(
+        rig.applied(&orders()),
+        through(100),
+        "orders waits for its read"
+    );
+    eventually("orders is written once its read lands", || {
+        rig.applied(&orders()) == through(100)
+    })
+    .await;
     task.abort();
 }
 
