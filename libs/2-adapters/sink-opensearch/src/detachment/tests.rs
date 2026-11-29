@@ -527,8 +527,9 @@ async fn a_prefixed_sink_reads_its_own_meta_index() {
 
 /// Issue #493: an unseeded marker no detach moved, with no record, is a
 /// rebuild nothing recorded exactly while the alias serves another
-/// generation; only then is the alias asked, so a seeded marker, a record or
-/// a moved marker costs the one `_mget` it always did.
+/// generation; only then is the alias asked, so a seeded marker, a record
+/// placing the marker or a moved marker costs the one `_mget` it always did
+/// (a record placing it elsewhere: below, #515).
 #[tokio::test]
 async fn a_rebuild_nothing_recorded_is_told_by_the_alias() {
     let unseeded = || {
@@ -566,7 +567,7 @@ async fn a_rebuild_nothing_recorded_is_told_by_the_alias() {
         );
     }
 
-    let record = found(DETACH, json!({ "state": "detached", "serving": 1 }));
+    let record = found(DETACH, json!({ "state": "detached", "serving": 2 }));
     let (stub, read) = read(move |_, _| mget([unseeded(), record.clone(), missing(STUCK)])).await;
     assert!(
         !read.unwrap().unrecorded_rebuild,

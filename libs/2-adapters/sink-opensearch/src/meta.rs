@@ -9,8 +9,8 @@
 
 pub use crate::detachment::plan::{
     Kept, Plan, Reading, Step, begin_rebuild, demote, detach, gaps_update, is_tombstone,
-    may_be_unrecorded_rebuild, put_back, read, reading, reindex_moves, rewritten, seeded,
-    tombstone, whole_marker,
+    may_be_on_serving_beside_a_record, may_be_unrecorded_rebuild, put_back, read, reading,
+    reindex_moves, rewritten, seeded, tombstone, whole_marker,
 };
 
 #[cfg(feature = "testing")]
