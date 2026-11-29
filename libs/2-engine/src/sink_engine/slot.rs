@@ -635,6 +635,7 @@ mod tests {
             _: &sink::DecideGaps<'_>,
             _: &sink::Stamp,
         ) -> sink::Result<Vec<sink::Gap>> {
+            self.sent("record_gaps");
             Ok(Vec::new())
         }
 
@@ -677,25 +678,37 @@ mod tests {
         found
     }
 
-    const GATED: [&str; 6] = [
+    const GATED: [&str; 7] = [
         "mark_seeded",
         "forget_detachment",
         "reindex",
         "begin_rebuild",
         "demote",
         "detach",
+        "record_gaps",
     ];
 
-    /// Send `request` through `erasing`: whether the gate let it out.
-    async fn send(erasing: Erasing<'_>, request: &str, mapping: &IndexMapping) -> bool {
+    /// Send `request` through `erasing`: the gate's refusal, if any.
+    async fn send(
+        erasing: Erasing<'_>,
+        request: &str,
+        mapping: &IndexMapping,
+    ) -> Result<(), NotHeld> {
         let version = RecordVersion::new("1:1");
         match request {
-            "mark_seeded" => erasing.mark_seeded(&mapping.index).await.is_ok(),
-            "forget_detachment" => erasing.forget_detachment(mapping, &version).await.is_ok(),
-            "reindex" => erasing.reindex(mapping).await.is_ok(),
-            "begin_rebuild" => erasing.begin_rebuild(mapping).await.is_ok(),
-            "demote" => erasing.demote(mapping, true).await.is_ok(),
-            _ => erasing.detach(mapping, &Detach::new("asked")).await.is_ok(),
+            "mark_seeded" => erasing.mark_seeded(&mapping.index).await.map(drop),
+            "forget_detachment" => erasing.forget_detachment(mapping, &version).await.map(drop),
+            "reindex" => erasing.reindex(mapping).await.map(drop),
+            "begin_rebuild" => erasing.begin_rebuild(mapping).await.map(drop),
+            "demote" => erasing.demote(mapping, true).await.map(drop),
+            "record_gaps" => erasing
+                .record_gaps(mapping, &|kept: &[Gap]| Some(kept.to_vec()))
+                .await
+                .map(drop),
+            _ => erasing
+                .detach(mapping, &Detach::new("asked"))
+                .await
+                .map(drop),
         }
     }
 
@@ -726,7 +739,9 @@ mod tests {
                 rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
 
                 let mappings = std::slice::from_ref(&mapping);
-                let let_out = send(plain.erasing(&rereads, mappings), request, &mapping).await;
+                let let_out = send(plain.erasing(&rereads, mappings), request, &mapping)
+                    .await
+                    .is_ok();
                 let sent = sink.sent.lock().unwrap().clone();
                 if changed {
                     assert!(!let_out && sent.is_empty(), "{request}: sent {sent:?}");
@@ -745,42 +760,48 @@ mod tests {
     /// deployment stops.
     #[tokio::test]
     async fn a_refused_gated_write_names_why() {
-        let mapping = mapping();
-        let sink = Arc::new(Held::default());
-        *sink.found.lock().unwrap() = detached("another process", "1:1");
-        let known = Arc::new(KnownRecords::default());
-        let plain = Plain::new(Arc::clone(&sink) as Arc<dyn Sink>, Arc::clone(&known));
-        let rereads = Rereads::default();
-        rereads.will_open();
-        rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
-        let at = rereads.read_begins();
-        let found = plain.detachment(&mapping).await.unwrap();
-        known.judge(&mapping.index, &found, at, true);
-        rereads.closed();
-        let mappings = std::slice::from_ref(&mapping);
-        let refused = plain.erasing(&rereads, mappings).reindex(&mapping).await;
-        assert_eq!(refused.as_ref().err(), Some(&NotHeld::Slot));
-        assert!(
-            refused
-                .unwrap_err()
-                .to_string()
-                .contains("doesn't hold the slot")
-        );
+        for request in GATED {
+            let mapping = mapping();
+            let sink = Arc::new(Held::default());
+            *sink.found.lock().unwrap() = detached("another process", "1:1");
+            let known = Arc::new(KnownRecords::default());
+            let plain = Plain::new(Arc::clone(&sink) as Arc<dyn Sink>, Arc::clone(&known));
+            let rereads = Rereads::default();
+            rereads.will_open();
+            rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+            let at = rereads.read_begins();
+            let found = plain.detachment(&mapping).await.unwrap();
+            known.judge(&mapping.index, &found, at, true);
+            rereads.closed();
+            let mappings = std::slice::from_ref(&mapping);
+            let refused = send(plain.erasing(&rereads, mappings), request, &mapping).await;
+            assert_eq!(refused.as_ref().err(), Some(&NotHeld::Slot), "{request}");
+            assert!(
+                refused
+                    .unwrap_err()
+                    .to_string()
+                    .contains("doesn't hold the slot"),
+                "{request}"
+            );
 
-        rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
-        *sink.unreadable.lock().unwrap() = true;
-        let refused = plain.erasing(&rereads, mappings).reindex(&mapping).await;
-        let Err(NotHeld::Unread(why)) = &refused else {
-            panic!("{refused:?}");
-        };
-        assert!(why.contains("timed out"), "{why}");
-        assert!(!refused.unwrap_err().to_string().contains("slot"));
+            rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+            *sink.unreadable.lock().unwrap() = true;
+            let refused = send(plain.erasing(&rereads, mappings), request, &mapping).await;
+            let Err(NotHeld::Unread(why)) = &refused else {
+                panic!("{request}: {refused:?}");
+            };
+            assert!(why.contains("timed out"), "{request}: {why}");
+            assert!(
+                !refused.unwrap_err().to_string().contains("slot"),
+                "{request}"
+            );
 
-        *sink.unreadable.lock().unwrap() = false;
-        *sink.found.lock().unwrap() = detached("yet another process", "2:1");
-        let refused = plain.erasing(&rereads, mappings).reindex(&mapping).await;
-        assert_eq!(refused.err(), Some(NotHeld::Changed));
-        assert!(sink.sent.lock().unwrap().is_empty());
+            *sink.unreadable.lock().unwrap() = false;
+            *sink.found.lock().unwrap() = detached("yet another process", "2:1");
+            let refused = send(plain.erasing(&rereads, mappings), request, &mapping).await;
+            assert_eq!(refused.err(), Some(NotHeld::Changed), "{request}");
+            assert!(sink.sent.lock().unwrap().is_empty(), "{request}");
+        }
     }
 
     /// A sink that keeps records, whose unstamped `ensure_index` would write
