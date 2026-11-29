@@ -2141,6 +2141,9 @@ struct World {
     /// with no attach seen yet: its open gap ends at the next opening, where
     /// the read while the slot is held settles it.
     committed: Vec<Vec<u64>>,
+    /// Every panic an engine task ended with (issue #510): a panic is a
+    /// bug, never a failed run the daemon restarts, so it fails the case.
+    panics: Vec<String>,
 }
 
 /// One process's pipeline over the stores.
@@ -2257,6 +2260,7 @@ impl World {
             stops: 0,
             skip_backfill: false,
             committed: vec![Vec::new(); 4],
+            panics: Vec::new(),
         }
     }
 
@@ -2328,7 +2332,27 @@ impl World {
     async fn stop(&mut self, at: usize) {
         if let Some((task, _)) = self.runs[at].take() {
             task.abort();
-            let _ = task.await;
+            let ended = task.await;
+            self.note_panic(ended);
+        }
+    }
+
+    /// Keep the message of a run that ended in a panic.
+    fn note_panic<T>(&mut self, ended: std::result::Result<T, tokio::task::JoinError>) {
+        if let Err(error) = ended
+            && error.is_panic()
+        {
+            let payload = error.into_panic();
+            let message = payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| {
+                    payload
+                        .downcast_ref::<&str>()
+                        .map(|text| (*text).to_owned())
+                })
+                .unwrap_or_else(|| "a panic with no message".to_owned());
+            self.panics.push(message);
         }
     }
 
@@ -2458,7 +2482,11 @@ impl World {
                         self.new_process().await;
                         return true;
                     }
-                    _ => self.restart(at).await,
+                    Ok(_) => self.restart(at).await,
+                    ended @ Err(_) => {
+                        self.note_panic(ended);
+                        self.restart(at).await;
+                    }
                 }
             }
         }
@@ -3381,6 +3409,11 @@ async fn run(events: Vec<Event>, solo: bool) -> std::result::Result<usize, TestC
         prop_assert!(violations.is_empty(), "after {event:?}: {violations:?}");
         let unread = world.served_unread();
         prop_assert!(unread.is_empty(), "after {event:?}: {unread:?}");
+        prop_assert!(
+            world.panics.is_empty(),
+            "after {event:?}, an engine task panicked: {:?}",
+            world.panics
+        );
         let unheld = world.unheld_confirmations();
         prop_assert!(unheld.is_empty(), "after {event:?}: {unheld:?}");
     }
@@ -3445,6 +3478,11 @@ async fn run(events: Vec<Event>, solo: bool) -> std::result::Result<usize, TestC
     prop_assert!(violations.is_empty(), "at the end: {violations:?}");
     let unread = world.served_unread();
     prop_assert!(unread.is_empty(), "at the end: {unread:?}");
+    prop_assert!(
+        world.panics.is_empty(),
+        "at the end, an engine task panicked: {:?}",
+        world.panics
+    );
     // The operator's way out (the review of the closing round, D): on a sink
     // that can't rebuild, a detached lane is attached again by a reattach,
     // or by a start and a reattach, as the refusal tells them; but for a
@@ -3587,6 +3625,11 @@ async fn run(events: Vec<Event>, solo: bool) -> std::result::Result<usize, TestC
     for at in 0..2 {
         world.stop(at).await;
     }
+    prop_assert!(
+        world.panics.is_empty(),
+        "an engine task panicked: {:?}",
+        world.panics
+    );
     Ok(world.stops)
 }
 
@@ -5505,4 +5548,52 @@ fn settled_under_a_replay(at: u64) -> Vec<Event> {
             at,
         },
     ]
+}
+
+/// Issue #510, `every_lane_vouches_only_for_what_it_holds` shrunk once a
+/// panic in an engine task fails the case: a reattach of the `backfill =
+/// false` lane is killed after its commit point while another lane holds
+/// the slot behind where reads stood at the detach. The next process replays
+/// everything past the slot's position, so the lane lost nothing, and its
+/// read settled the open end where the lane stands, below the gap's start.
+/// The settle now ends it at its start: an empty gap.
+#[test]
+fn a_commit_point_gap_settled_behind_where_reads_stood_ends_at_its_start() {
+    replay(vec![
+        Event::Restart {
+            sink: 1,
+            unreadable: 2,
+        },
+        Event::GapThroughRebuild {
+            lane: 1,
+            moved: false,
+        },
+        Event::Killed {
+            lane: 1,
+            op: 5,
+            after: 2,
+            rebuilding: false,
+            then: 0,
+        },
+    ]);
+}
+
+/// Issue #510, `a_single_process_never_stops` shrunk the same way: the slot
+/// held behind by a lane restaging a missing target.
+#[test]
+fn a_commit_point_gap_settled_behind_a_restaging_lane_ends_at_its_start() {
+    assert_eq!(
+        replay_solo(vec![
+            Event::HoldEnsure { sink: 1 },
+            Event::RestartLost { lane: 3 },
+            Event::Killed {
+                lane: 1,
+                op: 5,
+                after: 2,
+                rebuilding: false,
+                then: 0,
+            },
+        ]),
+        0
+    );
 }
