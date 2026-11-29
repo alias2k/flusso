@@ -2008,8 +2008,15 @@ is the one concrete piece.
   while this process holds the slot (`Rereads::holding`) settles a gap end it can't read
   (`known_gaps(.., settle)`, `SourcePositions::parses`; a staging hears the gap and flags it,
   `gaps_unsettled`): an unknown `to` becomes where the lane stands (nothing of it landed since, so
-  the gap still covers what was dropped), an unreadable `from` unknown (reaching back only into the
-  past). `Records::record_gaps` takes a decision over the list kept (`DecideGaps`); OpenSearch writes it
+  the gap still covers what was dropped), but never below the gap's start (#510: where reads stood
+  at the detach can lie past the slot's position, another lane holding it behind; the next stream
+  then redelivers everything the lane dropped, so it lost nothing and the gap settles at
+  `(from, from]`, empty, kept until a seed; guards `an_open_gap_settled_behind_its_start_ends_at_its_start`,
+  `an_open_gap_settled_past_its_start_ends_where_the_lane_stands`), an unreadable `from` unknown
+  (reaching back only into the past). **A gap ending at or below its start is empty** (`sink::Gap`'s
+  doc): the lane lost nothing, and the fence's `gap_holding` leaves it out by name, so it refuses
+  no position, an inverted `(24, 4]` a build before #510 wrote included (guard
+  `a_gap_ending_at_or_below_its_start_refuses_nothing`); `/status` lists it as an ordinary gap. `Records::record_gaps` takes a decision over the list kept (`DecideGaps`); OpenSearch writes it
   conditionally on the marker's `if_seq_no`/`if_primary_term`, reading again on a conflict; the
   attach takes its gap by its start, open or not, and only ever moves its end later (S-a': another
   process believing it held the slot may have settled it at a stale place). A gap entry that can't
@@ -2151,7 +2158,7 @@ is the one concrete piece.
   the world on `main` had this too): `World::send` runs each lane send unconstrained by tokio's
   per-poll budget and requires it to land (a world step sends a whole replay in one poll), an item is
   registered in `Progress` only once its lane took it, as `ingest/commit.rs`'s `publish` does, and the
-  lanes are a deployment's size (`LANE_BACKSTOP`); guard `a_replay_past_the_per_poll_budget_reaches_every_lane`. **A commit point's open gap ends where the replay begins** (#508): a reattach killed after its commit point leaves its gap open, settled by the next opening's read where the lane stands, so the world's `World::open` ends it just before the first change of the lane's index that opening redelivers (the replay starts at the slot's position, which can lag the horizon), else at the horizon: exact, so an engine settling the end earlier fails a wait (guards `a_gap_settled_under_a_replay_ends_where_the_replay_begins`, `a_wait_inside_a_gap_settled_under_a_replay_vouches_for_nothing_it_lost`). The engine's `Gate` (`tests::detach`) keeps what it is
+  lanes are a deployment's size (`LANE_BACKSTOP`); guard `a_replay_past_the_per_poll_budget_reaches_every_lane`. **A panic in any engine task fails the case** (#510: `World::note_panic`, the run's `JoinError` at `settle_once` and `stop`; the world restarted a panicked run like a failed one, so a `debug_assert!` firing in sink tasks went unseen; guards `a_commit_point_gap_settled_behind_*`). **A lane another process drops loses only what no reattach gave up** (#511: `World::another_process` starts the dropped range it records past the changes this process's own reattach accepted as lost, `lost_from`, as under a record already there; the other process's record still says where its own reads stood; guard `another_process_dropping_a_change_a_reattach_gave_up_takes_nothing_more`). **A commit point's open gap ends where the replay begins** (#508): a reattach killed after its commit point leaves its gap open, settled by the next opening's read where the lane stands, so the world's `World::open` ends it just before the first change of the lane's index that opening redelivers (the replay starts at the slot's position, which can lag the horizon), else at the horizon: exact, so an engine settling the end earlier fails a wait (guards `a_gap_settled_under_a_replay_ends_where_the_replay_begins`, `a_wait_inside_a_gap_settled_under_a_replay_vouches_for_nothing_it_lost`). The engine's `Gate` (`tests::detach`) keeps what it is
   asked and nothing more (item 1). A staging that finds the index seeded on another target than its outstanding backfill
   asked for is foreign too. Every read tells the fence its gap list, empty included (a created
   generation drops the gaps). Open (#490, an owner lease, and reconciliation if ever): a sink call
@@ -2234,8 +2241,8 @@ is the one concrete piece.
   `progress::tests::detach`'s `a_detached_lane_*holds_confirmation*`; `fence::tests`'
   `a_detach_heard_again_during_a_rebuild_keeps_it_a_rebuild`,
   `a_stream_opened_past_the_counted_openings_vouches_for_nothing`; source-postgres's
-  `idle_is_never_answered_below_the_streams_start` (`Landed::Idle`'s contract, which a settled gap
-  end relies on: `known_gaps` debug-asserts it). Nothing waits on a sink: one that is down holds the
+  `idle_is_never_answered_below_the_streams_start` (`Landed::Idle`'s contract; `known_gaps`
+  debug-asserts a settled end is never below its start, which the settle makes true by itself, #510). Nothing waits on a sink: one that is down holds the
   slot. **The attach** (R7, R8, step 3; nothing sends
   `SinkControl::Attach` yet): the sink engine numbers an attempt (`SinkEngine::attempts`), keeps it in
   `LaneState.attaching` and sends `Request::Attach { index, sink, attempt }` (again after a run
