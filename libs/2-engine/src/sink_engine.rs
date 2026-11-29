@@ -1152,32 +1152,47 @@ impl SinkEngine {
             }
             _ => place.clone(),
         };
+        // An end this process refused at its attach is written as the
+        // attach's place: the gate let this write out only with the records
+        // as this process knows them, so no other process dropped or settled
+        // anything of the lane since its delete (the second review of #503,
+        // F1). Any other unknown end is where the lane stands now. Until it
+        // is written, the fence hears the remembered end: this process
+        // vouched for what it applied past it.
+        let remembered = self
+            .lock_refused_ends()
+            .get(&mapping.index)
+            .cloned()
+            .unwrap_or_default();
+        let remembered_end = |gap: &sink::Gap| {
+            remembered
+                .iter()
+                .find(|ours| ours.from == gap.from && readable(&ours.to))
+                .and_then(|ours| ours.to.clone())
+        };
+        let heard = |gaps: &[sink::Gap]| -> Vec<sink::Gap> {
+            gaps.iter()
+                .map(|gap| {
+                    let mut gap = gap.clone();
+                    if !readable(&gap.to)
+                        && let Some(end) = remembered_end(&gap)
+                    {
+                        gap.to = Some(at_or_past(&gap.from, &end));
+                    }
+                    gap
+                })
+                .collect()
+        };
         let Some(place) = place.filter(|_| unsettled(&gaps)) else {
             // Left for the next read while the slot is held; one made then
             // whose source can't place the lane leaves it (no loop).
             if unsettled(&gaps) && !held {
                 self.gaps_unsettled.store(true, Ordering::Release);
             }
-            self.observer.on_lane_gaps(&lane, &gaps);
+            self.observer.on_lane_gaps(&lane, &heard(&gaps));
             return Ok(());
         };
-        // An end this process refused at its attach is written as the
-        // attach's place: the gate let this write out only with the records
-        // as this process knows them, so no other process dropped or settled
-        // anything of the lane since its delete (the second review of #503,
-        // F1). Any other unknown end is where the lane stands now.
-        let refused = self
-            .lock_refused_ends()
-            .get(&mapping.index)
-            .cloned()
-            .unwrap_or_default();
-        let end_of = |gap: &sink::Gap| {
-            refused
-                .iter()
-                .find(|ours| ours.from == gap.from && readable(&ours.to))
-                .and_then(|ours| ours.to.clone())
-                .unwrap_or_else(|| place.clone())
-        };
+        let end_of = |gap: &sink::Gap| remembered_end(gap).unwrap_or_else(|| place.clone());
         let settling = self
             .erasing()
             .record_gaps(mapping, &|kept| {
@@ -1206,7 +1221,7 @@ impl SinkEngine {
                 let why = refused.reason();
                 tracing::info!(%lane, "a gap's end is not settled now ({why}); the next read while this process holds the slot settles it");
                 self.gaps_unsettled.store(true, Ordering::Release);
-                self.observer.on_lane_gaps(&lane, &gaps);
+                self.observer.on_lane_gaps(&lane, &heard(&gaps));
                 return Ok(());
             }
         };
