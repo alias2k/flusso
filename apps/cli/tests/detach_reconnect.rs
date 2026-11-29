@@ -574,9 +574,14 @@ async fn one_index_whose_records_cant_be_read_answers_starting_while_its_sibling
     // `200`), a closed index the whole request.
     assert!(blocked.1.contains("cluster_block_exception"), "{blocked:?}");
     assert!(closed.1.contains("index_closed_exception"), "{closed:?}");
-    // A shard not ready for one index's records alone holds its siblings
-    // today (#502): that answer goes back into this list with its fix.
-    for (round, (status, body)) in [blocked, closed].into_iter().enumerate() {
+    // A shard not ready, as OpenSearch answers it while the meta index's
+    // primary is still allocating: retried by each read for up to its whole
+    // bound, it holds only that index's lane (#502).
+    let not_ready = (
+        503,
+        r#"{"error":{"type":"no_shard_available_action_exception","reason":"No shard available"},"status":503}"#,
+    );
+    for (round, (status, body)) in [not_ready, blocked, closed].into_iter().enumerate() {
         let ids = format!("\"detach:{alias}\"");
         proxy.rule(move |seen| {
             if seen.path.contains("_mget") && seen.body.contains(&ids) {
@@ -632,8 +637,10 @@ async fn one_index_whose_records_cant_be_read_answers_starting_while_its_sibling
                 )
             }
         };
+        let asked = Instant::now();
         let (code, body) = ask("u", "10000").await;
         assert_eq!(code, 200, "{status}: the sibling passes: {body}");
+        let sibling = asked.elapsed();
         let (code, body) = ask("t", "2000").await;
         assert_eq!(
             (code, body["reason"].as_str()),
@@ -641,10 +648,19 @@ async fn one_index_whose_records_cant_be_read_answers_starting_while_its_sibling
             "{status}: {body}"
         );
         assert!(flusso.running(), "{status}: {}", flusso.stderr());
+        let lanes =
+            live::status(flusso.public).await.unwrap_or_default()["sinks"]["primary"]["lanes"]
+                .clone();
+        eprintln!("{status}: u searchable after {sibling:?}; t answers starting; lanes {lanes}");
 
         proxy.heal();
+        let healed = Instant::now();
         let (code, body) = ask("t", "30000").await;
         assert_eq!(code, 200, "{status}: it recovers once readable: {body}");
+        eprintln!(
+            "{status}: t searchable {:?} after its records read again",
+            healed.elapsed()
+        );
     }
     live::assert_index_equals_table(&os_url, &alias, &pool).await;
     flusso.stop();
