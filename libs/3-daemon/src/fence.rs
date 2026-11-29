@@ -561,17 +561,16 @@ impl Fence {
     /// so it vouches as it reaches. A lane that was neither keeps what it
     /// served: a rebuild that staging found was heard before the lane opens.
     fn attached(&self, lane: &LaneKey) {
-        if let Some(furthest) = self.inner.lanes.get(lane) {
-            lock(furthest).restaging = false;
-        }
         self.serve(lane, |furthest| match furthest.serving {
             Serving::Detached { .. } | Serving::Pending => Serving::Writes,
             other => other,
         });
     }
 
-    /// `lane` is staged again later, its records unread or its index not
-    /// ensured: until it opens, `started` doesn't serve it.
+    /// `lane`'s last health is `restaging` (`true`: a staging left it out,
+    /// its records unread or its index not ensured, and `started` doesn't
+    /// serve it while it isn't served yet) or another (`false`), as each
+    /// health event says.
     fn restaging(&self, lane: &LaneKey, restaging: bool) {
         if let Some(furthest) = self.inner.lanes.get(lane) {
             lock(furthest).restaging = restaging;

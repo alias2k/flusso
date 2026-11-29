@@ -2186,3 +2186,42 @@ async fn a_served_lane_staged_again_keeps_serving() {
         reached("40")
     );
 }
+
+/// What breaking `Observer::on_sink_started`'s contract does (#505): a lane
+/// reported `Restaging` only after its sink started was already served, so a
+/// rebuild its later staging finds freezes at the new stream's start and a
+/// wait on a change the previous process wrote into it passes. The engine
+/// asserts the order in `SinkEngine::staged`; this pins why it must.
+#[tokio::test(start_paused = true)]
+async fn a_restaging_report_after_the_sink_started_breaks_the_contract_and_vouches() {
+    let rig = fence_unstaged(&["users"], &["primary"]);
+    let gate = unread(&rig).await;
+    rig.observer.on_sink_started(&sink("primary"));
+    rig.observer.on_lane_health(&lane("primary"), &left_out());
+    rig.source.idle_to(40);
+    let rereads = gate.inner.rereads.get().unwrap();
+    rereads.read(&lane("primary"), rereads.read_begins());
+    rig.observer
+        .on_index_rebuilding(&sink("primary"), &index("users"));
+    rig.observer
+        .on_lane_health(&lane("primary"), &engine::LaneHealth::Open);
+    let got = gate.wait(&request("30", FenceLevel::Applied, None)).await;
+    assert!(matches!(got, Ok(FenceOutcome::Reached { .. })), "{got:?}");
+}
+
+/// What breaking `Observer::on_lane_health`'s contract does (#505): an `Open`
+/// for a lane no staging staged serves it, records read or not of what it
+/// writes into. The engine reports `Open` only once a staging staged the
+/// lane; this pins why it must.
+#[tokio::test(start_paused = true)]
+async fn an_open_report_before_any_staging_breaks_the_contract_and_serves_the_lane() {
+    let rig = fence_unstaged(&["users"], &["primary"]);
+    let gate = unread(&rig).await;
+    rig.observer
+        .on_lane_health(&lane("primary"), &engine::LaneHealth::Open);
+    rig.source.idle_to(40);
+    let rereads = gate.inner.rereads.get().unwrap();
+    rereads.read(&lane("primary"), rereads.read_begins());
+    let got = gate.wait(&request("30", FenceLevel::Applied, None)).await;
+    assert!(matches!(got, Ok(FenceOutcome::Reached { .. })), "{got:?}");
+}
