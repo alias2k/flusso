@@ -2279,6 +2279,15 @@ Found live by slice 3 (F1). A reattach wrote its gap on the seed marker, and ens
   - with the fix, every run passes at 50,000 cases: `every_lane_vouches_only_for_what_it_holds` `1984811802829234053`, `14380666573186837233`, `9539276759689054117`; `a_single_process_never_stops` `13750849662118661801`, `10784358418937530637`, `11392335920556901219`;
   - a first world sent a change ahead of its lane's late `Attached`, which the builder never does; seed `3714444360106556370` found it (a change after the attach discarded as the detached lane's), and the world now sends a held `Attached` before anything later of its lane (pinned `a_late_attached_comes_before_anything_later_of_its_lane`).
 
+### #499 and #502 together
+
+The owner made the two one branch. Where they meet:
+
+- **A reattach, and an `Attached`, wait for their lane's own read after an opening** (`start_reattaches`, `take_attached`, both through `waits_for_its_read`): the gate stands on records read under the opening held now, and #502 reads each lane on its own.
+- **An attach end the gate refused survives a per-lane restage.** The engine remembers it (`refused_ends`) for the life of the process; a lane whose read fails is restaged alone (#502), and the read after its restage writes the attach's place. On #503's branch alone the next failed read failed the run instead; `an_attach_end_refused_for_unreadable_records_is_written_once_they_read` changed meaning with it.
+- **The sink-wide failure rule with a reattach waiting**: every lane's read failing alike fails the sink's run; the waiting reattach is answered (not `Started`), with nothing written.
+- **The world** holds every rule at once: `served_unread` (#506), no gap change and no stamped marker write with no stream held, a lane written only after its own read (`HoldRead`, `OneReadHeld`), and late attaches (`AttachesLate`, `AttachAfterTheEnd`); pinned `a_late_attached_and_a_held_read_hold_every_rule_at_once`.
+
 ### Decided by the owner on 2026-11-26, from the review of step 2
 
 **O29: can a process that staged before another one's detach keep the lane attached? (S3)**

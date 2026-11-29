@@ -2204,7 +2204,16 @@ is the one concrete piece.
   login) the sink's run fails, as before #502, for the daemon's backoff and `last_error`; a detached
   lane's failure leaves it unread (`given_up`). A lane's read starts only once no write of its
   records is out (`records_in_flight`; a checkpoint starting while it is out is harmless, the read
-  being judged by who wrote), and its restage and `Attached` wait for its read (`lane_reading`). A
+  being judged by who wrote), and its restage and `Attached` wait for its read (`lane_reading`,
+  `waits_for_its_read`: the attach's end is a gated gap write and stands on it). Where #499 and #502
+  meet: a reattach and an `Attached` wait for their lane's read after an opening; an attach end the
+  gate refused (`refused_ends`) survives the lane's per-lane restage and is written at the attach's
+  place by the read after it; a reattach waiting when every lane's read fails alike is answered as
+  the sink's run fails (guards: `a_reattach_waits_for_its_lanes_read_after_an_opening`,
+  `an_attached_waits_for_its_lanes_read_after_an_opening`,
+  `a_reattach_waiting_when_the_sink_fails_is_answered`,
+  `an_attach_end_refused_for_unreadable_records_is_written_once_they_read`, the world's
+  `a_late_attached_and_a_held_read_hold_every_rule_at_once`). A
   lane stored open while unread (`store_lane`, `opened_unread`) is read in the same go, which clears
   `opened_unread` (`unread_taken_in`), so no second full read follows. `advance` asserts (debug)
   that no lane counts unhealthy while every lane is open. The daemon's first staging is unchanged:
