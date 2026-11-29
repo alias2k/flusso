@@ -2222,8 +2222,10 @@ struct World {
     /// The attaches the builder made are published only at the next stream
     /// end (`Event::AttachesLate`).
     late: bool,
-    /// Those attaches, by lane and attempt, waiting for that end.
-    late_attaches: Vec<(LaneKey, u64)>,
+    /// Those attaches, by lane and attempt, waiting for that end. The
+    /// builder publishes an `Attached` at the attach, before anything later
+    /// of its lane, so anything else sent on that lane first sends it.
+    late_attaches: std::sync::Mutex<Vec<(LaneKey, u64)>>,
 }
 
 /// One process's pipeline over the stores.
@@ -2342,7 +2344,7 @@ impl World {
             committed: vec![Vec::new(); 4],
             panics: Vec::new(),
             late: false,
-            late_attaches: Vec::new(),
+            late_attaches: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -2383,7 +2385,7 @@ impl World {
         self.holding.holds.store(false, Ordering::SeqCst);
         // An attach of the stopped process's builder dies with it.
         self.late = false;
-        self.late_attaches.clear();
+        self.late_attaches.lock().unwrap().clear();
         let pipeline = Pipeline::new(confirmed, &self.stores, self.skip_backfill);
         self.source = pipeline.source;
         self.progress = pipeline.progress;
@@ -2525,7 +2527,7 @@ impl World {
                             self.attached_at[lane].push((self.tick, self.horizon));
                         }
                         if self.late {
-                            self.late_attaches.push((key, attempt));
+                            self.late_attaches.lock().unwrap().push((key, attempt));
                         } else {
                             self.send(&key, LaneItem::Attached { attempt });
                         }
@@ -2925,6 +2927,28 @@ impl World {
     /// got). Unconstrained: a world step sends a whole replay in one poll,
     /// and tokio's per-poll budget would answer a send with room pending.
     fn send(&self, key: &LaneKey, item: LaneItem) {
+        self.send_late(Some(key));
+        self.publish_now(key, item);
+    }
+
+    /// Send the `Attached` held for `key`'s lane, or for every lane:
+    /// whether any was sent.
+    fn send_late(&self, key: Option<&LaneKey>) -> bool {
+        let late: Vec<(LaneKey, u64)> = {
+            let mut held = self.late_attaches.lock().unwrap();
+            let (now, kept) = std::mem::take(&mut *held)
+                .into_iter()
+                .partition(|(of, _)| key.is_none_or(|key| key == of));
+            *held = kept;
+            now
+        };
+        for (of, attempt) in &late {
+            self.publish_now(of, LaneItem::Attached { attempt: *attempt });
+        }
+        !late.is_empty()
+    }
+
+    fn publish_now(&self, key: &LaneKey, item: LaneItem) {
         let lane = self.stream.lane(key).unwrap();
         match tokio::task::unconstrained(lane.producer.publish(item)).now_or_never() {
             Some(Ok(())) => {}
@@ -3151,9 +3175,7 @@ impl World {
         // An attach published late with no stream end since: published as
         // it would have been, before this opening.
         self.late = false;
-        for (key, attempt) in std::mem::take(&mut self.late_attaches) {
-            self.send(&key, LaneItem::Attached { attempt });
-        }
+        self.send_late(None);
         // A commit point a process reached as it was stopped (a reattach a
         // released hold let go on) is settled by this opening's read.
         self.note_reattach_commits();
@@ -3283,11 +3305,7 @@ async fn run(events: Vec<Event>, solo: bool) -> std::result::Result<usize, TestC
                 // taken after it, while the capture still places the lanes
                 // (Postgres's keeps its positions across streams).
                 world.late = false;
-                let late = std::mem::take(&mut world.late_attaches);
-                if !late.is_empty() {
-                    for (key, attempt) in late {
-                        world.send(&key, LaneItem::Attached { attempt });
-                    }
+                if world.send_late(None) {
                     world.settle().await;
                 }
                 world.source.close();
@@ -5776,4 +5794,27 @@ fn an_attached_taken_after_the_stream_ended_writes_no_gap_end() {
         replay(vec![Event::AttachAfterTheEnd { lane: 0, jump }]);
     }
     replay_solo(vec![Event::AttachAfterTheEnd { lane: 0, jump: 0 }]);
+}
+
+/// The world's own model of a late `Attached`: a change published on the lane
+/// after the attach comes after its `Attached`, as the builder publishes
+/// them. Shrunk from seed `3714444360106556370` at 50,000 cases, which a world
+/// that sent a later change first failed (a change after the attach
+/// discarded as the detached lane's).
+#[test]
+fn a_late_attached_comes_before_anything_later_of_its_lane() {
+    replay(vec![
+        Event::Unheld {
+            lane: 0,
+            rebuild: false,
+            then: 0,
+        },
+        Event::ReindexThenNoBackfill {
+            lane: 2,
+            skip: false,
+        },
+        Event::AttachesLate,
+        Event::Reattach { sink: 0, index: 0 },
+        Event::Apply { index: 0 },
+    ]);
 }
