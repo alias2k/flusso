@@ -2201,7 +2201,10 @@ is the one concrete piece.
   the port's default for other sinks reads each index alone, at most 8 at once. A batch still out for
   an earlier opening is given up (`give_up_reads_before`, aborted; its lanes land as
   `Outcome::GaveUp`, or as `Read` when the answer was handed over first, dropped alike: `abandoned`
-  counts in `writing()`), so the lanes are read under the new one at once. Nothing of a lane is
+  counts in `writing()`), so the lanes are read under the new one at once. A read is judged
+  (`judged`, another process's change included) when it lands and only while it counts: a given-up
+  one's answer can predate this process's own writes since (guard
+  `a_read_given_up_for_a_newer_opening_stops_nothing_whatever_it_found`). Nothing of a lane is
   granted, seeded or substituted until its own read under the held opening, nor while its read is
   due or out, even once the stream ended meanwhile, as `main`'s read held the run (`Run::unread`,
   checked in `pick`, `runnable_complete` and `awaits_a_substitute`; guards
