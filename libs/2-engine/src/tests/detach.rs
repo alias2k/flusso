@@ -4708,6 +4708,76 @@ fn release(slot: &Mutex<Option<Arc<tokio::sync::Semaphore>>>, gate: &tokio::sync
 
 /// The sixth re-check, B-1: the slot is checked immediately before each
 /// request that may erase a record, not once ahead of the awaits before it.
+/// What a test sink keeps of `index`: its record, its marker's gaps, the gap
+/// writes, the ensures and the forgets, as a reattach could change them.
+fn kept_of(sink: &Gate, index: &str) -> String {
+    format!(
+        "{:?} | {:?} | {:?} | {:?} | {:?}",
+        sink.kept.lock().unwrap().get(index),
+        sink.marker_gaps.lock().unwrap().get(index),
+        sink.gaps.lock().unwrap(),
+        sink.ensured.lock().unwrap(),
+        sink.forgotten.lock().unwrap(),
+    )
+}
+
+/// #499: a reattach refused for the slot writes nothing: not its gap on the
+/// marker, not its ensure, not its forget. Refused at once, with no stream
+/// held; and refused once the stream ends while it waits in its ensure,
+/// before its gap is written.
+#[tokio::test(start_paused = true)]
+async fn a_reattach_refused_for_the_slot_writes_nothing() {
+    for ends_mid_way in [false, true] {
+        let rig = Rig::new(64);
+        rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+        let (_engine, task, control) = detached_live_only(&rig).await;
+        let gate = ends_mid_way.then(|| held_gate(&rig.sink.ensure_gate));
+        if !ends_mid_way {
+            rig.rereads.closed();
+        }
+        let before = kept_of(&rig.sink, "users");
+        let (reply, verdict) = crate::Reply::new();
+        control
+            .send(SinkControl::Reattach {
+                index: users(),
+                reply,
+            })
+            .await
+            .unwrap();
+        if let Some(gate) = &gate {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            rig.rereads.closed();
+            release(&rig.sink.ensure_gate, gate);
+        }
+        let verdict = tokio::time::timeout(Duration::from_secs(10), verdict)
+            .await
+            .expect("a verdict")
+            .expect("answered");
+        assert!(
+            matches!(verdict, crate::ReattachVerdict::Refused(ref why) if why.contains("doesn't hold the slot")),
+            "ends mid-way {ends_mid_way}: {verdict:?}"
+        );
+        let after = kept_of(&rig.sink, "users");
+        if ends_mid_way {
+            // The ensure ran with the slot held; nothing after the slot went.
+            assert_eq!(
+                rig.sink.gaps.lock().unwrap().len(),
+                0,
+                "no gap written: {after}"
+            );
+            assert_eq!(
+                rig.sink.marker_gaps.lock().unwrap().get("users"),
+                None,
+                "{after}"
+            );
+            assert!(rig.sink.kept.lock().unwrap().get("users").is_some());
+        } else {
+            assert_eq!(after, before, "a refused reattach writes nothing");
+        }
+        task.abort();
+    }
+}
+
 /// A reattach that passed its check with the slot held waits in
 /// `ensure_index` while the stream ends: its delete is refused, and the
 /// record stays.

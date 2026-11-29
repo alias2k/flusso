@@ -555,50 +555,65 @@ async fn records(
     )
 }
 
-/// A process kept off the slot while another holds it: its `reindex` of the
-/// detached index waits (the lane stays detached, saying the rebuild waits
-/// for the slot) and changes no record.
+/// A process kept off the slot while another holds it. On a sink that can
+/// rebuild, its `reindex` of the detached index waits (the lane stays
+/// detached, saying the rebuild waits for the slot); on one that can't, its
+/// `reattach` is refused (#499). Neither changes a record.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires docker"]
-async fn a_process_without_the_slot_waits_its_reindex_and_changes_no_record() {
-    let (_pg, pg_url) = live::postgres(&[]).await;
-    let (_os, os_url) = common::start_opensearch().await;
-    let proxy_a = OsProxy::start(&os_url).await;
-    let pool = live::pool(&pg_url).await;
-    live::insert(&pool, 1..=20, "before").await;
-    let a_project = Project::new("unheld", &pg_url, &proxy_a.url, "");
-    let b_project = Project::new("unheld", &pg_url, &os_url, "");
-    let mut a = Flusso::start(&a_project, &[]).await;
-    a.until_seeded().await;
-    let alias = live::hash_alias(&os_url).await;
-    live::detach_while_running(&mut a, &proxy_a, &os_url, &pool, 1000).await;
-    let mut b = Flusso::spawn(&b_project, &[]);
-    b.until_log("is in use by Postgres backend", Duration::from_secs(60))
-        .await;
-    b.until_lane("detached").await;
-    let before = records(&os_url, &alias).await;
+async fn a_process_without_the_slot_waits_its_reindex_refuses_its_reattach_and_changes_no_record() {
+    for rebuild in [true, false] {
+        let (_pg, pg_url) = live::postgres(&[]).await;
+        let (_os, os_url) = common::start_opensearch().await;
+        let proxy_a = OsProxy::start(&os_url).await;
+        let pool = live::pool(&pg_url).await;
+        live::insert(&pool, 1..=20, "before").await;
+        let sink = if rebuild { "" } else { "backfill = false" };
+        let a_project = Project::new("unheld", &pg_url, &proxy_a.url, sink);
+        let b_project = Project::new("unheld", &pg_url, &os_url, sink);
+        let mut a = Flusso::start(&a_project, &[]).await;
+        if rebuild {
+            a.until_seeded().await;
+        } else {
+            a.until_lane("open").await;
+        }
+        let alias = live::hash_alias(&os_url).await;
+        live::detach_while_running(&mut a, &proxy_a, &os_url, &pool, 1000).await;
+        let mut b = Flusso::spawn(&b_project, &[]);
+        b.until_log("is in use by Postgres backend", Duration::from_secs(60))
+            .await;
+        b.until_lane("detached").await;
+        let before = records(&os_url, &alias).await;
 
-    let (ok, out, err) = b.admin(&["reindex", "t"]);
-    assert!(ok, "the reindex is queued: {out} {err}");
-    // A detached index's rebuild waits: its lane stays detached, saying why.
-    let status = b
-        .until_status("the rebuild waits", Duration::from_secs(60), |s| {
-            live::lane_reason(s).contains("the rebuild waits")
-        })
-        .await;
-    assert_eq!(
-        status["sinks"]["primary"]["lanes"]["t"]["health"],
-        "detached"
-    );
-    let reason = live::lane_reason(&status);
-    assert!(reason.contains("doesn't hold the slot"), "{reason}");
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    assert_eq!(records(&os_url, &alias).await, before, "no record changes");
-    assert!(b.running() && a.running(), "{}", b.stderr());
-    // B never held a stream: its stop can hand no position over.
-    b.signal("TERM");
-    b.exit_within(Duration::from_secs(60));
-    a.stop();
+        if rebuild {
+            let (ok, out, err) = b.admin(&["reindex", "t"]);
+            assert!(ok, "the reindex is queued: {out} {err}");
+            // A detached index's rebuild waits: its lane stays detached,
+            // saying why.
+            let status = b
+                .until_status("the rebuild waits", Duration::from_secs(60), |s| {
+                    live::lane_reason(s).contains("the rebuild waits")
+                })
+                .await;
+            assert_eq!(
+                status["sinks"]["primary"]["lanes"]["t"]["health"],
+                "detached"
+            );
+            let reason = live::lane_reason(&status);
+            assert!(reason.contains("doesn't hold the slot"), "{reason}");
+        } else {
+            let (ok, out, err) = b.admin(&["reattach", "t", "--sink", "primary", "--accept-gap"]);
+            assert!(!ok, "the reattach is refused: {out}");
+            assert!(err.contains("slot"), "says why: {err}");
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(records(&os_url, &alias).await, before, "no record changes");
+        assert!(b.running() && a.running(), "{}", b.stderr());
+        // B never held a stream: its stop can hand no position over.
+        b.signal("TERM");
+        b.exit_within(Duration::from_secs(60));
+        a.stop();
+    }
 }
 
 /// Server-side slot release. A gap whose end is unknown (a reattach killed

@@ -1017,9 +1017,19 @@ impl sink::Records for Store {
         if fails == Some(false) {
             return Err(Self::failed(false));
         }
+        let kept = self.peek(of).gaps.len();
         let gaps = self
             .write(of, true, |meta| meta.record_gaps(of, decide, stamp))
             .map_err(sink::SinkError::Write)?;
+        // #499: an operation refused for the slot changes no document. A gap
+        // is added only by a reattach, which is refused with no stream held;
+        // settling or completing one's end changes an entry, never adds one.
+        if !self.holding.holds() && gaps.len() > kept {
+            self.violations.lock().unwrap().push(format!(
+                "a gap added to {of} with no stream held: a reattach refused for the slot \
+                 writes nothing ({gaps:?})"
+            ));
+        }
         if killed == Some(true) {
             self.hang().await;
         }
@@ -5637,5 +5647,22 @@ fn another_process_dropping_a_change_a_reattach_gave_up_takes_nothing_more() {
             searchable: false,
             at: 111,
         },
+    ]);
+}
+
+/// #499, the world's rule since: an operation refused for the slot changes
+/// no document. Shrunk from the first run of the rule, seed
+/// `169277795980681971` at 5,000 cases: a reattach asked while no stream is
+/// held wrote its gap on the marker before its record's delete was refused.
+#[test]
+fn a_reattach_refused_for_the_slot_writes_no_gap() {
+    replay(vec![
+        Event::Release { sink: 0 },
+        Event::Unheld {
+            lane: 1,
+            rebuild: false,
+            then: 0,
+        },
+        Event::LiveOnlyBesideMoved { lane: 1 },
     ]);
 }
