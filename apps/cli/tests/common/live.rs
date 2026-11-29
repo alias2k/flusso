@@ -7,7 +7,8 @@
 //!   per request: forward it, answer `503`, answer any status and body, hold
 //!   it (or only its answer) until released, delay it, answer it late, answer
 //!   a `_bulk` as if its target were gone, or never answer. It records every
-//!   request and the status it was answered with.
+//!   request and the status it was answered with; `cut` drops what a delay
+//!   holds, so a killed process's writes in flight never land.
 //! - [`PgProxy`]: TCP in front of Postgres; `sever` closes flusso's side of
 //!   every connection open then and keeps the server's side, so the server's
 //!   walsender holds the slot until `wal_sender_timeout`.
@@ -141,6 +142,8 @@ struct ProxyState {
     released: watch::Sender<u64>,
     /// Held requests are answered as refused whole when released.
     fail_held: AtomicBool,
+    /// Delayed requests waking after this are dropped, never forwarded.
+    cut: AtomicBool,
 }
 
 /// An HTTP/1.1 proxy in front of OpenSearch. Enough HTTP for flusso's
@@ -161,6 +164,7 @@ impl OsProxy {
             rule: Mutex::new(None),
             released: watch::channel(0).0,
             fail_held: AtomicBool::new(false),
+            cut: AtomicBool::new(false),
         });
         let client = reqwest::Client::new();
         let target = target.to_owned();
@@ -200,6 +204,12 @@ impl OsProxy {
     pub(crate) fn release_failing(&self) {
         self.state.fail_held.store(true, Ordering::SeqCst);
         self.state.released.send_modify(|n| *n += 1);
+    }
+
+    /// Drop every request a delay still holds, and every later one it
+    /// delays: what a killed process had in flight never lands.
+    pub(crate) fn cut(&self) {
+        self.state.cut.store(true, Ordering::SeqCst);
     }
 
     /// Every request seen so far.
@@ -310,7 +320,12 @@ async fn serve_http(
                     continue;
                 }
             }
-            Act::Delay(millis) => tokio::time::sleep(Duration::from_millis(millis)).await,
+            Act::Delay(millis) => {
+                tokio::time::sleep(Duration::from_millis(millis)).await;
+                if state.cut.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+            }
             Act::Pass
             | Act::Refuse
             | Act::Missing

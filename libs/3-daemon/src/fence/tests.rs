@@ -1224,6 +1224,84 @@ fn in_gap(position: &str, from: &str, to: Option<&str>) -> Result<FenceOutcome, 
     })
 }
 
+/// #499's second point. A detach during a rebuild records no place where
+/// reads stood (#498), so its reattach's gap starts at an unknown position
+/// and refuses every position up to its end: one the rebuild's freeze still
+/// vouched while the lane was detached is refused once the lane is
+/// reattached. The documented behaviour, kept: it never vouches for a change
+/// the old generation lacks, and it is the answer a process gives after a
+/// restart too, when the freeze is no longer remembered and the detach
+/// itself vouches for nothing.
+#[tokio::test(start_paused = true)]
+async fn a_gap_with_no_start_refuses_up_to_its_end_what_the_detach_still_vouched() {
+    let rig = fence(&["primary"]);
+    let before = rig.source.emit(10);
+    rig.route(before);
+    rig.applied("primary", before);
+    rig.searchable("primary", before);
+    rig.observer
+        .on_index_rebuilding(&sink("primary"), &index("users"));
+    rig.observer.on_lane_health(
+        &lane("primary"),
+        &engine::LaneHealth::Detached {
+            since: Instant::now(),
+            reason: "blocked".to_owned(),
+            through: None,
+        },
+    );
+    rig.progress.detach(&lane("primary"));
+    // The live-only put-back ends the rebuild before any reattach.
+    rig.observer.on_lane_rebuild(&lane("primary"), None, None);
+    for level in [FenceLevel::Applied, FenceLevel::Searchable] {
+        assert!(
+            matches!(
+                rig.fence.wait(&request("10", level, None)).await,
+                Ok(FenceOutcome::Reached { .. })
+            ),
+            "{level}: the rebuild's freeze is vouched while detached"
+        );
+    }
+    let dropped = rig.source.emit(20);
+    rig.route(dropped);
+    rig.progress.routed(dropped);
+    assert_eq!(
+        rig.progress.attach(&lane("primary"), 1),
+        engine::Attach::Attached
+    );
+    rig.observer
+        .on_lane_gaps(&lane("primary"), &[gap(None, Some("20"))]);
+    rig.observer
+        .on_lane_health(&lane("primary"), &engine::LaneHealth::Open);
+    let after = rig.source.emit(30);
+    rig.route(after);
+    rig.applied("primary", after);
+    rig.searchable("primary", after);
+
+    for level in [FenceLevel::Applied, FenceLevel::Searchable] {
+        for inside in ["10", "11", "20"] {
+            assert_eq!(
+                rig.fence.wait(&request(inside, level, None)).await,
+                Ok(FenceOutcome::InGap {
+                    position: inside.to_owned(),
+                    lanes: vec![(
+                        lane("primary"),
+                        FenceGap {
+                            from: None,
+                            to: Some("20".to_owned()),
+                        },
+                    )],
+                }),
+                "{level}: {inside} is inside a gap with no start"
+            );
+        }
+        assert_eq!(
+            rig.fence.wait(&request("21", level, None)).await,
+            reached("30"),
+            "{level}: past the gap"
+        );
+    }
+}
+
 /// Review of step 3, S3, for `reattach --accept-gap`: the lane vouches as
 /// usual from its attach on and as before up to its detach; a position
 /// inside the gap between them is refused at once, naming the gap. After a

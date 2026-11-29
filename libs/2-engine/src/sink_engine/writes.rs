@@ -140,7 +140,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use futures::FutureExt;
-use futures::future::BoxFuture;
+use futures::future::{AbortHandle, BoxFuture};
 use kernel::{Envelope, IndexName, Position};
 use sink::{CaughtUp, Visibility, WriteReport};
 use stream::{
@@ -360,6 +360,34 @@ enum Outcome {
     /// An owed seed (`land_owed_seeds`); refused when this process held no
     /// slot right before it.
     OwedSeed(std::result::Result<sink::Result<()>, super::slot::NotHeld>),
+    /// A lane's records, read again once the slot is held (#502), as found:
+    /// judged when it lands, unless given up meanwhile (its answer can be
+    /// older than this process's own writes since).
+    Read(sink::Result<sink::Detachment>),
+    /// A lane's read given up for a newer opening, whose answer counts for
+    /// nothing, or one its batch ended without answering.
+    GaveUp,
+    /// A read again's batch delivered every answer it had.
+    BatchDone,
+}
+
+/// The read again of every lane's records after an opening (O29): each lane
+/// is read in a flight of its own, so one index's slow or failed read holds
+/// only its own lane (#502).
+struct ReadAgain {
+    /// The opening the reads count for.
+    read_at: u64,
+    /// The lanes still to read.
+    due: Vec<usize>,
+    /// Lanes whose read failed, decided once the read again ends: each
+    /// restaged alone, or, when no lane's read got through, the sink's run
+    /// fails (`read_again_done`).
+    failed: Vec<(usize, IndexName, sink::SinkError)>,
+    /// Detached lanes whose read failed: left detached and unread, not taken
+    /// in again until the next opening.
+    given_up: Vec<usize>,
+    /// Some lane's read got through.
+    read: bool,
 }
 
 /// A lane waiting for its empty caught-up write: the item whose
@@ -402,6 +430,18 @@ pub(super) struct Run<'a> {
     refreshing: Vec<(u64, Refreshing)>,
     /// Lanes being staged again, by flight: they hold no write slot.
     restaging: Vec<(u64, usize)>,
+    /// The read again under way since the last opening, if any.
+    reading_again: Option<ReadAgain>,
+    /// Records reads in flight, one flight per lane waiting for its answer:
+    /// flight, lane, and the opening it counts for. They hold no write slot.
+    reading: Vec<(u64, usize, u64)>,
+    /// The requests that answer them, one flight per read again's batch
+    /// (`Records::detachments`): flight, the opening, and its abort. They
+    /// hold no write slot.
+    read_batches: Vec<(u64, u64, AbortHandle)>,
+    /// Reads and batches given up for a newer opening, still to land. They
+    /// hold no write slot.
+    abandoned: Vec<u64>,
     /// The sink's substitute lane, when the stream has one: fresh builds of
     /// parked lanes' items (stage 9). Without it a refused lane writes its
     /// own item again.
@@ -541,6 +581,10 @@ impl<'a> Run<'a> {
             engine,
             lanes,
             restaging: Vec::new(),
+            reading_again: None,
+            reading: Vec::new(),
+            read_batches: Vec::new(),
+            abandoned: Vec::new(),
             substitutes,
             superseding,
             holding,
@@ -744,6 +788,13 @@ impl<'a> Run<'a> {
     /// reindex once nothing is in flight, and start what may start. An error
     /// here is the run's failure: the caller lets the writes in flight finish.
     async fn advance(&mut self) -> Result<()> {
+        // The count of lanes not open drives the loop's fast paths: it is
+        // none whenever every lane is open.
+        debug_assert!(
+            self.unhealthy == 0 || !self.lanes.iter().all(|run| run.health.is_open()),
+            "{} lanes counted unhealthy with every lane open",
+            self.unhealthy
+        );
         // Another process changed the records (a read found it, here or in a
         // flight's staging): the deployment stops, with nothing more granted
         // and the lanes' reads under this stream uncounted.
@@ -756,6 +807,12 @@ impl<'a> Run<'a> {
         if !self.unacknowledged_held.is_empty() {
             self.acknowledge_held().await?;
         }
+        // The reads after an opening start before anything of a lane is
+        // taken up this turn (an `Attached`, a reattach, an owed rebuild),
+        // which waits for its own lane's read.
+        if self.reads_pending() {
+            self.read_again().await?;
+        }
         if !self.attached.is_empty() {
             self.take_attached().await?;
         }
@@ -766,8 +823,8 @@ impl<'a> Run<'a> {
         if !self.to_attach.is_empty() {
             self.send_attaches()?;
         }
-        if self.engine.reread_due() {
-            self.reread().await?;
+        if self.reads_pending() {
+            self.read_again().await?;
         }
         if !self.engine.stop.is_requested() {
             self.land_owed_seeds().await?;
@@ -1203,6 +1260,26 @@ impl<'a> Run<'a> {
             || self.detaching.iter().any(|(_, at)| *at == lane)
             || self.clearing.iter().any(|(_, at)| *at == lane)
             || self.owed_flying.iter().any(|(_, at, ..)| *at == lane)
+            || self.lane_reading(lane)
+    }
+
+    /// Whether `lane`'s records read is in flight.
+    fn lane_reading(&self, lane: usize) -> bool {
+        self.reading.iter().any(|(_, at, _)| *at == lane)
+    }
+
+    /// Whether a flight that writes `lane`'s records is out: a read of them
+    /// starts only once it returned, so a read never begins on a state from
+    /// before this process's own write. One that starts while the read is
+    /// out, a backfill's checkpoint, is harmless: the read is judged by who
+    /// wrote the records (`known`), and a checkpoint keeps the stamp.
+    fn records_in_flight(&self, lane: usize) -> bool {
+        self.lane_seeding(lane)
+            || self.recording.iter().any(|(_, at)| *at == lane)
+            || self.restaging.iter().any(|(_, at)| *at == lane)
+            || self.detaching.iter().any(|(_, at)| *at == lane)
+            || self.clearing.iter().any(|(_, at)| *at == lane)
+            || self.owed_flying.iter().any(|(_, at, ..)| *at == lane)
     }
 
     /// The flights holding a write slot: writes and seeds, not checkpoints;
@@ -1219,6 +1296,9 @@ impl<'a> Run<'a> {
             - self.restaging.len()
             - self.detaching.len()
             - self.clearing.len()
+            - self.reading.len()
+            - self.read_batches.len()
+            - self.abandoned.len()
             - refreshes
     }
 
@@ -1701,6 +1781,7 @@ impl<'a> Run<'a> {
                 && !self.lane_restaging(queued.lane)
                 && !self.lane_in_flight(queued.lane)
                 && self.grantable(queued.lane, now)
+                && !(self.reads_pending() && self.unread(queued.lane))
             {
                 return Some(at);
             }
@@ -1718,8 +1799,10 @@ impl<'a> Run<'a> {
         // One lane, nothing in flight, one kind waiting: no contest, no turn
         // to take, so the front is the pick. Unless another item could join it
         // in the write, nothing needs hashing, as with one item per write.
+        let reads_pending = self.reads_pending();
         if self.lanes.len() == 1
             && self.unhealthy == 0
+            && !(reads_pending && self.unread(0))
             && self.flying.is_empty()
             && self.seeding.is_empty()
             && !(self.live_waiting > 0 && self.backfill_waiting > 0)
@@ -1751,6 +1834,7 @@ impl<'a> Run<'a> {
                 self.lane_seeding(lane)
                     || self.lane_writes(lane) >= cap
                     || (self.unhealthy > 0 && !self.grantable(lane, now))
+                    || (reads_pending && self.unread(lane))
             })
             .collect();
         let mut earlier: Vec<HashSet<u64>> = vec![HashSet::new(); lanes];
@@ -2048,7 +2132,11 @@ impl<'a> Run<'a> {
                         }
                     ) && run.health.due <= now)
             });
-            if !ready || self.lane_in_flight(lane) || !self.engine.answers(&index, Some(ticket)) {
+            if !ready
+                || self.lane_in_flight(lane)
+                || self.waits_for_its_read(lane)
+                || !self.engine.answers(&index, Some(ticket))
+            {
                 continue;
             }
             self.owed_seed(index, ticket, lane).await?;
@@ -2301,6 +2389,28 @@ impl<'a> Run<'a> {
                 return self
                     .owed_seed_returned(landed.flight, result, landed.took)
                     .await;
+            }
+            Outcome::Read(found) => {
+                if let Some(at) = self.abandoned.iter().position(|id| *id == landed.flight) {
+                    self.abandoned.swap_remove(at);
+                    return Ok(());
+                }
+                return self.read_returned(landed.flight, found).await;
+            }
+            Outcome::GaveUp => {
+                if let Some(at) = self.abandoned.iter().position(|id| *id == landed.flight) {
+                    self.abandoned.swap_remove(at);
+                    return Ok(());
+                }
+                let unanswered = sink::SinkError::Read(
+                    "the records read ended with no answer for this index".to_owned(),
+                );
+                return self.read_returned(landed.flight, Err(unanswered)).await;
+            }
+            Outcome::BatchDone => {
+                self.read_batches.retain(|(id, ..)| *id != landed.flight);
+                self.abandoned.retain(|id| *id != landed.flight);
+                return Ok(());
             }
         };
         let Some(index) = self.flying.iter().position(|(id, _)| *id == landed.flight) else {
@@ -2742,6 +2852,13 @@ impl<'a> Run<'a> {
             && self.failure.is_none()
             && self.substitutes.is_some()
             && self.lanes.iter().any(|run| run.health.rebuild.is_some())
+            && !(self.reads_pending()
+                && (0..self.lanes.len()).any(|lane| {
+                    self.lanes
+                        .get(lane)
+                        .is_some_and(|run| run.health.rebuild.is_some())
+                        && self.unread(lane)
+                }))
     }
 
     /// Ask, for each lane parked on a refusal whose probe is due, for a fresh
@@ -2817,15 +2934,15 @@ impl<'a> Run<'a> {
         // O29: a substitute is written past `grant`, as its lane's probe: the
         // records are read again first when due, and a lane they detach
         // waits for it no more.
-        if self.engine.reread_due() {
-            self.reread().await?;
+        if self.reads_pending() {
+            self.read_again().await?;
         }
         let lane = self.lanes.iter().position(|run| run.key == substitute.lane);
         let front = lane.and_then(|lane| {
             let awaited = self.lanes.get(lane).is_some_and(|run| {
                 !run.health.is_open() && run.health.rebuild == Some(substitute.ticket)
             });
-            if !awaited || self.lane_in_flight(lane) {
+            if !awaited || self.lane_in_flight(lane) || self.unread(lane) {
                 return None;
             }
             self.window
@@ -3197,6 +3314,12 @@ impl<'a> Run<'a> {
     async fn start_reattaches(&mut self) -> Result<()> {
         self.reattaches = false;
         for lane in 0..self.lanes.len() {
+            // Its records are to be read, or being read: the reattach reads
+            // them itself, once that read returned.
+            if self.waits_for_its_read(lane) {
+                self.reattaches = true;
+                continue;
+            }
             let Some(run) = self.lanes.get_mut(lane) else {
                 continue;
             };
@@ -3230,109 +3353,429 @@ impl<'a> Run<'a> {
     /// and what a `fill` took may have been published after: nothing is
     /// written before the read (review of step 4, S5).
     async fn grant_once_read(&mut self) -> Result<()> {
-        if self.engine.reread_due() {
-            self.reread().await?;
+        if self.reads_pending() {
+            self.read_again().await?;
         }
         self.grant().await
     }
 
+    /// Whether a read again is due or under way: only then can a lane count
+    /// as unread while the slot is held.
+    fn reads_pending(&self) -> bool {
+        self.reading_again.is_some() || self.engine.reread_due()
+    }
+
+    /// Whether `lane`'s own read under the opening held now is still to
+    /// land while a read again is due or under way: nothing of the lane
+    /// starts before it, a write, a seed, a detach, a clear, a reattach or a
+    /// rebuild (#502, the review of #504, m3).
+    fn waits_for_its_read(&self, lane: usize) -> bool {
+        self.reads_pending() && self.unread(lane)
+    }
+
+    /// Whether `lane` waits for its records to be read: under the opening
+    /// held now (O29), or by a read again still to land for it, even once
+    /// the stream ended meanwhile, as `main`'s read held every lane. Nothing
+    /// of it is written before.
+    fn unread(&self, lane: usize) -> bool {
+        self.lanes.get(lane).is_some_and(|run| {
+            self.lane_reading(lane)
+                || self
+                    .reading_again
+                    .as_ref()
+                    .is_some_and(|again| again.due.contains(&lane))
+                || (self.engine.rereads.may_erase_records()
+                    && !self.engine.rereads.current(&run.key))
+        })
+    }
+
     /// Read every index's detach records again: the slot opened since they
-    /// were last read (O29). A lane they say is detached is taken as
-    /// detached before anything of it is written; one rebuilding by another
-    /// process is first put back to detached in the records (B-2), and a
-    /// failed demotion fails the run. A reattach's gap is heard, and
-    /// completed when it is still open. A failed read fails the run (its
-    /// restart stages, which reads), except on a detached lane, which stays
-    /// detached and unread. Run with no slot held too: what the records ask
-    /// that may erase waits for it (`Acted::Unheld`).
-    async fn reread(&mut self) -> Result<()> {
+    /// were last read (O29). Every lane still to read is read in one batch
+    /// (`start_reads`, `Records::detachments`), each decided when its own
+    /// answer lands (`read_landed`): one index's slow or failed read holds
+    /// only its own lane, nothing of a lane is written before its own read
+    /// (#502), and a sink with hundreds of indexes opens one request at a
+    /// time, with one wait for its store, not one per index (the second
+    /// review of #504). A read still out for an earlier opening is given up,
+    /// its answer counting for nothing now. A lane restaging is
+    /// read by its restage path (#471); one that opens unread while the
+    /// reads are out is read in the same go. Run with no slot held too: what
+    /// the records ask that may erase waits for it (`Acted::Unheld`).
+    async fn read_again(&mut self) -> Result<()> {
         // While no slot is held the read decides nothing: it is due again
         // once an opening returns (the cut of 2026-11-27).
         if !self.engine.rereads.may_erase_records() {
             return Ok(());
         }
         let read_at = self.engine.rereads.read_begins();
-        self.engine.settling_gaps();
-        for lane in 0..self.lanes.len() {
-            let Some(run) = self.lanes.get(lane) else {
-                continue;
-            };
-            // A restaging lane is read by its restage path, so a bad index
-            // never fails the sink's run (#471); it opens only once read
-            // under the current stream (`store_lane`).
-            if matches!(run.health.health, LaneHealth::Restaging { .. }) {
-                continue;
+        let same = self
+            .reading_again
+            .as_ref()
+            .is_some_and(|again| again.read_at == read_at);
+        if !same && self.engine.reread_due() {
+            self.engine.settling_gaps();
+            self.give_up_reads_before(read_at);
+            let due = (0..self.lanes.len())
+                .filter(|lane| !self.lane_restaging(*lane))
+                .collect();
+            self.reading_again = Some(ReadAgain {
+                read_at,
+                due,
+                failed: Vec::new(),
+                given_up: Vec::new(),
+                read: false,
+            });
+        } else if same {
+            let opened: Vec<usize> = (0..self.lanes.len())
+                .filter(|lane| self.unread_and_untaken(*lane, read_at))
+                .collect();
+            if let Some(again) = self.reading_again.as_mut() {
+                again.due.extend(opened);
             }
-            let key = run.key.clone();
-            let detached = run.health.health.is_detached();
-            let index = run.key.index.clone();
-            let Some(mapping) = self.engine.mappings.iter().find(|m| m.index == index) else {
-                continue;
-            };
-            let failed = |error| super::staging_failed(&index, error);
-            let found = match self.engine.read_records(mapping).await {
-                Ok(found) => found,
-                // Another process changed the records: the deployment stops.
-                Err(_) if self.engine.foreign_error().is_some() => {
-                    return Err(self.engine.foreign_error().unwrap_or_else(|| {
-                        failed(sink::SinkError::Write(
-                            "another process changed the records".to_owned(),
-                        ))
-                    }));
-                }
-                // A detached lane writes nothing: its read failing leaves it
-                // unread (answering nothing, opened by no attach) and never
-                // fails the run.
-                Err(error) if detached => {
-                    tracing::warn!(%index, sink = %self.engine.name, %error, "read again once the slot is held, the records of a detached index can't be read: it stays detached and unread");
-                    continue;
-                }
-                Err(error) => return Err(failed(error)),
-            };
-            // The one decision staging takes too (`act_on_records`), from
-            // records this process knows to be its own or unchanged.
-            let acted = self.engine.act_on_records(mapping, found, false).await;
-            if let Some(foreign) = self.engine.foreign_error() {
-                return Err(foreign);
-            }
-            match acted.map_err(failed)? {
-                super::Acted::AsBefore { gaps } => {
-                    if !detached {
-                        self.engine
-                            .known_gaps(mapping, gaps, true)
-                            .await
-                            .map_err(failed)?;
-                        self.engine.heard_rebuild(&index);
+            self.engine.unread_taken_in();
+        }
+        self.start_reads().await?;
+        self.read_again_done()
+    }
+
+    /// Whether `lane` is unread under `read_at` and not in its read again:
+    /// not due, not being read, not failed or given up there, and not
+    /// restaging (its restage reads).
+    fn unread_and_untaken(&self, lane: usize, read_at: u64) -> bool {
+        let Some(again) = self.reading_again.as_ref() else {
+            return false;
+        };
+        !self.lane_restaging(lane)
+            && !again.due.contains(&lane)
+            && !again.given_up.contains(&lane)
+            && !again.failed.iter().any(|(at, ..)| *at == lane)
+            && !self
+                .reading
+                .iter()
+                .any(|(_, at, under)| *at == lane && *under == read_at)
+            && self
+                .lanes
+                .get(lane)
+                .is_some_and(|run| !self.engine.rereads.current(&run.key))
+    }
+
+    /// Give up every read out for an opening before `read_at`: what it
+    /// finds counts for nothing now, and the lane is read again under the
+    /// new one at once. Nothing is left behind: a read changes nothing until
+    /// its answer is decided.
+    fn give_up_reads_before(&mut self, read_at: u64) {
+        let (stale, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.reading)
+            .into_iter()
+            .partition(|(_, _, under)| *under < read_at);
+        self.reading = kept;
+        self.abandoned
+            .extend(stale.into_iter().map(|(flight, ..)| flight));
+        let (stale, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.read_batches)
+            .into_iter()
+            .partition(|(_, under, _)| *under < read_at);
+        self.read_batches = kept;
+        for (flight, _, abort) in stale {
+            abort.abort();
+            self.abandoned.push(flight);
+        }
+    }
+
+    /// Start the records read of every lane still to read, in one batch
+    /// (`Records::detachments`): one flight drives the request and hands each
+    /// lane its answer as it is decided, and each lane waits for its own
+    /// answer in a flight of its own, so one index's slow or failing records
+    /// hold only its lane. A lane waits while a write of its records is out;
+    /// one restaging meanwhile is left to its restage path.
+    async fn start_reads(&mut self) -> Result<()> {
+        let Some(again) = self.reading_again.as_ref() else {
+            return Ok(());
+        };
+        let read_at = again.read_at;
+        let left: Vec<usize> = again
+            .due
+            .iter()
+            .copied()
+            .filter(|lane| !self.lane_restaging(*lane))
+            .collect();
+        let (now, later): (Vec<usize>, Vec<usize>) = left
+            .into_iter()
+            .partition(|lane| !self.lane_reading(*lane) && !self.records_in_flight(*lane));
+        if let Some(again) = self.reading_again.as_mut() {
+            again.due = later;
+        }
+        let reads: Vec<(usize, kernel::IndexMapping)> = now
+            .into_iter()
+            .filter_map(|lane| {
+                let run = self.lanes.get(lane)?;
+                let mapping = self
+                    .engine
+                    .mappings
+                    .iter()
+                    .find(|mapping| mapping.index == run.key.index)?;
+                Some((lane, mapping.clone()))
+            })
+            .collect();
+        if reads.is_empty() {
+            return Ok(());
+        }
+        let engine = self.engine;
+        let mut answers = Vec::with_capacity(reads.len());
+        let mut waiting = Vec::with_capacity(reads.len());
+        for (lane, _) in &reads {
+            let (answer, waits) = futures::channel::oneshot::channel();
+            let flight = self.next_flight;
+            self.next_flight += 1;
+            self.reading.push((flight, *lane, read_at));
+            answers.push(Some(answer));
+            waiting.push(
+                async move {
+                    let started = Instant::now();
+                    let outcome = match waits.await {
+                        Ok(found) => Outcome::Read(found),
+                        Err(futures::channel::oneshot::Canceled) => Outcome::GaveUp,
+                    };
+                    Landed {
+                        flight,
+                        outcome,
+                        took: started.elapsed(),
                     }
                 }
-                super::Acted::Detached { why, through } => {
-                    // A detach of this lane whose outcome was unknown is
-                    // settled by this read, as staging settles it: a record
-                    // found is that detach having landed (another process's
-                    // would have stopped the deployment). Taking the lane
-                    // detached starts its state anew (`LaneState::detach`),
-                    // so its clear has nothing left to do (the review of
-                    // round 10, m-8).
-                    tracing::warn!(%index, sink = %self.engine.name, %why, "read again once the slot is held, the records say the index is detached: taken as detached before anything of it is written (O29)");
-                    self.detached(lane, why, through).await?;
-                }
-                super::Acted::KeepDetached => {}
-                // The slot went while reading: nothing decided, the read not
-                // counted; due again at the next opening.
-                super::Acted::Unheld { .. } => continue,
-                super::Acted::Ours | super::Acted::TookOver(_) => {}
-            }
-            // Decided with the slot held: a lane a start took as detached
-            // undecided is decided now.
-            self.engine.decided(&key);
-            if let Some(run) = self.lanes.get_mut(lane) {
-                run.health.undecided = false;
-            }
-            // The lane's state now follows its records: its read counts.
-            self.engine.rereads.read(&key, read_at);
+                .boxed(),
+            );
         }
-        self.engine.records_read(read_at);
+        let batch = self.next_flight;
+        self.next_flight += 1;
+        let mappings = reads.into_iter().map(|(_, mapping)| mapping).collect();
+        let (mut found, abort) = futures::stream::abortable(engine.read_records_many(mappings));
+        self.read_batches.push((batch, read_at, abort));
+        let drive = async move {
+            let started = Instant::now();
+            while let Some((at, answer)) = futures::StreamExt::next(&mut found).await {
+                if let Some(to) = answers.get_mut(at).and_then(Option::take) {
+                    let _ = to.send(answer);
+                }
+            }
+            Landed {
+                flight: batch,
+                outcome: Outcome::BatchDone,
+                took: started.elapsed(),
+            }
+        };
+        for waits in waiting {
+            if let Some(landed) = self.flights.start(waits) {
+                Box::pin(self.landed(landed)).await?;
+            }
+        }
+        if let Some(landed) = self.flights.start(drive.boxed()) {
+            Box::pin(self.landed(landed)).await?;
+        }
         Ok(())
+    }
+
+    /// The read again is done once every lane it took in was read, failed
+    /// or left out: the run needn't read again until the next opening. When
+    /// no lane's read got through and one failed, it is the sink's failure,
+    /// not the lanes' (the destination down, a refused login): the run
+    /// fails, as before #502, so the daemon's backoff and its error say so,
+    /// naming the sink and how many indexes failed. A one-index sink so
+    /// fails its run on any read failure after a reopen, as `main` did.
+    /// Otherwise each failed lane is staged again on its own.
+    fn read_again_done(&mut self) -> Result<()> {
+        let Some(again) = self.reading_again.as_ref() else {
+            return Ok(());
+        };
+        if !again.due.is_empty()
+            || self
+                .reading
+                .iter()
+                .any(|(_, _, under)| *under == again.read_at)
+        {
+            return Ok(());
+        }
+        let Some(again) = self.reading_again.take() else {
+            return Ok(());
+        };
+        if !again.read && !again.failed.is_empty() {
+            let count = again.failed.len();
+            let of = count + again.given_up.len();
+            let mut failed = again.failed.into_iter();
+            let Some((_, index, error)) = failed.next() else {
+                return Ok(());
+            };
+            let why = format!(
+                "no index's records could be read again once the slot was held ({count} of {of} \
+                 failed; the first, {index}: {error})"
+            );
+            tracing::warn!(sink = %self.engine.name, "{why}: the sink's run fails, and is started again after its backoff");
+            return Err(sink::SinkError::Read(format!("sink {}: {why}", self.engine.name)).into());
+        }
+        for (lane, _, error) in &again.failed {
+            self.left_unread(*lane, error);
+        }
+        self.engine.records_read(again.read_at);
+        let unread = (0..self.lanes.len()).any(|lane| {
+            !self.lane_restaging(lane)
+                && !again.given_up.contains(&lane)
+                && self
+                    .lanes
+                    .get(lane)
+                    .is_some_and(|run| !self.engine.rereads.current(&run.key))
+        });
+        if !unread {
+            self.engine.unread_taken_in();
+        }
+        Ok(())
+    }
+
+    /// A lane's records read returned: decided, then the read again goes on.
+    async fn read_returned(
+        &mut self,
+        flight: u64,
+        found: sink::Result<sink::Detachment>,
+    ) -> Result<()> {
+        let Some(at) = self.reading.iter().position(|(id, ..)| *id == flight) else {
+            return Ok(());
+        };
+        let (_, lane, read_at) = self.reading.swap_remove(at);
+        let mapping = self.lanes.get(lane).and_then(|run| {
+            self.engine
+                .mappings
+                .iter()
+                .find(|mapping| mapping.index == run.key.index)
+        });
+        let found = match mapping {
+            Some(mapping) => self.engine.judged(mapping, found, read_at),
+            None => found,
+        };
+        self.read_landed(lane, read_at, found).await?;
+        self.read_again_done()
+    }
+
+    /// Decide `lane` from its records, read for `read_at`. A lane they say is
+    /// detached is taken as detached before anything of it is written; one
+    /// rebuilding by another process is first put back to detached in the
+    /// records (B-2), and a failed demotion fails the run. A reattach's gap
+    /// is heard, and completed when it is still open. A failed read is noted
+    /// for the end of the read again (`read_again_done`); on a detached lane
+    /// it leaves the lane detached and unread. A lane failed or restaging
+    /// since its read began is not decided from it.
+    async fn read_landed(
+        &mut self,
+        lane: usize,
+        read_at: u64,
+        found: sink::Result<sink::Detachment>,
+    ) -> Result<()> {
+        if self.failure.is_some() || self.lane_restaging(lane) {
+            return Ok(());
+        }
+        let Some(run) = self.lanes.get(lane) else {
+            return Ok(());
+        };
+        let key = run.key.clone();
+        let detached = run.health.health.is_detached();
+        let index = run.key.index.clone();
+        let Some(mapping) = self.engine.mappings.iter().find(|m| m.index == index) else {
+            return Ok(());
+        };
+        let failed = |error| super::staging_failed(&index, error);
+        let found = match found {
+            Ok(found) => found,
+            Err(error) => {
+                // Another process changed the records: the deployment stops.
+                if let Some(foreign) = self.engine.foreign_error() {
+                    return Err(foreign);
+                }
+                // A detached lane writes nothing: its read failing leaves it
+                // unread (answering nothing, opened by no attach).
+                let again = self
+                    .reading_again
+                    .as_mut()
+                    .filter(|again| again.read_at == read_at);
+                if detached {
+                    tracing::warn!(%index, sink = %self.engine.name, %error, "read again once the slot is held, the records of a detached index can't be read: it stays detached and unread");
+                    if let Some(again) = again {
+                        again.given_up.push(lane);
+                    }
+                } else if let Some(again) = again {
+                    again.failed.push((lane, index.clone(), error));
+                } else {
+                    self.left_unread(lane, &error);
+                }
+                return Ok(());
+            }
+        };
+        if let Some(again) = self
+            .reading_again
+            .as_mut()
+            .filter(|again| again.read_at == read_at)
+        {
+            again.read = true;
+        }
+        // The one decision staging takes too (`act_on_records`), from
+        // records this process knows to be its own or unchanged.
+        let acted = self.engine.act_on_records(mapping, found, false).await;
+        if let Some(foreign) = self.engine.foreign_error() {
+            return Err(foreign);
+        }
+        match acted.map_err(failed)? {
+            super::Acted::AsBefore { gaps } => {
+                if !detached {
+                    self.engine
+                        .known_gaps(mapping, gaps, true)
+                        .await
+                        .map_err(failed)?;
+                    self.engine.heard_rebuild(&index);
+                }
+            }
+            super::Acted::Detached { why, through } => {
+                // A detach of this lane whose outcome was unknown is settled
+                // by this read, as staging settles it: a record found is that
+                // detach having landed (another process's would have stopped
+                // the deployment). Taking the lane detached starts its state
+                // anew (`LaneState::detach`), so its clear has nothing left
+                // to do (the review of round 10, m-8).
+                tracing::warn!(%index, sink = %self.engine.name, %why, "read again once the slot is held, the records say the index is detached: taken as detached before anything of it is written (O29)");
+                self.detached(lane, why, through).await?;
+            }
+            super::Acted::KeepDetached => {}
+            // The slot went while reading: nothing decided, the read not
+            // counted; due again at the next opening.
+            super::Acted::Unheld { .. } => return Ok(()),
+            super::Acted::Ours | super::Acted::TookOver(_) => {}
+        }
+        // Decided with the slot held: a lane a start took as detached
+        // undecided is decided now.
+        self.engine.decided(&key);
+        if let Some(run) = self.lanes.get_mut(lane) {
+            run.health.undecided = false;
+        }
+        // The lane's state now follows its records: its read counts.
+        self.engine.rereads.read(&key, read_at);
+        Ok(())
+    }
+
+    /// `lane`'s records could not be read again once the slot was held: the
+    /// lane is staged again on its own, with ensure's rules (#471), whose
+    /// step reads them first; nothing of it is written meanwhile, and the
+    /// sink's other lanes go on (#502).
+    fn left_unread(&mut self, lane: usize, error: &sink::SinkError) {
+        let now = Instant::now();
+        let Some(run) = self.lanes.get_mut(lane) else {
+            return;
+        };
+        let reason = format!("could not be read again once the slot was held: {error}");
+        let was_open = run.health.is_open();
+        if run.health.restage(reason.clone(), now) {
+            run.health.unensured = true;
+            // A parked lane was counted when it parked (`hold`).
+            if was_open {
+                self.unhealthy += 1;
+            }
+            tracing::warn!(lane = %run.key, %reason, "the index's records can't be read: its lane is staged again on its own while the sink's other indexes go on");
+        } else {
+            run.health.left_out_again(reason);
+        }
+        self.engine.store_lane(&run.key, &run.health, true);
     }
 
     /// Ask `index`'s builder to attach its detached lane again, under a new
@@ -3392,7 +3835,14 @@ impl<'a> Run<'a> {
     /// enter the window or the held items, and its settling entries went at
     /// the detach; nothing of it is in flight once detached.
     async fn take_attached(&mut self) -> Result<()> {
-        for (lane, seq, handle) in std::mem::take(&mut self.attached) {
+        // One whose lane's records are to be read, or being read, after an
+        // opening waits for that read: the lane is decided from it first
+        // (#502), and the attach's end, a gated gap write, stands on it.
+        let (reading, taking): (Vec<_>, Vec<_>) = std::mem::take(&mut self.attached)
+            .into_iter()
+            .partition(|(lane, ..)| self.waits_for_its_read(*lane));
+        self.attached = reading;
+        for (lane, seq, handle) in taking {
             debug_assert!(
                 !self.discards.iter().any(|(_, of, _)| *of == lane)
                     && !self.window.iter().any(|queued| queued.lane == lane)
@@ -3492,7 +3942,7 @@ impl<'a> Run<'a> {
                     .get(*lane)
                     .is_some_and(|run| run.detach_due.is_some())
             })
-            .filter(|lane| !self.lane_in_flight(*lane))
+            .filter(|lane| !self.lane_in_flight(*lane) && !self.waits_for_its_read(*lane))
             .collect();
         for lane in due {
             let keys = self
@@ -3684,7 +4134,7 @@ impl<'a> Run<'a> {
                         && run.health.due <= now
                 })
             })
-            .filter(|lane| !self.lane_in_flight(*lane))
+            .filter(|lane| !self.lane_in_flight(*lane) && !self.waits_for_its_read(*lane))
             .collect();
         for lane in due {
             let Some(index) = self.lanes.get(lane).map(|run| run.key.index.clone()) else {
@@ -3791,6 +4241,13 @@ impl<'a> Run<'a> {
                     && run.health.health.is_detached()
             })
             .map(|run| run.key.index.clone())
+            .filter(|index| {
+                !self
+                    .lanes
+                    .iter()
+                    .position(|run| run.key.index == *index)
+                    .is_some_and(|lane| self.waits_for_its_read(lane))
+            })
             .collect();
         for index in due {
             let Some(mapping) = self.engine.mappings.iter().find(|m| m.index == index) else {

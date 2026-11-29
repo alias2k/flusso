@@ -1979,14 +1979,38 @@ is the one concrete piece.
   engine's verdict (`SinkControl::Reattach { reply }`, `Reply<ReattachVerdict>`, at most 30 s:
   `Started` → `202`, `Refused(why)` → `409`, `Failed`/run ended/timeout → `503`);
   `SinkEngine::reattach` reads the records (detached, live only, marker on serving, seeded or not: a
-  `backfill = false` sink never seeds; otherwise a refusal naming what works), `ensure_index`,
-  `Records::record_gaps` (the kept list plus `{from: the
-  record's through, to: None}`), `forget_detachment` (the commit point; guard:
+  `backfill = false` sink never seeds; otherwise a refusal naming what works), checks the slot gate
+  before its first write (`Erasing::may_loosen`: a reattach refused for the slot writes nothing, #499;
+  guards: engine `a_reattach_refused_for_the_slot_writes_nothing`, the world's rule that a gap added
+  with no stream held is a violation, live `a_process_without_the_slot_waits_its_reindex_refuses_its_reattach_and_changes_no_record`),
+  `ensure_index`, the gated `Erasing::record_gaps` (the kept list plus `{from: the record's through,
+  to: None}`; a record with no `through`, as a detach during a rebuild leaves it, gives a gap that
+  refuses every position up to its end, as documented: fence `a_gap_with_no_start_refuses_up_to_its_end_what_the_detach_still_vouched`),
+  `forget_detachment` (the commit point; guard:
   `a_reattach_killed_before_any_step_comes_back_with_its_gap_or_detached`), attach; `take_attached` sets
   the last gap's `to` where the lane stands (`SinkEngine::place`: `progress.lane` through
   `SourcePositions`, the daemon's `CapturePositions`), tells the fence (`Observer::on_lane_gaps`)
-  **before** the lane opens, then keeps them (`record_reattached`; a failure fails the run and the
-  restage completes it). The gaps live in the seed marker (`gaps: [{from, to}]`, OpenSearch `_update`;
+  **before** the lane opens, then keeps them (`record_reattached`, through the gated
+  `Erasing::record_gaps`, as is a read's settle in `known_gaps`: no gap list changes with no stream
+  held, the review of #503, M1; a failure fails the run and the restage completes it). An `Attached`
+  taken once the stream ended is still taken (the builder routes the lane's items to it), its end
+  left open in the records; the next read while this process holds the slot writes the attach's
+  place it remembers (`SinkEngine::refused_ends`: the gate passes only with the records as this
+  process knows them; never below the gap's start, `not_below_start`), and a later process, with no
+  memory, settles it at the larger of where its lane stands and the gap's start (the second review
+  of #503, F1; issue #510). A refusal's line names its reason
+  (`NotHeld::reason`). An `ensure_index` recording a generation's uuid keeps the marker's stamp
+  (`set_uuid`, F2: the holder reads the marker as it last read it). Guards: `tests::detach`'s
+  `an_attached_taken_after_the_stream_ended_writes_its_gap_end_only_once_held`,
+  `the_settle_of_a_refused_attach_end_writes_the_attach_place`,
+  `a_refused_attach_end_settled_by_a_later_process_is_where_its_lane_stands`,
+  `a_refused_attach_end_is_not_written_over_another_processs_change`,
+  `a_settle_refused_at_the_gate_writes_nothing_and_says_why`,
+  `an_attach_end_refused_for_unreadable_records_*`; the adapter's
+  `whole_marker_writes_carry_their_stamp_and_partial_ones_keep_it`; the world's
+  `an_attached_taken_after_the_stream_ended_writes_no_gap_end`, `AttachesLate`/`AttachAfterTheEnd`,
+  and its rule that this process changes no gap and stamps no marker naming an existing generation
+  with no stream held). The gaps live in the seed marker (`gaps: [{from, to}]`, OpenSearch `_update`;
   an older single `gap` reads as a list of one; `Detachment.gaps`; only the seed of a generation
   created after them drops them, the reviews of the closing round, A, and of round 14, B-1: a seed of
   the generation the alias already served keeps them, `plan::seeded`; on a sink that can backfill,
@@ -2165,10 +2189,63 @@ is the one concrete piece.
   already begun when the stream ends (`mark_seeded` refreshes the whole generation and drops others
   before its marker write; `begin_rebuild`/`demote` delete generations before their conditional
   writes), and the time before this process notices Postgres dropped its walsender. **The read
-  again:** after every opening, only while the slot is held, `Run::reread` reads each lane's records
-  and decides with the function staging uses (`decide`/`act_on_records`); another process's rebuild
-  is taken over only at a process's first staging. A lane stored open while unread (`store_lane`,
-  `opened_unread`) is read before any grant (`grant_once_read`, `substituted`). The fence keeps a
+  again:** after every opening, only while the slot is held, `Run::read_again` reads each lane's
+  records in one batch per pass (`start_reads` → `SinkEngine::read_records_many` →
+  `Records::detachments`: one flight drives the request, `Outcome::BatchDone`, and each lane waits
+  for its own answer in a flight of its own, `Outcome::Read`; no write slot) and decides each when it
+  lands (`read_landed`) with the function staging uses
+  (`decide`/`act_on_records`); another process's rebuild is taken over only at a process's first
+  staging. The OpenSearch sink answers a batch in one `_mget` per 100 indexes, each index decided from
+  its own documents, one meta-shard wait shared by the indexes whose documents say it isn't ready,
+  and a request refused whole read again index by index, at most `sink::READS_AT_ONCE` (8) at once;
+  the port's default for other sinks reads each index alone, at most 8 at once. A batch still out for
+  an earlier opening is given up (`give_up_reads_before`, aborted; its lanes land as
+  `Outcome::GaveUp`, or as `Read` when the answer was handed over first, dropped alike: `abandoned`
+  counts in `writing()`), so the lanes are read under the new one at once. A read is judged
+  (`judged`, another process's change included) when it lands and only while it counts: a given-up
+  one's answer can predate this process's own writes since (guard
+  `a_read_given_up_for_a_newer_opening_stops_nothing_whatever_it_found`). Nothing of a lane is
+  granted, seeded or substituted until its own read under the held opening, nor while its read is
+  due or out, even once the stream ended meanwhile, as `main`'s read held the run (`Run::unread`,
+  checked in `pick`, `runnable_complete` and `awaits_a_substitute`; guards
+  `a_lanes_writes_wait_for_its_read_when_the_stream_ends_during_it` and the world's
+  `a_lanes_writes_wait_for_its_read_once_the_stream_ends`), and its owed seed, detach, clear,
+  reattach and owed rebuild wait for it too (`waits_for_its_read`), so one index's slow read holds
+  only its lane (#502). Read failures are decided when the read again ends (`read_again_done`): a
+  failed lane is restaged alone with ensure's rules (`left_unread`, #471's rule), but when every
+  lane's read failed (no read of the pass got through: the destination down, a refused login) the
+  sink's run fails, as before #502, for the daemon's backoff and `last_error`, its error naming the
+  sink and how many indexes failed; so a one-index sink fails its run on any read failure after a
+  reopen, as `main` did; a detached lane's failure leaves it unread (`given_up`). A lane's read starts only once no write of its
+  records is out (`records_in_flight`; a checkpoint starting while it is out is harmless, the read
+  being judged by who wrote), and its restage and `Attached` wait for its read (`lane_reading`,
+  `waits_for_its_read`: the attach's end is a gated gap write and stands on it). Where #499 and #502
+  meet: a reattach and an `Attached` wait for their lane's read after an opening; an attach end the
+  gate refused (`refused_ends`) survives the lane's per-lane restage and is written at the attach's
+  place by the read after it; a reattach waiting when every lane's read fails alike is answered as
+  the sink's run fails (guards: `a_reattach_waits_for_its_lanes_read_after_an_opening`,
+  `an_attached_waits_for_its_lanes_read_after_an_opening`,
+  `a_reattach_waiting_when_the_sink_fails_is_answered`,
+  `an_attach_end_refused_for_unreadable_records_is_written_once_they_read`, the world's
+  `a_late_attached_and_a_held_read_hold_every_rule_at_once`). A
+  lane stored open while unread (`store_lane`, `opened_unread`) is read in the same go, which clears
+  `opened_unread` (`unread_taken_in`), so no second full read follows. `advance` asserts (debug)
+  that no lane counts unhealthy while every lane is open. The daemon's first staging is unchanged:
+  it still ends only when every index is staged or set aside (#120's order, and the startup
+  backfill coalescing), so a start whose one index's meta read retries holds its siblings for that
+  read's bound (24 s), where a reconnect holds them for nothing. Guards: `tests::detach`'s
+  `after_an_opening_a_slow_records_read_holds_only_its_own_lane`,
+  `after_an_opening_a_failed_records_read_restages_its_lane_alone`,
+  `a_restaged_lane_is_read_again_on_its_own_while_a_siblings_read_takes_long`,
+  `a_lane_whose_read_is_out_is_not_written_until_it_lands`, the ten-lane
+  `a_lane_past_the_staging_bound_is_read_without_waiting_for_slower_ones` and
+  `a_lanes_clear_waits_for_its_own_read_past_the_staging_bound`,
+  `a_read_left_from_an_earlier_opening_gives_way_to_the_new_one`,
+  `after_an_opening_every_lanes_read_failing_alike_fails_the_sinks_run`,
+  `a_parked_lane_whose_read_again_fails_leaves_no_lane_counted_unhealthy`,
+  `a_lane_taken_in_after_its_restage_is_read_once_and_nothing_twice`; the world's per-index read hold
+  (`HoldRead`, `OneReadHeld`, pinned `one_lanes_held_read_holds_only_that_lane`); and
+  `detach_reconnect`'s item 17 (a `503`, a read block and a closed meta index). The fence keeps a
   rebuild across a detach heard again; `on_lane_rebuild` with none ends it. Still open, as on
   `main`: a late plain write from a process whose walsender Postgres dropped before it noticed
   (real fencing is its own issue). Guards: `fence::tests::gate_property`;

@@ -43,7 +43,7 @@
 //! | Request (OpenSearch requests) | Without the slot |
 //! | --- | --- |
 //! | `mark_seeded` (aliases swapped, every other generation deleted, the marker written whole, a finished rebuild's record forgotten **best effort**: a failed forget only warns, and the call returns `Ok`) | gated: the marker erases any record and the gaps. Read back while held, a record the forget left is forgotten here at once (`forget_finished`, the review of the cut, B-1) |
-//! | `forget_detachment` (a tombstone over `detach:…`, on the version read): the failed-detach clear (only a record this process wrote), a reattach | gated; a reattach also writes its gap first, which stays and is reused when asked again |
+//! | `forget_detachment` (a tombstone over `detach:…`, on the version read): the failed-detach clear (only a record this process wrote), a reattach | gated. A reattach checks the gate before its first write (its ensure), and its gap is gated too, so one refused writes nothing (#499); a stream that ends between its gap and its delete leaves the gap open, reused when asked again |
 //! | `forget_detachment` of a rebuild a newer seeded generation finished (`forget_finished`) | safe: the record is obsolete, and the tombstone is conditional on the version read, so any write since fails it |
 //! | `reindex` (the marker moved to a new generation) | gated: the reindex waits, its lane restaging |
 //! | `reindex` at a `Fresh` source's staging (`reindex_at_a_fresh_start`) | safe: it runs before `prepare` creates the slot (#120), so no slot exists for another process to hold |
@@ -51,9 +51,10 @@
 //! | `demote` (every generation but the serving one deleted with its checkpoint, the marker and the record rewritten) | gated (the sixth re-check, S-2): what it deletes may be the rebuild the holder walks. A staging with no slot takes the lane as detached, its decision left to the first read while the slot is held, which demotes (`LaneState.undecided`); the read again runs only then |
 //! | `detach` (the marker moved, the record written, every generation but the serving one deleted), staging's `DetachAgain`, and its `PutBack` of a rebuild nothing recorded on a sink that can't seed it (#493) | gated, as `demote`: a refused lane stays as it was; a staging with no slot takes it as detached and undecided, as for `demote` |
 //! | `ensure_index` (the marker written whole, the generation created) | safe: the marker is written whole only when no marker names an existing generation. Nothing anyone holds is there: no rows, so neither a checkpoint nor a gap means anything; `detaching_from` matters only with no record, and losing it leaves an unseeded generation to backfill while reads stay on the serving one. As on `main` |
+//! | `ensure_index` recording the uuid of the generation the marker names (`record_uuid`, and `adopt_uuid` for a number reused), on a generation that exists | safe: the marker keeps the stamp it was read with (the second review of #503, F2), so the process holding the slot reads it as it last read it; the uuid records a fact about the generation, loosens nothing, and is read afresh by each ensure, never judged |
 //! | `ensure_index` deleting an unseeded generation whose `index.uuid` isn't the one recorded | safe: such a generation was recreated by a write under auto-create, not built by any process; a process writing to it restages. As on `main` |
 //! | `detachment`, the read, putting a half-moved marker back (`PUT` on the marker read) | safe: only where the marker carries `detaching_from` and no record stands, on the version read. A detach is gated, so one between its two writes is the holder's (or one in flight as its stream ended: #490). Its record landing after the put back still says detached, and the next read detaches again (`DetachAgain`) |
-//! | `record_gaps` (`_update` of the marker on the version read) | safe: a gap only grows; an unknown end is settled only while the slot is held (`known_gaps`) |
+//! | `record_gaps` (`_update` of the marker on the version read) | gated, every write: a reattach's new gap (#499), the attach's end (`record_reattached`) and a read's settle of an unknown end (`known_gaps`, the review of #503, M1). An `Attached` taken once the stream ended is still taken (the builder routes the lane's items to it), its end left open in the records, which refuses more. The next read while this process holds the slot writes the attach's place, which it remembers (`refused_ends`; the gate passes only with the records as this process knows them, so nothing of the lane was dropped or settled since). A later process, with no such memory, settles it at the larger of where its lane stands and the gap's start (the second review of #503, F1; issue #510). No end is written below its gap's start |
 //! | `record_walked`, `forget_walked` (`_update` of `walked`) | safe: a checkpoint claims only this process's own pages, read only where no record stands against the index; forgetting one only makes a walk start earlier |
 //! | `write`, `write_parts` (bulk) | plain writes of what the lanes hold: as on `main` |
 //!
@@ -150,42 +151,21 @@ impl Plain {
         read(self.0.as_ref(), mapping, &self.1).await
     }
 
-    /// The gaps kept with the marker as `decide` says, stamped. A failed
-    /// write may have landed the list it was deciding.
-    pub(super) async fn record_gaps(
+    /// Several indexes' records, read together, each answer yielded as
+    /// soon as it is decided (`Records::detachments`); a sink that keeps no
+    /// records answers each with nothing kept.
+    pub(super) fn detachments(
         &self,
-        mapping: &IndexMapping,
-        decide: &DecideGaps<'_>,
-    ) -> sink::Result<Vec<Gap>> {
-        let decided = std::sync::Mutex::new(None);
-        let deciding = |kept: &[Gap]| {
-            let new = decide(kept);
-            *decided
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = new.clone();
-            new
-        };
-        // A sink that keeps no records keeps no gaps: told so like any write
-        // that returned none (the review of the closing round, m-b).
-        let gaps = match self.0.records() {
-            Some(records) => {
-                records
-                    .record_gaps(mapping, &deciding, &self.1.stamp())
-                    .await
-            }
-            None => Ok(Vec::new()),
-        };
-        match &gaps {
-            Ok(gaps) => self.1.wrote_gaps(&mapping.index, gaps, true),
-            Err(_) => {
-                let decided = decided
-                    .into_inner()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                self.1
-                    .wrote_gaps(&mapping.index, &decided.unwrap_or_default(), false);
+        mappings: Vec<IndexMapping>,
+    ) -> futures::stream::BoxStream<'_, (usize, sink::Result<Detachment>)> {
+        use futures::StreamExt;
+        match self.0.records() {
+            Some(records) => records.detachments(mappings, self.1.stamp()),
+            None => {
+                futures::stream::iter((0..mappings.len()).map(|at| (at, Ok(Detachment::default()))))
+                    .boxed()
             }
         }
-        gaps
     }
 
     pub(super) async fn record_walked(&self, index: &IndexName, mark: &str) -> sink::Result<()> {
@@ -195,6 +175,44 @@ impl Plain {
     pub(super) async fn forget_walked(&self, index: &IndexName) -> sink::Result<()> {
         self.0.forget_walked(index).await
     }
+}
+
+/// The gaps kept with `mapping`'s marker as `decide` says, stamped, and
+/// known as written (or as maybe written, by a failed call).
+async fn write_gaps(
+    sink: &dyn Sink,
+    known: &KnownRecords,
+    mapping: &IndexMapping,
+    decide: &DecideGaps<'_>,
+) -> sink::Result<Vec<Gap>> {
+    let decided = std::sync::Mutex::new(None);
+    let deciding = |kept: &[Gap]| {
+        let new = decide(kept);
+        *decided
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = new.clone();
+        new
+    };
+    // A sink that keeps no records keeps no gaps: told so like any write
+    // that returned none (the review of the closing round, m-b).
+    let gaps = match sink.records() {
+        Some(records) => {
+            records
+                .record_gaps(mapping, &deciding, &known.stamp())
+                .await
+        }
+        None => Ok(Vec::new()),
+    };
+    match &gaps {
+        Ok(gaps) => known.wrote_gaps(&mapping.index, gaps, true),
+        Err(_) => {
+            let decided = decided
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            known.wrote_gaps(&mapping.index, &decided.unwrap_or_default(), false);
+        }
+    }
+    gaps
 }
 
 /// Why a gated write was not sent: this process may not erase or loosen a
@@ -209,6 +227,18 @@ pub(crate) enum NotHeld {
     /// Read again, the records show another process's change: the
     /// deployment stops.
     Changed,
+}
+
+impl NotHeld {
+    /// Why a write was refused, for a line that isn't the operator's ask:
+    /// what holds it back, not what to do.
+    pub(crate) fn reason(&self) -> String {
+        match self {
+            Self::Slot => "this process holds no slot".to_owned(),
+            Self::Unread(why) => format!("its records could not be read again: {why}"),
+            Self::Changed => "another process changed its records".to_owned(),
+        }
+    }
 }
 
 impl std::fmt::Display for NotHeld {
@@ -261,6 +291,30 @@ async fn read(
 }
 
 impl Erasing<'_> {
+    /// Whether a write that loosens `index`'s records may go out now: the
+    /// slot held, and the records read under the opening held now. A
+    /// reattach asks it before its first write, so one refused writes
+    /// nothing (#499); each of its writes is still checked again before it
+    /// is sent.
+    pub(super) async fn may_loosen(&self, index: &IndexName) -> Result<(), NotHeld> {
+        self.held_fresh(index).await
+    }
+
+    /// The gaps kept with the marker as `decide` says, stamped: a
+    /// reattach's new gap (#499), the attach's end and a read's settle of an
+    /// end (the review of #503, M1). Each loosens what a fence refuses, and
+    /// another process holding the slot judges the marker by its gaps, so
+    /// every gap write is gated. A failed write may have landed the list it
+    /// was deciding.
+    pub(super) async fn record_gaps(
+        &self,
+        mapping: &IndexMapping,
+        decide: &DecideGaps<'_>,
+    ) -> Result<sink::Result<Vec<Gap>>, NotHeld> {
+        self.held_fresh(&mapping.index).await?;
+        Ok(write_gaps(self.sink, self.known, mapping, decide).await)
+    }
+
     /// Forget the record read at `version`, stamped `stamp`: nothing to
     /// forget for a sink that keeps no records.
     async fn forget(
@@ -611,6 +665,7 @@ mod tests {
             _: &sink::DecideGaps<'_>,
             _: &sink::Stamp,
         ) -> sink::Result<Vec<sink::Gap>> {
+            self.sent("record_gaps");
             Ok(Vec::new())
         }
 
@@ -653,25 +708,37 @@ mod tests {
         found
     }
 
-    const GATED: [&str; 6] = [
+    const GATED: [&str; 7] = [
         "mark_seeded",
         "forget_detachment",
         "reindex",
         "begin_rebuild",
         "demote",
         "detach",
+        "record_gaps",
     ];
 
-    /// Send `request` through `erasing`: whether the gate let it out.
-    async fn send(erasing: Erasing<'_>, request: &str, mapping: &IndexMapping) -> bool {
+    /// Send `request` through `erasing`: the gate's refusal, if any.
+    async fn send(
+        erasing: Erasing<'_>,
+        request: &str,
+        mapping: &IndexMapping,
+    ) -> Result<(), NotHeld> {
         let version = RecordVersion::new("1:1");
         match request {
-            "mark_seeded" => erasing.mark_seeded(&mapping.index).await.is_ok(),
-            "forget_detachment" => erasing.forget_detachment(mapping, &version).await.is_ok(),
-            "reindex" => erasing.reindex(mapping).await.is_ok(),
-            "begin_rebuild" => erasing.begin_rebuild(mapping).await.is_ok(),
-            "demote" => erasing.demote(mapping, true).await.is_ok(),
-            _ => erasing.detach(mapping, &Detach::new("asked")).await.is_ok(),
+            "mark_seeded" => erasing.mark_seeded(&mapping.index).await.map(drop),
+            "forget_detachment" => erasing.forget_detachment(mapping, &version).await.map(drop),
+            "reindex" => erasing.reindex(mapping).await.map(drop),
+            "begin_rebuild" => erasing.begin_rebuild(mapping).await.map(drop),
+            "demote" => erasing.demote(mapping, true).await.map(drop),
+            "record_gaps" => erasing
+                .record_gaps(mapping, &|kept: &[Gap]| Some(kept.to_vec()))
+                .await
+                .map(drop),
+            _ => erasing
+                .detach(mapping, &Detach::new("asked"))
+                .await
+                .map(drop),
         }
     }
 
@@ -702,7 +769,9 @@ mod tests {
                 rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
 
                 let mappings = std::slice::from_ref(&mapping);
-                let let_out = send(plain.erasing(&rereads, mappings), request, &mapping).await;
+                let let_out = send(plain.erasing(&rereads, mappings), request, &mapping)
+                    .await
+                    .is_ok();
                 let sent = sink.sent.lock().unwrap().clone();
                 if changed {
                     assert!(!let_out && sent.is_empty(), "{request}: sent {sent:?}");
@@ -721,42 +790,48 @@ mod tests {
     /// deployment stops.
     #[tokio::test]
     async fn a_refused_gated_write_names_why() {
-        let mapping = mapping();
-        let sink = Arc::new(Held::default());
-        *sink.found.lock().unwrap() = detached("another process", "1:1");
-        let known = Arc::new(KnownRecords::default());
-        let plain = Plain::new(Arc::clone(&sink) as Arc<dyn Sink>, Arc::clone(&known));
-        let rereads = Rereads::default();
-        rereads.will_open();
-        rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
-        let at = rereads.read_begins();
-        let found = plain.detachment(&mapping).await.unwrap();
-        known.judge(&mapping.index, &found, at, true);
-        rereads.closed();
-        let mappings = std::slice::from_ref(&mapping);
-        let refused = plain.erasing(&rereads, mappings).reindex(&mapping).await;
-        assert_eq!(refused.as_ref().err(), Some(&NotHeld::Slot));
-        assert!(
-            refused
-                .unwrap_err()
-                .to_string()
-                .contains("doesn't hold the slot")
-        );
+        for request in GATED {
+            let mapping = mapping();
+            let sink = Arc::new(Held::default());
+            *sink.found.lock().unwrap() = detached("another process", "1:1");
+            let known = Arc::new(KnownRecords::default());
+            let plain = Plain::new(Arc::clone(&sink) as Arc<dyn Sink>, Arc::clone(&known));
+            let rereads = Rereads::default();
+            rereads.will_open();
+            rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+            let at = rereads.read_begins();
+            let found = plain.detachment(&mapping).await.unwrap();
+            known.judge(&mapping.index, &found, at, true);
+            rereads.closed();
+            let mappings = std::slice::from_ref(&mapping);
+            let refused = send(plain.erasing(&rereads, mappings), request, &mapping).await;
+            assert_eq!(refused.as_ref().err(), Some(&NotHeld::Slot), "{request}");
+            assert!(
+                refused
+                    .unwrap_err()
+                    .to_string()
+                    .contains("doesn't hold the slot"),
+                "{request}"
+            );
 
-        rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
-        *sink.unreadable.lock().unwrap() = true;
-        let refused = plain.erasing(&rereads, mappings).reindex(&mapping).await;
-        let Err(NotHeld::Unread(why)) = &refused else {
-            panic!("{refused:?}");
-        };
-        assert!(why.contains("timed out"), "{why}");
-        assert!(!refused.unwrap_err().to_string().contains("slot"));
+            rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+            *sink.unreadable.lock().unwrap() = true;
+            let refused = send(plain.erasing(&rereads, mappings), request, &mapping).await;
+            let Err(NotHeld::Unread(why)) = &refused else {
+                panic!("{request}: {refused:?}");
+            };
+            assert!(why.contains("timed out"), "{request}: {why}");
+            assert!(
+                !refused.unwrap_err().to_string().contains("slot"),
+                "{request}"
+            );
 
-        *sink.unreadable.lock().unwrap() = false;
-        *sink.found.lock().unwrap() = detached("yet another process", "2:1");
-        let refused = plain.erasing(&rereads, mappings).reindex(&mapping).await;
-        assert_eq!(refused.err(), Some(NotHeld::Changed));
-        assert!(sink.sent.lock().unwrap().is_empty());
+            *sink.unreadable.lock().unwrap() = false;
+            *sink.found.lock().unwrap() = detached("yet another process", "2:1");
+            let refused = send(plain.erasing(&rereads, mappings), request, &mapping).await;
+            assert_eq!(refused.err(), Some(NotHeld::Changed), "{request}");
+            assert!(sink.sent.lock().unwrap().is_empty(), "{request}");
+        }
     }
 
     /// A sink that keeps records, whose unstamped `ensure_index` would write

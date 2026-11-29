@@ -171,7 +171,9 @@ impl Rereads {
     /// own stream, or a stop drained and confirmed. The deployment ends
     /// after the lanes drain, with no restart another process could precede,
     /// so what the lanes still hold may seed ([`may_erase_records`](Self::may_erase_records)).
-    /// The slot still counts as not held for a gap end.
+    /// A gap write through the gate (a reattach's gap, an attach's end) may
+    /// go out then too; a read's settle of an unknown end still needs the
+    /// stream held ([`holding`](Self::holding)).
     pub fn finished(&self) {
         self.finished.store(true, Ordering::Release);
     }

@@ -33,12 +33,16 @@
 //!   marker has detaching_from, no record  →  PUT {meta}/_doc/{alias}?if_seq_no=…
 //! ```
 
+use std::collections::VecDeque;
+
+use futures::future::{BoxFuture, FutureExt};
+use futures::stream::{BoxStream, FuturesUnordered, StreamExt};
 use kernel::IndexMapping;
 use serde_json::{Value, json};
 use sink::{DetachRecord, Detachment, MarkerAt, Result, SinkError, Stamp, StuckClock};
 
 use crate::OpensearchSink;
-use crate::generations::{as_read, parse_generation};
+use crate::generations::{as_read, meta_primary_wait, parse_generation};
 use crate::transport::request_error;
 
 /// One document of the `_mget`, when found.
@@ -46,6 +50,143 @@ struct Found {
     source: Value,
     seq_no: Option<u64>,
     primary_term: Option<u64>,
+}
+
+/// How many indexes' records one `_mget` asks for: three small documents
+/// each, so a request of 100 is 300 documents, a body of a few KiB and an
+/// answer of some tens of KiB, and a sink with hundreds of indexes reads
+/// them in a few requests, one after another, never one per index.
+const RECORDS_PER_MGET: usize = 100;
+
+/// What one index's documents in a batched `_mget` came back as.
+enum Batched {
+    Kept(Box<Kept>),
+    /// A document said the meta index's shard is not ready.
+    NotReady(SinkError),
+    /// A document was refused otherwise.
+    Failed(SinkError),
+}
+
+/// A [`OpensearchSink::read_detachments`] under way.
+struct Reading<'s> {
+    mappings: Vec<IndexMapping>,
+    aliases: Vec<String>,
+    stamp: Stamp,
+    /// Indexes whose documents are still to read, by position.
+    pending: Vec<usize>,
+    /// Answers decided, to hand out.
+    ready: VecDeque<(usize, Result<Detachment>)>,
+    /// Documents read, still to decide from.
+    to_decide: VecDeque<(usize, Kept)>,
+    /// Indexes to read on their own: their request was refused whole.
+    to_read_alone: VecDeque<usize>,
+    /// Decisions and reads alone under way, at most
+    /// [`sink::READS_AT_ONCE`].
+    working: FuturesUnordered<BoxFuture<'s, (usize, Result<Detachment>)>>,
+    /// While indexes wait for the meta index's shard: until when, the next
+    /// pause, and what refused them last.
+    not_ready: Option<(tokio::time::Instant, std::time::Duration, String)>,
+}
+
+impl<'s> Reading<'s> {
+    /// The next index decided, or `None` once every one is.
+    async fn next(&mut self, sink: &'s OpensearchSink) -> Option<(usize, Result<Detachment>)> {
+        loop {
+            if let Some(answer) = self.ready.pop_front() {
+                return Some(answer);
+            }
+            while self.working.len() < sink::READS_AT_ONCE {
+                if let Some((at, kept)) = self.to_decide.pop_front() {
+                    let alias = self.aliases.get(at).cloned().unwrap_or_default();
+                    let stamp = self.stamp.clone();
+                    self.working.push(
+                        async move { (at, sink.decide_detachment(&alias, kept, &stamp).await) }
+                            .boxed(),
+                    );
+                } else if let Some(at) = self.to_read_alone.pop_front() {
+                    let Some(mapping) = self.mappings.get(at).cloned() else {
+                        continue;
+                    };
+                    let stamp = self.stamp.clone();
+                    self.working.push(
+                        async move { (at, sink.read_detachment(&mapping, &stamp).await) }.boxed(),
+                    );
+                } else {
+                    break;
+                }
+            }
+            if let Some(answer) = self.working.next().await {
+                return Some(answer);
+            }
+            if self.pending.is_empty() {
+                return None;
+            }
+            if let Some((deadline, pause, refused)) = self.not_ready.as_mut() {
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let ready = if left.is_zero() {
+                    Ok(false)
+                } else {
+                    sink.wait_for_meta_primary(left).await
+                };
+                match ready {
+                    Ok(true) => {
+                        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                        tokio::time::sleep((*pause).min(left)).await;
+                        *pause = (*pause * 2).min(std::time::Duration::from_secs(1));
+                    }
+                    Ok(false) => {
+                        let bound = meta_primary_wait(sink.timeout);
+                        let why = format!(
+                            "the meta index's primary shard ({} shard 0) was not ready within {}s: {refused}",
+                            sink.meta_index(),
+                            bound.as_secs_f64()
+                        );
+                        for at in std::mem::take(&mut self.pending) {
+                            self.ready
+                                .push_back((at, Err(SinkError::Read(why.clone()))));
+                        }
+                        continue;
+                    }
+                    Err(failed) => {
+                        let why = failed.to_string();
+                        for at in std::mem::take(&mut self.pending) {
+                            self.ready
+                                .push_back((at, Err(SinkError::Read(why.clone()))));
+                        }
+                        continue;
+                    }
+                }
+            }
+            let pending = std::mem::take(&mut self.pending);
+            let aliases: Vec<&str> = pending
+                .iter()
+                .filter_map(|at| self.aliases.get(*at).map(String::as_str))
+                .collect();
+            let answers = sink.read_kept_batch(&aliases).await;
+            for (at, answer) in pending.into_iter().zip(answers) {
+                match answer {
+                    Ok(Batched::Kept(kept)) => self.to_decide.push_back((at, *kept)),
+                    Ok(Batched::NotReady(refused)) => {
+                        let text = refused.to_string();
+                        match self.not_ready.as_mut() {
+                            Some((_, _, last)) => *last = text,
+                            None => {
+                                let bound = meta_primary_wait(sink.timeout);
+                                self.not_ready = Some((
+                                    tokio::time::Instant::now() + bound,
+                                    std::time::Duration::from_millis(100),
+                                    text,
+                                ));
+                            }
+                        }
+                        self.pending.push(at);
+                    }
+                    Ok(Batched::Failed(refused)) => self.ready.push_back((at, Err(refused))),
+                    Err(_) => self.to_read_alone.push_back(at),
+                }
+            }
+        }
+    }
 }
 
 /// The three documents of one index's `_mget`, each when found.
@@ -98,12 +239,25 @@ impl OpensearchSink {
         stamp: &Stamp,
     ) -> Result<Detachment> {
         let hash_alias = self.hash_alias(mapping.index.as_ref(), &mapping.hash.to_string());
+        let kept = self.read_kept(&hash_alias).await?;
+        self.decide_detachment(&hash_alias, kept, stamp).await
+    }
+
+    /// What `kept`, the documents of `hash_alias` as read, say about
+    /// detaching its index: with the generation the alias serves when the
+    /// reading asks, and a half-moved seed marker put back first, stamped
+    /// `stamp`.
+    async fn decide_detachment(
+        &self,
+        hash_alias: &str,
+        kept: Kept,
+        stamp: &Stamp,
+    ) -> Result<Detachment> {
         let Kept {
             marker,
             record,
             stuck,
-        } = self.read_kept(&hash_alias).await?;
-
+        } = kept;
         let version = record
             .as_ref()
             .and_then(Found::version)
@@ -116,11 +270,11 @@ impl OpensearchSink {
         let serving = match reading.asks_serving() {
             Some(active) => {
                 let serving: Vec<u64> = self
-                    .alias_holders(&hash_alias)
+                    .alias_holders(hash_alias)
                     .await
                     .map_err(as_read)?
                     .iter()
-                    .filter_map(|holder| parse_generation(&hash_alias, holder))
+                    .filter_map(|holder| parse_generation(hash_alias, holder))
                     .collect();
                 serving
                     .iter()
@@ -143,10 +297,147 @@ impl OpensearchSink {
             StuckClock::new(text("since"), text("seen_at"))
         });
         if let (Some(doc), Some(marker)) = (put_back, &marker) {
-            self.put_back(&hash_alias, marker, &doc, stamp).await?;
+            self.put_back(hash_alias, marker, &doc, stamp).await?;
             kept.marker_stamp = Some(stamp.clone());
         }
         Ok(kept)
+    }
+
+    /// [`read_detachment`](Self::read_detachment) of each of `mappings`,
+    /// read together (`Records::detachments`): the records of every index
+    /// still to read in one `_mget` (in requests of [`RECORDS_PER_MGET`]
+    /// indexes), each index decided from its own documents and yielded as
+    /// soon as it is. Indexes whose documents say the meta index's shard is
+    /// not ready wait for it together, one health wait for all of them, then
+    /// are read again, up to the read's bound. A request refused whole (its
+    /// status, or an answer that isn't its documents) is read again index by
+    /// index, at most [`sink::READS_AT_ONCE`] at once, each as
+    /// [`read_detachment`](Self::read_detachment) reads it: a refusal that
+    /// comes from one index's documents then holds only that index.
+    pub(crate) fn read_detachments(
+        &self,
+        mappings: Vec<IndexMapping>,
+        stamp: Stamp,
+    ) -> BoxStream<'_, (usize, Result<Detachment>)> {
+        let aliases = mappings
+            .iter()
+            .map(|mapping| self.hash_alias(mapping.index.as_ref(), &mapping.hash.to_string()))
+            .collect();
+        let reading = Reading {
+            pending: (0..mappings.len()).collect(),
+            mappings,
+            aliases,
+            stamp,
+            ready: VecDeque::new(),
+            to_decide: VecDeque::new(),
+            to_read_alone: VecDeque::new(),
+            working: FuturesUnordered::new(),
+            not_ready: None,
+        };
+        futures::stream::unfold(reading, move |mut reading| async move {
+            let next = reading.next(self).await?;
+            Some((next, reading))
+        })
+        .boxed()
+    }
+
+    /// The documents of each of `aliases`, in `_mget`s of at most
+    /// [`RECORDS_PER_MGET`] indexes, one after another: per alias, what its
+    /// documents say, or `Err` with its request's failure when the request
+    /// was refused whole.
+    async fn read_kept_batch(&self, aliases: &[&str]) -> Vec<Result<Batched>> {
+        let mut answers = Vec::with_capacity(aliases.len());
+        for chunk in aliases.chunks(RECORDS_PER_MGET) {
+            match self.read_kept_chunk(chunk).await {
+                Ok(got) => answers.extend(got.into_iter().map(Ok)),
+                Err(refused) => {
+                    let text = refused.to_string();
+                    answers.extend(chunk.iter().map(|_| Err(SinkError::Read(text.clone()))));
+                }
+            }
+        }
+        answers
+    }
+
+    async fn read_kept_chunk(&self, aliases: &[&str]) -> Result<Vec<Batched>> {
+        let ids: Vec<[String; 3]> = aliases
+            .iter()
+            .map(|alias| {
+                [
+                    (*alias).to_owned(),
+                    format!("detach:{alias}"),
+                    format!("stuck:{alias}"),
+                ]
+            })
+            .collect();
+        let url = format!("{}/{}/_mget", self.base_url, self.meta_index());
+        let context = "reading the detach records failed";
+        let flat: Vec<&String> = ids.iter().flatten().collect();
+        let response = self
+            .maybe_auth(self.client.post(&url).json(&json!({ "ids": flat })))
+            .send()
+            .await
+            .map_err(|e| as_read(request_error(context, e)))?;
+        let status = response.status();
+        let text = response
+            .text()
+            .await
+            .map_err(|e| as_read(request_error(context, e)))?;
+        if status == reqwest::StatusCode::NOT_FOUND && is_index_not_found(&text) {
+            return Ok(aliases
+                .iter()
+                .map(|_| {
+                    Batched::Kept(Box::new(Kept {
+                        marker: None,
+                        record: None,
+                        stuck: None,
+                    }))
+                })
+                .collect());
+        }
+        if !status.is_success() {
+            return Err(SinkError::Read(format!("{context}: HTTP {status}: {text}")));
+        }
+        let body: Value = serde_json::from_str(&text)
+            .map_err(|e| SinkError::Read(format!("{context}: {e}: {text}")))?;
+        let docs = body
+            .get("docs")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if docs.len() != flat.len() {
+            return Err(SinkError::Read(format!(
+                "{context}: expected {} documents, got {}: {text}",
+                flat.len(),
+                docs.len()
+            )));
+        }
+        Ok(docs
+            .chunks_exact(3)
+            .zip(&ids)
+            .map(|(docs, [marker_id, record_id, stuck_id])| {
+                let [marker, record, stuck] = docs else {
+                    return Batched::Failed(SinkError::Read(format!(
+                        "{context}: expected 3 documents"
+                    )));
+                };
+                let kept = (|| {
+                    Ok(Kept {
+                        marker: found(marker, marker_id, context)?,
+                        record: found(record, record_id, context)?,
+                        stuck: found(stuck, stuck_id, context)?,
+                    })
+                })()
+                .map_err(as_read);
+                match kept {
+                    Ok(kept) => Batched::Kept(Box::new(kept)),
+                    Err(refused) if crate::generations::shard_not_ready(&refused) => {
+                        Batched::NotReady(refused)
+                    }
+                    Err(refused) => Batched::Failed(refused),
+                }
+            })
+            .collect())
     }
 
     /// The seed marker, the detach record and the stuck clock of

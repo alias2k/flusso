@@ -124,6 +124,19 @@ struct Gate {
     reads_fail: Mutex<usize>,
     /// Indexes whose records can't be read.
     unreadable: Mutex<BTreeSet<String>>,
+    /// Records reads of these indexes take this long: a meta shard not
+    /// ready for them alone (#502).
+    slow_reads: Mutex<BTreeMap<String, Duration>>,
+    /// A records read of one of these indexes opens the slot again before
+    /// it answers, once: its answer lands for an opening already gone.
+    reopen_on_read: Mutex<BTreeMap<String, Reopen>>,
+    /// Records requests open now (a `detachment` call, or a `detachments`
+    /// stream until dropped), and the most ever open at once.
+    requests_open: std::sync::atomic::AtomicUsize,
+    requests_peak: std::sync::atomic::AtomicUsize,
+    /// Every records read begun, by index: when, and whether its lane counted
+    /// as read under the current opening then.
+    reads_begun: Mutex<Vec<(String, Instant, bool)>>,
     /// The rereads the engine counts reads in, to judge each write by.
     rereads: std::sync::OnceLock<Arc<crate::Rereads>>,
     /// Each document written on a lane not read under the current stream.
@@ -158,7 +171,106 @@ struct Gate {
     marker_stamps: Mutex<BTreeMap<String, sink::Stamp>>,
 }
 
+/// A records request of the `Gate`, open while it lives.
+struct Request<'g>(&'g Gate);
+
+impl<'g> Request<'g> {
+    fn begin(gate: &'g Gate) -> Self {
+        use std::sync::atomic::Ordering;
+        let open = gate.requests_open.fetch_add(1, Ordering::SeqCst) + 1;
+        gate.requests_peak.fetch_max(open, Ordering::SeqCst);
+        Self(gate)
+    }
+}
+
+impl Drop for Request<'_> {
+    fn drop(&mut self) {
+        self.0
+            .requests_open
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// What a read hooked by `Gate::reopen_on_read` leaves: the records as they
+/// were, or changed to this (`None`: gone) once its answer was taken.
+#[derive(Clone, Debug)]
+enum Reopen {
+    Same,
+    Then(Option<Detachment>),
+}
+
 impl Gate {
+    /// One index's records as a read of them finds them: each `detachment`,
+    /// and each index of a `detachments` (which is one request).
+    async fn read_one(&self, mapping: &IndexMapping) -> sink::Result<Detachment> {
+        if *self.read_first.lock().unwrap() {
+            let kept = self.read_kept(mapping.index.as_ref());
+            let gate = self.read_gate.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                gate.acquire().await.unwrap().forget();
+            }
+            return Ok(kept);
+        }
+        let current = self.rereads.get().is_some_and(|rereads| {
+            rereads.current(&LaneKey::new(mapping.index.clone(), sink_name("primary")))
+        });
+        self.reads_begun
+            .lock()
+            .unwrap()
+            .push((mapping.index.to_string(), Instant::now(), current));
+        let gate = self.read_gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.acquire().await.unwrap().forget();
+        }
+        let slow = self
+            .slow_reads
+            .lock()
+            .unwrap()
+            .get(mapping.index.as_ref())
+            .copied();
+        if let Some(slow) = slow {
+            tokio::time::sleep(slow).await;
+        }
+        let reopen = self
+            .reopen_on_read
+            .lock()
+            .unwrap()
+            .remove(mapping.index.as_ref());
+        if let Some(reopen) = reopen
+            && let Some(rereads) = self.rereads.get()
+        {
+            let answer = self.read_kept(mapping.index.as_ref());
+            if let Reopen::Then(then) = reopen {
+                let mut kept = self.kept.lock().unwrap();
+                match then {
+                    Some(record) => kept.insert(mapping.index.to_string(), record),
+                    None => kept.remove(mapping.index.as_ref()),
+                };
+            }
+            rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+            return Ok(answer);
+        }
+        {
+            let mut fails = self.reads_fail.lock().unwrap();
+            if *fails > 0 {
+                *fails -= 1;
+                return Err(SinkError::Write("the meta index timed out".to_owned()));
+            }
+        }
+        if self
+            .unreadable
+            .lock()
+            .unwrap()
+            .contains(mapping.index.as_ref())
+        {
+            return Err(SinkError::Write(format!(
+                "the records of {} can't be read",
+                mapping.index
+            )));
+        }
+        Ok(self.read_kept(mapping.index.as_ref()))
+    }
+
     /// A version no write of this sink gave before (and never the `7:1` a
     /// test writes by hand).
     fn next_version(&self) -> RecordVersion {
@@ -414,37 +526,28 @@ impl sink::Records for Gate {
         mapping: &IndexMapping,
         _: &sink::Stamp,
     ) -> sink::Result<Detachment> {
-        if *self.read_first.lock().unwrap() {
-            let kept = self.read_kept(mapping.index.as_ref());
-            let gate = self.read_gate.lock().unwrap().clone();
-            if let Some(gate) = gate {
-                gate.acquire().await.unwrap().forget();
-            }
-            return Ok(kept);
-        }
-        let gate = self.read_gate.lock().unwrap().clone();
-        if let Some(gate) = gate {
-            gate.acquire().await.unwrap().forget();
-        }
-        {
-            let mut fails = self.reads_fail.lock().unwrap();
-            if *fails > 0 {
-                *fails -= 1;
-                return Err(SinkError::Write("the meta index timed out".to_owned()));
-            }
-        }
-        if self
-            .unreadable
-            .lock()
-            .unwrap()
-            .contains(mapping.index.as_ref())
-        {
-            return Err(SinkError::Write(format!(
-                "the records of {} can't be read",
-                mapping.index
-            )));
-        }
-        Ok(self.read_kept(mapping.index.as_ref()))
+        let _request = Request::begin(self);
+        self.read_one(mapping).await
+    }
+
+    fn detachments<'s>(
+        &'s self,
+        mappings: Vec<IndexMapping>,
+        _: sink::Stamp,
+    ) -> futures::stream::BoxStream<'s, (usize, sink::Result<Detachment>)> {
+        use futures::StreamExt;
+        let request = Request::begin(self);
+        let reads: futures::stream::FuturesUnordered<_> = mappings
+            .into_iter()
+            .enumerate()
+            .map(|(at, mapping)| async move { (at, self.read_one(&mapping).await) })
+            .collect();
+        reads
+            .map(move |answer| {
+                let _held = &request;
+                answer
+            })
+            .boxed()
     }
 
     async fn detach(
@@ -820,6 +923,7 @@ impl crate::SourcePositions for Seqs {
 
 /// Two lanes, `orders` and `users`, of one sink `primary`.
 struct Rig {
+    indexes: Vec<IndexName>,
     stream: Arc<ChannelStream>,
     progress: Arc<Progress>,
     sink: Arc<Gate>,
@@ -835,12 +939,25 @@ impl Rig {
 
     /// Both indexes on each of `sinks`; `sink` is `primary`'s.
     fn over(capacity: usize, sinks: &[&str]) -> Self {
-        let indexes = [orders(), users()];
+        Self::of(capacity, sinks, vec![orders(), users()])
+    }
+
+    /// `primary` keeping `orders`, `wide` more indexes, then `users`, in
+    /// that lane order: more lanes than a sink stages at once.
+    fn wide(capacity: usize, wide: usize) -> Self {
+        let mut indexes = vec![orders()];
+        indexes.extend((0..wide).map(|at| index(&format!("wide{at}"))));
+        indexes.push(users());
+        Self::of(capacity, &["primary"], indexes)
+    }
+
+    fn of(capacity: usize, sinks: &[&str], indexes: Vec<IndexName>) -> Self {
         let sinks: Vec<_> = sinks.iter().map(|name| sink_name(name)).collect();
         let progress = Arc::new(Progress::of(indexes.clone(), sinks.clone()));
         let heard = Arc::new(Heard::default());
         let _ = heard.progress.set(Arc::clone(&progress));
         let rig = Self {
+            indexes: indexes.clone(),
             stream: Arc::new(ChannelStream::over(
                 capacity,
                 indexes.clone(),
@@ -896,7 +1013,7 @@ impl Rig {
             sink_name(name),
             sink as Arc<dyn Sink>,
             Arc::clone(&self.stream) as Arc<dyn Stream>,
-            vec![mapping(orders()), mapping(users())],
+            self.indexes.iter().cloned().map(mapping).collect(),
             Arc::clone(&self.progress),
         )
         .with_writes(4)
@@ -3758,6 +3875,80 @@ async fn a_read_again_that_missed_a_lane_counts_no_read_of_it() {
     task.abort();
 }
 
+/// #502, point 1: after an opening, one index's records read that takes
+/// long (a meta shard not ready for it alone) holds only its own lane: its
+/// sibling is read, written and vouched for meanwhile.
+#[tokio::test(start_paused = true)]
+async fn after_an_opening_a_slow_records_read_holds_only_its_own_lane() {
+    let rig = Rig::new(64);
+    let engine = rig.engine();
+    engine.stage(Continuity::Resumed).await.unwrap();
+    let (task, _control) = spawn(&engine);
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    eventually("both lanes read", || read_all(&rig)).await;
+    rig.sink
+        .slow_reads
+        .lock()
+        .unwrap()
+        .insert("orders".to_owned(), Duration::from_secs(30));
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    rig.live(&users(), 1, 10).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        rig.rereads.current(&lane(users())),
+        "users was read again without waiting for orders"
+    );
+    assert!(
+        !rig.rereads.current(&lane(orders())),
+        "orders is still being read"
+    );
+    assert_eq!(
+        rig.applied(&users()),
+        through(10),
+        "users is written while orders' read takes long"
+    );
+    task.abort();
+}
+
+/// #502, point 2: after an opening, one index's records read that fails
+/// restages that lane alone (#471): the sink's run goes on, the sibling is
+/// written, and the lane opens once its records can be read.
+#[tokio::test(start_paused = true)]
+async fn after_an_opening_a_failed_records_read_restages_its_lane_alone() {
+    let rig = Rig::new(64);
+    let engine = rig.engine();
+    engine.stage(Continuity::Resumed).await.unwrap();
+    let (task, _control) = spawn(&engine);
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    eventually("both lanes read", || read_all(&rig)).await;
+    rig.sink
+        .unreadable
+        .lock()
+        .unwrap()
+        .insert("users".to_owned());
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    rig.live(&orders(), 1, 10).await;
+    rig.live(&users(), 2, 11).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!task.is_finished(), "the run goes on");
+    assert_eq!(rig.applied(&orders()), through(10), "orders is written");
+    assert!(
+        matches!(
+            engine.lane_health(&lane(users())),
+            LaneHealth::Restaging { .. }
+        ),
+        "users restages alone: {:?}",
+        engine.lane_health(&lane(users()))
+    );
+    rig.sink.unreadable.lock().unwrap().clear();
+    eventually("users opens once its records can be read", || {
+        engine.lane_health(&lane(users())).is_open() && rig.rereads.current(&lane(users()))
+    })
+    .await;
+    eventually("users is written", || rig.applied(&users()) == through(11)).await;
+    task.abort();
+}
+
 /// Whether every lane of `primary` counts as read.
 fn read_all(rig: &Rig) -> bool {
     [orders(), users()]
@@ -3832,6 +4023,41 @@ async fn a_restage_that_spans_an_opening_reads_again_before_its_lane_opens() {
             .contains(&"orders/7".to_owned())
     })
     .await;
+    assert!(rig.sink.unread_writes.lock().unwrap().is_empty());
+    task.abort();
+}
+
+/// #502, point 3: a lane whose restage spans an opening is read again on
+/// its own once the restage is done; a sibling's records read under the new
+/// opening, taking long, doesn't hold it.
+#[tokio::test(start_paused = true)]
+async fn a_restaged_lane_is_read_again_on_its_own_while_a_siblings_read_takes_long() {
+    let rig = Rig::new(64);
+    let (engine, task, gate) = restage_held_in_ensure(&rig).await;
+    rig.sink
+        .slow_reads
+        .lock()
+        .unwrap()
+        .insert("users".to_owned(), Duration::from_secs(30));
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    *rig.sink.ensure_gate.lock().unwrap() = None;
+    gate.add_permits(16);
+    rig.live(&orders(), 7, 7).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        engine.lane_health(&lane(orders())).is_open(),
+        "orders reopens"
+    );
+    assert!(
+        rig.rereads.current(&lane(orders())),
+        "orders is read again without waiting for users"
+    );
+    assert!(
+        !rig.rereads.current(&lane(users())),
+        "users is still being read"
+    );
+    assert_eq!(rig.applied(&orders()), through(7), "orders is written");
     assert!(rig.sink.unread_writes.lock().unwrap().is_empty());
     task.abort();
 }
@@ -4704,6 +4930,76 @@ fn held_gate(slot: &Mutex<Option<Arc<tokio::sync::Semaphore>>>) -> Arc<tokio::sy
 fn release(slot: &Mutex<Option<Arc<tokio::sync::Semaphore>>>, gate: &tokio::sync::Semaphore) {
     *slot.lock().unwrap() = None;
     gate.add_permits(64);
+}
+
+/// What a test sink keeps of `index`: its record, its marker's gaps, the gap
+/// writes, the ensures and the forgets, as a reattach could change them.
+fn kept_of(sink: &Gate, index: &str) -> String {
+    format!(
+        "{:?} | {:?} | {:?} | {:?} | {:?}",
+        sink.kept.lock().unwrap().get(index),
+        sink.marker_gaps.lock().unwrap().get(index),
+        sink.gaps.lock().unwrap(),
+        sink.ensured.lock().unwrap(),
+        sink.forgotten.lock().unwrap(),
+    )
+}
+
+/// #499: a reattach refused for the slot writes nothing: not its gap on the
+/// marker, not its ensure, not its forget. Refused at once, with no stream
+/// held; and refused once the stream ends while it waits in its ensure,
+/// before its gap is written.
+#[tokio::test(start_paused = true)]
+async fn a_reattach_refused_for_the_slot_writes_nothing() {
+    for ends_mid_way in [false, true] {
+        let rig = Rig::new(64);
+        rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+        let (_engine, task, control) = detached_live_only(&rig).await;
+        let gate = ends_mid_way.then(|| held_gate(&rig.sink.ensure_gate));
+        if !ends_mid_way {
+            rig.rereads.closed();
+        }
+        let before = kept_of(&rig.sink, "users");
+        let (reply, verdict) = crate::Reply::new();
+        control
+            .send(SinkControl::Reattach {
+                index: users(),
+                reply,
+            })
+            .await
+            .unwrap();
+        if let Some(gate) = &gate {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            rig.rereads.closed();
+            release(&rig.sink.ensure_gate, gate);
+        }
+        let verdict = tokio::time::timeout(Duration::from_secs(10), verdict)
+            .await
+            .expect("a verdict")
+            .expect("answered");
+        assert!(
+            matches!(verdict, crate::ReattachVerdict::Refused(ref why) if why.contains("doesn't hold the slot")),
+            "ends mid-way {ends_mid_way}: {verdict:?}"
+        );
+        let after = kept_of(&rig.sink, "users");
+        if ends_mid_way {
+            // The ensure ran with the slot held; nothing after the slot went.
+            assert_eq!(
+                rig.sink.gaps.lock().unwrap().len(),
+                0,
+                "no gap written: {after}"
+            );
+            assert_eq!(
+                rig.sink.marker_gaps.lock().unwrap().get("users"),
+                None,
+                "{after}"
+            );
+            assert!(rig.sink.kept.lock().unwrap().get("users").is_some());
+        } else {
+            assert_eq!(after, before, "a refused reattach writes nothing");
+        }
+        task.abort();
+    }
 }
 
 /// The sixth re-check, B-1: the slot is checked immediately before each
@@ -6276,4 +6572,1163 @@ async fn a_rebuild_over_a_gap_waiting_for_the_slot_says_why() {
     );
     assert!(rig.sink.reindexed.lock().unwrap().is_empty());
     task.abort();
+}
+
+/// The review of #503, M1: an `Attached` published under a stream that has
+/// ended since is still taken (the builder attached the lane, so its items
+/// are routed to it, and refusing the attach would drop them), but the gap's
+/// end is written only while the slot is held. Until then the kept end stays
+/// open, which refuses more; the next read while the slot is held settles it
+/// at the attach's place, which this process remembers.
+#[tokio::test(start_paused = true)]
+async fn an_attached_taken_after_the_stream_ended_writes_its_gap_end_only_once_held() {
+    let rig = Rig::new(64);
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    let (engine, task, control) = detached_live_only(&rig).await;
+    control.send(reattach(users())).await.unwrap();
+    let stream::Request::Attach { attempt, .. } = next_request(&rig).await else {
+        panic!("the reattach asks for its attach");
+    };
+    assert!(
+        rig.sink.kept.lock().unwrap().get("users").is_none(),
+        "the record is deleted while the slot is held"
+    );
+    let written = rig.sink.gaps.lock().unwrap().clone();
+    rig.rereads.closed();
+    assert!(!rig.rereads.may_erase_records());
+    rig.progress.routed(Position::new(3));
+    assert_eq!(
+        rig.progress.attach(&lane(users()), attempt),
+        crate::Attach::Attached
+    );
+    publish(&rig, LaneItem::Attached { attempt }).await;
+    eventually("the lane opens", || {
+        engine.lane_health(&lane(users())).is_open()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        *rig.sink.gaps.lock().unwrap(),
+        written,
+        "no gap write while no slot is held"
+    );
+    assert_eq!(
+        rig.heard
+            .gaps
+            .lock()
+            .unwrap()
+            .last()
+            .map(|(_, gaps, _)| gaps.clone()),
+        Some(vec![gap(Some("1"), Some("3"))]),
+        "the fence hears the gap ending where the lane was attached"
+    );
+    rig.live(&users(), 4, 4).await;
+    eventually("the lane is written", || {
+        rig.applied(&users()) == through(4)
+    })
+    .await;
+
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    eventually("the end is written once the slot is held", || {
+        rig.sink.gaps.lock().unwrap().len() > written.len()
+    })
+    .await;
+    let settled = rig.sink.gaps.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(settled.0, "users");
+    let [settled] = settled.1.as_slice() else {
+        panic!("one gap: {settled:?}");
+    };
+    assert_eq!(settled.from.as_deref(), Some("1"));
+    let end: u64 = settled.to.as_deref().unwrap().parse().unwrap();
+    assert!(end >= 3, "settled at or past the attach: {settled:?}");
+    task.abort();
+}
+
+/// Log lines, as an operator reads them.
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Captured {
+    /// Capture what this thread logs, while the guard lives.
+    fn start(&self) -> tracing::subscriber::DefaultGuard {
+        let lines = self.clone();
+        tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || lines.clone())
+                .finish(),
+        )
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+/// `users` reattached while the slot is held, its attach request taken;
+/// then the stream ends, the `Attached` (at 3) is taken with no slot, so
+/// its end is refused at the gate, and the lane applies 4 and 5. The gap
+/// writes before the attach.
+async fn a_refused_attach_end_then_writes(
+    rig: &Rig,
+) -> (
+    Arc<SinkEngine>,
+    tokio::task::JoinHandle<crate::Result<()>>,
+    Vec<(String, Vec<sink::Gap>)>,
+) {
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    let (engine, task, control) = detached_live_only(rig).await;
+    control.send(reattach(users())).await.unwrap();
+    let stream::Request::Attach { attempt, .. } = next_request(rig).await else {
+        panic!("the reattach asks for its attach");
+    };
+    let written = rig.sink.gaps.lock().unwrap().clone();
+    rig.rereads.closed();
+    rig.progress.routed(Position::new(3));
+    assert_eq!(
+        rig.progress.attach(&lane(users()), attempt),
+        crate::Attach::Attached
+    );
+    publish(rig, LaneItem::Attached { attempt }).await;
+    eventually("the lane opens", || {
+        engine.lane_health(&lane(users())).is_open()
+    })
+    .await;
+    rig.live(&users(), 4, 4).await;
+    rig.live(&users(), 5, 5).await;
+    eventually("the lane is written", || {
+        rig.applied(&users()) == through(5)
+    })
+    .await;
+    (engine, task, written)
+}
+
+/// The second review of #503, F1: an `Attached` taken once the stream
+/// ended, its end refused at the gate, and the lane applies 4 and 5 (which
+/// this process vouches for) before the slot is held again. The read while
+/// the slot is held writes the end at the attach, 3, not where the lane
+/// stands then: nothing the lane applied is refused afterwards.
+#[tokio::test(start_paused = true)]
+async fn the_settle_of_a_refused_attach_end_writes_the_attach_place() {
+    let lines = Captured::default();
+    let _logging = lines.start();
+    let rig = Rig::new(64);
+    let (_engine, task, written) = a_refused_attach_end_then_writes(&rig).await;
+    assert!(
+        lines.text().contains(
+            "the gap's end can't be written at the attach (this process holds no slot): the \
+             records keep it open, refusing every position past its start, until a read while \
+             this process holds the slot writes the attach's place (a later process writes \
+             where its lane stands then)"
+        ),
+        "{}",
+        lines.text()
+    );
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    eventually("the end is written once the slot is held", || {
+        rig.sink.gaps.lock().unwrap().len() > written.len()
+    })
+    .await;
+    assert_eq!(
+        rig.sink.gaps.lock().unwrap().last().cloned(),
+        Some(("users".to_owned(), vec![gap(Some("1"), Some("3"))])),
+        "the end is the attach's place"
+    );
+    assert_eq!(
+        rig.heard
+            .gaps
+            .lock()
+            .unwrap()
+            .last()
+            .map(|(_, gaps, _)| gaps.clone()),
+        Some(vec![gap(Some("1"), Some("3"))]),
+        "the fence keeps vouching for what the lane applied"
+    );
+    task.abort();
+}
+
+/// The second review of #503, F1's fallback: a later process, with no
+/// memory of the attach, settles the open end where its lane stands at its
+/// read while it holds the slot: past the attach here, refusing more, never
+/// less.
+#[tokio::test(start_paused = true)]
+async fn a_refused_attach_end_settled_by_a_later_process_is_where_its_lane_stands() {
+    let rig = Rig::new(64);
+    let (_engine, task, written) = a_refused_attach_end_then_writes(&rig).await;
+    task.abort();
+    let later = rig.live_only_engine();
+    later.stage(Continuity::Resumed).await.unwrap();
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    let (task, _control) = spawn(&later);
+    eventually("the end is written once the slot is held", || {
+        rig.sink.gaps.lock().unwrap().len() > written.len()
+    })
+    .await;
+    assert_eq!(
+        rig.sink.gaps.lock().unwrap().last().cloned(),
+        Some(("users".to_owned(), vec![gap(Some("1"), Some("5"))])),
+        "where the later process's lane stands"
+    );
+    task.abort();
+}
+
+/// The second review of #503, F1: an end refused at the attach is never
+/// written once another process changed the records since: the read while
+/// the slot is held finds the change, and the deployment stops with
+/// nothing written.
+#[tokio::test(start_paused = true)]
+async fn a_refused_attach_end_is_not_written_over_another_processs_change() {
+    let rig = Rig::new(64);
+    let (_engine, task, written) = a_refused_attach_end_then_writes(&rig).await;
+    rig.sink
+        .marker_gaps
+        .lock()
+        .unwrap()
+        .insert("users".to_owned(), vec![gap(Some("1"), Some("9"))]);
+    rig.sink
+        .stamp_marker("users", Some(&sink::Stamp::new("another process", 1)));
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    eventually("the run stops", || task.is_finished()).await;
+    let result = task.await.unwrap();
+    assert!(
+        matches!(result, Err(crate::EngineError::ForeignChange { .. })),
+        "{result:?}"
+    );
+    assert_eq!(*rig.sink.gaps.lock().unwrap(), written, "nothing written");
+}
+
+/// The second review of #503, m1: with the slot held, a read's settle of
+/// an unknown end is refused when the records, read under an earlier
+/// stream, can't be read again: nothing is written, the fence hears the
+/// end open, a read is due again, and the line says why.
+#[tokio::test(start_paused = true)]
+async fn a_settle_refused_at_the_gate_writes_nothing_and_says_why() {
+    let lines = Captured::default();
+    let _logging = lines.start();
+    let rig = Rig::new(64);
+    let (engine, task, written) = a_refused_attach_end_then_writes(&rig).await;
+    task.abort();
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    for index in [orders(), users()] {
+        rig.rereads.read(&lane(index), rig.rereads.read_begins());
+    }
+    engine.records_read(rig.rereads.read_begins());
+    rig.sink
+        .unreadable
+        .lock()
+        .unwrap()
+        .insert("users".to_owned());
+    engine
+        .known_gaps(&mapping(users()), vec![gap(Some("1"), None)], true)
+        .await
+        .unwrap();
+    assert_eq!(*rig.sink.gaps.lock().unwrap(), written, "nothing written");
+    assert_eq!(
+        rig.heard
+            .gaps
+            .lock()
+            .unwrap()
+            .last()
+            .map(|(_, gaps, _)| gaps.clone()),
+        Some(vec![gap(Some("1"), None)]),
+        "the fence hears the end open"
+    );
+    assert!(engine.reread_due(), "a read is due again");
+    assert!(
+        lines.text().contains(
+            "a gap's end is not settled now (its records could not be read again: write \
+             failed: the records of users can't be read); the next read while this process \
+             holds the slot settles it"
+        ),
+        "{}",
+        lines.text()
+    );
+}
+
+/// The second review of #503, m1: the attach's end refused with the slot
+/// held, because the records, read under an earlier stream, can't be read
+/// again. Nothing loosened is written, the end stays open in the records, a
+/// read is due again (only this flag says so: every lane counts as read),
+/// and the line says why.
+#[tokio::test(start_paused = true)]
+async fn an_attach_end_refused_for_unreadable_records_asks_for_a_read_and_says_why() {
+    let lines = Captured::default();
+    let _logging = lines.start();
+    let rig = Rig::new(64);
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    let (engine, task, control) = detached_live_only(&rig).await;
+    control.send(reattach(users())).await.unwrap();
+    let stream::Request::Attach { .. } = next_request(&rig).await else {
+        panic!("the reattach asks for its attach");
+    };
+    task.abort();
+    let written = rig.sink.gaps.lock().unwrap().clone();
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    for index in [orders(), users()] {
+        rig.rereads.read(&lane(index), rig.rereads.read_begins());
+    }
+    engine.records_read(rig.rereads.read_begins());
+    assert!(!engine.reread_due());
+    rig.sink
+        .unreadable
+        .lock()
+        .unwrap()
+        .insert("users".to_owned());
+    engine
+        .record_reattached(&lane(users()), &gap(Some("1"), Some("3")))
+        .await
+        .unwrap();
+    assert_eq!(*rig.sink.gaps.lock().unwrap(), written, "nothing written");
+    assert_eq!(
+        rig.sink.marker_gaps.lock().unwrap().get("users").cloned(),
+        Some(vec![gap(Some("1"), None)]),
+        "the end stays open in the records"
+    );
+    assert!(engine.reread_due(), "a read is due again");
+    assert!(
+        lines.text().contains(
+            "the gap's end can't be written at the attach (its records could not be read \
+             again: write failed: the records of users can't be read)"
+        ),
+        "{}",
+        lines.text()
+    );
+}
+
+/// The second review of #503, m1, with #502: on `main` a failed write of the
+/// attach's end failed the run. Refused at the gate because the records
+/// can't be read again, the attach goes on: its end stays open in the
+/// records (refusing more), and nothing loosened is written. The lane's next
+/// read still fails, which restages that lane alone (#502); the run goes on.
+/// Once the records can be read, the restage reopens the lane and the read
+/// while the slot is held writes the attach's place, which this process
+/// remembered across the restage.
+#[tokio::test(start_paused = true)]
+async fn an_attach_end_refused_for_unreadable_records_is_written_once_they_read() {
+    let rig = Rig::new(64);
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    let (engine, task, control) = detached_live_only(&rig).await;
+    control.send(reattach(users())).await.unwrap();
+    let stream::Request::Attach { attempt, .. } = next_request(&rig).await else {
+        panic!("the reattach asks for its attach");
+    };
+    let written = rig.sink.gaps.lock().unwrap().clone();
+    rig.sink
+        .unreadable
+        .lock()
+        .unwrap()
+        .insert("users".to_owned());
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    rig.progress.routed(Position::new(3));
+    assert_eq!(
+        rig.progress.attach(&lane(users()), attempt),
+        crate::Attach::Attached
+    );
+    publish(&rig, LaneItem::Attached { attempt }).await;
+    eventually("the lane, attached, restages alone", || {
+        matches!(
+            engine.lane_health(&lane(users())),
+            LaneHealth::Restaging { .. }
+        )
+    })
+    .await;
+    assert!(!task.is_finished(), "the run goes on");
+    assert_eq!(
+        *rig.sink.gaps.lock().unwrap(),
+        written,
+        "nothing written yet"
+    );
+    assert_eq!(
+        rig.sink.marker_gaps.lock().unwrap().get("users").cloned(),
+        Some(vec![gap(Some("1"), None)]),
+        "the end stays open in the records"
+    );
+    rig.sink.unreadable.lock().unwrap().clear();
+    eventually("the end is written once the records read", || {
+        rig.sink.gaps.lock().unwrap().len() > written.len()
+    })
+    .await;
+    assert_eq!(
+        rig.sink.gaps.lock().unwrap().last().cloned(),
+        Some(("users".to_owned(), vec![gap(Some("1"), Some("3"))])),
+        "the attach's place, remembered across the restage"
+    );
+    eventually("the lane opens", || {
+        engine.lane_health(&lane(users())).is_open()
+    })
+    .await;
+    task.abort();
+}
+
+/// Whether every lane of `rig`'s `primary` counts as read.
+fn read_every(rig: &Rig) -> bool {
+    rig.indexes
+        .iter()
+        .all(|index| rig.rereads.current(&lane(index.clone())))
+}
+
+/// The reads begun of `index` since `since`: how long after, in whole
+/// seconds, and whether its lane counted as read then.
+fn reads_of(rig: &Rig, index: &str, since: Instant) -> Vec<(u64, bool)> {
+    rig.sink
+        .reads_begun
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(of, at, _)| of == index && *at >= since)
+        .map(|(_, at, current)| ((*at - since).as_secs(), *current))
+        .collect()
+}
+
+/// The review of #504, M1: after an opening, nothing of a lane whose read
+/// is out is written until that read lands, while its sibling is read and
+/// written meanwhile.
+#[tokio::test(start_paused = true)]
+async fn a_lane_whose_read_is_out_is_not_written_until_it_lands() {
+    let rig = Rig::new(64);
+    let engine = rig.engine();
+    engine.stage(Continuity::Resumed).await.unwrap();
+    let (task, _control) = spawn(&engine);
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    eventually("both lanes read", || read_all(&rig)).await;
+    rig.sink
+        .slow_reads
+        .lock()
+        .unwrap()
+        .insert("orders".to_owned(), Duration::from_secs(30));
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    rig.live(&orders(), 1, 10).await;
+    rig.live(&users(), 2, 11).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(rig.applied(&users()), through(11));
+    assert!(
+        rig.sink.writes_of(&orders()).is_empty(),
+        "orders written while unread"
+    );
+    assert!(rig.sink.unread_writes.lock().unwrap().is_empty());
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(rig.applied(&orders()), through(10));
+    assert!(rig.sink.unread_writes.lock().unwrap().is_empty());
+    task.abort();
+}
+
+/// The review of #504, m3: with more lanes than a sink stages at once, a
+/// lane is read after an opening without waiting behind slower reads.
+#[tokio::test(start_paused = true)]
+async fn a_lane_past_the_staging_bound_is_read_without_waiting_for_slower_ones() {
+    let rig = Rig::wide(64, 8);
+    let engine = rig.engine();
+    engine.stage(Continuity::Resumed).await.unwrap();
+    let (task, _control) = spawn(&engine);
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    eventually("every lane read", || read_every(&rig)).await;
+    for index in rig.indexes.iter().filter(|index| **index != users()) {
+        rig.sink
+            .slow_reads
+            .lock()
+            .unwrap()
+            .insert(index.to_string(), Duration::from_secs(30));
+    }
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    rig.live(&users(), 1, 10).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(rig.rereads.current(&lane(users())), "users is read at once");
+    assert_eq!(rig.applied(&users()), through(10), "and written");
+    task.abort();
+}
+
+/// The review of #504, m3: a read still out from an earlier opening counts
+/// for nothing now: the lane is read under the new opening at once, not
+/// after it.
+#[tokio::test(start_paused = true)]
+async fn a_read_left_from_an_earlier_opening_gives_way_to_the_new_one() {
+    let rig = Rig::new(64);
+    let engine = rig.engine();
+    engine.stage(Continuity::Resumed).await.unwrap();
+    let (task, _control) = spawn(&engine);
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    eventually("both lanes read", || read_all(&rig)).await;
+    rig.sink
+        .slow_reads
+        .lock()
+        .unwrap()
+        .insert("users".to_owned(), Duration::from_secs(30));
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    rig.sink.slow_reads.lock().unwrap().clear();
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    rig.live(&users(), 1, 10).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        rig.rereads.current(&lane(users())),
+        "users is read under the new opening at once"
+    );
+    assert_eq!(rig.applied(&users()), through(10));
+    task.abort();
+}
+
+/// The review of #504, m3: with more lanes than a sink stages at once, a
+/// lane's clear of a failed detach (which reads and may delete its record)
+/// waits for that lane's own read after an opening.
+#[tokio::test(start_paused = true)]
+async fn a_lanes_clear_waits_for_its_own_read_past_the_staging_bound() {
+    let rig = Rig::wide(64, 8);
+    rig.sink.records.lock().unwrap().push_back(Record::Fail);
+    rig.sink.block(&users(), true);
+    let engine = rig.engine();
+    engine.stage(Continuity::Resumed).await.unwrap();
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    let (task, control) = spawn(&engine);
+    eventually("every lane read", || read_every(&rig)).await;
+    control
+        .send(SinkControl::Detach { index: users() })
+        .await
+        .unwrap();
+    rig.live(&users(), 1, 1).await;
+    eventually("the detach failed", || rig.sink.detaches().len() == 1).await;
+    for index in rig.indexes.iter().filter(|index| **index != users()) {
+        rig.sink
+            .slow_reads
+            .lock()
+            .unwrap()
+            .insert(index.to_string(), Duration::from_secs(30));
+    }
+    let opened = Instant::now();
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(40)).await;
+    let reads = reads_of(&rig, "users", opened);
+    let unread = reads.iter().filter(|(_, current)| !current).count();
+    assert!(
+        reads.len() >= 2 && unread == 1,
+        "the run's read of users first, then the clear's, with users read: {reads:?}"
+    );
+    task.abort();
+}
+
+/// The review of #504, m4: after an opening, a read that fails on every
+/// lane alike (the destination down, a refused login) is the sink's failure,
+/// as before #502: the run fails, so the daemon's backoff and its error say
+/// so.
+#[tokio::test(start_paused = true)]
+async fn after_an_opening_every_lanes_read_failing_alike_fails_the_sinks_run() {
+    let lines = Captured::default();
+    let _logging = lines.start();
+    let rig = Rig::new(64);
+    let engine = rig.engine();
+    engine.stage(Continuity::Resumed).await.unwrap();
+    let (task, _control) = spawn(&engine);
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    eventually("both lanes read", || read_all(&rig)).await;
+    rig.sink
+        .unreadable
+        .lock()
+        .unwrap()
+        .extend(["orders".to_owned(), "users".to_owned()]);
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    eventually("the run fails", || task.is_finished()).await;
+    let failed = task.await.unwrap();
+    let Err(error) = failed else {
+        panic!("the run went on: {failed:?}");
+    };
+    assert!(
+        error.to_string().starts_with(
+            "sink primary: no index's records could be read again once the slot was held (2 \
+             of 2 failed; the first, orders: write failed: the records of orders can't be read)"
+        ),
+        "{error}"
+    );
+    assert!(
+        lines.text().contains(
+            "no index's records could be read again once the slot was held (2 of 2 failed; the \
+             first, orders: write failed: the records of orders can't be read): the sink's run \
+             fails, and is started again after its backoff sink=primary"
+        ),
+        "{}",
+        lines.text()
+    );
+}
+
+/// The review of #504, m1: a parked lane whose read again fails restages
+/// and reopens, and the run's count of lanes not open goes back to none
+/// (`advance` asserts it while every lane is open).
+#[tokio::test(start_paused = true)]
+async fn a_parked_lane_whose_read_again_fails_leaves_no_lane_counted_unhealthy() {
+    let rig = Rig::new(64);
+    let engine = rig.engine();
+    engine.stage(Continuity::Resumed).await.unwrap();
+    let (task, _control) = spawn(&engine);
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    eventually("both lanes read", || read_all(&rig)).await;
+    rig.sink.block(&users(), true);
+    rig.live(&users(), 1, 1).await;
+    eventually("users parks", || {
+        matches!(
+            engine.lane_health(&lane(users())),
+            LaneHealth::Parked { .. }
+        )
+    })
+    .await;
+    rig.sink
+        .unreadable
+        .lock()
+        .unwrap()
+        .insert("users".to_owned());
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    eventually("users restages", || {
+        matches!(
+            engine.lane_health(&lane(users())),
+            LaneHealth::Restaging { .. }
+        )
+    })
+    .await;
+    rig.sink.unreadable.lock().unwrap().clear();
+    rig.sink.block(&users(), false);
+    eventually("users opens", || {
+        engine.lane_health(&lane(users())).is_open()
+    })
+    .await;
+    eventually("users is written", || rig.applied(&users()) == through(1)).await;
+    rig.live(&orders(), 2, 2).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(!task.is_finished(), "the run goes on");
+    task.abort();
+}
+
+/// The review of #504, m2: a lane taken into the read again because it
+/// opened unread is read once; the read again then reads no lane twice.
+#[tokio::test(start_paused = true)]
+async fn a_lane_taken_in_after_its_restage_is_read_once_and_nothing_twice() {
+    let rig = Rig::new(64);
+    let (engine, task, gate) = restage_held_in_ensure(&rig).await;
+    rig.sink
+        .slow_reads
+        .lock()
+        .unwrap()
+        .insert("users".to_owned(), Duration::from_secs(30));
+    let opened = Instant::now();
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    *rig.sink.ensure_gate.lock().unwrap() = None;
+    gate.add_permits(16);
+    rig.live(&orders(), 7, 7).await;
+    tokio::time::sleep(Duration::from_secs(70)).await;
+    assert!(engine.lane_health(&lane(orders())).is_open());
+    let times = |index| -> Vec<u64> {
+        reads_of(&rig, index, opened)
+            .into_iter()
+            .map(|(at, _)| at)
+            .collect()
+    };
+    assert_eq!(times("users"), [0], "users read once");
+    assert_eq!(times("orders"), [1], "orders read once, as it reopened");
+    task.abort();
+}
+
+/// #499 with #502: a reattach asked while its lane's records are being read
+/// after an opening waits for that read (the gate stands on records read
+/// under the opening held now), then starts.
+#[tokio::test(start_paused = true)]
+async fn a_reattach_waits_for_its_lanes_read_after_an_opening() {
+    let rig = Rig::new(64);
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    let (_engine, _task, control) = detached_live_only(&rig).await;
+    rig.sink
+        .slow_reads
+        .lock()
+        .unwrap()
+        .insert("users".to_owned(), Duration::from_secs(30));
+    let gaps = rig.sink.gaps.lock().unwrap().len();
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    let (reply, verdict) = crate::Reply::new();
+    control
+        .send(SinkControl::Reattach {
+            index: users(),
+            reply,
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        rig.sink.gaps.lock().unwrap().len(),
+        gaps,
+        "no gap written while the lane's read is out"
+    );
+    assert!(rig.sink.kept.lock().unwrap().get("users").is_some());
+    let verdict = tokio::time::timeout(Duration::from_secs(120), verdict)
+        .await
+        .expect("a verdict")
+        .expect("answered");
+    assert_eq!(verdict, crate::ReattachVerdict::Started);
+}
+
+/// #499 with #502: an `Attached` taken while its lane's records are being
+/// read after an opening waits for that read; then the lane opens and its
+/// end is written at the attach.
+#[tokio::test(start_paused = true)]
+async fn an_attached_waits_for_its_lanes_read_after_an_opening() {
+    let rig = Rig::new(64);
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    let (engine, task, control) = detached_live_only(&rig).await;
+    control.send(reattach(users())).await.unwrap();
+    let stream::Request::Attach { attempt, .. } = next_request(&rig).await else {
+        panic!("the reattach asks for its attach");
+    };
+    let written = rig.sink.gaps.lock().unwrap().clone();
+    rig.sink
+        .slow_reads
+        .lock()
+        .unwrap()
+        .insert("users".to_owned(), Duration::from_secs(30));
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    rig.progress.routed(Position::new(3));
+    assert_eq!(
+        rig.progress.attach(&lane(users()), attempt),
+        crate::Attach::Attached
+    );
+    publish(&rig, LaneItem::Attached { attempt }).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        engine.lane_health(&lane(users())).is_detached(),
+        "the attach waits for the lane's read"
+    );
+    assert_eq!(*rig.sink.gaps.lock().unwrap(), written);
+    eventually("the lane opens", || {
+        engine.lane_health(&lane(users())).is_open()
+    })
+    .await;
+    eventually("its end is written", || {
+        rig.sink.gaps.lock().unwrap().len() > written.len()
+    })
+    .await;
+    assert_eq!(
+        rig.sink.gaps.lock().unwrap().last().cloned(),
+        Some(("users".to_owned(), vec![gap(Some("1"), Some("3"))]))
+    );
+    task.abort();
+}
+
+/// #499 with #502: a reattach waiting when every lane's read after an
+/// opening fails alike: the sink's run fails (the sink is down), and the
+/// reattach is answered, not left waiting; nothing of it is written.
+#[tokio::test(start_paused = true)]
+async fn a_reattach_waiting_when_the_sink_fails_is_answered() {
+    let rig = Rig::new(64);
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    let (_engine, task, control) = detached_live_only(&rig).await;
+    let gaps = rig.sink.gaps.lock().unwrap().len();
+    for index in ["orders", "users"] {
+        rig.sink
+            .slow_reads
+            .lock()
+            .unwrap()
+            .insert(index.to_owned(), Duration::from_secs(5));
+        rig.sink.unreadable.lock().unwrap().insert(index.to_owned());
+    }
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    let (reply, verdict) = crate::Reply::new();
+    control
+        .send(SinkControl::Reattach {
+            index: users(),
+            reply,
+        })
+        .await
+        .unwrap();
+    eventually("the run fails", || task.is_finished()).await;
+    let answered = tokio::time::timeout(Duration::from_secs(10), verdict)
+        .await
+        .expect("answered, not left waiting");
+    assert!(
+        !matches!(answered, Ok(crate::ReattachVerdict::Started)),
+        "{answered:?}"
+    );
+    assert_eq!(rig.sink.gaps.lock().unwrap().len(), gaps, "nothing written");
+    assert!(rig.sink.kept.lock().unwrap().get("users").is_some());
+}
+
+/// The second review of #504, M1: after an opening the run reads every
+/// lane's records in one request, not one per lane: a hundred indexes whose
+/// reads all take long, four openings a second apart, never more than the
+/// request under way and the one given up for the newer opening.
+#[tokio::test(start_paused = true)]
+async fn the_reads_after_an_opening_are_one_request_whatever_the_lanes() {
+    use std::sync::atomic::Ordering;
+    let rig = Rig::wide(64, 98);
+    let engine = rig.engine();
+    engine.stage(Continuity::Resumed).await.unwrap();
+    let (task, _control) = spawn(&engine);
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    eventually("every lane read", || read_every(&rig)).await;
+    for index in &rig.indexes {
+        rig.sink
+            .slow_reads
+            .lock()
+            .unwrap()
+            .insert(index.to_string(), Duration::from_secs(30));
+    }
+    rig.sink.requests_peak.store(
+        rig.sink.requests_open.load(Ordering::SeqCst),
+        Ordering::SeqCst,
+    );
+    for _ in 0..4 {
+        rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    let peak = rig.sink.requests_peak.load(Ordering::SeqCst);
+    assert!(peak <= 2, "{peak} records requests open at once");
+    rig.sink.slow_reads.lock().unwrap().clear();
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    eventually("every lane read under the last opening", || {
+        read_every(&rig)
+    })
+    .await;
+    task.abort();
+}
+
+/// The second review of #504, M1: a read given up for a newer opening
+/// counts for nothing and holds nothing: its request goes, and every lane is
+/// read under the newer one at once.
+#[tokio::test(start_paused = true)]
+async fn a_read_given_up_for_a_newer_opening_counts_nothing() {
+    use std::sync::atomic::Ordering;
+    let rig = Rig::new(64);
+    let engine = rig.engine();
+    engine.stage(Continuity::Resumed).await.unwrap();
+    let (task, _control) = spawn(&engine);
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    eventually("both lanes read", || read_all(&rig)).await;
+    for index in ["orders", "users"] {
+        rig.sink
+            .slow_reads
+            .lock()
+            .unwrap()
+            .insert(index.to_owned(), Duration::from_secs(30));
+    }
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!read_all(&rig), "read under the earlier opening, still out");
+    rig.sink.slow_reads.lock().unwrap().clear();
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(read_all(&rig), "read under the newer opening at once");
+    assert_eq!(
+        rig.sink.requests_open.load(Ordering::SeqCst),
+        0,
+        "the given-up request is gone"
+    );
+    task.abort();
+}
+
+/// A read given up for a newer opening after its answer was handed over
+/// (the batch's request answered, the newer opening seen before the lane's
+/// own answer) counts for nothing and leaves nothing behind: the run goes on
+/// writing every lane.
+#[tokio::test(start_paused = true)]
+async fn a_read_answered_as_its_opening_is_given_up_leaves_the_run_writing() {
+    let rig = Rig::new(64);
+    let engine = rig.engine();
+    engine.stage(Continuity::Resumed).await.unwrap();
+    let (task, _control) = spawn(&engine);
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    eventually("both lanes read", || read_all(&rig)).await;
+    for (at, index) in [orders(), users()].into_iter().enumerate() {
+        rig.sink
+            .reopen_on_read
+            .lock()
+            .unwrap()
+            .insert(index.to_string(), Reopen::Same);
+        rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+        eventually("both lanes read under the last opening", || {
+            read_all(&rig) && rig.sink.reopen_on_read.lock().unwrap().is_empty()
+        })
+        .await;
+        let position = 100 * (at as u64 + 1);
+        rig.live(&orders(), 1, position).await;
+        rig.live(&users(), 1, position).await;
+        eventually("both lanes are written", || {
+            rig.applied(&orders()) == through(position)
+                && rig.applied(&users()) == through(position)
+        })
+        .await;
+        assert!(!task.is_finished(), "the run goes on");
+    }
+    task.abort();
+}
+
+/// A read given up for a newer opening decides nothing, whatever it found:
+/// one that found another process's record, gone by the newer opening's own
+/// read, stops nothing (its answer can be older than this process's own
+/// writes since, which wait only for the newer read).
+#[tokio::test(start_paused = true)]
+async fn a_read_given_up_for_a_newer_opening_stops_nothing_whatever_it_found() {
+    let rig = Rig::new(64);
+    let engine = rig.engine();
+    engine.stage(Continuity::Resumed).await.unwrap();
+    let (task, _control) = spawn(&engine);
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    eventually("both lanes read", || read_all(&rig)).await;
+    let before = rig.sink.kept.lock().unwrap().get("users").cloned();
+    rig.sink
+        .kept
+        .lock()
+        .unwrap()
+        .insert("users".to_owned(), detached_record());
+    rig.sink
+        .reopen_on_read
+        .lock()
+        .unwrap()
+        .insert("users".to_owned(), Reopen::Then(before));
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    eventually("both lanes read under the last opening", || {
+        read_all(&rig) && rig.sink.reopen_on_read.lock().unwrap().is_empty()
+    })
+    .await;
+    rig.live(&users(), 1, 100).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    if task.is_finished() {
+        panic!("the run stopped: {:?}", task.await);
+    }
+    eventually("users is written", || rig.applied(&users()) == through(100)).await;
+    task.abort();
+}
+
+/// A lane's read begun under an opening holds its writes until it lands,
+/// even once the stream ended meanwhile, as `main`'s read did: the read
+/// finds what another process did while this one held nothing before
+/// anything of the lane goes out. A sibling already read is written.
+#[tokio::test(start_paused = true)]
+async fn a_lanes_writes_wait_for_its_read_when_the_stream_ends_during_it() {
+    let rig = Rig::new(64);
+    let engine = rig.engine();
+    engine.stage(Continuity::Resumed).await.unwrap();
+    let (task, _control) = spawn(&engine);
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    eventually("both lanes read", || read_all(&rig)).await;
+    rig.sink
+        .slow_reads
+        .lock()
+        .unwrap()
+        .insert("orders".to_owned(), Duration::from_secs(30));
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    eventually("users is read again", || {
+        rig.rereads.current(&lane(users()))
+    })
+    .await;
+    rig.rereads.closed();
+    rig.live(&orders(), 1, 100).await;
+    rig.live(&users(), 1, 100).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(rig.applied(&users()), through(100), "users is written");
+    assert_ne!(
+        rig.applied(&orders()),
+        through(100),
+        "orders waits for its read"
+    );
+    eventually("orders is written once its read lands", || {
+        rig.applied(&orders()) == through(100)
+    })
+    .await;
+    task.abort();
+}
+
+/// The second review of #504, m1: an owed rebuild due on the first turn
+/// after an opening waits for its lane's own read under it, and the sink's
+/// other lanes are written meanwhile (the rebuild's own read would hold the
+/// run for its whole length).
+#[tokio::test(start_paused = true)]
+async fn an_owed_rebuild_waits_for_its_lanes_read_after_an_opening() {
+    let rig = Rig::new(64);
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    let (engine, task) = detached_on_a_block(&rig).await;
+    rig.sink.block(&users(), false);
+    task.abort();
+    let _ = task.await;
+    rig.sink.dead.lock().unwrap().insert("begin_rebuild");
+    let (task, control) = spawn(&engine);
+    control
+        .send(SinkControl::Reindex {
+            indexes: vec![users()],
+        })
+        .await
+        .unwrap();
+    eventually("the rebuild is owed", || {
+        matches!(
+            engine.lane_health(&lane(users())),
+            LaneHealth::Detached { ref reason, .. } if reason.contains("the rebuild could not begin")
+        )
+    })
+    .await;
+    rig.rereads.closed();
+    rig.sink.dead.lock().unwrap().clear();
+    // Past the rebuild's backoff: it begins on the first turn the slot is
+    // held again.
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    rig.sink
+        .slow_reads
+        .lock()
+        .unwrap()
+        .insert("users".to_owned(), Duration::from_secs(30));
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    rig.live(&orders(), 1, 100).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        rig.applied(&orders()),
+        through(100),
+        "orders is written while users' read takes long"
+    );
+    assert!(
+        rig.sink.rebuilds.lock().unwrap().is_empty(),
+        "the rebuild waits for users' read"
+    );
+    eventually("then begins", || {
+        rig.sink.rebuilds.lock().unwrap().as_slice() == ["users"]
+    })
+    .await;
+    task.abort();
+}
+
+/// Whether, with `users` detached on a live-only sink and its records read
+/// slowly, a reattach and an opening arriving together leave the run free:
+/// `orders` written while `users`' read takes long, and nothing of the
+/// reattach written before it.
+async fn a_reattach_with_an_opening_leaves_the_run_free() -> bool {
+    let rig = Rig::new(64);
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    let (_engine, task, control) = detached_live_only(&rig).await;
+    rig.sink
+        .slow_reads
+        .lock()
+        .unwrap()
+        .insert("users".to_owned(), Duration::from_secs(30));
+    let gaps = rig.sink.gaps.lock().unwrap().len();
+    control.try_send(reattach(users())).unwrap();
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    rig.live(&orders(), 1, 100).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let free = rig.applied(&orders()) == through(100);
+    let unwritten = rig.sink.gaps.lock().unwrap().len() == gaps;
+    task.abort();
+    free && unwritten
+}
+
+/// The second review of #504, m1: a reattach on the first turn after an
+/// opening waits for its lane's own read under it. Tried several times: the
+/// reattach and the opening reach the run in either order.
+#[tokio::test(start_paused = true)]
+async fn a_reattach_on_the_first_turn_after_an_opening_waits_for_its_lanes_read() {
+    for attempt in 0..10 {
+        assert!(
+            a_reattach_with_an_opening_leaves_the_run_free().await,
+            "attempt {attempt}"
+        );
+    }
+}
+
+/// Whether an `Attached` and an opening arriving together leave the run
+/// free: `orders` written while `users`' read takes long, `users` still
+/// detached and its gap's end unwritten.
+async fn an_attached_with_an_opening_leaves_the_run_free() -> bool {
+    let rig = Rig::new(64);
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    let (engine, task, control) = detached_live_only(&rig).await;
+    control.send(reattach(users())).await.unwrap();
+    let stream::Request::Attach { attempt, .. } = next_request(&rig).await else {
+        panic!("the reattach asks for its attach");
+    };
+    let gaps = rig.sink.gaps.lock().unwrap().len();
+    rig.sink
+        .slow_reads
+        .lock()
+        .unwrap()
+        .insert("users".to_owned(), Duration::from_secs(30));
+    rig.progress.routed(Position::new(3));
+    assert_eq!(
+        rig.progress.attach(&lane(users()), attempt),
+        crate::Attach::Attached
+    );
+    publish(&rig, LaneItem::Attached { attempt }).await;
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    rig.live(&orders(), 1, 100).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let free = rig.applied(&orders()) == through(100);
+    let waits = engine.lane_health(&lane(users())).is_detached()
+        && rig.sink.gaps.lock().unwrap().len() == gaps;
+    task.abort();
+    free && waits
+}
+
+/// The second review of #504, m2: an `Attached` taken on the first turn
+/// after an opening waits for its lane's own read under it (its end is a
+/// gated gap write, and stands on that read). Tried several times: the
+/// `Attached` and the opening reach the run in either order.
+#[tokio::test(start_paused = true)]
+async fn an_attached_on_the_first_turn_after_an_opening_waits_for_its_lanes_read() {
+    for attempt in 0..10 {
+        assert!(
+            an_attached_with_an_opening_leaves_the_run_free().await,
+            "attempt {attempt}"
+        );
+    }
+}
+
+/// Issue #510's rule on the attach's end: a gap's start is where reads
+/// stood, which can be ahead of where the lane stands (another lane pinning
+/// confirmation). An attach's end below its gap's start is written as the
+/// start, an empty gap, never inverted: at the attach, and from the end this
+/// process remembered when the gate refused it.
+#[tokio::test(start_paused = true)]
+async fn an_attach_end_below_its_gaps_start_is_written_as_the_start() {
+    let rig = Rig::new(64);
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    let (engine, task, _control) = detached_live_only(&rig).await;
+    task.abort();
+    rig.sink
+        .marker_gaps
+        .lock()
+        .unwrap()
+        .insert("users".to_owned(), vec![gap(Some("10"), None)]);
+    engine
+        .record_reattached(&lane(users()), &gap(Some("10"), Some("3")))
+        .await
+        .unwrap();
+    assert_eq!(
+        rig.sink.gaps.lock().unwrap().last().cloned(),
+        Some(("users".to_owned(), vec![gap(Some("10"), Some("10"))])),
+        "written at the attach"
+    );
+
+    rig.sink
+        .marker_gaps
+        .lock()
+        .unwrap()
+        .insert("users".to_owned(), vec![gap(Some("10"), None)]);
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    rig.sink
+        .unreadable
+        .lock()
+        .unwrap()
+        .insert("users".to_owned());
+    engine
+        .record_reattached(&lane(users()), &gap(Some("10"), Some("3")))
+        .await
+        .unwrap();
+    rig.sink.unreadable.lock().unwrap().clear();
+    engine
+        .known_gaps(&mapping(users()), vec![gap(Some("10"), None)], true)
+        .await
+        .unwrap();
+    assert_eq!(
+        rig.sink.gaps.lock().unwrap().last().cloned(),
+        Some(("users".to_owned(), vec![gap(Some("10"), Some("10"))])),
+        "written from the end remembered"
+    );
 }

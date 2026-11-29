@@ -106,7 +106,8 @@ impl MemoryMeta {
         self.set_uuid(alias, generation, uuid, None);
     }
 
-    /// `uuid` recorded in place of `stale`, as the adapter's `adopt_uuid`.
+    /// `uuid` recorded in place of `stale`, as the adapter's `adopt_uuid`:
+    /// the marker keeps the stamp it was read with.
     fn set_uuid(&mut self, alias: &str, generation: u64, uuid: &str, stale: Option<&str>) {
         let names = self.active(alias) == Some(generation);
         let recorded = self

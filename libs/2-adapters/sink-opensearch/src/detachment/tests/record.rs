@@ -652,12 +652,25 @@ async fn whole_marker_writes_carry_their_stamp_and_partial_ones_keep_it() {
     sink.update_walked(ALIAS, json!({ "mark": "k", "generation": 4 }))
         .await
         .unwrap();
-    sink.record_uuid(ALIAS, 4, "u4", Some(&stamp()))
-        .await
-        .unwrap();
+    sink.record_uuid(ALIAS, 4, "u4").await.unwrap();
+    assert_eq!(
+        store.lock().unwrap().doc(ALIAS).unwrap()["uuid"],
+        json!("u4")
+    );
     assert_eq!(
         store.lock().unwrap().doc(ALIAS).unwrap()["stamp"],
-        json!({ "writer": "w", "seq": 3 })
+        json!({ "writer": "w", "seq": 3 }),
+        "a uuid record keeps the stamp the marker was read with (#503, F2)"
+    );
+    sink.adopt_uuid(ALIAS, 4, "u4b", "u4").await.unwrap();
+    assert_eq!(
+        store.lock().unwrap().doc(ALIAS).unwrap()["uuid"],
+        json!("u4b")
+    );
+    assert_eq!(
+        store.lock().unwrap().doc(ALIAS).unwrap()["stamp"],
+        json!({ "writer": "w", "seq": 3 }),
+        "so does an adopted uuid"
     );
     sink.write_index_meta(ALIAS, 5, false, None, None)
         .await

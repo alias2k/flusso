@@ -213,7 +213,7 @@ impl OpensearchSink {
     /// Wait up to `left` for the meta index's primary shard to be active:
     /// OpenSearch's cluster health for it at `yellow` with one active shard.
     /// Whether it became so; a failed request is [`SinkError::Read`].
-    async fn wait_for_meta_primary(&self, left: std::time::Duration) -> Result<bool> {
+    pub(crate) async fn wait_for_meta_primary(&self, left: std::time::Duration) -> Result<bool> {
         let context = "waiting for the meta index's primary shard failed";
         let read = |error: SinkError| match error {
             SinkError::Write(text) => SinkError::Read(text),
@@ -564,7 +564,7 @@ pub(crate) fn meta_primary_wait(timeout: std::time::Duration) -> std::time::Dura
 
 /// Whether `refused` says the meta index's shard is not ready yet: it is
 /// still being created or recovering.
-fn shard_not_ready(refused: &SinkError) -> bool {
+pub(crate) fn shard_not_ready(refused: &SinkError) -> bool {
     let text = refused.to_string();
     text.contains("no_shard_available_action_exception")
         || text.contains("illegal_index_shard_state_exception")

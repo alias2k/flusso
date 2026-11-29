@@ -1433,6 +1433,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "flusso-kernel",
+ "futures",
  "rust_decimal",
  "serde",
  "serde_json",
