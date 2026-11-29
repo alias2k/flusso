@@ -2864,6 +2864,60 @@ async fn a_reattach_cut_short_before_its_attach_completes_its_gap_once_the_slot_
     task.abort();
 }
 
+/// The gap a reattach cut short before its attach left open on `users`,
+/// starting at `from`, as the read once the slot is held settles it, with
+/// the stream started at `start`.
+async fn open_gap_settled(from: &str, start: u64) -> Vec<sink::Gap> {
+    let rig = Rig::new(64);
+    rig.sink
+        .marker_gaps
+        .lock()
+        .unwrap()
+        .insert("users".to_owned(), vec![gap(Some(from), None)]);
+    let engine = rig.live_only_engine();
+    engine.stage(Continuity::Resumed).await.unwrap();
+    rig.positions
+        .start
+        .store(start, std::sync::atomic::Ordering::SeqCst);
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    let (task, _control) = spawn(&engine);
+    eventually("the gap is settled and kept", || {
+        !rig.sink.gaps.lock().unwrap().is_empty()
+    })
+    .await;
+    task.abort();
+    rig.sink
+        .gaps
+        .lock()
+        .unwrap()
+        .last()
+        .map(|(_, gaps)| gaps.clone())
+        .unwrap()
+}
+
+/// Issue #510: where reads stood at the detach (24) can lie past the slot's
+/// position (4), another lane holding it behind; the next process replays
+/// everything past 4, so the lane lost nothing. The open end settles at the
+/// gap's start: an empty gap, kept until a seed, never one ending below
+/// its start.
+#[tokio::test(start_paused = true)]
+async fn an_open_gap_settled_behind_its_start_ends_at_its_start() {
+    assert_eq!(
+        open_gap_settled("24", 4).await,
+        vec![gap(Some("24"), Some("24"))]
+    );
+}
+
+/// A lane standing past the gap's start settles the open end where it
+/// stands, as before.
+#[tokio::test(start_paused = true)]
+async fn an_open_gap_settled_past_its_start_ends_where_the_lane_stands() {
+    assert_eq!(
+        open_gap_settled("24", 30).await,
+        vec![gap(Some("24"), Some("30"))]
+    );
+}
+
 /// The cut of 2026-11-27: a lane another process detached after this one
 /// read its records is not taken as detached: the read once the slot is
 /// held finds the change and the deployment stops, nothing of the lane
@@ -3407,9 +3461,10 @@ async fn a_staging_while_the_stream_is_closed_never_settles_a_gap_end() {
         rig.sink.gaps.lock().unwrap()
     );
     rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    // The stream started behind the gap's start: settled there (#510).
     eventually("settled once the slot is held", || {
         rig.sink.gaps.lock().unwrap().as_slice()
-            == [("users".to_owned(), vec![gap(Some("1"), Some("nothing"))])]
+            == [("users".to_owned(), vec![gap(Some("1"), Some("1"))])]
     })
     .await;
     task.abort();
@@ -3536,9 +3591,10 @@ async fn a_restaging_while_the_slot_is_held_settles_the_gap_without_a_new_openin
         "a staging never settles"
     );
     let (task, _control) = spawn(&engine);
+    // The stream started behind the gap's start: settled there (#510).
     eventually("settled by the run", || {
         rig.sink.gaps.lock().unwrap().as_slice()
-            == [("users".to_owned(), vec![gap(Some("1"), Some("nothing"))])]
+            == [("users".to_owned(), vec![gap(Some("1"), Some("1"))])]
     })
     .await;
     task.abort();

@@ -1356,6 +1356,32 @@ async fn an_open_gap_refuses_everything_past_its_start_and_a_seed_ends_it() {
     );
 }
 
+/// Issue #510: a gap ending at or below its start is empty. The lane lost
+/// nothing (the stream replayed everything it dropped), so neither the empty
+/// gap flusso settles now, `(24, 24]`, nor one ending below its start,
+/// `(24, 4]`, as a build before the fix could write, refuses a position: a
+/// wait anywhere is vouched as the lane reaches it.
+#[tokio::test(start_paused = true)]
+async fn a_gap_ending_at_or_below_its_start_refuses_nothing() {
+    for (from, to) in [("24", "24"), ("24", "4")] {
+        let rig = fence(&["primary"]);
+        let change = rig.source.emit(50);
+        rig.route(change);
+        rig.applied("primary", change);
+        rig.observer
+            .on_lane_gaps(&lane("primary"), &[gap(Some(from), Some(to))]);
+        for at in ["4", "10", "24", "25", "30", "50"] {
+            assert_eq!(
+                rig.fence
+                    .wait(&request(at, FenceLevel::Applied, None))
+                    .await,
+                reached("50"),
+                "({from}, {to}] at {at}"
+            );
+        }
+    }
+}
+
 /// S3: a detach freezes the fence where the sink recorded reads stood, the
 /// start of a later reattach's gap, even when the lane reached further by
 /// the time the detach was heard: what is refused after a reattach starts

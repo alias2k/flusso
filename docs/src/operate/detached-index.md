@@ -61,6 +61,7 @@ A **gap** is the run of changes a reattach accepted as missing: from where reads
 - **Rows deleted in the gap** keep their documents: no later change names them.
 - **A fence inside a gap fails at once.** A `/wait` for a position in it answers `409` with the reason `gap` and the gap; waiting can't help. A position after the reattach is vouched for as usual.
 - **Several detaches, several gaps.** Each reattach adds its own to the list kept with the seed marker.
+- **An empty gap** has its `to` equal to its `from`: the index lost nothing. It shows after a reattach cut short by a crash, when the restarted stream replayed everything the lane had dropped. It is listed until a seed, and no wait is refused for it.
 - **Only a rebuild ends them**, once seeded: [Ending a gap](#ending-a-gap).
 - **`settling: true`** on a gap means its end isn't known yet (a reattach cut short). flusso settles it at its next read of the records while it holds the slot; meanwhile every position after `from` is refused.
 

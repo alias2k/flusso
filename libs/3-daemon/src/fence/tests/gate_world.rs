@@ -2141,6 +2141,9 @@ struct World {
     /// with no attach seen yet: its open gap ends at the next opening, where
     /// the read while the slot is held settles it.
     committed: Vec<Vec<u64>>,
+    /// Every panic an engine task ended with (issue #510): a panic is a
+    /// bug, never a failed run the daemon restarts, so it fails the case.
+    panics: Vec<String>,
 }
 
 /// One process's pipeline over the stores.
@@ -2257,6 +2260,7 @@ impl World {
             stops: 0,
             skip_backfill: false,
             committed: vec![Vec::new(); 4],
+            panics: Vec::new(),
         }
     }
 
@@ -2328,7 +2332,27 @@ impl World {
     async fn stop(&mut self, at: usize) {
         if let Some((task, _)) = self.runs[at].take() {
             task.abort();
-            let _ = task.await;
+            let ended = task.await;
+            self.note_panic(ended);
+        }
+    }
+
+    /// Keep the message of a run that ended in a panic.
+    fn note_panic<T>(&mut self, ended: std::result::Result<T, tokio::task::JoinError>) {
+        if let Err(error) = ended
+            && error.is_panic()
+        {
+            let payload = error.into_panic();
+            let message = payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| {
+                    payload
+                        .downcast_ref::<&str>()
+                        .map(|text| (*text).to_owned())
+                })
+                .unwrap_or_else(|| "a panic with no message".to_owned());
+            self.panics.push(message);
         }
     }
 
@@ -2458,7 +2482,11 @@ impl World {
                         self.new_process().await;
                         return true;
                     }
-                    _ => self.restart(at).await,
+                    Ok(_) => self.restart(at).await,
+                    ended @ Err(_) => {
+                        self.note_panic(ended);
+                        self.restart(at).await;
+                    }
                 }
             }
         }
@@ -2620,12 +2648,15 @@ impl World {
                 Some(DetachRecord::Detached { .. })
             );
             if drop == Some(lane) && !already_detached {
+                // Its record says where its own reads stood (`from`); what
+                // the lane lost starts past what a reattach already gave up
+                // (#511), as under a record already there.
                 if rebuild && !store.live_only() {
                     let half = held_to + (to - held_to) / 2;
-                    self.dropped[lane].push((from, half, now));
+                    self.dropped[lane].push((lost_from, half, now));
                     store.rebuilt_by_another(of, half, Some(from.to_string()));
                 } else {
-                    self.dropped[lane].push((from, to, now));
+                    self.dropped[lane].push((lost_from, to, now));
                     store.dropped(of, Some(from.to_string()));
                 }
                 continue;
@@ -3381,6 +3412,11 @@ async fn run(events: Vec<Event>, solo: bool) -> std::result::Result<usize, TestC
         prop_assert!(violations.is_empty(), "after {event:?}: {violations:?}");
         let unread = world.served_unread();
         prop_assert!(unread.is_empty(), "after {event:?}: {unread:?}");
+        prop_assert!(
+            world.panics.is_empty(),
+            "after {event:?}, an engine task panicked: {:?}",
+            world.panics
+        );
         let unheld = world.unheld_confirmations();
         prop_assert!(unheld.is_empty(), "after {event:?}: {unheld:?}");
     }
@@ -3445,6 +3481,11 @@ async fn run(events: Vec<Event>, solo: bool) -> std::result::Result<usize, TestC
     prop_assert!(violations.is_empty(), "at the end: {violations:?}");
     let unread = world.served_unread();
     prop_assert!(unread.is_empty(), "at the end: {unread:?}");
+    prop_assert!(
+        world.panics.is_empty(),
+        "at the end, an engine task panicked: {:?}",
+        world.panics
+    );
     // The operator's way out (the review of the closing round, D): on a sink
     // that can't rebuild, a detached lane is attached again by a reattach,
     // or by a start and a reattach, as the refusal tells them; but for a
@@ -3587,6 +3628,11 @@ async fn run(events: Vec<Event>, solo: bool) -> std::result::Result<usize, TestC
     for at in 0..2 {
         world.stop(at).await;
     }
+    prop_assert!(
+        world.panics.is_empty(),
+        "an engine task panicked: {:?}",
+        world.panics
+    );
     Ok(world.stops)
 }
 
@@ -5505,4 +5551,91 @@ fn settled_under_a_replay(at: u64) -> Vec<Event> {
             at,
         },
     ]
+}
+
+/// Issue #510, `every_lane_vouches_only_for_what_it_holds` shrunk once a
+/// panic in an engine task fails the case: a reattach of the `backfill =
+/// false` lane is killed after its commit point while another lane holds
+/// the slot behind where reads stood at the detach. The next process replays
+/// everything past the slot's position, so the lane lost nothing, and its
+/// read settled the open end where the lane stands, below the gap's start.
+/// The settle now ends it at its start: an empty gap.
+#[test]
+fn a_commit_point_gap_settled_behind_where_reads_stood_ends_at_its_start() {
+    replay(vec![
+        Event::Restart {
+            sink: 1,
+            unreadable: 2,
+        },
+        Event::GapThroughRebuild {
+            lane: 1,
+            moved: false,
+        },
+        Event::Killed {
+            lane: 1,
+            op: 5,
+            after: 2,
+            rebuilding: false,
+            then: 0,
+        },
+    ]);
+}
+
+/// Issue #510, `a_single_process_never_stops` shrunk the same way: the slot
+/// held behind by a lane restaging a missing target.
+#[test]
+fn a_commit_point_gap_settled_behind_a_restaging_lane_ends_at_its_start() {
+    assert_eq!(
+        replay_solo(vec![
+            Event::HoldEnsure { sink: 1 },
+            Event::RestartLost { lane: 3 },
+            Event::Killed {
+                lane: 1,
+                op: 5,
+                after: 2,
+                rebuilding: false,
+                then: 0,
+            },
+        ]),
+        0
+    );
+}
+
+/// Issue #511, `every_lane_vouches_only_for_what_it_holds` at 50,000 cases,
+/// seed `6481029531395605213`, shrunk: this process applied `orders/primary`
+/// to 115, its stream ended, and another process took the slot from 109 and
+/// dropped the lane's 110 to 125. The wait at 111, before this process opens
+/// again, is right: everything of `orders` at or below 111 is written where
+/// reads see it, or is 110, which this process's own reattach gap already
+/// accepted as lost. The world started the dropped range at 109, counting
+/// that change; it starts it past what a reattach gave up, as it does for a
+/// lane already under a record.
+#[test]
+fn another_process_dropping_a_change_a_reattach_gave_up_takes_nothing_more() {
+    replay(vec![
+        Event::LiveOnlyBesideMoved { lane: 0 },
+        Event::GapOverOwed { lane: 3 },
+        Event::Restart {
+            sink: 0,
+            unreadable: 1,
+        },
+        Event::Open {
+            ok: true,
+            jump: 10,
+            drop: Some(2),
+            rebuild: true,
+        },
+        Event::ReindexThenDetach { lane: 2 },
+        Event::Unheld {
+            lane: 2,
+            rebuild: false,
+            then: 0,
+        },
+        Event::Wait {
+            lane: 2,
+            whole_sink: false,
+            searchable: false,
+            at: 111,
+        },
+    ]);
 }

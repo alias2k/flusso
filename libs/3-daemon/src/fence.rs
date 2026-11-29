@@ -322,14 +322,21 @@ struct Furthest {
 }
 
 impl Furthest {
-    /// The first of the lane's gaps `target` falls inside.
+    /// The first of the lane's gaps `target` falls inside. A gap ending at
+    /// or below its start is empty (the lane lost nothing: `sink::Gap`) and
+    /// holds no position (#510).
     fn gap_holding(
         &self,
         target: SourcePosition,
     ) -> Option<(Option<SourcePosition>, Option<SourcePosition>)> {
-        self.gaps.iter().copied().find(|(from, to)| {
-            from.is_none_or(|from| target > from) && to.is_none_or(|to| target <= to)
-        })
+        let empty = |(from, to): &(Option<SourcePosition>, Option<SourcePosition>)| matches!((from, to), (Some(from), Some(to)) if to <= from);
+        self.gaps
+            .iter()
+            .copied()
+            .filter(|gap| !empty(gap))
+            .find(|(from, to)| {
+                from.is_none_or(|from| target > from) && to.is_none_or(|to| target <= to)
+            })
     }
 }
 

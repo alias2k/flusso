@@ -2234,6 +2234,27 @@ Parked and blocked lanes come only from writes, so only after the lane was serve
 - **Guards:** `a_gap_settled_under_a_replay_ends_where_the_replay_begins` (the shrunk case; fails before the fix), `a_wait_inside_a_gap_settled_under_a_replay_vouches_for_nothing_it_lost` (the same gap waited on inside it).
 - **The seeds** came from #504's event strategy, which adds `HoldRead`, `ReleaseRead` and `OneReadHeld`: on `main`'s strategy they make other cases, which pass.
 
+### Issues #510 and #511: an inverted gap, and a drop the world counted twice
+
+**#510: a settled gap end below its start (engine).** The `debug_assert!` in `known_gaps`, "a settled gap ends below its start", fired inside sink-engine tasks during the world's runs, and the world restarted the panicked run like any failed one, so both properties passed.
+
+- **How.** The `backfill = false` lane detaches with `through` 24 (where reads stood) while another lane holds the slot's confirmed position at 4. A reattach writes its gap `(24, open)` and its forget (the commit point), and the process dies before the attach. The next process's stream starts at 4 and replays everything after it to the lane, now open, so the lane rewrites 25 and lost nothing. Its read while holding the slot settled the open end where the lane stands, 4: `(24, 4]`.
+- **The assertion's premise was wrong:** a gap's start can lie past the stream's start when confirmation lags reads. An end below the start covers no position, which is the truth: nothing was lost.
+- **What builds did.** A release build was never wrong: no position falls inside such a gap, and a wait past 24 was vouched once the lane rewrote it. A debug build panicked the sink run each time it settled one, and the run restarted.
+- **Fix (engine).** The end settles at the later of where the lane stands and the gap's start: `(24, 24]`, empty, kept until a seed (a gap is dropped only by a later seed). The assertion holds by construction.
+- **Reading.** A gap ending at or below its start is empty: `sink::Gap`'s doc says so, the fence's `gap_holding` leaves it out by name, and a test pins that an inverted `(24, 4]` a build before the fix could write refuses nothing. `/status` lists an empty gap as an ordinary entry until a seed.
+- **World.** A panic in any engine task fails the case (`World::note_panic`). With it in, no pinned case failed; both properties failed at once on this assertion alone; their two shrunk cases are pinned.
+- **One deployment reaches it:** a `backfill = false` lane detached while another lane holds the slot behind it (a parked lane, a slow sink), and a crash between a reattach's commit point and its attach. #503 keeps this path: a process with no memory of a refused end settles at the lane's place.
+
+**#511: the world counted a given-up change as dropped (world).** `every_lane_vouches_only_for_what_it_holds`, seed `6481029531395605213`: "111 is inside (109, 125], which another process dropped".
+
+- **How.** This process applied `orders/primary` to 115; its stream ended; another process took the slot from 109, detached the lane and dropped 110 to 125. The wait at 111, before this process opens again, is right: every `orders` change at or below 111 is written where reads see it, or is 110, which this process's own reattach gap `(95, 110]` had accepted as lost.
+- **Two processes, one after the other on the slot.** No `ForeignChange` stop: that is found by a records read, and the next read comes at this process's next opening, after the wait. Until then it vouches only for what it applied itself, which reads see.
+- **Fix (world).** `World::another_process` started the dropped range for the lane it drops at the first change past the slot's position this process left unwritten, a change a reattach already gave up included; for a lane already under a record it starts past those (`lost_from`). Now it does so for the dropped lane too. The other process's record still says where its own reads stood.
+- Not #510's cause: no gap there is inverted.
+
+**Runs** on `490b5d2e` (50,000 cases, committed regression files, a panic in any engine task failing the case, so a pass means no assertion fired): all pass. `every_lane_vouches_only_for_what_it_holds`: fresh `16866649745186383943`, `14645129540968015958`, `16361678231804474381`, and `99`, `6481029531395605213`; `a_single_process_never_stops`: fresh `4357092695519937314`, `17802322680310481201`, `14945905868079703298`, and `99`, `6481029531395605213`. Seed `7777001` of `every_lane_vouches_only_for_what_it_holds`, which only reproduces under #504's event strategy, passes on #504's head (`3b7725c5`) with these changes and #509's.
+
 ### Decided by the owner on 2026-11-26, from the review of step 2
 
 **O29: can a process that staged before another one's detach keep the lane attached? (S3)**

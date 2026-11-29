@@ -392,6 +392,12 @@ pub type DecideGaps<'a> = dyn Fn(&[Gap]) -> Option<Vec<Gap>> + Send + Sync + 'a;
 /// The changes a reattach accepted as missing (ADR 0012 stage 10, O16, S3):
 /// none after `from` and through `to` reached the index. Positions in the
 /// source's own text.
+///
+/// A gap whose `to` is at or below its `from` is empty: the lane lost
+/// nothing, and a fence refuses no position for it. flusso settles an end no
+/// lower than its start (`(from, from]` when the stream replayed everything
+/// the lane dropped); an end below its start, as a build before #510 could
+/// write, reads the same way.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Gap {
     /// Where reads stood at the detach; unknown when the detach couldn't say.
