@@ -2189,20 +2189,26 @@ is the one concrete piece.
   before its marker write; `begin_rebuild`/`demote` delete generations before their conditional
   writes), and the time before this process notices Postgres dropped its walsender. **The read
   again:** after every opening, only while the slot is held, `Run::read_again` reads each lane's
-  records in a flight of its own (`Outcome::Read`, all at once with no bound: one small request per
-  index, once per opening, where a bound queued every lane behind the slow ones; no write slot) and
-  decides each when it lands (`read_landed`) with the function staging uses
+  records in one batch per pass (`start_reads` → `SinkEngine::read_records_many` →
+  `Records::detachments`: one flight drives the request, `Outcome::BatchDone`, and each lane waits
+  for its own answer in a flight of its own, `Outcome::Read`; no write slot) and decides each when it
+  lands (`read_landed`) with the function staging uses
   (`decide`/`act_on_records`); another process's rebuild is taken over only at a process's first
-  staging. A read still out for an earlier opening is given up (`give_up_reads_before`, aborted,
-  landing as `Outcome::GaveUp`), so the lane is read under the new one at once. Nothing of a lane is
+  staging. The OpenSearch sink answers a batch in one `_mget` per 100 indexes, each index decided from
+  its own documents, one meta-shard wait shared by the indexes whose documents say it isn't ready,
+  and a request refused whole read again index by index, at most `sink::READS_AT_ONCE` (8) at once;
+  the port's default for other sinks reads each index alone, at most 8 at once. A batch still out for
+  an earlier opening is given up (`give_up_reads_before`, aborted; its lanes land as
+  `Outcome::GaveUp`), so the lanes are read under the new one at once. Nothing of a lane is
   granted, seeded or substituted until its own read under the held opening (`Run::unread`, checked
   in `pick`, `runnable_complete` and `awaits_a_substitute`), and its owed seed, detach, clear,
   reattach and owed rebuild wait for it too (`waits_for_its_read`), so one index's slow read holds
   only its lane (#502). Read failures are decided when the read again ends (`read_again_done`): a
   failed lane is restaged alone with ensure's rules (`left_unread`, #471's rule), but when every
-  lane's read failed with the same `SinkError` variant (`same_kind`: the destination down, a refused
-  login) the sink's run fails, as before #502, for the daemon's backoff and `last_error`; a detached
-  lane's failure leaves it unread (`given_up`). A lane's read starts only once no write of its
+  lane's read failed (no read of the pass got through: the destination down, a refused login) the
+  sink's run fails, as before #502, for the daemon's backoff and `last_error`, its error naming the
+  sink and how many indexes failed; so a one-index sink fails its run on any read failure after a
+  reopen, as `main` did; a detached lane's failure leaves it unread (`given_up`). A lane's read starts only once no write of its
   records is out (`records_in_flight`; a checkpoint starting while it is out is harmless, the read
   being judged by who wrote), and its restage and `Attached` wait for its read (`lane_reading`,
   `waits_for_its_read`: the attach's end is a gated gap write and stands on it). Where #499 and #502

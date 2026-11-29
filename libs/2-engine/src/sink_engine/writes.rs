@@ -378,8 +378,8 @@ struct ReadAgain {
     /// The lanes still to read.
     due: Vec<usize>,
     /// Lanes whose read failed, decided once the read again ends: each
-    /// restaged alone, or, when every lane's read failed alike, the sink's
-    /// run fails (`read_again_done`).
+    /// restaged alone, or, when no lane's read got through, the sink's run
+    /// fails (`read_again_done`).
     failed: Vec<(usize, IndexName, sink::SinkError)>,
     /// Detached lanes whose read failed: left detached and unread, not taken
     /// in again until the next opening.
@@ -3370,13 +3370,14 @@ impl<'a> Run<'a> {
     }
 
     /// Read every index's detach records again: the slot opened since they
-    /// were last read (O29). Each lane is read in a flight of its own, all at
-    /// once, and decided when its read returns (`read_landed`): one index's
-    /// slow or failed read holds only its own lane, and nothing of a lane is
-    /// written before its own read (#502). No bound: a read is one small
-    /// request per index, once per opening, and a bound would queue every
-    /// lane behind the slow ones. A read still out for an earlier opening is
-    /// given up, its answer counting for nothing now. A lane restaging is
+    /// were last read (O29). Every lane still to read is read in one batch
+    /// (`start_reads`, `Records::detachments`), each decided when its own
+    /// answer lands (`read_landed`): one index's slow or failed read holds
+    /// only its own lane, nothing of a lane is written before its own read
+    /// (#502), and a sink with hundreds of indexes opens one request at a
+    /// time, with one wait for its store, not one per index (the second
+    /// review of #504). A read still out for an earlier opening is given up,
+    /// its answer counting for nothing now. A lane restaging is
     /// read by its restage path (#471); one that opens unread while the
     /// reads are out is read in the same go. Run with no slot held too: what
     /// the records ask that may erase waits for it (`Acted::Unheld`).
@@ -3554,10 +3555,12 @@ impl<'a> Run<'a> {
 
     /// The read again is done once every lane it took in was read, failed
     /// or left out: the run needn't read again until the next opening. When
-    /// every lane's read failed, and alike (`same_kind`), it is the sink's
-    /// failure, not the lanes' (the destination down, a refused login): the
-    /// run fails, as before #502, so the daemon's backoff and its error say
-    /// so. Otherwise each failed lane is staged again on its own.
+    /// no lane's read got through and one failed, it is the sink's failure,
+    /// not the lanes' (the destination down, a refused login): the run
+    /// fails, as before #502, so the daemon's backoff and its error say so,
+    /// naming the sink and how many indexes failed. A one-index sink so
+    /// fails its run on any read failure after a reopen, as `main` did.
+    /// Otherwise each failed lane is staged again on its own.
     fn read_again_done(&mut self) -> Result<()> {
         let Some(again) = self.reading_again.as_ref() else {
             return Ok(());
