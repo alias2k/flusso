@@ -360,7 +360,9 @@ enum Outcome {
     /// An owed seed (`land_owed_seeds`); refused when this process held no
     /// slot right before it.
     OwedSeed(std::result::Result<sink::Result<()>, super::slot::NotHeld>),
-    /// A lane's records, read again once the slot is held (#502).
+    /// A lane's records, read again once the slot is held (#502), as found:
+    /// judged when it lands, unless given up meanwhile (its answer can be
+    /// older than this process's own writes since).
     Read(sink::Result<sink::Detachment>),
     /// A lane's read given up for a newer opening, whose answer counts for
     /// nothing, or one its batch ended without answering.
@@ -3519,18 +3521,17 @@ impl<'a> Run<'a> {
         let engine = self.engine;
         let mut answers = Vec::with_capacity(reads.len());
         let mut waiting = Vec::with_capacity(reads.len());
-        for (lane, mapping) in &reads {
+        for (lane, _) in &reads {
             let (answer, waits) = futures::channel::oneshot::channel();
             let flight = self.next_flight;
             self.next_flight += 1;
             self.reading.push((flight, *lane, read_at));
             answers.push(Some(answer));
-            let mapping = mapping.clone();
             waiting.push(
                 async move {
                     let started = Instant::now();
                     let outcome = match waits.await {
-                        Ok(found) => Outcome::Read(engine.judged(&mapping, found, read_at)),
+                        Ok(found) => Outcome::Read(found),
                         Err(futures::channel::oneshot::Canceled) => Outcome::GaveUp,
                     };
                     Landed {
@@ -3636,6 +3637,16 @@ impl<'a> Run<'a> {
             return Ok(());
         };
         let (_, lane, read_at) = self.reading.swap_remove(at);
+        let mapping = self.lanes.get(lane).and_then(|run| {
+            self.engine
+                .mappings
+                .iter()
+                .find(|mapping| mapping.index == run.key.index)
+        });
+        let found = match mapping {
+            Some(mapping) => self.engine.judged(mapping, found, read_at),
+            None => found,
+        };
         self.read_landed(lane, read_at, found).await?;
         self.read_again_done()
     }
