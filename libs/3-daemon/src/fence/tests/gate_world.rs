@@ -6015,3 +6015,30 @@ fn a_late_attach_end_is_settled_as_the_world_says_in_either_process() {
         }
     }
 }
+
+/// The combined #503/#504 sweep, seed `1516809286298032478` of
+/// `every_lane_vouches_only_for_what_it_holds` at 50,000 cases, shrunk:
+/// another process rebuilds `audit`'s lane into a new generation while this
+/// one's stream ends during the lane's read again. The lane's writes wait
+/// for that read, which finds the other process's change, as `main`'s read
+/// did: none goes into the generation the rebuild leaves behind.
+#[test]
+fn a_lanes_writes_wait_for_its_read_once_the_stream_ends() {
+    assert_eq!(
+        replay(vec![
+            Event::RebuildFromLiveOnly {
+                lane: 0,
+                flip_back: false,
+            },
+            Event::ReindexThenDetach { lane: 2 },
+            Event::HoldReads { sink: 0 },
+            Event::Unheld {
+                lane: 0,
+                rebuild: true,
+                then: 5,
+            },
+            Event::RestartLost { lane: 2 },
+        ]),
+        1
+    );
+}
