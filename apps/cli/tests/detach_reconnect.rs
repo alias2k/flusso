@@ -825,3 +825,185 @@ async fn a_stop_during_a_failed_reconnect_drains_its_backlog_and_exits_at_once()
     assert_eq!(status.code(), Some(1), "{}", flusso.stderr());
     live::assert_index_equals_table(&os_url, &alias, &pool).await;
 }
+
+/// `/wait` on index `t` alone for `position` at `level`: its status and body.
+async fn wait_on_t(
+    public: std::net::SocketAddr,
+    position: &str,
+    level: &str,
+    timeout_ms: u64,
+) -> (u16, serde_json::Value) {
+    let response = reqwest::Client::new()
+        .get(format!("http://{public}/wait"))
+        .query(&[
+            ("position", position),
+            ("until", level),
+            ("index", "t"),
+            ("timeout_ms", &timeout_ms.to_string()),
+        ])
+        .send()
+        .await
+        .unwrap();
+    let code = response.status().as_u16();
+    (code, response.json().await.unwrap_or_default())
+}
+
+/// Issue #505, live: a reindex writes a change into its new generation, held
+/// before its seed, and the process is killed. The next one starts with
+/// `t`'s records unreadable, so its staging leaves `t` out; then they read
+/// again and the rebuild is found. A fence at the change written before the
+/// restart passes only once reads see it: until the seed, it answers
+/// `rebuilding`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires docker"]
+async fn a_start_with_a_rebuilds_records_unreadable_vouches_only_for_what_reads_see() {
+    let (_pg, pg_url) = live::postgres(&[]).await;
+    let (_os, os_url) = common::start_opensearch().await;
+    let proxy = OsProxy::start(&os_url).await;
+    let pool = live::pool(&pg_url).await;
+    live::commit(&pool, "CREATE TABLE u (id int PRIMARY KEY, name text)").await;
+    live::insert(&pool, 1..=20, "before").await;
+    live::commit(
+        &pool,
+        "INSERT INTO u SELECT g, 'before' FROM generate_series(1, 10) g",
+    )
+    .await;
+    let project = Project::new("unread_rebuild", &pg_url, &proxy.url, "").with_u(
+        "unread_rebuild",
+        &pg_url,
+        &proxy.url,
+        "",
+    );
+    let mut first = Flusso::start(&project, &[]).await;
+    first
+        .until_status("both seeded", Duration::from_secs(90), |s| {
+            s["sinks"]["primary"]["indexes"]["t"] == "seeded"
+                && s["sinks"]["primary"]["indexes"]["u"] == "seeded"
+        })
+        .await;
+    let alias = live::hash_alias(&os_url).await;
+    let building = format!("{alias}_2");
+
+    // The rebuild's first backfill write is held: its seed waits behind it,
+    // while the live change below lands in the new generation.
+    let held = building.clone();
+    let taken = Arc::new(AtomicBool::new(false));
+    let once = Arc::clone(&taken);
+    proxy.rule(move |seen| {
+        if seen.bulk_to(&held) && seen.body.contains("before") && !once.swap(true, Ordering::SeqCst)
+        {
+            Act::Hold
+        } else {
+            Act::Pass
+        }
+    });
+    let (ok, out, err) = first.admin(&["reindex", "t"]);
+    assert!(ok, "reindex: {out} {err}");
+    live::eventually(
+        "the rebuild's backfill is held",
+        Duration::from_secs(60),
+        || {
+            let taken = Arc::clone(&taken);
+            async move { taken.load(Ordering::SeqCst) }
+        },
+    )
+    .await;
+    let position = live::commit(&pool, "UPDATE t SET name = 'after' WHERE id = 1").await;
+    live::eventually(
+        "the change lands in the new generation",
+        Duration::from_secs(60),
+        || {
+            let proxy = proxy.clone();
+            let building = building.clone();
+            async move {
+                proxy.count(|seen| {
+                    seen.bulk_to(&building)
+                        && seen.body.contains("after")
+                        && seen.status == Some(200)
+                }) > 0
+            }
+        },
+    )
+    .await;
+    live::eventually(
+        "the slot confirms the change",
+        Duration::from_secs(30),
+        || {
+            let pool = pool.clone();
+            let position = position.clone();
+            async move {
+                live::confirmed_flush(&pool, "s_unread_rebuild").await >= live::lsn_value(&position)
+            }
+        },
+    )
+    .await;
+    let (code, body) = wait_on_t(first.public, &position, "applied", 2_000).await;
+    assert_eq!(
+        (code, body["reason"].as_str()),
+        (503, Some("rebuilding")),
+        "{body}"
+    );
+    first.kill();
+    // The dead process's held write is dropped, never forwarded.
+    proxy.release_failing();
+
+    let (status, blocked) = real_answer(&os_url, &alias, "blocked").await;
+    let ids = format!("\"detach:{alias}\"");
+    let unreadable = Arc::new(AtomicBool::new(true));
+    let reading = Arc::clone(&unreadable);
+    // The seed's alias move onto the new generation waits, so the rebuild
+    // stays under way while the fence is asked.
+    let seed = building.clone();
+    proxy.rule(move |seen| {
+        if reading.load(Ordering::SeqCst) && seen.path.contains("_mget") && seen.body.contains(&ids)
+        {
+            Act::Answer(status, blocked)
+        } else if seen.method == "POST"
+            && seen.path.starts_with("/_aliases")
+            && seen.body.contains(&seed)
+        {
+            Act::Hold
+        } else {
+            Act::Pass
+        }
+    });
+    let mut second = Flusso::start(&project, &[]).await;
+    second
+        .until_status("t left out", Duration::from_secs(60), |s| {
+            s["sinks"]["primary"]["lanes"]["t"]["health"] == "restaging"
+        })
+        .await;
+    let (code, body) = wait_on_t(second.public, &position, "applied", 2_000).await;
+    assert_eq!(
+        (code, body["reason"].as_str()),
+        (503, Some("starting")),
+        "{body}"
+    );
+
+    unreadable.store(false, Ordering::SeqCst);
+    second
+        .until_status("t open again", Duration::from_secs(60), |s| {
+            s["sinks"]["primary"]["lanes"]["t"]["health"] == "open"
+        })
+        .await;
+    let (code, body) = wait_on_t(second.public, &position, "applied", 5_000).await;
+    let read = live::documents(&os_url, &alias).await;
+    assert_eq!(
+        read[&1].as_deref(),
+        Some("before"),
+        "reads still see the old generation"
+    );
+    assert_ne!(
+        code, 200,
+        "the fence passed a change reads don't see: {body}"
+    );
+    assert_eq!(body["reason"], "rebuilding", "{body}");
+
+    proxy.heal();
+    proxy.release();
+    second.until_seeded().await;
+    let (code, body) = wait_on_t(second.public, &position, "searchable", 30_000).await;
+    assert_eq!(code, 200, "{body}");
+    live::assert_index_equals_table(&os_url, &alias, &pool).await;
+    second.stop();
+}
