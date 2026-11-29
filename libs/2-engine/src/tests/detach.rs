@@ -7112,9 +7112,8 @@ async fn after_an_opening_every_lanes_read_failing_alike_fails_the_sinks_run() {
     };
     assert!(
         error.to_string().starts_with(
-            "read failed: sink primary: no index's records could be read again once the slot \
-             was held (2 of 2 failed; the first, orders: write failed: the records of orders \
-             can't be read)"
+            "sink primary: no index's records could be read again once the slot was held (2 \
+             of 2 failed; the first, orders: write failed: the records of orders can't be read)"
         ),
         "{error}"
     );

@@ -362,8 +362,11 @@ enum Outcome {
     OwedSeed(std::result::Result<sink::Result<()>, super::slot::NotHeld>),
     /// A lane's records, read again once the slot is held (#502).
     Read(sink::Result<sink::Detachment>),
-    /// A read given up for a newer opening, whose answer counts for nothing.
+    /// A lane's read given up for a newer opening, whose answer counts for
+    /// nothing, or one its batch ended without answering.
     GaveUp,
+    /// A read again's batch delivered every answer it had.
+    BatchDone,
 }
 
 /// The read again of every lane's records after an opening (O29): each lane
@@ -427,10 +430,14 @@ pub(super) struct Run<'a> {
     restaging: Vec<(u64, usize)>,
     /// The read again under way since the last opening, if any.
     reading_again: Option<ReadAgain>,
-    /// Records reads in flight: flight, lane, the opening each counts for,
-    /// and its abort. They hold no write slot.
-    reading: Vec<(u64, usize, u64, AbortHandle)>,
-    /// Reads given up for a newer opening, still to land as `GaveUp`. They
+    /// Records reads in flight, one flight per lane waiting for its answer:
+    /// flight, lane, and the opening it counts for. They hold no write slot.
+    reading: Vec<(u64, usize, u64)>,
+    /// The requests that answer them, one flight per read again's batch
+    /// (`Records::detachments`): flight, the opening, and its abort. They
+    /// hold no write slot.
+    read_batches: Vec<(u64, u64, AbortHandle)>,
+    /// Reads and batches given up for a newer opening, still to land. They
     /// hold no write slot.
     abandoned: Vec<u64>,
     /// The sink's substitute lane, when the stream has one: fresh builds of
@@ -574,6 +581,7 @@ impl<'a> Run<'a> {
             restaging: Vec::new(),
             reading_again: None,
             reading: Vec::new(),
+            read_batches: Vec::new(),
             abandoned: Vec::new(),
             substitutes,
             superseding,
@@ -1249,7 +1257,7 @@ impl<'a> Run<'a> {
 
     /// Whether `lane`'s records read is in flight.
     fn lane_reading(&self, lane: usize) -> bool {
-        self.reading.iter().any(|(_, at, ..)| *at == lane)
+        self.reading.iter().any(|(_, at, _)| *at == lane)
     }
 
     /// Whether a flight that writes `lane`'s records is out: a read of them
@@ -1281,6 +1289,7 @@ impl<'a> Run<'a> {
             - self.detaching.len()
             - self.clearing.len()
             - self.reading.len()
+            - self.read_batches.len()
             - self.abandoned.len()
             - refreshes
     }
@@ -2375,7 +2384,18 @@ impl<'a> Run<'a> {
             }
             Outcome::Read(found) => return self.read_returned(landed.flight, found).await,
             Outcome::GaveUp => {
-                self.abandoned.retain(|flight| *flight != landed.flight);
+                if let Some(at) = self.abandoned.iter().position(|id| *id == landed.flight) {
+                    self.abandoned.swap_remove(at);
+                    return Ok(());
+                }
+                let unanswered = sink::SinkError::Read(
+                    "the records read ended with no answer for this index".to_owned(),
+                );
+                return self.read_returned(landed.flight, Err(unanswered)).await;
+            }
+            Outcome::BatchDone => {
+                self.read_batches.retain(|(id, ..)| *id != landed.flight);
+                self.abandoned.retain(|id| *id != landed.flight);
                 return Ok(());
             }
         };
@@ -3391,7 +3411,6 @@ impl<'a> Run<'a> {
             if let Some(again) = self.reading_again.as_mut() {
                 again.due.extend(opened);
             }
-            // Every lane stored open while unread is in this go now.
             self.engine.unread_taken_in();
         }
         self.start_reads().await?;
@@ -3412,7 +3431,7 @@ impl<'a> Run<'a> {
             && !self
                 .reading
                 .iter()
-                .any(|(_, at, under, _)| *at == lane && *under == read_at)
+                .any(|(_, at, under)| *at == lane && *under == read_at)
             && self
                 .lanes
                 .get(lane)
@@ -3426,71 +3445,111 @@ impl<'a> Run<'a> {
     fn give_up_reads_before(&mut self, read_at: u64) {
         let (stale, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.reading)
             .into_iter()
-            .partition(|(_, _, under, _)| *under < read_at);
+            .partition(|(_, _, under)| *under < read_at);
         self.reading = kept;
-        for (flight, _, _, abort) in stale {
+        self.abandoned
+            .extend(stale.into_iter().map(|(flight, ..)| flight));
+        let (stale, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.read_batches)
+            .into_iter()
+            .partition(|(_, under, _)| *under < read_at);
+        self.read_batches = kept;
+        for (flight, _, abort) in stale {
             abort.abort();
             self.abandoned.push(flight);
         }
     }
 
-    /// Start the records read of each lane still to read. A lane waits
-    /// while a write of its records is out; one restaging meanwhile is left
-    /// to its restage path.
+    /// Start the records read of every lane still to read, in one batch
+    /// (`Records::detachments`): one flight drives the request and hands each
+    /// lane its answer as it is decided, and each lane waits for its own
+    /// answer in a flight of its own, so one index's slow or failing records
+    /// hold only its lane. A lane waits while a write of its records is out;
+    /// one restaging meanwhile is left to its restage path.
     async fn start_reads(&mut self) -> Result<()> {
-        loop {
-            let Some(again) = self.reading_again.as_ref() else {
-                return Ok(());
-            };
-            let read_at = again.read_at;
-            let left: Vec<usize> = again
-                .due
-                .iter()
-                .copied()
-                .filter(|lane| !self.lane_restaging(*lane))
-                .collect();
-            let next = left
-                .iter()
-                .copied()
-                .find(|lane| !self.lane_reading(*lane) && !self.records_in_flight(*lane));
-            if let Some(again) = self.reading_again.as_mut() {
-                again.due = left
-                    .into_iter()
-                    .filter(|lane| Some(*lane) != next)
-                    .collect();
-            }
-            let Some(lane) = next else {
-                return Ok(());
-            };
-            let Some(mapping) = self.lanes.get(lane).and_then(|run| {
-                self.engine
+        let Some(again) = self.reading_again.as_ref() else {
+            return Ok(());
+        };
+        let read_at = again.read_at;
+        let left: Vec<usize> = again
+            .due
+            .iter()
+            .copied()
+            .filter(|lane| !self.lane_restaging(*lane))
+            .collect();
+        let (now, later): (Vec<usize>, Vec<usize>) = left
+            .into_iter()
+            .partition(|lane| !self.lane_reading(*lane) && !self.records_in_flight(*lane));
+        if let Some(again) = self.reading_again.as_mut() {
+            again.due = later;
+        }
+        let reads: Vec<(usize, kernel::IndexMapping)> = now
+            .into_iter()
+            .filter_map(|lane| {
+                let run = self.lanes.get(lane)?;
+                let mapping = self
+                    .engine
                     .mappings
                     .iter()
-                    .find(|mapping| mapping.index == run.key.index)
-            }) else {
-                continue;
-            };
+                    .find(|mapping| mapping.index == run.key.index)?;
+                Some((lane, mapping.clone()))
+            })
+            .collect();
+        if reads.is_empty() {
+            return Ok(());
+        }
+        let engine = self.engine;
+        let mut answers = Vec::with_capacity(reads.len());
+        let mut waiting = Vec::with_capacity(reads.len());
+        for (lane, mapping) in &reads {
+            let (answer, waits) = futures::channel::oneshot::channel();
             let flight = self.next_flight;
             self.next_flight += 1;
-            let engine = self.engine;
-            let (read, abort) = futures::future::abortable(engine.read_records(mapping));
-            self.reading.push((flight, lane, read_at, abort));
-            let read = async move {
-                let started = Instant::now();
-                let outcome = match read.await {
-                    Ok(found) => Outcome::Read(found),
-                    Err(futures::future::Aborted) => Outcome::GaveUp,
-                };
-                Landed {
-                    flight,
-                    outcome,
-                    took: started.elapsed(),
+            self.reading.push((flight, *lane, read_at));
+            answers.push(Some(answer));
+            let mapping = mapping.clone();
+            waiting.push(
+                async move {
+                    let started = Instant::now();
+                    let outcome = match waits.await {
+                        Ok(found) => Outcome::Read(engine.judged(&mapping, found, read_at)),
+                        Err(futures::channel::oneshot::Canceled) => Outcome::GaveUp,
+                    };
+                    Landed {
+                        flight,
+                        outcome,
+                        took: started.elapsed(),
+                    }
                 }
-            };
-            if let Some(landed) = self.flights.start(read.boxed()) {
+                .boxed(),
+            );
+        }
+        let batch = self.next_flight;
+        self.next_flight += 1;
+        let mappings = reads.into_iter().map(|(_, mapping)| mapping).collect();
+        let (mut found, abort) = futures::stream::abortable(engine.read_records_many(mappings));
+        self.read_batches.push((batch, read_at, abort));
+        let drive = async move {
+            let started = Instant::now();
+            while let Some((at, answer)) = futures::StreamExt::next(&mut found).await {
+                if let Some(to) = answers.get_mut(at).and_then(Option::take) {
+                    let _ = to.send(answer);
+                }
+            }
+            Landed {
+                flight: batch,
+                outcome: Outcome::BatchDone,
+                took: started.elapsed(),
+            }
+        };
+        for waits in waiting {
+            if let Some(landed) = self.flights.start(waits) {
                 Box::pin(self.landed(landed)).await?;
             }
         }
+        if let Some(landed) = self.flights.start(drive.boxed()) {
+            Box::pin(self.landed(landed)).await?;
+        }
+        Ok(())
     }
 
     /// The read again is done once every lane it took in was read, failed
@@ -3507,20 +3566,26 @@ impl<'a> Run<'a> {
             || self
                 .reading
                 .iter()
-                .any(|(_, _, under, _)| *under == again.read_at)
+                .any(|(_, _, under)| *under == again.read_at)
         {
             return Ok(());
         }
         let Some(again) = self.reading_again.take() else {
             return Ok(());
         };
-        if !again.read && same_kind(&again.failed) {
+        if !again.read && !again.failed.is_empty() {
+            let count = again.failed.len();
+            let of = count + again.given_up.len();
             let mut failed = again.failed.into_iter();
             let Some((_, index, error)) = failed.next() else {
                 return Ok(());
             };
-            tracing::warn!(%index, sink = %self.engine.name, %error, "read again once the slot is held, every index's records failed to read alike: the sink's run fails, and is started again after its backoff");
-            return Err(super::staging_failed(&index, error));
+            let why = format!(
+                "no index's records could be read again once the slot was held ({count} of {of} \
+                 failed; the first, {index}: {error})"
+            );
+            tracing::warn!(sink = %self.engine.name, "{why}: the sink's run fails, and is started again after its backoff");
+            return Err(sink::SinkError::Read(format!("sink {}: {why}", self.engine.name)).into());
         }
         for (lane, _, error) in &again.failed {
             self.left_unread(*lane, error);
@@ -3549,7 +3614,7 @@ impl<'a> Run<'a> {
         let Some(at) = self.reading.iter().position(|(id, ..)| *id == flight) else {
             return Ok(());
         };
-        let (_, lane, read_at, _) = self.reading.swap_remove(at);
+        let (_, lane, read_at) = self.reading.swap_remove(at);
         self.read_landed(lane, read_at, found).await?;
         self.read_again_done()
     }
@@ -4843,19 +4908,6 @@ fn keys_of(batch: &Batch) -> Option<Vec<kernel::RowKey>> {
 /// A parked or restaging lane's due time (`None`), or the next delivery of
 /// the substitute lane while a lane `awaits` one: one branch of the run's
 /// loop for both, so a sink with every lane open polls what `main` polled.
-/// Whether every one of `failed`, at least one, failed for the same kind of
-/// reason: the same [`sink::SinkError`] variant. A destination down or a
-/// refused login fails every index's read with one variant; a meta shard not
-/// ready for some indexes alone leaves the others read.
-fn same_kind(failed: &[(usize, IndexName, sink::SinkError)]) -> bool {
-    let mut kinds = failed
-        .iter()
-        .map(|(_, _, error)| std::mem::discriminant(error));
-    kinds
-        .next()
-        .is_some_and(|first| kinds.all(|kind| kind == first))
-}
-
 async fn lane_event(
     wake: Option<Instant>,
     substitutes: &mut Option<Box<dyn Consumer<Substitute>>>,

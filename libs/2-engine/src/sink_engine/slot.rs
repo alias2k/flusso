@@ -151,6 +151,23 @@ impl Plain {
         read(self.0.as_ref(), mapping, &self.1).await
     }
 
+    /// Several indexes' records, read together, each answer yielded as
+    /// soon as it is decided (`Records::detachments`); a sink that keeps no
+    /// records answers each with nothing kept.
+    pub(super) fn detachments(
+        &self,
+        mappings: Vec<IndexMapping>,
+    ) -> futures::stream::BoxStream<'_, (usize, sink::Result<Detachment>)> {
+        use futures::StreamExt;
+        match self.0.records() {
+            Some(records) => records.detachments(mappings, self.1.stamp()),
+            None => {
+                futures::stream::iter((0..mappings.len()).map(|at| (at, Ok(Detachment::default()))))
+                    .boxed()
+            }
+        }
+    }
+
     pub(super) async fn record_walked(&self, index: &IndexName, mark: &str) -> sink::Result<()> {
         self.0.record_walked(index, mark).await
     }

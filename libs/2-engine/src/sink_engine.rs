@@ -564,7 +564,30 @@ impl SinkEngine {
     /// records goes through this.
     async fn read_records(&self, mapping: &IndexMapping) -> sink::Result<sink::Detachment> {
         let read_at = self.rereads.read_begins();
-        let found = self.sink.detachment(mapping).await?;
+        let found = self.sink.detachment(mapping).await;
+        self.judged(mapping, found, read_at)
+    }
+
+    /// Several indexes' records, read together (`Records::detachments`),
+    /// each answer yielded as soon as it is decided: still to judge, by
+    /// [`judged`](Self::judged) with the opening the read began under.
+    pub(super) fn read_records_many(
+        &self,
+        mappings: Vec<IndexMapping>,
+    ) -> futures::stream::BoxStream<'_, (usize, sink::Result<sink::Detachment>)> {
+        self.sink.detachments(mappings)
+    }
+
+    /// `found`, `mapping`'s records as a read begun under `read_at` found
+    /// them, judged against what this process knew: another process's
+    /// change is no read at all but the deployment's stop.
+    pub(super) fn judged(
+        &self,
+        mapping: &IndexMapping,
+        found: sink::Result<sink::Detachment>,
+        read_at: u64,
+    ) -> sink::Result<sink::Detachment> {
+        let found = found?;
         // No other process could write while this one held the slot, from
         // the opening the read began under to its return (or with nothing
         // here ever opening a stream: a sink engine on its own, as `main`).
