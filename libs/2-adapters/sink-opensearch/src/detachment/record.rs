@@ -40,7 +40,7 @@ use sink::{Detach, RecordVersion, Recorded, Result, SinkError, Stamp};
 use super::plan::{self, Plan, Step};
 use super::{Found, Kept, stamp_value};
 use crate::OpensearchSink;
-use crate::generations::{generation_name, parse_generation};
+use crate::generations::{as_read, generation_name, parse_generation};
 use crate::transport::request_error;
 
 /// How many times a detach reads again after a conflict before it gives up.
@@ -353,7 +353,8 @@ impl OpensearchSink {
             if live_only && let Some(serving) = read.serving {
                 read.serving_uuid = self
                     .index_uuid(&generation_name(&hash_alias, serving))
-                    .await?;
+                    .await
+                    .map_err(as_read)?;
             }
             let now = now();
             let Some(plan) = plan::demote(&read.kept(&now), live_only) else {
