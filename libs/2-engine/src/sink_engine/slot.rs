@@ -53,7 +53,7 @@
 //! | `ensure_index` (the marker written whole, the generation created) | safe: the marker is written whole only when no marker names an existing generation. Nothing anyone holds is there: no rows, so neither a checkpoint nor a gap means anything; `detaching_from` matters only with no record, and losing it leaves an unseeded generation to backfill while reads stay on the serving one. As on `main` |
 //! | `ensure_index` deleting an unseeded generation whose `index.uuid` isn't the one recorded | safe: such a generation was recreated by a write under auto-create, not built by any process; a process writing to it restages. As on `main` |
 //! | `detachment`, the read, putting a half-moved marker back (`PUT` on the marker read) | safe: only where the marker carries `detaching_from` and no record stands, on the version read. A detach is gated, so one between its two writes is the holder's (or one in flight as its stream ended: #490). Its record landing after the put back still says detached, and the next read detaches again (`DetachAgain`) |
-//! | `record_gaps` (`_update` of the marker on the version read) | a reattach's new gap: gated (#499). Settling or completing an end: written only while the slot is held (`known_gaps`, the attach's `record_reattached`) |
+//! | `record_gaps` (`_update` of the marker on the version read) | gated, every write: a reattach's new gap (#499), the attach's end (`record_reattached`) and a read's settle of an unknown end (`known_gaps`, the review of #503, M1). An `Attached` taken once the stream ended is still taken (the builder routes the lane's items to it), its end left open in the records, which refuses more; the next read while the slot is held settles it where the lane stands, at or past the attach |
 //! | `record_walked`, `forget_walked` (`_update` of `walked`) | safe: a checkpoint claims only this process's own pages, read only where no record stands against the index; forgetting one only makes a walk start earlier |
 //! | `write`, `write_parts` (bulk) | plain writes of what the lanes hold: as on `main` |
 //!
@@ -148,18 +148,6 @@ impl Plain {
     /// version read, stamped (the table above: safe).
     pub(super) async fn detachment(&self, mapping: &IndexMapping) -> sink::Result<Detachment> {
         read(self.0.as_ref(), mapping, &self.1).await
-    }
-
-    /// The gaps kept with the marker as `decide` says, stamped: settling or
-    /// completing an end. A failed write may have landed the list it was
-    /// deciding. A reattach's new gap goes through
-    /// [`Erasing::record_gaps`] instead (#499).
-    pub(super) async fn record_gaps(
-        &self,
-        mapping: &IndexMapping,
-        decide: &DecideGaps<'_>,
-    ) -> sink::Result<Vec<Gap>> {
-        write_gaps(self.0.as_ref(), &self.1, mapping, decide).await
     }
 
     pub(super) async fn record_walked(&self, index: &IndexName, mark: &str) -> sink::Result<()> {
@@ -282,9 +270,12 @@ impl Erasing<'_> {
         self.held_fresh(index).await
     }
 
-    /// A reattach's gap, added to those kept with the marker as `decide`
-    /// says: it loosens what a fence refuses once the record goes, so it is
-    /// gated like the record's delete (#499).
+    /// The gaps kept with the marker as `decide` says, stamped: a
+    /// reattach's new gap (#499), the attach's end and a read's settle of an
+    /// end (the review of #503, M1). Each loosens what a fence refuses, and
+    /// another process holding the slot judges the marker by its gaps, so
+    /// every gap write is gated. A failed write may have landed the list it
+    /// was deciding.
     pub(super) async fn record_gaps(
         &self,
         mapping: &IndexMapping,

@@ -1990,8 +1990,16 @@ is the one concrete piece.
   `a_reattach_killed_before_any_step_comes_back_with_its_gap_or_detached`), attach; `take_attached` sets
   the last gap's `to` where the lane stands (`SinkEngine::place`: `progress.lane` through
   `SourcePositions`, the daemon's `CapturePositions`), tells the fence (`Observer::on_lane_gaps`)
-  **before** the lane opens, then keeps them (`record_reattached`; a failure fails the run and the
-  restage completes it). The gaps live in the seed marker (`gaps: [{from, to}]`, OpenSearch `_update`;
+  **before** the lane opens, then keeps them (`record_reattached`, through the gated
+  `Erasing::record_gaps`, as is a read's settle in `known_gaps`: no gap list changes with no stream
+  held, the review of #503, M1; a failure fails the run and the restage completes it). An `Attached`
+  taken once the stream ended is still taken (the builder routes the lane's items to it), its end
+  left open in the records until the next read while the slot is held settles it where the lane
+  stands, at or past the attach (guards: `tests::detach`'s
+  `an_attached_taken_after_the_stream_ended_writes_its_gap_end_only_once_held`, the world's
+  `an_attached_taken_after_the_stream_ended_writes_no_gap_end`, `AttachesLate`/`AttachAfterTheEnd`,
+  and its rule that this process changes no gap and stamps no marker naming an existing generation
+  with no stream held). The gaps live in the seed marker (`gaps: [{from, to}]`, OpenSearch `_update`;
   an older single `gap` reads as a list of one; `Detachment.gaps`; only the seed of a generation
   created after them drops them, the reviews of the closing round, A, and of round 14, B-1: a seed of
   the generation the alias already served keeps them, `plan::seeded`; on a sink that can backfill,

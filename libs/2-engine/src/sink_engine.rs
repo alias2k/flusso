@@ -1005,6 +1005,12 @@ impl SinkEngine {
     /// the run: the fence heard the gap already, and the next read while the
     /// slot is held settles an open end where the lane stands, which is
     /// where it was attached (nothing of it landed).
+    ///
+    /// Written only while this process holds the slot, through the gate, as
+    /// the gap's start was (the review of #503, M1): an `Attached` taken once
+    /// the stream ended leaves the kept end open, refusing past the gap's
+    /// start everywhere, and the next read while the slot is held settles it
+    /// where the lane stands then, at or past the attach.
     pub(super) async fn record_reattached(
         &self,
         lane: &LaneKey,
@@ -1022,8 +1028,8 @@ impl SinkEngine {
                 .and_then(|positions| positions.compare(to, kept))
                 .is_none_or(|order| order.is_gt()),
         };
-        let gaps = self
-            .sink
+        let written = self
+            .erasing()
             .record_gaps(mapping, &|kept| {
                 let mut gaps = kept.to_vec();
                 let ours = gaps
@@ -1039,8 +1045,15 @@ impl SinkEngine {
                 ours.to = attached.to.clone();
                 Some(gaps)
             })
-            .await
-            .map_err(|error| staging_failed(&lane.index, error))?;
+            .await;
+        let gaps = match written {
+            Ok(written) => written.map_err(|error| staging_failed(&lane.index, error))?,
+            Err(refused) => {
+                self.gaps_unsettled.store(true, Ordering::Release);
+                tracing::warn!(%lane, %refused, to = ?attached.to, "attached while this process holds no slot: the gap's end stays open in the records until a read while the slot is held settles it where the lane stands then; this process's fences refuse up to the attach");
+                return Ok(());
+            }
+        };
         tracing::warn!(%lane, ?gaps, "reattached: written as usual from here; a fence refuses every position inside an accepted gap");
         Ok(())
     }
@@ -1105,8 +1118,8 @@ impl SinkEngine {
             self.observer.on_lane_gaps(&lane, &gaps);
             return Ok(());
         };
-        let settled = self
-            .sink
+        let settling = self
+            .erasing()
             .record_gaps(mapping, &|kept| {
                 unsettled(kept).then(|| {
                     kept.iter()
@@ -1123,7 +1136,18 @@ impl SinkEngine {
                         .collect()
                 })
             })
-            .await?;
+            .await;
+        let settled = match settling {
+            Ok(settled) => settled?,
+            // The stream ended since this read began: left for the next read
+            // while the slot is held.
+            Err(refused) => {
+                tracing::info!(%lane, %refused, "a gap's end is not settled: the slot went since the read; the next read while it is held settles it");
+                self.gaps_unsettled.store(true, Ordering::Release);
+                self.observer.on_lane_gaps(&lane, &gaps);
+                return Ok(());
+            }
+        };
         debug_assert!(
             settled.iter().all(|gap| match (&gap.from, &gap.to) {
                 (Some(from), Some(to)) =>
