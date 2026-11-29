@@ -940,9 +940,14 @@ impl SinkEngine {
         // left it open already (review of the fixes, S-b): one gap per
         // detach, completed at its attach.
         let from = found.through.clone();
+        // #499: nothing is written before the gate that can refuse the
+        // reattach; the gap and the delete are each checked again as they go.
+        if let Err(refused) = self.erasing().may_loosen(&mapping.index).await {
+            return Ok(Err(refused.to_string()));
+        }
         self.sink.ensure_index(mapping).await?;
         let gaps = self
-            .sink
+            .erasing()
             .record_gaps(mapping, &|kept| {
                 let open_here = kept
                     .last()
@@ -956,11 +961,16 @@ impl SinkEngine {
                     gaps
                 })
             })
-            .await?;
+            .await;
+        let gaps = match gaps {
+            Ok(gaps) => gaps?,
+            Err(refused) => return Ok(Err(refused.to_string())),
+        };
         // O29: the delete may erase a record another process relies on once
         // this one stopped holding the slot, checked right before it is sent
-        // (`slot`). Refused, the gap just written stays open: the lane stays
-        // detached, and a reattach asked again reuses that gap (S-b).
+        // (`slot`). Refused (the stream ended after the gap was written), the
+        // gap stays open: the lane stays detached, and a reattach asked again
+        // reuses that gap (S-b).
         let deleted = match self.erasing().forget_detachment(mapping, &version).await {
             Ok(deleted) => deleted,
             Err(refused) => return Ok(Err(refused.to_string())),

@@ -43,7 +43,7 @@
 //! | Request (OpenSearch requests) | Without the slot |
 //! | --- | --- |
 //! | `mark_seeded` (aliases swapped, every other generation deleted, the marker written whole, a finished rebuild's record forgotten **best effort**: a failed forget only warns, and the call returns `Ok`) | gated: the marker erases any record and the gaps. Read back while held, a record the forget left is forgotten here at once (`forget_finished`, the review of the cut, B-1) |
-//! | `forget_detachment` (a tombstone over `detach:…`, on the version read): the failed-detach clear (only a record this process wrote), a reattach | gated; a reattach also writes its gap first, which stays and is reused when asked again |
+//! | `forget_detachment` (a tombstone over `detach:…`, on the version read): the failed-detach clear (only a record this process wrote), a reattach | gated. A reattach checks the gate before its first write (its ensure), and its gap is gated too, so one refused writes nothing (#499); a stream that ends between its gap and its delete leaves the gap open, reused when asked again |
 //! | `forget_detachment` of a rebuild a newer seeded generation finished (`forget_finished`) | safe: the record is obsolete, and the tombstone is conditional on the version read, so any write since fails it |
 //! | `reindex` (the marker moved to a new generation) | gated: the reindex waits, its lane restaging |
 //! | `reindex` at a `Fresh` source's staging (`reindex_at_a_fresh_start`) | safe: it runs before `prepare` creates the slot (#120), so no slot exists for another process to hold |
@@ -53,7 +53,7 @@
 //! | `ensure_index` (the marker written whole, the generation created) | safe: the marker is written whole only when no marker names an existing generation. Nothing anyone holds is there: no rows, so neither a checkpoint nor a gap means anything; `detaching_from` matters only with no record, and losing it leaves an unseeded generation to backfill while reads stay on the serving one. As on `main` |
 //! | `ensure_index` deleting an unseeded generation whose `index.uuid` isn't the one recorded | safe: such a generation was recreated by a write under auto-create, not built by any process; a process writing to it restages. As on `main` |
 //! | `detachment`, the read, putting a half-moved marker back (`PUT` on the marker read) | safe: only where the marker carries `detaching_from` and no record stands, on the version read. A detach is gated, so one between its two writes is the holder's (or one in flight as its stream ended: #490). Its record landing after the put back still says detached, and the next read detaches again (`DetachAgain`) |
-//! | `record_gaps` (`_update` of the marker on the version read) | safe: a gap only grows; an unknown end is settled only while the slot is held (`known_gaps`) |
+//! | `record_gaps` (`_update` of the marker on the version read) | a reattach's new gap: gated (#499). Settling or completing an end: written only while the slot is held (`known_gaps`, the attach's `record_reattached`) |
 //! | `record_walked`, `forget_walked` (`_update` of `walked`) | safe: a checkpoint claims only this process's own pages, read only where no record stands against the index; forgetting one only makes a walk start earlier |
 //! | `write`, `write_parts` (bulk) | plain writes of what the lanes hold: as on `main` |
 //!
@@ -150,42 +150,16 @@ impl Plain {
         read(self.0.as_ref(), mapping, &self.1).await
     }
 
-    /// The gaps kept with the marker as `decide` says, stamped. A failed
-    /// write may have landed the list it was deciding.
+    /// The gaps kept with the marker as `decide` says, stamped: settling or
+    /// completing an end. A failed write may have landed the list it was
+    /// deciding. A reattach's new gap goes through
+    /// [`Erasing::record_gaps`] instead (#499).
     pub(super) async fn record_gaps(
         &self,
         mapping: &IndexMapping,
         decide: &DecideGaps<'_>,
     ) -> sink::Result<Vec<Gap>> {
-        let decided = std::sync::Mutex::new(None);
-        let deciding = |kept: &[Gap]| {
-            let new = decide(kept);
-            *decided
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = new.clone();
-            new
-        };
-        // A sink that keeps no records keeps no gaps: told so like any write
-        // that returned none (the review of the closing round, m-b).
-        let gaps = match self.0.records() {
-            Some(records) => {
-                records
-                    .record_gaps(mapping, &deciding, &self.1.stamp())
-                    .await
-            }
-            None => Ok(Vec::new()),
-        };
-        match &gaps {
-            Ok(gaps) => self.1.wrote_gaps(&mapping.index, gaps, true),
-            Err(_) => {
-                let decided = decided
-                    .into_inner()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                self.1
-                    .wrote_gaps(&mapping.index, &decided.unwrap_or_default(), false);
-            }
-        }
-        gaps
+        write_gaps(self.0.as_ref(), &self.1, mapping, decide).await
     }
 
     pub(super) async fn record_walked(&self, index: &IndexName, mark: &str) -> sink::Result<()> {
@@ -195,6 +169,44 @@ impl Plain {
     pub(super) async fn forget_walked(&self, index: &IndexName) -> sink::Result<()> {
         self.0.forget_walked(index).await
     }
+}
+
+/// The gaps kept with `mapping`'s marker as `decide` says, stamped, and
+/// known as written (or as maybe written, by a failed call).
+async fn write_gaps(
+    sink: &dyn Sink,
+    known: &KnownRecords,
+    mapping: &IndexMapping,
+    decide: &DecideGaps<'_>,
+) -> sink::Result<Vec<Gap>> {
+    let decided = std::sync::Mutex::new(None);
+    let deciding = |kept: &[Gap]| {
+        let new = decide(kept);
+        *decided
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = new.clone();
+        new
+    };
+    // A sink that keeps no records keeps no gaps: told so like any write
+    // that returned none (the review of the closing round, m-b).
+    let gaps = match sink.records() {
+        Some(records) => {
+            records
+                .record_gaps(mapping, &deciding, &known.stamp())
+                .await
+        }
+        None => Ok(Vec::new()),
+    };
+    match &gaps {
+        Ok(gaps) => known.wrote_gaps(&mapping.index, gaps, true),
+        Err(_) => {
+            let decided = decided
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            known.wrote_gaps(&mapping.index, &decided.unwrap_or_default(), false);
+        }
+    }
+    gaps
 }
 
 /// Why a gated write was not sent: this process may not erase or loosen a
@@ -261,6 +273,27 @@ async fn read(
 }
 
 impl Erasing<'_> {
+    /// Whether a write that loosens `index`'s records may go out now: the
+    /// slot held, and the records read under the opening held now. A
+    /// reattach asks it before its first write, so one refused writes
+    /// nothing (#499); each of its writes is still checked again before it
+    /// is sent.
+    pub(super) async fn may_loosen(&self, index: &IndexName) -> Result<(), NotHeld> {
+        self.held_fresh(index).await
+    }
+
+    /// A reattach's gap, added to those kept with the marker as `decide`
+    /// says: it loosens what a fence refuses once the record goes, so it is
+    /// gated like the record's delete (#499).
+    pub(super) async fn record_gaps(
+        &self,
+        mapping: &IndexMapping,
+        decide: &DecideGaps<'_>,
+    ) -> Result<sink::Result<Vec<Gap>>, NotHeld> {
+        self.held_fresh(&mapping.index).await?;
+        Ok(write_gaps(self.sink, self.known, mapping, decide).await)
+    }
+
     /// Forget the record read at `version`, stamped `stamp`: nothing to
     /// forget for a sink that keeps no records.
     async fn forget(
