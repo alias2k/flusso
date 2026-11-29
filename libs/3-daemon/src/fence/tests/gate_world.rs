@@ -2648,12 +2648,15 @@ impl World {
                 Some(DetachRecord::Detached { .. })
             );
             if drop == Some(lane) && !already_detached {
+                // Its record says where its own reads stood (`from`); what
+                // the lane lost starts past what a reattach already gave up
+                // (#511), as under a record already there.
                 if rebuild && !store.live_only() {
                     let half = held_to + (to - held_to) / 2;
-                    self.dropped[lane].push((from, half, now));
+                    self.dropped[lane].push((lost_from, half, now));
                     store.rebuilt_by_another(of, half, Some(from.to_string()));
                 } else {
-                    self.dropped[lane].push((from, to, now));
+                    self.dropped[lane].push((lost_from, to, now));
                     store.dropped(of, Some(from.to_string()));
                 }
                 continue;
