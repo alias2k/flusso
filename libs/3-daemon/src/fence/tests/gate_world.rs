@@ -5958,3 +5958,60 @@ fn a_late_attached_and_a_held_read_hold_every_rule_at_once() {
         }
     }
 }
+
+/// F1 of the second review of #503 against the world's exact gap ends
+/// (#508): an `Attached` taken once the stream ended leaves the end open;
+/// the same process's next read while the slot is held writes the attach's
+/// place, and a later process, which never heard the attach, settles it
+/// where its lane stands. Either way no wait is vouched inside what the lane
+/// lost, and nothing past the end is refused for good.
+#[test]
+fn a_late_attach_end_is_settled_as_the_world_says_in_either_process() {
+    let opens = Event::Open {
+        ok: true,
+        jump: 0,
+        drop: None,
+        rebuild: false,
+    };
+    for later in [false, true] {
+        for jump in [0, 10] {
+            let mut events = vec![
+                opens.clone(),
+                Event::Detach {
+                    lane: 0,
+                    fails: false,
+                },
+                Event::Apply { index: 0 },
+                Event::Elapse,
+                Event::Elapse,
+                Event::Unblock { lane: 0 },
+                Event::AttachesLate,
+                Event::Reattach { sink: 0, index: 0 },
+                Event::Elapse,
+                Event::StreamEnds {
+                    jump,
+                    drop: None,
+                    rebuild: false,
+                },
+                Event::Elapse,
+                Event::Apply { index: 0 },
+                Event::Elapse,
+            ];
+            if later {
+                events.push(Event::NewProcess);
+            }
+            events.extend([
+                opens.clone(),
+                Event::Elapse,
+                Event::Apply { index: 0 },
+                Event::Elapse,
+                Event::WaitUnwritten { lane: 0 },
+                Event::WaitNewest { lane: 0 },
+            ]);
+            replay(events.clone());
+            if jump == 0 {
+                replay_solo(events);
+            }
+        }
+    }
+}
