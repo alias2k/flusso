@@ -202,6 +202,9 @@ struct Store {
     /// The other process's writes so far: each is stamped with the next.
     others: Mutex<u64>,
     unreadable: Mutex<BTreeSet<String>>,
+    /// Indexes whose records reads wait until released, one index at a
+    /// time (#502): its siblings' reads land meanwhile.
+    held_reads: Mutex<BTreeSet<String>>,
     /// Indexes whose writes are refused (a block): what parks a lane.
     blocked: Mutex<BTreeSet<String>>,
     /// Indexes whose next detach writes its record, then fails.
@@ -277,6 +280,7 @@ impl Store {
             reads_answered_first: Mutex::default(),
             others: Mutex::default(),
             unreadable: Mutex::default(),
+            held_reads: Mutex::default(),
             blocked: Mutex::default(),
             detach_fails: Mutex::default(),
             completing: Mutex::default(),
@@ -903,6 +907,9 @@ impl sink::Records for Store {
     ) -> sink::Result<Detachment> {
         let began = self.held();
         let of = mapping.index.as_ref();
+        while self.held_reads.lock().unwrap().contains(of) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         // The sink's own read: a marker a detach moved with no record beside
         // it is put back on serving, stamped by the reader, its gaps with it.
         let answer = || {
@@ -1161,6 +1168,20 @@ enum Event {
         jump: u64,
         drop: Option<usize>,
         rebuild: bool,
+    },
+    /// `lane`'s records reads wait until `ReleaseRead`; its siblings' don't.
+    HoldRead {
+        lane: usize,
+    },
+    /// `lane`'s records reads go on.
+    ReleaseRead {
+        lane: usize,
+    },
+    /// After an opening, `lane`'s read is held while changes reach it and
+    /// its siblings (#502): the siblings are read and written, the lane is
+    /// written only once its own read lands.
+    OneReadHeld {
+        lane: usize,
     },
     /// This process's stream ends (its walsender dropped), and another
     /// process holds the slot over `jump` before this one's next opening
@@ -1469,6 +1490,30 @@ impl Event {
             rebuild: false,
         };
         match self {
+            Event::OneReadHeld { lane } => {
+                let index = lane % 2;
+                return vec![
+                    opens.clone(),
+                    Event::Elapse,
+                    Event::HoldRead { lane },
+                    Event::StreamEnds {
+                        jump: 0,
+                        drop: None,
+                        rebuild: false,
+                    },
+                    opens,
+                    Event::Apply { index },
+                    Event::Apply { index: 1 - index },
+                    Event::Elapse,
+                    Event::WaitNewest { lane: lane ^ 1 },
+                    Event::Elapse,
+                    Event::ReleaseRead { lane },
+                    Event::Elapse,
+                    Event::Apply { index },
+                    Event::Elapse,
+                    Event::WaitNewest { lane },
+                ];
+            }
             Event::HolderFinishes { lane, reattach } => {
                 return vec![
                     Event::StreamEnds {
@@ -2070,6 +2115,9 @@ fn event() -> impl Strategy<Value = Event> {
         2 => (0usize..4).prop_map(|lane| Event::SameDetachElsewhere { lane }),
         2 => (2usize..4, any::<bool>()).prop_map(|(lane, skip)| Event::ReindexThenNoBackfill { lane, skip }),
         4 => killed(),
+        1 => (0usize..4).prop_map(|lane| Event::HoldRead { lane }),
+        1 => (0usize..4).prop_map(|lane| Event::ReleaseRead { lane }),
+        2 => (0usize..4).prop_map(|lane| Event::OneReadHeld { lane }),
     ]
 }
 
@@ -3145,6 +3193,20 @@ async fn run(events: Vec<Event>, solo: bool) -> std::result::Result<usize, TestC
             }
             Event::Readable { sink: at } => world.stores[at].unreadable.lock().unwrap().clear(),
             Event::HoldReads { sink: at } => world.stores[at].read_hold.hold(),
+            Event::HoldRead { lane } => {
+                world.stores[World::sink_of(lane)]
+                    .held_reads
+                    .lock()
+                    .unwrap()
+                    .insert(World::index_of(lane).to_owned());
+            }
+            Event::ReleaseRead { lane } => {
+                world.stores[World::sink_of(lane)]
+                    .held_reads
+                    .lock()
+                    .unwrap()
+                    .remove(World::index_of(lane));
+            }
             Event::HoldEnsure { sink: at } => world.stores[at].ensure_hold.hold(),
             Event::HoldReadsAnswered { sink: at } => {
                 *world.stores[at].reads_answered_first.lock().unwrap() = true;
@@ -3235,7 +3297,8 @@ async fn run(events: Vec<Event>, solo: bool) -> std::result::Result<usize, TestC
             | Event::LiveOnlyBesideMoved { .. }
             | Event::ReindexThenDetach { .. }
             | Event::Killed { .. }
-            | Event::ReindexThenNoBackfill { .. } => {
+            | Event::ReindexThenNoBackfill { .. }
+            | Event::OneReadHeld { .. } => {
                 unreachable!("expanded before the run")
             }
             Event::WaitNewest { .. }
@@ -3339,6 +3402,7 @@ async fn run(events: Vec<Event>, solo: bool) -> std::result::Result<usize, TestC
         *store.seed_keeps_record.lock().unwrap() = false;
         *store.reads_answered_first.lock().unwrap() = false;
         store.read_hold.release();
+        store.held_reads.lock().unwrap().clear();
         store.ensure_hold.release();
     }
     // A process hung where it died is gone: a new one starts.
@@ -3570,6 +3634,9 @@ fn solo_event() -> impl Strategy<Value = Event> {
         2 => (2usize..4).prop_map(|lane| Event::ReindexThenDetach { lane }),
         2 => (2usize..4, any::<bool>()).prop_map(|(lane, skip)| Event::ReindexThenNoBackfill { lane, skip }),
         4 => killed(),
+        1 => (0usize..4).prop_map(|lane| Event::HoldRead { lane }),
+        1 => (0usize..4).prop_map(|lane| Event::ReleaseRead { lane }),
+        2 => (0usize..4).prop_map(|lane| Event::OneReadHeld { lane }),
     ]
 }
 
@@ -5309,4 +5376,15 @@ fn a_demotion_over_a_number_taken_again_drops_nothing_unrecorded() {
             then: 2,
         },
     ]);
+}
+
+/// #502: after an opening, one lane's read is held while changes reach it
+/// and its sibling on the same sink: the sibling is read, written and
+/// vouched for; the lane is written only once its own read lands.
+#[test]
+fn one_lanes_held_read_holds_only_that_lane() {
+    for lane in 0..4 {
+        replay(vec![Event::OneReadHeld { lane }]);
+        replay_solo(vec![Event::OneReadHeld { lane }]);
+    }
 }
