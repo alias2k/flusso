@@ -2148,10 +2148,24 @@ is the one concrete piece.
   already begun when the stream ends (`mark_seeded` refreshes the whole generation and drops others
   before its marker write; `begin_rebuild`/`demote` delete generations before their conditional
   writes), and the time before this process notices Postgres dropped its walsender. **The read
-  again:** after every opening, only while the slot is held, `Run::reread` reads each lane's records
-  and decides with the function staging uses (`decide`/`act_on_records`); another process's rebuild
-  is taken over only at a process's first staging. A lane stored open while unread (`store_lane`,
-  `opened_unread`) is read before any grant (`grant_once_read`, `substituted`). The fence keeps a
+  again:** after every opening, only while the slot is held, `Run::read_again` reads each lane's
+  records in a flight of its own (`Outcome::Read`, at most `STAGE_CONCURRENCY` out, no write slot)
+  and decides each when it lands (`read_landed`) with the function staging uses
+  (`decide`/`act_on_records`); another process's rebuild is taken over only at a process's first
+  staging. Nothing of a lane is granted, seeded or substituted until its own read under the held
+  opening (`Run::unread`, checked in `pick`, `runnable_complete` and `awaits_a_substitute`), so one
+  index's slow read holds only its lane (#502); a failed read restages that lane alone with
+  ensure's rules (`left_unread`, #471's rule), never the sink's run. A lane's read waits while a write
+  of its records is out (`records_in_flight`), and its reattach, owed rebuild, detach, clear,
+  restage and `Attached` wait for its read (`lane_reading`). A lane stored open while unread
+  (`store_lane`, `opened_unread`) is read in the same go (`ReadAgain.taken`). The daemon's first
+  staging is unchanged: it still ends only when every index is staged or set aside (#120's order,
+  and the startup backfill coalescing), so a start whose one index's meta read retries holds its
+  siblings for that read's bound (24 s), where a reconnect holds them for nothing. Guards:
+  `tests::detach`'s `after_an_opening_a_slow_records_read_holds_only_its_own_lane`,
+  `after_an_opening_a_failed_records_read_restages_its_lane_alone`,
+  `a_restaged_lane_is_read_again_on_its_own_while_a_siblings_read_takes_long`, and
+  `detach_reconnect`'s item 17 (a `503`, a read block and a closed meta index). The fence keeps a
   rebuild across a detach heard again; `on_lane_rebuild` with none ends it. Still open, as on
   `main`: a late plain write from a process whose walsender Postgres dropped before it noticed
   (real fencing is its own issue). Guards: `fence::tests::gate_property`;
