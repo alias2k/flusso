@@ -169,6 +169,8 @@ struct Gate {
     tombstones: Mutex<BTreeMap<String, (RecordVersion, Option<sink::Stamp>)>>,
     /// The stamp of each index's marker's last stamped write.
     marker_stamps: Mutex<BTreeMap<String, sink::Stamp>>,
+    /// Each seed takes this long.
+    seed_takes: Mutex<Option<Duration>>,
 }
 
 /// A records request of the `Gate`, open while it lives.
@@ -744,6 +746,10 @@ impl sink::Records for Gate {
     }
 
     async fn mark_seeded_as(&self, index: &IndexName, stamp: &sink::Stamp) -> sink::Result<()> {
+        let takes = *self.seed_takes.lock().unwrap();
+        if let Some(takes) = takes {
+            tokio::time::sleep(takes).await;
+        }
         if *self.retire_blocked.lock().unwrap() {
             return Err(SinkError::RetireBlocked {
                 new: format!("{index}_2"),
@@ -6823,6 +6829,8 @@ async fn a_settle_refused_at_the_gate_writes_nothing_and_says_why() {
         rig.rereads.read(&lane(index), rig.rereads.read_begins());
     }
     engine.records_read(rig.rereads.read_begins());
+    engine.settling_gaps();
+    assert!(!engine.reread_due(), "no read is due before the settle");
     rig.sink
         .unreadable
         .lock()
@@ -6840,10 +6848,13 @@ async fn a_settle_refused_at_the_gate_writes_nothing_and_says_why() {
             .unwrap()
             .last()
             .map(|(_, gaps, _)| gaps.clone()),
-        Some(vec![gap(Some("1"), None)]),
-        "the fence hears the end open"
+        Some(vec![gap(Some("1"), Some("3"))]),
+        "the fence hears the end this process remembers"
     );
-    assert!(engine.reread_due(), "a read is due again");
+    assert!(
+        engine.reread_due(),
+        "the refused settle makes a read due again"
+    );
     assert!(
         lines.text().contains(
             "a gap's end is not settled now (its records could not be read again: write \
@@ -7730,5 +7741,146 @@ async fn an_attach_end_below_its_gaps_start_is_written_as_the_start() {
         rig.sink.gaps.lock().unwrap().last().cloned(),
         Some(("users".to_owned(), vec![gap(Some("10"), Some("10"))])),
         "written from the end remembered"
+    );
+}
+
+/// `users`' seed is out when the slot opens, so the read after the opening
+/// leaves `users` due behind it; the stream ends before the seed lands.
+/// Its live change, published since. The engine's run.
+async fn due_behind_its_seed_when_the_stream_ends(
+    rig: &Rig,
+    engine: &Arc<SinkEngine>,
+) -> tokio::task::JoinHandle<crate::Result<()>> {
+    let (ticket, task) = backfilling_under_a_held_stream(rig, engine).await;
+    *rig.sink.seed_takes.lock().unwrap() = Some(Duration::from_secs(30));
+    publish(
+        rig,
+        LaneItem::SnapshotComplete {
+            index: users(),
+            ticket,
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    rig.rereads.closed();
+    rig.live(&users(), 3, 3).await;
+    rig.live(&orders(), 4, 4).await;
+    task
+}
+
+/// #513, item 1: a lane whose read after an opening waits behind its own
+/// record write (a seed) is read once that write lands, whether the slot is
+/// still held or not, and is then written: its live change doesn't wait for
+/// the next opening.
+#[tokio::test(start_paused = true)]
+async fn a_lane_due_behind_its_seed_is_read_and_written_once_the_seed_lands_with_no_slot() {
+    let rig = Rig::new(64);
+    let engine = rig.engine();
+    let task = due_behind_its_seed_when_the_stream_ends(&rig, &engine).await;
+    eventually("orders is written", || rig.applied(&orders()) == through(4)).await;
+    assert!(
+        !written(&rig).contains(&"users/3".to_owned()),
+        "users waits for its read while its seed is out"
+    );
+    eventually("the seed landed", || {
+        rig.sink
+            .seeded
+            .lock()
+            .unwrap()
+            .contains(&"users".to_owned())
+    })
+    .await;
+    eventually("users is written once its read lands", || {
+        written(&rig).contains(&"users/3".to_owned())
+    })
+    .await;
+    task.abort();
+}
+
+/// #513, item 1: a stop asked during a failed reconnect drains a lane whose
+/// read waited behind its seed when the stream ended.
+#[tokio::test(start_paused = true)]
+async fn a_stop_during_a_failed_reconnect_drains_a_lane_due_behind_its_seed() {
+    let rig = Rig::new(64);
+    let stop = crate::Stop::new();
+    let engine = Arc::new(
+        rig.built("primary", Arc::clone(&rig.sink))
+            .with_stop(stop.clone()),
+    );
+    let task = due_behind_its_seed_when_the_stream_ends(&rig, &engine).await;
+    assert!(rig.rereads.open(async { Err::<(), ()>(()) }).await.is_err());
+    stop.request();
+    eventually("drained", || rig.stream.is_idle()).await;
+    assert!(
+        written(&rig).contains(&"users/3".to_owned()),
+        "users is written"
+    );
+    task.abort();
+}
+
+/// #513, item 2: a read landing after its stream ended, over an attach end
+/// this process refused to write, hands the fence the end it remembers: the
+/// positions it vouched for since the attach stay vouched.
+#[tokio::test(start_paused = true)]
+async fn a_read_landing_with_no_slot_hands_the_fence_the_remembered_attach_end() {
+    let rig = Rig::new(64);
+    let (_engine, task, _written) = a_refused_attach_end_then_writes(&rig).await;
+    rig.sink
+        .slow_reads
+        .lock()
+        .unwrap()
+        .insert("users".to_owned(), Duration::from_secs(30));
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    rig.rereads.closed();
+    eventually("users is read", || rig.rereads.current(&lane(users()))).await;
+    assert_eq!(
+        rig.heard
+            .gaps
+            .lock()
+            .unwrap()
+            .last()
+            .map(|(_, gaps, _)| gaps.clone()),
+        Some(vec![gap(Some("1"), Some("3"))]),
+        "the fence keeps vouching for 4 and 5"
+    );
+    task.abort();
+}
+
+/// #513, item 6: an attach end written forgets only the remembered end it
+/// wrote: a refused end of the same index still open is settled at its own
+/// attach later.
+#[tokio::test(start_paused = true)]
+async fn an_attach_end_written_forgets_only_its_own_remembered_end() {
+    let rig = Rig::new(64);
+    let (engine, task, _written) = a_refused_attach_end_then_writes(&rig).await;
+    task.abort();
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    for index in [orders(), users()] {
+        rig.rereads.read(&lane(index), rig.rereads.read_begins());
+    }
+    engine.records_read(rig.rereads.read_begins());
+    rig.sink.marker_gaps.lock().unwrap().insert(
+        "users".to_owned(),
+        vec![gap(Some("1"), None), gap(Some("7"), None)],
+    );
+    engine
+        .record_reattached(&lane(users()), &gap(Some("7"), Some("8")))
+        .await
+        .unwrap();
+    engine
+        .known_gaps(
+            &mapping(users()),
+            vec![gap(Some("1"), None), gap(Some("7"), Some("8"))],
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rig.sink.marker_gaps.lock().unwrap().get("users").cloned(),
+        Some(vec![gap(Some("1"), Some("3")), gap(Some("7"), Some("8"))]),
+        "the first gap ends at its own attach"
     );
 }
