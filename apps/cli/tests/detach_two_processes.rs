@@ -848,3 +848,123 @@ async fn a_lane_held_detached_here_and_reattached_elsewhere_stops_this_process()
         }
     }
 }
+
+/// B-2 live, its demote-then-drop path (#493's acceptance, since #498). A
+/// dies mid-rebuild; B takes the slot with `backfill = false`, so its start
+/// demotes A's rebuild (the partial generation and its checkpoint deleted,
+/// the record detached, live only) before its lane drops anything, and then
+/// drops changes. A third process, with backfill, takes the lane as detached
+/// and seeds nothing until a reindex, whose rebuild walks every row: no seed
+/// lands over a change B dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires docker"]
+async fn a_rebuild_demoted_by_a_start_with_no_backfill_lets_no_seed_land_over_its_drops() {
+    let (_pg, pg_url) = live::postgres(&[]).await;
+    let (_os, os_url) = common::start_opensearch().await;
+    let proxy_a = OsProxy::start(&os_url).await;
+    let proxy_b = OsProxy::start(&os_url).await;
+    let pool = live::pool(&pg_url).await;
+    live::insert(&pool, 1..=20_000, "before").await;
+    let a_project = Project::new("demote", &pg_url, &proxy_a.url, "");
+    let b_project = Project::new("demote", &pg_url, &proxy_b.url, "backfill = false");
+    let c_project = Project::new("demote", &pg_url, &os_url, "");
+
+    // A detaches the lane and walks a slow rebuild, past a checkpoint, then
+    // dies.
+    let mut a = Flusso::start(&a_project, &[]).await;
+    a.until_seeded().await;
+    let alias = live::hash_alias(&os_url).await;
+    live::detach_while_running(&mut a, &proxy_a, &os_url, &pool, 50_000).await;
+    let building = format!("{alias}_2");
+    let slowed = building.clone();
+    proxy_a.rule(move |seen| {
+        if seen.bulk_to(&slowed) {
+            Act::Delay(1_000)
+        } else {
+            Act::Pass
+        }
+    });
+    let (ok, out, err) = a.admin(&["reindex", "t"]);
+    assert!(ok, "reindex: {out} {err}");
+    a.until_status(
+        "A's walk records a checkpoint",
+        Duration::from_secs(90),
+        |s| {
+            s["sinks"]["primary"]["lanes"]["t"]["backfill_checkpoints"]
+                .as_u64()
+                .is_some_and(|n| n >= 1)
+        },
+    )
+    .await;
+    proxy_a.cut();
+    a.kill();
+    assert!(live::generations(&os_url, &alias).await.contains(&building));
+
+    // B demotes before its lane drops anything, then drops.
+    let mut b = Flusso::start(&b_project, &[]).await;
+    b.until_lane("detached").await;
+    // A start takes the lane detached, undecided; the read once the slot is
+    // held demotes.
+    live::eventually("B demotes A's rebuild", Duration::from_secs(60), || {
+        let os_url = os_url.clone();
+        let alias = alias.clone();
+        async move {
+            live::meta_doc(&os_url, &format!("detach:{alias}"))
+                .await
+                .is_some_and(|record| record["state"] == "detached")
+        }
+    })
+    .await;
+    let record = live::meta_doc(&os_url, &format!("detach:{alias}"))
+        .await
+        .unwrap();
+    assert_eq!(
+        (&record["state"], &record["live_only"]),
+        (&"detached".into(), &true.into()),
+        "{record}"
+    );
+    assert_eq!(
+        live::generations(&os_url, &alias).await,
+        vec![format!("{alias}_1")],
+        "A's partial generation is gone"
+    );
+    let marker = live::meta_doc(&os_url, &alias).await.unwrap();
+    assert_eq!(marker["active_generation"], 1, "{marker}");
+    assert!(
+        marker["walked"].is_null(),
+        "its checkpoint went with it: {marker}"
+    );
+    let dropped = live::commit(&pool, "UPDATE t SET name = 'dropped by B' WHERE id <= 100").await;
+    live::eventually("B confirms past the dropped changes", Duration::from_secs(30), || {
+        let pool = pool.clone();
+        let dropped = dropped.clone();
+        async move { live::confirmed_flush(&pool, "s_demote").await >= live::lsn_value(&dropped) }
+    })
+    .await;
+    assert_eq!(
+        proxy_b.count(|seen| seen.bulk_to(&alias) || seen.bulk_to(&format!("{alias}_1"))),
+        0,
+        "B wrote nothing of the lane"
+    );
+    b.stop();
+
+    // C seeds nothing until its reindex walks every row.
+    let mut c = Flusso::start(&c_project, &[]).await;
+    c.until_lane("detached").await;
+    let (code, body) = c.wait(&dropped, "applied").await;
+    assert_ne!(code, 200, "{body}");
+    assert_eq!(
+        live::generations(&os_url, &alias).await,
+        vec![format!("{alias}_1")],
+        "no seed without a reindex"
+    );
+    let (ok, out, err) = c.admin(&["reindex", "t"]);
+    assert!(ok, "reindex: {out} {err}");
+    c.until_seeded().await;
+    c.until_lane("open").await;
+    let (code, body) = live::wait_at(c.public, &dropped, "searchable", 10_000).await;
+    assert_eq!(code, 200, "{body}");
+    live::assert_index_equals_table(&os_url, &alias, &pool).await;
+    assert!(live::record_gone(&os_url, &alias).await);
+    c.stop();
+}
