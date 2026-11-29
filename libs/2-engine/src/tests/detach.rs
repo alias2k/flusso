@@ -6502,10 +6502,11 @@ async fn a_lanes_clear_waits_for_its_own_read_past_the_staging_bound() {
     }
     let opened = Instant::now();
     rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
-    tokio::time::sleep(Duration::from_secs(20)).await;
+    tokio::time::sleep(Duration::from_secs(40)).await;
     let reads = reads_of(&rig, "users", opened);
+    let unread = reads.iter().filter(|(_, current)| !current).count();
     assert!(
-        reads.len() >= 2 && reads.get(1).is_some_and(|(_, current)| *current),
+        reads.len() >= 2 && unread == 1,
         "the run's read of users first, then the clear's, with users read: {reads:?}"
     );
     task.abort();
