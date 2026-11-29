@@ -6347,3 +6347,73 @@ async fn a_rebuild_over_a_gap_waiting_for_the_slot_says_why() {
     assert!(rig.sink.reindexed.lock().unwrap().is_empty());
     task.abort();
 }
+
+/// The review of #503, M1: an `Attached` published under a stream that has
+/// ended since is still taken (the builder attached the lane, so its items
+/// are routed to it, and refusing the attach would drop them), but the gap's
+/// end is written only while the slot is held. Until then the kept end stays
+/// open, which refuses more; the next read while the slot is held settles it
+/// where the lane stands, at or past where it was attached.
+#[tokio::test(start_paused = true)]
+async fn an_attached_taken_after_the_stream_ended_writes_its_gap_end_only_once_held() {
+    let rig = Rig::new(64);
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    let (engine, task, control) = detached_live_only(&rig).await;
+    control.send(reattach(users())).await.unwrap();
+    let stream::Request::Attach { attempt, .. } = next_request(&rig).await else {
+        panic!("the reattach asks for its attach");
+    };
+    assert!(
+        rig.sink.kept.lock().unwrap().get("users").is_none(),
+        "the record is deleted while the slot is held"
+    );
+    let written = rig.sink.gaps.lock().unwrap().clone();
+    rig.rereads.closed();
+    assert!(!rig.rereads.may_erase_records());
+    rig.progress.routed(Position::new(3));
+    assert_eq!(
+        rig.progress.attach(&lane(users()), attempt),
+        crate::Attach::Attached
+    );
+    publish(&rig, LaneItem::Attached { attempt }).await;
+    eventually("the lane opens", || {
+        engine.lane_health(&lane(users())).is_open()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        *rig.sink.gaps.lock().unwrap(),
+        written,
+        "no gap write while no slot is held"
+    );
+    assert_eq!(
+        rig.heard
+            .gaps
+            .lock()
+            .unwrap()
+            .last()
+            .map(|(_, gaps, _)| gaps.clone()),
+        Some(vec![gap(Some("1"), Some("3"))]),
+        "the fence hears the gap ending where the lane was attached"
+    );
+    rig.live(&users(), 4, 4).await;
+    eventually("the lane is written", || {
+        rig.applied(&users()) == through(4)
+    })
+    .await;
+
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    eventually("the end is written once the slot is held", || {
+        rig.sink.gaps.lock().unwrap().len() > written.len()
+    })
+    .await;
+    let settled = rig.sink.gaps.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(settled.0, "users");
+    let [settled] = settled.1.as_slice() else {
+        panic!("one gap: {settled:?}");
+    };
+    assert_eq!(settled.from.as_deref(), Some("1"));
+    let end: u64 = settled.to.as_deref().unwrap().parse().unwrap();
+    assert!(end >= 3, "settled at or past the attach: {settled:?}");
+    task.abort();
+}
