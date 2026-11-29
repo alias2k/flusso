@@ -3738,11 +3738,12 @@ impl<'a> Run<'a> {
     /// enter the window or the held items, and its settling entries went at
     /// the detach; nothing of it is in flight once detached.
     async fn take_attached(&mut self) -> Result<()> {
-        // One whose lane's records are being read waits for that read: the
-        // lane is decided from it first (#502).
+        // One whose lane's records are to be read, or being read, after an
+        // opening waits for that read: the lane is decided from it first
+        // (#502), and the attach's end, a gated gap write, stands on it.
         let (reading, taking): (Vec<_>, Vec<_>) = std::mem::take(&mut self.attached)
             .into_iter()
-            .partition(|(lane, ..)| self.lane_reading(*lane));
+            .partition(|(lane, ..)| self.lane_reading(*lane) || self.waits_for_its_read(*lane));
         self.attached = reading;
         for (lane, seq, handle) in taking {
             debug_assert!(
