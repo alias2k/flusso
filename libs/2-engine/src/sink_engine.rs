@@ -427,6 +427,11 @@ pub struct SinkEngine {
     /// A staging heard a gap end it may not settle (no slot held for it):
     /// the next read while the slot is held settles it (S-a).
     gaps_unsettled: AtomicBool,
+    /// By index, each reattach's gap whose end the gate refused at the
+    /// attach (`record_reattached`), with that end: what a read while the
+    /// slot is held writes, when it finds the records as this process knew
+    /// them (the second review of #503, F1). Gone with the process.
+    refused_ends: Mutex<BTreeMap<IndexName, Vec<sink::Gap>>>,
     /// A lane opened whose records weren't read under the current stream (a
     /// restage, reindex or attach whose read counted for an earlier one):
     /// the run reads again before any grant (fourth re-check, B-1).
@@ -481,6 +486,7 @@ impl SinkEngine {
             rereads: Arc::new(crate::Rereads::default()),
             read_at: AtomicU64::new(0),
             gaps_unsettled: AtomicBool::new(false),
+            refused_ends: Mutex::default(),
             opened_unread: AtomicBool::new(false),
         }
     }
@@ -1049,11 +1055,17 @@ impl SinkEngine {
         let gaps = match written {
             Ok(written) => written.map_err(|error| staging_failed(&lane.index, error))?,
             Err(refused) => {
+                self.lock_refused_ends()
+                    .entry(lane.index.clone())
+                    .or_default()
+                    .push(attached.clone());
                 self.gaps_unsettled.store(true, Ordering::Release);
-                tracing::warn!(%lane, %refused, to = ?attached.to, "attached while this process holds no slot: the gap's end stays open in the records until a read while the slot is held settles it where the lane stands then; this process's fences refuse up to the attach");
+                let why = refused.reason();
+                tracing::warn!(%lane, to = ?attached.to, "the gap's end can't be written at the attach ({why}): the records keep it open, refusing every position past its start, until a read while this process holds the slot writes the attach's place (a later process writes where its lane stands then)");
                 return Ok(());
             }
         };
+        self.lock_refused_ends().remove(&lane.index);
         tracing::warn!(%lane, ?gaps, "reattached: written as usual from here; a fence refuses every position inside an accepted gap");
         Ok(())
     }
@@ -1118,6 +1130,23 @@ impl SinkEngine {
             self.observer.on_lane_gaps(&lane, &gaps);
             return Ok(());
         };
+        // An end this process refused at its attach is written as the
+        // attach's place: the gate let this write out only with the records
+        // as this process knows them, so no other process dropped or settled
+        // anything of the lane since its delete (the second review of #503,
+        // F1). Any other unknown end is where the lane stands now.
+        let refused = self
+            .lock_refused_ends()
+            .get(&mapping.index)
+            .cloned()
+            .unwrap_or_default();
+        let end_of = |gap: &sink::Gap| {
+            refused
+                .iter()
+                .find(|ours| ours.from == gap.from && readable(&ours.to))
+                .and_then(|ours| ours.to.clone())
+                .unwrap_or_else(|| place.clone())
+        };
         let settling = self
             .erasing()
             .record_gaps(mapping, &|kept| {
@@ -1125,11 +1154,11 @@ impl SinkEngine {
                     kept.iter()
                         .map(|gap| {
                             let mut gap = gap.clone();
+                            if !readable(&gap.to) {
+                                gap.to = Some(at_or_past(&gap.from, &end_of(&gap)));
+                            }
                             if gap.from.is_some() && !readable(&gap.from) {
                                 gap.from = None;
-                            }
-                            if !readable(&gap.to) {
-                                gap.to = Some(at_or_past(&gap.from, &place));
                             }
                             gap
                         })
@@ -1139,15 +1168,18 @@ impl SinkEngine {
             .await;
         let settled = match settling {
             Ok(settled) => settled?,
-            // The stream ended since this read began: left for the next read
+            // Refused at the gate (the stream ended since this read began,
+            // or the records can't be read again): left for the next read
             // while the slot is held.
             Err(refused) => {
-                tracing::info!(%lane, %refused, "a gap's end is not settled: the slot went since the read; the next read while it is held settles it");
+                let why = refused.reason();
+                tracing::info!(%lane, "a gap's end is not settled now ({why}); the next read while this process holds the slot settles it");
                 self.gaps_unsettled.store(true, Ordering::Release);
                 self.observer.on_lane_gaps(&lane, &gaps);
                 return Ok(());
             }
         };
+        self.lock_refused_ends().remove(&mapping.index);
         debug_assert!(
             settled.iter().all(|gap| match (&gap.from, &gap.to) {
                 (Some(from), Some(to)) =>
@@ -1159,7 +1191,7 @@ impl SinkEngine {
             }),
             "a settled gap ends below its start: {settled:?}"
         );
-        tracing::warn!(%lane, at = %place, gaps = ?settled, "a gap's end was unknown or not a position the source reads: settled where the lane stands while this process holds the slot; a fence refuses every position inside each gap");
+        tracing::warn!(%lane, at = %place, gaps = ?settled, "a gap's end was unknown or not a position the source reads: settled while this process holds the slot, at its attach where this process refused to write it there, else where the lane stands; a fence refuses every position inside each gap");
         self.observer.on_lane_gaps(&lane, &settled);
         Ok(())
     }
@@ -1699,6 +1731,12 @@ impl SinkEngine {
             .iter()
             .map(|(index, owed)| (index.clone(), owed.ticket, owed.due))
             .collect()
+    }
+
+    fn lock_refused_ends(&self) -> std::sync::MutexGuard<'_, BTreeMap<IndexName, Vec<sink::Gap>>> {
+        self.refused_ends
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// `index`'s seed is no longer owed: it landed, its lane detached, or a

@@ -211,6 +211,18 @@ pub(crate) enum NotHeld {
     Changed,
 }
 
+impl NotHeld {
+    /// Why a write was refused, for a line that isn't the operator's ask:
+    /// what holds it back, not what to do.
+    pub(crate) fn reason(&self) -> String {
+        match self {
+            Self::Slot => "this process holds no slot".to_owned(),
+            Self::Unread(why) => format!("its records could not be read again: {why}"),
+            Self::Changed => "another process changed its records".to_owned(),
+        }
+    }
+}
+
 impl std::fmt::Display for NotHeld {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
