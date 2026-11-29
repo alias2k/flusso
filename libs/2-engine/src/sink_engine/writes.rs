@@ -3375,8 +3375,8 @@ impl<'a> Run<'a> {
 
     /// Whether `lane` waits for its records to be read: under the opening
     /// held now (O29), or by a read again still to land for it, even once
-    /// the stream ended meanwhile, as `main`'s read held every lane. Nothing
-    /// of it is written before.
+    /// the stream ended meanwhile, since that read may find another
+    /// process's change. Nothing of it is written before.
     fn unread(&self, lane: usize) -> bool {
         self.lanes.get(lane).is_some_and(|run| {
             self.lane_reading(lane)
@@ -3583,10 +3583,10 @@ impl<'a> Run<'a> {
     /// or left out: the run needn't read again until the next opening. When
     /// no lane's read got through and one failed, it is the sink's failure,
     /// not the lanes' (the destination down, a refused login): the run
-    /// fails, as before #502, so the daemon's backoff and its error say so,
-    /// naming the sink and how many indexes failed. A one-index sink so
-    /// fails its run on any read failure after a reopen, as `main` did.
-    /// Otherwise each failed lane is staged again on its own.
+    /// fails, so the daemon's backoff and its error say so, naming the sink
+    /// and how many indexes failed. A one-index sink so fails its run on any
+    /// read failure after a reopen. Otherwise each failed lane is staged
+    /// again on its own.
     fn read_again_done(&mut self) -> Result<()> {
         let Some(again) = self.reading_again.as_ref() else {
             return Ok(());

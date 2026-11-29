@@ -42,13 +42,14 @@
 //!   [`crate::EngineError::ForeignChange`],
 //!   which the daemon doesn't restart. One deployment never meets it.
 //! - **What the records say is read again once the slot is held.** After
-//!   every opening, and only while the slot is held, the run reads each
-//!   lane's records (`Run::read_again`), every lane still to read in one
+//!   every opening the run reads each lane's records (`Run::read_again`): a
+//!   pass begins only while the slot is held, and reads every lane it took
+//!   in even once the stream ended, every lane startable at once in one
 //!   batch, each decided from its own answer with the same function staging
 //!   uses (`decide`, executed by `act_on_records`) when that lane's read
 //!   lands. Nothing of a lane starts before its own read, even once the
-//!   stream ended during it (the read may find another process's change, as
-//!   `main`'s read, which held the run, did), and nothing else
+//!   stream ended during it (the read may find another process's change),
+//!   and nothing else
 //!   waits for it: a slow read holds only its lane, and a failed one stages
 //!   that lane again on its own, unless no lane's read got through, which
 //!   fails the sink's run (#502). A lane stored open while its records count only for
@@ -592,7 +593,7 @@ impl SinkEngine {
         let found = found?;
         // No other process could write while this one held the slot, from
         // the opening the read began under to its return (or with nothing
-        // here ever opening a stream: a sink engine on its own, as `main`).
+        // here ever opening a stream: a sink engine on its own).
         let same_opening = self.rereads.held_or_alone() && self.rereads.read_begins() == read_at;
         match self
             .known
