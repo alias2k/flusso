@@ -3402,9 +3402,16 @@ impl<'a> Run<'a> {
     /// reads are out is read in the same go. Run with no slot held too: what
     /// the records ask that may erase waits for it (`Acted::Unheld`).
     async fn read_again(&mut self) -> Result<()> {
-        // While no slot is held the read decides nothing: it is due again
-        // once an opening returns (the cut of 2026-11-27).
+        // With no slot held no pass begins: it is due again once an opening
+        // returns (the cut of 2026-11-27). One begun while it was held still
+        // reads its due lanes, each of which waits for its own read (`unread`):
+        // a lane held back by its own record write is read once that write
+        // lands, and decided as a read that lands after the stream ended.
         if !self.engine.rereads.may_erase_records() {
+            if self.reading_again.is_some() {
+                self.start_reads().await?;
+                return self.read_again_done();
+            }
             return Ok(());
         }
         let read_at = self.engine.rereads.read_begins();
