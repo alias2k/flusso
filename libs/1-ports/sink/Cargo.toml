@@ -20,6 +20,7 @@ workspace = true
 [dependencies]
 kernel.workspace = true
 async-trait.workspace = true
+futures.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 # `raw_value`: a decimal is written as the exact number text it holds.

@@ -289,6 +289,14 @@ impl Records for OpensearchSink {
         self.read_detachment(mapping, stamp).await
     }
 
+    fn detachments<'s>(
+        &'s self,
+        mappings: Vec<IndexMapping>,
+        stamp: Stamp,
+    ) -> futures::stream::BoxStream<'s, (usize, Result<sink::Detachment>)> {
+        self.read_detachments(mappings, stamp)
+    }
+
     async fn detach(
         &self,
         mapping: &IndexMapping,

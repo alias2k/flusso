@@ -7,6 +7,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
 use crate::{OpensearchConfig, OpensearchSink, TextAnalysis};
 
+mod batch;
 mod record;
 
 /// The hash alias of [`mapping`]'s index, and its two record ids.

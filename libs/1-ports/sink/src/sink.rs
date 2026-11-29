@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use futures::stream::{BoxStream, StreamExt};
 use kernel::{Envelope, IndexMapping, IndexName, RowKey};
 
 use crate::Result;
@@ -849,6 +850,11 @@ pub trait Sink: std::fmt::Debug + Send + Sync {
     }
 }
 
+/// How many indexes' records [`Records::detachments`]' default reads at
+/// once: a sink with hundreds of indexes never opens a connection, or a
+/// wait on its store, per index.
+pub const READS_AT_ONCE: usize = 8;
+
 /// The detach records a sink keeps (ADR 0012 stage 10), reached through
 /// [`Sink::records`]. Every method that writes a record or the seed marker
 /// takes the writer's [`Stamp`] and has no default, so a sink that keeps
@@ -868,6 +874,27 @@ pub trait Records: Send + Sync {
     /// reads as empty: any other failure to read is an `Err`, so a record is
     /// never missed.
     async fn detachment(&self, mapping: &IndexMapping, stamp: &Stamp) -> Result<Detachment>;
+
+    /// [`detachment`](Self::detachment) of each of `mappings`, read together
+    /// and decided index by index: `(its position in mappings, its answer)`,
+    /// each yielded once decided, in any order. One index's slow or failing
+    /// records hold only its own entry. A sink that reads several indexes in
+    /// one request answers each from its own documents and waits for its
+    /// store once, not once per index. The default reads each index on its
+    /// own, at most [`READS_AT_ONCE`] at once.
+    fn detachments<'s>(
+        &'s self,
+        mappings: Vec<IndexMapping>,
+        stamp: Stamp,
+    ) -> BoxStream<'s, (usize, Result<Detachment>)> {
+        futures::stream::iter(mappings.into_iter().enumerate())
+            .map(move |(at, mapping)| {
+                let stamp = stamp.clone();
+                async move { (at, self.detachment(&mapping, &stamp).await) }
+            })
+            .buffer_unordered(READS_AT_ONCE)
+            .boxed()
+    }
 
     /// Record that `mapping`'s index is detached from the slot's minimum
     /// (ADR 0012 stage 10, R4), in this order: the seed marker moves to a
