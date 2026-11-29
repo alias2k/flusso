@@ -346,16 +346,25 @@ impl Store {
         })
     }
 
-    /// Whether `of`'s record names no generation that still serves: written
-    /// while nothing served the index, or naming one a hand deletion freed
-    /// (the alias then went to another, or the number was taken again), or
-    /// one that is gone: a seed killed after its alias moved and dropped the
-    /// old generation, before its marker (the review of #498, round 2: a
-    /// rebuild's record left naming it). The marker can't be judged against
-    /// it, so it is never taken for finished, and a live-only one is never
-    /// reattached: the dead end of issue #492 and its kin, left out of the
-    /// liveness checks.
-    fn names_no_serving(&self, of: &str) -> bool {
+    /// Whether a hand deletion left `of`'s record naming no generation that
+    /// still serves: written while nothing served the index, or naming one
+    /// the deletion freed (the alias then went to another, or the number was
+    /// taken again), or one that is gone. The marker can't be judged against
+    /// it, so a live-only one is never reattached: issue #492's hand-deleted
+    /// shapes, left out of the liveness checks. A record a seed killed past
+    /// its alias move left is not among them: a rebuild and a demotion name
+    /// the generation the alias serves, and a read judges the marker against
+    /// it (#515).
+    fn stranded_by_a_hand_deletion(&self, of: &str) -> bool {
+        let deleted_by_hand = self
+            .hand_deleted
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(index, ..)| index == of);
+        if !deleted_by_hand {
+            return false;
+        }
         let found = self.peek(of);
         let named = self
             .meta()
@@ -363,12 +372,6 @@ impl Store {
             .1
             .and_then(|record| record.get("serving"))
             .and_then(serde_json::Value::as_u64);
-        // A hand deletion removed the generation it names, and that number
-        // now names no generation or another one (m-A: by uuid, so a
-        // generation of that number created since and still there is not
-        // taken for the deleted one). A record carries no uuid, so one written
-        // after a later generation took the number is exempt too; only the
-        // liveness checks skip it, never the oracle.
         let freed = named.is_some_and(|generation| {
             let now = self.meta().uuid(of, generation).map(str::to_owned);
             self.hand_deleted
@@ -1227,6 +1230,11 @@ enum Event {
     /// its siblings (#502): the siblings are read and written, the lane is
     /// written only once its own read lands.
     OneReadHeld {
+        lane: usize,
+    },
+    /// A pinned test's own check, never drawn: `lane`'s index keeps no
+    /// detach record and its lane is open, attached as before.
+    Attached {
         lane: usize,
     },
     /// This process's stream ends (its walsender dropped), and another
@@ -3515,6 +3523,18 @@ async fn run(events: Vec<Event>, solo: bool) -> std::result::Result<usize, TestC
                 unreachable!("made a wait above")
             }
             Event::Finishes { lane } => world.finishes(lane),
+            Event::Attached { lane } => {
+                world.settle().await;
+                let store = &world.stores[World::sink_of(lane)];
+                prop_assert!(
+                    store.record(World::index_of(lane)).is_none(),
+                    "{} keeps a record: {:?}",
+                    world.lanes[lane],
+                    store.meta().documents(World::index_of(lane))
+                );
+                let health = world.engines[World::sink_of(lane)].lane_health(&world.lanes[lane]);
+                prop_assert!(health.is_open(), "{}: {:?}", world.lanes[lane], health);
+            }
             Event::Reattaches { lane } => world.reattaches(lane),
             Event::Wait { .. } if !world.live => {}
             Event::Wait {
@@ -3679,7 +3699,7 @@ async fn run(events: Vec<Event>, solo: bool) -> std::result::Result<usize, TestC
     // The operator's way out (the review of the closing round, D): on a sink
     // that can't rebuild, a detached lane is attached again by a reattach,
     // or by a start and a reattach, as the refusal tells them; but for a
-    // record that names no serving generation (`names_no_serving`).
+    // record a hand deletion stranded (`stranded_by_a_hand_deletion`, #492).
     let stuck = |world: &World| -> Vec<usize> {
         (0..4)
             .filter(|lane| {
@@ -3687,7 +3707,7 @@ async fn run(events: Vec<Event>, solo: bool) -> std::result::Result<usize, TestC
                 let of = World::index_of(*lane);
                 store.live_only()
                     && matches!(store.record(of), Some(DetachRecord::Detached { .. }))
-                    && !store.names_no_serving(of)
+                    && !store.stranded_by_a_hand_deletion(of)
             })
             .collect()
     };
@@ -3789,7 +3809,7 @@ async fn run(events: Vec<Event>, solo: bool) -> std::result::Result<usize, TestC
         let store = &world.stores[World::sink_of(lane)];
         let of = World::index_of(lane);
         let unserved = match store.record(of) {
-            _ if store.names_no_serving(of) => true,
+            _ if store.stranded_by_a_hand_deletion(of) => true,
             Some(DetachRecord::Detached { .. }) => true,
             Some(DetachRecord::Rebuilding { .. }) => !store.seeded(of),
             _ => false,
@@ -5467,11 +5487,12 @@ fn another_process_mid_rebuild_records_no_place_where_reads_stood() {
 /// The review of #498, round 2, found by the kill events: a seed killed
 /// after its alias moved (dropping the old generation) and before its marker,
 /// beside a rebuild's record. A start with `--skip-backfill`, then one with
-/// `backfill` off, demotes the record, which still names the dropped
-/// generation: every reattach is refused, the lane stays detached (no wait
-/// passes on it), a dead end reported, not fixed (`names_no_serving`).
+/// `backfill` off, demotes the rebuild. The records name the generation the
+/// alias serves (#515), so the reattach applies and the lane is attached
+/// again, with no hand step: the dead end of issue #492's kill-reached shape
+/// is gone.
 #[test]
-fn a_seed_killed_after_its_alias_moved_beside_a_rebuild_record_stays_detached() {
+fn a_seed_killed_after_its_alias_moved_beside_a_rebuild_record_is_reattached() {
     let killed = |op, after, then| Event::Killed {
         lane: 2,
         op,
@@ -5487,6 +5508,7 @@ fn a_seed_killed_after_its_alias_moved_beside_a_rebuild_record_stays_detached() 
                 lane: 2,
                 skip: false
             },
+            Event::Attached { lane: 2 },
         ]),
         0
     );
@@ -5560,11 +5582,12 @@ fn a_rebuild_over_a_killed_seed_and_a_killed_demotion_vouches_for_no_deleted_row
     );
 }
 
-/// The review of #498, round 3, m6: the dead end above ends the way its
-/// refusal now says: `backfill = true` on the sink and a start, which
-/// rebuilds the index (no reindex needed).
+/// The review of #498, round 3, m6: the same lane, reattached, on a sink
+/// turned back to `backfill = true`: a start rebuilds the index over the
+/// reattach's gap into a new generation, with no reindex and no hand step,
+/// and the lane is attached and served at the end.
 #[test]
-fn the_dead_end_of_a_seed_killed_after_its_alias_moved_ends_with_backfill_on_and_a_start() {
+fn a_seed_killed_after_its_alias_moved_is_rebuilt_once_backfill_is_on_again() {
     let killed = |op, after, then| Event::Killed {
         lane: 2,
         op,
@@ -5595,6 +5618,7 @@ fn the_dead_end_of_a_seed_killed_after_its_alias_moved_ends_with_backfill_on_and
         Event::Elapse,
         Event::Elapse,
         Event::WaitNewest { lane: 2 },
+        Event::Attached { lane: 2 },
     ]);
     assert_eq!(replay_solo(events), 0);
 }
