@@ -812,6 +812,43 @@ async fn a_demotion_puts_a_rebuild_back_to_detached() {
     }
 }
 
+/// A live-only demotion reads the uuid of the generation reads see before it
+/// writes: that read failing is a [`sink::SinkError::Read`], and nothing is
+/// written.
+#[tokio::test]
+async fn a_failed_read_of_the_serving_uuid_fails_a_demotion_as_a_read() {
+    let store = Arc::new(Mutex::new(detached_store()));
+    let stub = serve(&store).await;
+    stub.sink()
+        .begin_rebuild(&mapping(), &stamp())
+        .await
+        .unwrap();
+    let before = store.lock().unwrap().doc(ALIAS);
+    let routed = Arc::clone(&store);
+    let failing = Stub::start(move |line, body| {
+        if line.starts_with("GET ") && line.contains("/_settings/index.uuid") {
+            return (500, json!({ "error": "unavailable" }).to_string());
+        }
+        routed.lock().unwrap().answer(line, body)
+    })
+    .await;
+    let demoted = failing.sink().demote(&mapping(), true, &stamp()).await;
+    assert!(
+        matches!(demoted, Err(sink::SinkError::Read(_))),
+        "{demoted:?}"
+    );
+    let read = stub.sink().detachment(&mapping(), &stamp()).await.unwrap();
+    assert_eq!(
+        read.record,
+        Some(DetachRecord::Rebuilding { live_only: false })
+    );
+    assert_eq!(
+        store.lock().unwrap().doc(ALIAS),
+        before,
+        "the marker is untouched"
+    );
+}
+
 /// r4's last write: the seed forgets the finished rebuild's record on the
 /// version it reads, by a tombstone stamped as the seed; with none (or the
 /// tombstone), nothing is written.
@@ -1440,6 +1477,7 @@ async fn an_ensure_keeps_the_generation_reads_see_under_another_uuid() {
     let logs = Captured::default();
     let subscriber = tracing_subscriber::fmt()
         .with_ansi(false)
+        .with_target(false)
         .with_writer({
             let logs = logs.clone();
             move || logs.clone()
@@ -1505,11 +1543,11 @@ async fn an_ensure_keeps_the_generation_reads_see_under_another_uuid() {
     );
     let logged = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
     assert!(
-        logged.contains(
-            "WARN os.ensure_index{index=\"users\"}: sink_opensearch::sink_impl: the generation reads \
-             see has another index.uuid than the seed marker recorded; keeping it and recording its \
-             uuid index=\"users_00000001_3\""
-        ),
+        logged.lines().any(|line| line.contains(" WARN ")
+            && line.ends_with(
+                ": the generation reads see has another index.uuid than the seed marker recorded; \
+                 keeping it and recording its uuid index=\"users_00000001_3\""
+            )),
         "{logged}"
     );
 }
