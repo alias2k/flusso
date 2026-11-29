@@ -848,12 +848,13 @@ async fn wait_on_t(
     (code, response.json().await.unwrap_or_default())
 }
 
-/// Issue #505, live: a reindex writes a change into its new generation, held
-/// before its seed, and the process is killed. The next one starts with
-/// `t`'s records unreadable, so its staging leaves `t` out; then they read
-/// again and the rebuild is found. A fence at the change written before the
-/// restart passes only once reads see it: until the seed, it answers
-/// `rebuilding`.
+/// Issue #505, live. A reindex is killed before its seed, and the next
+/// process, started with `--skip-backfill`, keeps the rebuild taking live
+/// writes: a change lands in the new generation alone, and the slot confirms
+/// it. The process after it starts with `t`'s records unreadable, so its
+/// staging leaves `t` out; then they read again and the rebuild is found. A
+/// fence at the change written before that start passes only once reads see
+/// it: until the seed, it answers `rebuilding`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires docker"]
 async fn a_start_with_a_rebuilds_records_unreadable_vouches_only_for_what_reads_see() {
@@ -884,14 +885,11 @@ async fn a_start_with_a_rebuilds_records_unreadable_vouches_only_for_what_reads_
     let alias = live::hash_alias(&os_url).await;
     let building = format!("{alias}_2");
 
-    // The rebuild's first backfill write is held: its seed waits behind it,
-    // while the live change below lands in the new generation.
+    // The reindex creates its generation; every write to it is held, so it
+    // never seeds, and the process is killed.
     let held = building.clone();
-    let taken = Arc::new(AtomicBool::new(false));
-    let once = Arc::clone(&taken);
     proxy.rule(move |seen| {
-        if seen.bulk_to(&held) && seen.body.contains("before") && !once.swap(true, Ordering::SeqCst)
-        {
+        if seen.bulk_to(&held) {
             Act::Hold
         } else {
             Act::Pass
@@ -900,14 +898,23 @@ async fn a_start_with_a_rebuilds_records_unreadable_vouches_only_for_what_reads_
     let (ok, out, err) = first.admin(&["reindex", "t"]);
     assert!(ok, "reindex: {out} {err}");
     live::eventually(
-        "the rebuild's backfill is held",
+        "the rebuild writes its generation",
         Duration::from_secs(60),
         || {
-            let taken = Arc::clone(&taken);
-            async move { taken.load(Ordering::SeqCst) }
+            let proxy = proxy.clone();
+            let building = building.clone();
+            async move { proxy.count(|seen| seen.bulk_to(&building)) > 0 }
         },
     )
     .await;
+    first.kill();
+    // The dead process's held writes are dropped, never forwarded.
+    proxy.release_failing();
+    proxy.heal();
+
+    // Started with `--skip-backfill`, the next process finds the rebuild
+    // under way and keeps writing into it, nothing held.
+    let mut skipping = Flusso::start(&project, &["--skip-backfill"]).await;
     let position = live::commit(&pool, "UPDATE t SET name = 'after' WHERE id = 1").await;
     live::eventually(
         "the change lands in the new generation",
@@ -937,15 +944,13 @@ async fn a_start_with_a_rebuilds_records_unreadable_vouches_only_for_what_reads_
         },
     )
     .await;
-    let (code, body) = wait_on_t(first.public, &position, "applied", 2_000).await;
+    let (code, body) = wait_on_t(skipping.public, &position, "applied", 2_000).await;
     assert_eq!(
         (code, body["reason"].as_str()),
         (503, Some("rebuilding")),
         "{body}"
     );
-    first.kill();
-    // The dead process's held write is dropped, never forwarded.
-    proxy.release_failing();
+    skipping.stop();
 
     let (status, blocked) = real_answer(&os_url, &alias, "blocked").await;
     let ids = format!("\"detach:{alias}\"");
