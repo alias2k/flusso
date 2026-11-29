@@ -46,7 +46,9 @@
 //!   lane's records (`Run::read_again`), every lane still to read in one
 //!   batch, each decided from its own answer with the same function staging
 //!   uses (`decide`, executed by `act_on_records`) when that lane's read
-//!   lands. Nothing of a lane starts before its own read, and nothing else
+//!   lands. Nothing of a lane starts before its own read, even once the
+//!   stream ended during it (the read may find another process's change, as
+//!   `main`'s read, which held the run, did), and nothing else
 //!   waits for it: a slow read holds only its lane, and a failed one stages
 //!   that lane again on its own, unless no lane's read got through, which
 //!   fails the sink's run (#502). A lane stored open while its records count only for

@@ -2200,9 +2200,13 @@ is the one concrete piece.
   and a request refused whole read again index by index, at most `sink::READS_AT_ONCE` (8) at once;
   the port's default for other sinks reads each index alone, at most 8 at once. A batch still out for
   an earlier opening is given up (`give_up_reads_before`, aborted; its lanes land as
-  `Outcome::GaveUp`), so the lanes are read under the new one at once. Nothing of a lane is
-  granted, seeded or substituted until its own read under the held opening (`Run::unread`, checked
-  in `pick`, `runnable_complete` and `awaits_a_substitute`), and its owed seed, detach, clear,
+  `Outcome::GaveUp`, or as `Read` when the answer was handed over first, dropped alike: `abandoned`
+  counts in `writing()`), so the lanes are read under the new one at once. Nothing of a lane is
+  granted, seeded or substituted until its own read under the held opening, nor while its read is
+  due or out, even once the stream ended meanwhile, as `main`'s read held the run (`Run::unread`,
+  checked in `pick`, `runnable_complete` and `awaits_a_substitute`; guards
+  `a_lanes_writes_wait_for_its_read_when_the_stream_ends_during_it` and the world's
+  `a_lanes_writes_wait_for_its_read_once_the_stream_ends`), and its owed seed, detach, clear,
   reattach and owed rebuild wait for it too (`waits_for_its_read`), so one index's slow read holds
   only its lane (#502). Read failures are decided when the read again ends (`read_again_done`): a
   failed lane is restaged alone with ensure's rules (`left_unread`, #471's rule), but when every
