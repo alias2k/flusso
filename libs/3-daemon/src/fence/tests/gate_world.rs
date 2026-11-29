@@ -5381,10 +5381,19 @@ fn a_demotion_over_a_number_taken_again_drops_nothing_unrecorded() {
 /// #502: after an opening, one lane's read is held while changes reach it
 /// and its sibling on the same sink: the sibling is read, written and
 /// vouched for; the lane is written only once its own read lands.
+/// Shrunk, with `Run::unread` made always false, from the first run of
+/// `a_single_process_never_stops` (seed 11 at 2,000 cases): "users@15 written
+/// with its records last read under stream 3, while 4 is held".
 #[test]
 fn one_lanes_held_read_holds_only_that_lane() {
     for lane in 0..4 {
         replay(vec![Event::OneReadHeld { lane }]);
         replay_solo(vec![Event::OneReadHeld { lane }]);
     }
+    let shrunk = vec![
+        Event::ReindexThenDetach { lane: 3 },
+        Event::OneReadHeld { lane: 1 },
+    ];
+    replay(shrunk.clone());
+    replay_solo(shrunk);
 }
