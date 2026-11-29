@@ -1979,9 +1979,14 @@ is the one concrete piece.
   engine's verdict (`SinkControl::Reattach { reply }`, `Reply<ReattachVerdict>`, at most 30 s:
   `Started` → `202`, `Refused(why)` → `409`, `Failed`/run ended/timeout → `503`);
   `SinkEngine::reattach` reads the records (detached, live only, marker on serving, seeded or not: a
-  `backfill = false` sink never seeds; otherwise a refusal naming what works), `ensure_index`,
-  `Records::record_gaps` (the kept list plus `{from: the
-  record's through, to: None}`), `forget_detachment` (the commit point; guard:
+  `backfill = false` sink never seeds; otherwise a refusal naming what works), checks the slot gate
+  before its first write (`Erasing::may_loosen`: a reattach refused for the slot writes nothing, #499;
+  guards: engine `a_reattach_refused_for_the_slot_writes_nothing`, the world's rule that a gap added
+  with no stream held is a violation, live `a_process_without_the_slot_waits_its_reindex_refuses_its_reattach_and_changes_no_record`),
+  `ensure_index`, the gated `Erasing::record_gaps` (the kept list plus `{from: the record's through,
+  to: None}`; a record with no `through`, as a detach during a rebuild leaves it, gives a gap that
+  refuses every position up to its end, as documented: fence `a_gap_with_no_start_refuses_up_to_its_end_what_the_detach_still_vouched`),
+  `forget_detachment` (the commit point; guard:
   `a_reattach_killed_before_any_step_comes_back_with_its_gap_or_detached`), attach; `take_attached` sets
   the last gap's `to` where the lane stands (`SinkEngine::place`: `progress.lane` through
   `SourcePositions`, the daemon's `CapturePositions`), tells the fence (`Observer::on_lane_gaps`)
