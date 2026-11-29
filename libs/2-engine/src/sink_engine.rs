@@ -1043,8 +1043,9 @@ impl SinkEngine {
     /// Written only while this process holds the slot, through the gate, as
     /// the gap's start was (the review of #503, M1): an `Attached` taken once
     /// the stream ended leaves the kept end open, refusing past the gap's
-    /// start everywhere, and the next read while the slot is held settles it
-    /// where the lane stands then, at or past the attach.
+    /// start everywhere, and the next read while this process holds the slot
+    /// writes the attach's place (`refused_ends`). An end is never written
+    /// below its gap's start (`not_below_start`, issue #510).
     pub(super) async fn record_reattached(
         &self,
         lane: &LaneKey,
@@ -1076,7 +1077,7 @@ impl SinkEngine {
                 if ours.to.is_some() {
                     tracing::warn!(%lane, kept = ?ours.to, to = ?attached.to, "the gap was settled elsewhere at a place before the attach: its end moves to the attach");
                 }
-                ours.to = attached.to.clone();
+                ours.to = self.not_below_start(&ours.from, attached.to.clone());
                 Some(gaps)
             })
             .await;
@@ -1172,7 +1173,7 @@ impl SinkEngine {
             refused
                 .iter()
                 .find(|ours| ours.from == gap.from && readable(&ours.to))
-                .and_then(|ours| ours.to.clone())
+                .and_then(|ours| self.not_below_start(&gap.from, ours.to.clone()))
                 .unwrap_or_else(|| place.clone())
         };
         let settling = self
@@ -1759,6 +1760,21 @@ impl SinkEngine {
             .iter()
             .map(|(index, owed)| (index.clone(), owed.ticket, owed.due))
             .collect()
+    }
+
+    /// `to`, or `from` where `to` is below it: a gap's start is where reads
+    /// stood, which can be ahead of where the lane stands when another lane
+    /// pins confirmation (issue #510); such a gap covers nothing, and is
+    /// written empty, never inverted.
+    fn not_below_start(&self, from: &Option<String>, to: Option<String>) -> Option<String> {
+        match (from, &to, self.positions.as_ref()) {
+            (Some(start), Some(end), Some(positions))
+                if positions.compare(end, start) == Some(std::cmp::Ordering::Less) =>
+            {
+                Some(start.clone())
+            }
+            _ => to,
+        }
     }
 
     fn lock_refused_ends(&self) -> std::sync::MutexGuard<'_, BTreeMap<IndexName, Vec<sink::Gap>>> {

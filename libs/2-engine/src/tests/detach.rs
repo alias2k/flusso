@@ -6549,7 +6549,7 @@ async fn a_rebuild_over_a_gap_waiting_for_the_slot_says_why() {
 /// are routed to it, and refusing the attach would drop them), but the gap's
 /// end is written only while the slot is held. Until then the kept end stays
 /// open, which refuses more; the next read while the slot is held settles it
-/// where the lane stands, at or past where it was attached.
+/// at the attach's place, which this process remembers.
 #[tokio::test(start_paused = true)]
 async fn an_attached_taken_after_the_stream_ended_writes_its_gap_end_only_once_held() {
     let rig = Rig::new(64);
@@ -6729,7 +6729,7 @@ async fn the_settle_of_a_refused_attach_end_writes_the_attach_place() {
 
 /// The second review of #503, F1's fallback: a later process, with no
 /// memory of the attach, settles the open end where its lane stands at its
-/// read while it holds the slot: at or past the attach, refusing more, never
+/// read while it holds the slot: past the attach here, refusing more, never
 /// less.
 #[tokio::test(start_paused = true)]
 async fn a_refused_attach_end_settled_by_a_later_process_is_where_its_lane_stands() {
@@ -7536,4 +7536,57 @@ async fn an_attached_on_the_first_turn_after_an_opening_waits_for_its_lanes_read
             "attempt {attempt}"
         );
     }
+}
+
+/// Issue #510's rule on the attach's end: a gap's start is where reads
+/// stood, which can be ahead of where the lane stands (another lane pinning
+/// confirmation). An attach's end below its gap's start is written as the
+/// start, an empty gap, never inverted: at the attach, and from the end this
+/// process remembered when the gate refused it.
+#[tokio::test(start_paused = true)]
+async fn an_attach_end_below_its_gaps_start_is_written_as_the_start() {
+    let rig = Rig::new(64);
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    let (engine, task, _control) = detached_live_only(&rig).await;
+    task.abort();
+    rig.sink
+        .marker_gaps
+        .lock()
+        .unwrap()
+        .insert("users".to_owned(), vec![gap(Some("10"), None)]);
+    engine
+        .record_reattached(&lane(users()), &gap(Some("10"), Some("3")))
+        .await
+        .unwrap();
+    assert_eq!(
+        rig.sink.gaps.lock().unwrap().last().cloned(),
+        Some(("users".to_owned(), vec![gap(Some("10"), Some("10"))])),
+        "written at the attach"
+    );
+
+    rig.sink
+        .marker_gaps
+        .lock()
+        .unwrap()
+        .insert("users".to_owned(), vec![gap(Some("10"), None)]);
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    rig.sink
+        .unreadable
+        .lock()
+        .unwrap()
+        .insert("users".to_owned());
+    engine
+        .record_reattached(&lane(users()), &gap(Some("10"), Some("3")))
+        .await
+        .unwrap();
+    rig.sink.unreadable.lock().unwrap().clear();
+    engine
+        .known_gaps(&mapping(users()), vec![gap(Some("10"), None)], true)
+        .await
+        .unwrap();
+    assert_eq!(
+        rig.sink.gaps.lock().unwrap().last().cloned(),
+        Some(("users".to_owned(), vec![gap(Some("10"), Some("10"))])),
+        "written from the end remembered"
+    );
 }

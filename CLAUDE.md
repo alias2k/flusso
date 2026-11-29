@@ -1996,8 +1996,9 @@ is the one concrete piece.
   taken once the stream ended is still taken (the builder routes the lane's items to it), its end
   left open in the records; the next read while this process holds the slot writes the attach's
   place it remembers (`SinkEngine::refused_ends`: the gate passes only with the records as this
-  process knows them), and a later process, with no memory, settles it where its lane stands, at or
-  past the attach (the second review of #503, F1). A refusal's line names its reason
+  process knows them; never below the gap's start, `not_below_start`), and a later process, with no
+  memory, settles it at the larger of where its lane stands and the gap's start (the second review
+  of #503, F1; issue #510). A refusal's line names its reason
   (`NotHeld::reason`). An `ensure_index` recording a generation's uuid keeps the marker's stamp
   (`set_uuid`, F2: the holder reads the marker as it last read it). Guards: `tests::detach`'s
   `an_attached_taken_after_the_stream_ended_writes_its_gap_end_only_once_held`,
