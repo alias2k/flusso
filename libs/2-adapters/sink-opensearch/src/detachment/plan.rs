@@ -12,8 +12,8 @@
 //! Stamps are not part of a plan: the writer of each document adds the
 //! caller's, so no whole write can go out without one.
 //!
-//! Three rules hold for every plan (the review of the closing round, A and E;
-//! of round 13, F):
+//! Four rules hold for every plan (the review of the closing round, A and E;
+//! of round 13, F; of #498, round 2, B1):
 //!
 //! - **A gap is dropped only by the seed of a generation created after it**
 //!   (the review of round 14, B-1): a marker on serving keeps its gaps; a
@@ -30,17 +30,25 @@
 //!   `active_generation`, or is absent**, and so do its `seeded` and `walked`:
 //!   they describe that generation alone. A marker put on another generation
 //!   than the one they were read for (a put-back, a live-only demotion) takes
-//!   them only from a place that names that generation. A uuid naming another
+//!   them only from a place that names that generation: the marker itself
+//!   standing there, or a `detaching_from` whose uuid is that generation's
+//!   live one (a number is taken again once a detach or a hand deletion
+//!   freed it, so a number alone proves nothing). A uuid naming another
 //!   generation reads as "not the one flusso created" at the next
 //!   `ensure_index`, which deletes the generation: the one reads see, for a
 //!   demotion.
+//! - **What a read reports describes the documents as the read left them**
+//!   ([`reading`]): a read that puts the marker back answers as a second
+//!   read of what it put back would, so nothing a read does hides what the
+//!   documents now say (a marker put back on a rebuild's generation is a
+//!   rebuild nothing recorded).
 //!
 //! ```
 //! use serde_json::json;
 //! use sink_opensearch::meta::{Kept, Step, detach};
 //!
 //! let marker = json!({ "active_generation": 3, "seeded": true, "uuid": "u3" });
-//! let kept = Kept { marker: Some(&marker), record: None, serving: Some(3), generations: &[3], now: "t" };
+//! let kept = Kept { marker: Some(&marker), record: None, serving: Some(3), serving_uuid: None, generations: &[3], now: "t" };
 //! let plan = detach(&kept, &sink::Detach::new("blocked")).unwrap();
 //! assert!(matches!(plan.steps.first(), Some(Step::Marker(_))));
 //! ```
@@ -60,6 +68,10 @@ pub struct Kept<'a> {
     pub record: Option<&'a Value>,
     /// The generation the hash alias holds, which reads see.
     pub serving: Option<u64>,
+    /// The `index.uuid` of `serving`, when the plan needs it (a live-only
+    /// demotion puts the marker back there): what proves a document read
+    /// describes that generation, since a number can be taken again.
+    pub serving_uuid: Option<&'a str>,
     /// Every generation that exists.
     pub generations: &'a [u64],
     /// The wall clock now, as the record's `since` and `last_attempt` keep it.
@@ -154,6 +166,71 @@ pub fn read(marker: Option<&Value>, record: Option<&Value>, version: Option<&str
     }
     kept.gaps = marker.map(read_gaps).unwrap_or_default();
     kept
+}
+
+/// A read of the records, decided on the documents as it leaves them: the
+/// marker put back ([`put_back`]) when a detach left it half moved, else as
+/// read. The sink asks the alias only when [`Reading::asks_serving`] says,
+/// writes [`Reading::put_back`], and completes the read with
+/// [`Reading::serving`].
+#[derive(Debug)]
+pub struct Reading {
+    detachment: Detachment,
+    /// The marker to write back, conditionally on the marker read.
+    pub put_back: Option<Value>,
+    asks: Option<u64>,
+}
+
+impl Reading {
+    /// The generation the marker left names, when it may be a rebuild
+    /// nothing recorded ([`may_be_unrecorded_rebuild`]): only then is the
+    /// generation the alias serves needed.
+    pub fn asks_serving(&self) -> Option<u64> {
+        self.asks
+    }
+
+    /// What the read reports, given the generation the alias serves (`None`
+    /// when it was not asked, or serves nothing).
+    pub fn serving(mut self, serving: Option<u64>) -> Detachment {
+        self.detachment.unrecorded_rebuild = self
+            .asks
+            .zip(serving)
+            .is_some_and(|(marker, serving)| marker != serving);
+        self.detachment
+    }
+}
+
+/// The records read (`marker`, `record`, the record's `version`), as a read
+/// leaves them: see [`Reading`].
+pub fn reading(marker: Option<&Value>, record: Option<&Value>, version: Option<&str>) -> Reading {
+    let mut detachment = read(marker, record, version);
+    let shape = Kept {
+        marker,
+        record,
+        serving: None,
+        serving_uuid: None,
+        generations: &[],
+        now: "",
+    };
+    let mut doc = None;
+    match put_back(&shape) {
+        Ok(None) => {}
+        Ok(Some((back, generation))) => {
+            detachment.restored = Some(generation);
+            detachment.gaps = read_gaps(&back);
+            doc = Some(back);
+        }
+        Err(why) => detachment.unreadable_marker = Some(why),
+    }
+    let left = doc.as_ref().or(marker);
+    let asks = may_be_unrecorded_rebuild(left, record)
+        .then(|| left.and_then(|marker| marker.get("active_generation").and_then(Value::as_u64)))
+        .flatten();
+    Reading {
+        detachment,
+        put_back: doc,
+        asks,
+    }
 }
 
 /// The read's put-back (H5): a marker a detach moved (`detaching_from`)
@@ -362,6 +439,30 @@ pub fn reindex_moves(marker: Option<&Value>, serving: Option<u64>) -> bool {
     seeded || (on_serving && !read_gaps(marker).is_empty())
 }
 
+/// Whether the documents read may be a rebuild nothing recorded, before the
+/// alias is asked: no record (a tombstone counts as none), and an unseeded
+/// marker no detach moved, past the first generation. A rebuild's marker
+/// names a generation past every one that existed (the reindex's
+/// `next_after`), so past the one reads see; a marker on the first
+/// generation names no rebuild. Only then does a read ([`Reading`]) need
+/// the generation the alias serves: a seeded index, or one on its first
+/// generation (a first backfill, a `backfill = false` sink that was never
+/// rebuilt), costs no read of it (the review of #498, M1).
+pub fn may_be_unrecorded_rebuild(marker: Option<&Value>, record: Option<&Value>) -> bool {
+    let Some(marker) = marker else {
+        return false;
+    };
+    let seeded = marker
+        .get("seeded")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let past_the_first = marker
+        .get("active_generation")
+        .and_then(Value::as_u64)
+        .is_some_and(|generation| generation > 1);
+    record.is_none_or(is_tombstone) && !seeded && !is_moved(marker) && past_the_first
+}
+
 /// The partial update of the marker's gaps (an earlier single `gap` nulled).
 pub fn gaps_update(gaps: &[sink::Gap]) -> Value {
     json!({ "gaps": gaps_value(gaps), "gap": null })
@@ -395,34 +496,43 @@ fn moved_past(kept: &Kept<'_>, deleted: &[u64]) -> Value {
     })
 }
 
-/// The marker back on `serving` as `detaching_from` says it was (R14), when
-/// it names `serving`; else as the marker itself is when it stands there
-/// already (its uuid kept, m-d); else with no uuid and unseeded, since
-/// nothing read describes `serving` (F: a detach during a reindex keeps the
-/// reindex's generation in `detaching_from`). The next `ensure_index` records
-/// the live uuid; unseeded costs a `backfill = false` sink nothing, and a sink
-/// turned back to `backfill = true` backfills the generation the gaps hole.
-/// The gaps come back with it, from both places (A).
+/// The marker back on `serving` (R14, rule 3): with the seeded state and
+/// uuid of a place that provably describes `serving`, else unseeded with no
+/// uuid. The marker itself standing on `serving` is that place, unless its
+/// uuid names another generation than the live one; a `detaching_from`
+/// naming `serving` is that place only when its uuid is the live one (its
+/// number may have been taken again since: a detach deletes the generation
+/// it moved off, a rebuild takes the number; the review of #498, round 3).
+/// The next `ensure_index` records the live uuid; unseeded costs a
+/// `backfill = false` sink nothing, and a sink turned back to
+/// `backfill = true` backfills the generation the gaps hole. The gaps come
+/// back from both places (A): they are positions of the index's own source,
+/// whichever generation held them, so keeping them only refuses more.
 fn restored(kept: &Kept<'_>, serving: u64) -> Value {
-    let names = |doc: &&Value, key: &str| doc.get(key).and_then(Value::as_u64) == Some(serving);
-    let from = kept
+    let names = |doc: &Value, key: &str| doc.get(key).and_then(Value::as_u64) == Some(serving);
+    fn uuid(doc: &Value) -> Option<&str> {
+        doc.get("uuid").and_then(Value::as_str)
+    }
+    let live = kept.serving_uuid;
+    let own = kept
         .marker
-        .and_then(|marker| marker.get("detaching_from"))
-        .filter(|from| !from.is_null())
-        .filter(|from| names(from, "generation"))
-        .or_else(|| {
-            kept.marker
-                .filter(|marker| names(marker, "active_generation"))
+        .filter(|marker| names(marker, "active_generation"))
+        .filter(|marker| match (uuid(marker), live) {
+            (Some(recorded), Some(live)) => recorded == live,
+            _ => true,
         });
+    let from = own.or_else(|| {
+        kept.marker
+            .and_then(|marker| marker.get("detaching_from"))
+            .filter(|from| !from.is_null() && names(from, "generation"))
+            .filter(|from| live.is_some() && uuid(from) == live)
+    });
     let mut doc = json!({
         "active_generation": serving,
         "seeded": from.and_then(|from| from.get("seeded")).and_then(Value::as_bool).unwrap_or(false),
     });
     if let Some(fields) = doc.as_object_mut() {
-        if let Some(uuid) = from
-            .and_then(|from| from.get("uuid"))
-            .and_then(Value::as_str)
-        {
+        if let Some(uuid) = from.and_then(uuid) {
             fields.insert("uuid".to_owned(), Value::from(uuid));
         }
         if let Some(gaps) = kept.marker.and_then(gaps_to_restore) {
@@ -551,6 +661,7 @@ mod tests {
             marker: Some(marker),
             record,
             serving: Some(serving),
+            serving_uuid: None,
             generations,
             now: "now",
         }
@@ -785,14 +896,70 @@ mod tests {
         assert!(written[0].get("uuid").is_none(), "{}", written[0]);
         assert!(written[0].get("walked").is_none(), "{}", written[0]);
         assert_eq!(written[0]["seeded"], false);
-        // Named the serving generation, `detaching_from` is taken as it was.
+        // Named the serving generation under its live uuid, `detaching_from`
+        // is taken as it was; under another, or with no live uuid read, its
+        // number was taken again and it describes another generation (the
+        // review of #498, round 3, m2).
         let from_serving = json!({
             "active_generation": 5, "seeded": false,
             "detaching_from": { "generation": 3, "seeded": true, "uuid": "u3" },
         });
-        let plan = demote(&kept(&from_serving, Some(&detached), 3, &[3, 5]), true).unwrap();
-        assert_eq!(markers(&plan)[0]["uuid"], "u3");
-        assert_eq!(markers(&plan)[0]["seeded"], true);
+        for (live, taken) in [(Some("u3"), true), (Some("u9"), false), (None, false)] {
+            let mut read = kept(&from_serving, Some(&detached), 3, &[3, 5]);
+            read.serving_uuid = live;
+            let written = markers(&demote(&read, true).unwrap())[0].clone();
+            assert_eq!(written["seeded"], taken, "{live:?}: {written}");
+            assert_eq!(written.get("uuid").is_some(), taken, "{live:?}: {written}");
+        }
+    }
+
+    /// The review of #498, round 3, m2: a generation number taken again
+    /// (a detach deleted the generation it moved off, a rebuild took the
+    /// number, its seed died after its alias move) leaves the marker on the
+    /// served number beside a `detaching_from` of the same number. The
+    /// marker standing there is the current one and is kept; a marker or a
+    /// `detaching_from` whose uuid isn't the live one describes another
+    /// generation and gives nothing. Every combination of the marker's own
+    /// uuid and `detaching_from`'s against the live one.
+    #[test]
+    fn a_demotion_over_a_number_taken_again_takes_only_what_names_the_live_generation() {
+        let detached = record("detached", false, 1);
+        for own in [Some("u5"), Some("u3"), None] {
+            for from in [Some("u3"), Some("u5"), None] {
+                for live in [Some("u5"), None] {
+                    let mut marker = json!({ "active_generation": 2, "seeded": false });
+                    if let Some(own) = own {
+                        marker["uuid"] = Value::from(own);
+                    }
+                    let mut detaching = json!({ "generation": 2, "seeded": true });
+                    if let Some(from) = from {
+                        detaching["uuid"] = Value::from(from);
+                    }
+                    marker["detaching_from"] = detaching;
+                    let mut read = kept(&marker, Some(&detached), 2, &[2]);
+                    read.serving_uuid = live;
+                    let written = markers(&demote(&read, true).unwrap())[0].clone();
+                    let case =
+                        format!("own {own:?}, detaching_from {from:?}, live {live:?}: {written}");
+                    assert_eq!(written["active_generation"], 2, "{case}");
+                    let own_kept = live.is_none() || own.is_none() || own == live;
+                    if own_kept {
+                        // The marker itself, unseeded as it stands.
+                        assert_eq!(written["seeded"], false, "{case}");
+                        assert_eq!(written.get("uuid").and_then(Value::as_str), own, "{case}");
+                    } else if from == live {
+                        assert_eq!(written["seeded"], true, "{case}");
+                        assert_eq!(written["uuid"], "u5", "{case}");
+                    } else {
+                        assert_eq!(written["seeded"], false, "{case}");
+                        assert!(written.get("uuid").is_none(), "{case}");
+                    }
+                    if let (Some(uuid), Some(live)) = (written.get("uuid"), live) {
+                        assert_eq!(uuid, live, "rule 3: {case}");
+                    }
+                }
+            }
+        }
     }
 
     /// The review of the closing round, m-d: a live-only demotion over a
@@ -806,5 +973,112 @@ mod tests {
         let written = markers(&plan);
         assert_eq!(written[0]["uuid"], "u3");
         assert_eq!(written[0]["seeded"], true);
+    }
+
+    /// Whether the read of `marker` and `record`, the alias serving
+    /// `serving`, reports a rebuild nothing recorded.
+    fn rebuild(marker: &Value, record: Option<&Value>, serving: Option<u64>) -> bool {
+        reading(Some(marker), record, None)
+            .serving(serving)
+            .unrecorded_rebuild
+    }
+
+    /// Issue #493: a rebuild nothing recorded is an unseeded marker no detach
+    /// moved, with no record (a tombstone is none), off the generation the
+    /// alias serves; anything else is not. A marker a detach left half moved
+    /// is judged as the read puts it back (the review of #498, round 2, B1).
+    #[test]
+    fn a_rebuild_nothing_recorded_is_an_unseeded_unmoved_marker_off_serving() {
+        let marker = json!({ "active_generation": 2, "seeded": false });
+        let tombstone = tombstone();
+        let record = json!({ "state": "detached", "serving": 1 });
+        assert!(rebuild(&marker, None, Some(1)));
+        assert!(rebuild(&marker, Some(&tombstone), Some(1)));
+        assert!(!rebuild(&marker, Some(&record), Some(1)));
+        assert!(!rebuild(&marker, None, Some(2)), "on serving");
+        assert!(!rebuild(&marker, None, None), "nothing serves");
+        let seeded = json!({ "active_generation": 2, "seeded": true });
+        assert!(!may_be_unrecorded_rebuild(Some(&seeded), None));
+        assert!(!rebuild(&seeded, None, Some(1)));
+        let moved_from = |generation: u64, seeded: bool| {
+            json!({
+                "active_generation": 3, "seeded": false,
+                "detaching_from": { "generation": generation, "seeded": seeded },
+            })
+        };
+        assert!(
+            !may_be_unrecorded_rebuild(Some(&moved_from(1, true)), None),
+            "moved, as read"
+        );
+        assert!(
+            !rebuild(&moved_from(1, true), None, Some(1)),
+            "a detach from serving, put back on it"
+        );
+        assert!(
+            rebuild(&moved_from(2, false), None, Some(1)),
+            "a detach of a rebuild, put back on it"
+        );
+        assert!(!rebuild(&moved_from(2, false), None, Some(2)));
+        assert!(
+            !rebuild(&moved_from(2, false), Some(&record), Some(1)),
+            "not put back beside a record"
+        );
+        assert!(!may_be_unrecorded_rebuild(None, None));
+        let first = json!({ "active_generation": 1, "seeded": false });
+        assert!(
+            !may_be_unrecorded_rebuild(Some(&first), None),
+            "a marker on the first generation names no rebuild"
+        );
+        assert!(!rebuild(&first, None, Some(2)));
+    }
+
+    /// The review of #498, round 2, B1: what a read reports describes the
+    /// documents as it left them. Over every marker, record and generation
+    /// the alias serves the plan tests use, a read that puts the marker back
+    /// answers as a read of the marker it put back.
+    #[test]
+    fn a_read_answers_as_a_read_of_what_it_left() {
+        let mut markers = Vec::new();
+        for generation in 1..=3 {
+            for seeded in [true, false] {
+                markers.push(
+                    json!({ "active_generation": generation, "seeded": seeded, "uuid": "u" }),
+                );
+                markers.push(json!({
+                    "active_generation": 4, "seeded": false, "gaps": gaps(),
+                    "detaching_from": { "generation": generation, "seeded": seeded, "uuid": "u", "gaps": gaps() },
+                }));
+            }
+        }
+        markers.push(json!({ "active_generation": 4, "detaching_from": { "generation": "x" } }));
+        let records = [
+            None,
+            Some(tombstone()),
+            Some(record("detached", false, 1)),
+            Some(record("detached", true, 2)),
+            Some(record("rebuilding", false, 1)),
+        ];
+        let mut put_back = 0;
+        for marker in &markers {
+            for record in &records {
+                for serving in [None, Some(1), Some(2), Some(3)] {
+                    let mut first = reading(Some(marker), record.as_ref(), Some("7:1"));
+                    let Some(left) = first.put_back.take() else {
+                        continue;
+                    };
+                    put_back += 1;
+                    let again = reading(Some(&left), record.as_ref(), Some("7:1"));
+                    assert!(again.put_back.is_none(), "{marker} {record:?}");
+                    let mut first = first.serving(serving);
+                    first.restored = None;
+                    assert_eq!(
+                        first,
+                        again.serving(serving),
+                        "{marker} {record:?} served {serving:?}"
+                    );
+                }
+            }
+        }
+        assert!(put_back > 0);
     }
 }

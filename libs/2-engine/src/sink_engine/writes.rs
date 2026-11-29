@@ -3302,6 +3302,7 @@ impl<'a> Run<'a> {
                             .known_gaps(mapping, gaps, true)
                             .await
                             .map_err(failed)?;
+                        self.engine.heard_rebuild(&index);
                     }
                 }
                 super::Acted::Detached { why, through } => {
@@ -3503,6 +3504,10 @@ impl<'a> Run<'a> {
                     Queue::Complete { .. } => None,
                 })
                 .unwrap_or_default();
+            let Some(key) = self.lanes.get(lane).map(|run| run.key.clone()) else {
+                continue;
+            };
+            let through = self.engine.detach_place(&key);
             let Some(run) = self.lanes.get(lane) else {
                 continue;
             };
@@ -3514,7 +3519,6 @@ impl<'a> Run<'a> {
             else {
                 continue;
             };
-            let through = self.engine.place(&run.key);
             let detach = sink::Detach::new(run.detach_due.clone().unwrap_or_default())
                 .refused_keys(keys)
                 .live_only(!self.engine.options.backfill)
@@ -3609,6 +3613,9 @@ impl<'a> Run<'a> {
         let held = !run.health.held_for_seed.is_empty();
         let superseding = !run.health.superseded.is_empty();
         if !run.health.detach(why.clone(), through, now) {
+            if run.health.detached_for(why) {
+                self.engine.store_lane(&run.key, &run.health, true);
+            }
             return Ok(());
         }
         run.detach_due = None;
@@ -4361,6 +4368,7 @@ impl SinkEngine {
                 .sink(&self.name)
                 .index(index),
         );
+        self.rebuild_over(index);
         self.observer.on_index_seeded(&self.name, index);
         self.settle(index, ticket);
         tracing::info!(%index, "backfill complete");

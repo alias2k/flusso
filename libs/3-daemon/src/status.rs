@@ -71,6 +71,10 @@ pub enum IndexState {
     Backfilling,
     /// The sink holds a complete snapshot.
     Seeded,
+    /// The sink writes a new copy that reads don't see yet, and no backfill
+    /// of it runs: a rebuild under way at a start with `--skip-backfill`, or
+    /// one whose staging is retried. Reads stay on the old copy (#493).
+    Rebuilding,
 }
 
 /// The live status of one deployment.
@@ -264,6 +268,9 @@ fn wall_clock(
 pub struct SinkStatus {
     phase: Mutex<SinkPhase>,
     indexes: Mutex<BTreeMap<IndexName, IndexState>>,
+    /// What each index read before it read `rebuilding`, for when its lane
+    /// writes what reads see again with no seed (a rebuild put back).
+    before_rebuilding: Mutex<BTreeMap<IndexName, IndexState>>,
     envelopes_applied: AtomicU64,
     batches: AtomicU64,
     documents_quarantined: AtomicU64,
@@ -282,6 +289,7 @@ impl SinkStatus {
                     .map(|index| (index.clone(), IndexState::Pending))
                     .collect(),
             ),
+            before_rebuilding: Mutex::new(BTreeMap::new()),
             envelopes_applied: AtomicU64::new(0),
             batches: AtomicU64::new(0),
             documents_quarantined: AtomicU64::new(0),
@@ -863,8 +871,41 @@ impl Status {
             };
             if !backfilling {
                 for state in lock(&status.indexes).values_mut() {
-                    *state = IndexState::Seeded;
+                    if *state != IndexState::Rebuilding {
+                        *state = IndexState::Seeded;
+                    }
                 }
+            }
+        }
+        self.recompute_phase();
+    }
+
+    /// `index`'s lane on `sink` writes a copy reads don't see: it reads
+    /// `rebuilding` until a backfill of it is asked, its seed, or its rebuild
+    /// is put back ([`rebuilding_over`](Self::rebuilding_over)). A backfill
+    /// already asked of it stays `backfilling`.
+    pub(crate) fn mark_rebuilding(&self, sink: &SinkName, index: &IndexName) {
+        if let Some(status) = self.sink(sink) {
+            let mut map = lock(&status.indexes);
+            match map.get(index) {
+                Some(IndexState::Backfilling | IndexState::Rebuilding) => {}
+                before => {
+                    let before = before.cloned().unwrap_or(IndexState::Pending);
+                    lock(&status.before_rebuilding).insert(index.clone(), before);
+                    map.insert(index.clone(), IndexState::Rebuilding);
+                }
+            }
+        }
+    }
+
+    /// `index`'s lane on `sink` writes what reads see again: one that still
+    /// reads `rebuilding` reads what it read before.
+    pub(crate) fn rebuilding_over(&self, sink: &SinkName, index: &IndexName) {
+        if let Some(status) = self.sink(sink) {
+            let before = lock(&status.before_rebuilding).remove(index);
+            let mut map = lock(&status.indexes);
+            if map.get(index) == Some(&IndexState::Rebuilding) {
+                map.insert(index.clone(), before.unwrap_or(IndexState::Pending));
             }
         }
         self.recompute_phase();
@@ -891,7 +932,10 @@ impl Status {
         if let Some(status) = self.sink(sink) {
             let mut map = lock(&status.indexes);
             map.insert(index.clone(), IndexState::Seeded);
-            if map.values().all(|s| *s == IndexState::Seeded) {
+            if map
+                .values()
+                .all(|s| matches!(s, IndexState::Seeded | IndexState::Rebuilding))
+            {
                 *lock(&status.phase) = SinkPhase::Live;
             }
         }
@@ -1102,6 +1146,8 @@ impl Status {
                     .collect();
                 let state = if states.contains(&IndexState::Backfilling) {
                     IndexState::Backfilling
+                } else if states.contains(&IndexState::Rebuilding) {
+                    IndexState::Rebuilding
                 } else if !states.is_empty() && states.iter().all(|s| *s == IndexState::Seeded) {
                     IndexState::Seeded
                 } else {

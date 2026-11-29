@@ -213,8 +213,21 @@ struct Store {
     /// Each read of an index's records that got through, with the stream
     /// held when it began.
     reads: Mutex<Vec<(String, u64)>>,
-    /// Every change written, as `(index, position)`.
-    written: Mutex<BTreeSet<(String, u64)>>,
+    /// Indexes whose detach record this process forgot at a reattach's
+    /// commit point (its gap kept, open), not yet noted by the world.
+    reattach_commits: Mutex<Vec<String>>,
+    /// Every change written, as `(index, position, generation)`: the uuid
+    /// of the generation that took it, `None` when none existed (issue #493:
+    /// a write into a generation reads don't see holds nothing for them).
+    written: Mutex<BTreeSet<(String, u64, Option<String>)>>,
+    /// The process dies inside the next operation of several record or
+    /// marker writes it makes (a detach, a rebuild's begin, a demotion, a
+    /// seed, an ensure that creates its generation): the first this many of
+    /// its writes land, then the call never returns (the review of #498,
+    /// round 2). The next process starts over what they left.
+    kill: Mutex<Option<usize>>,
+    /// A call hangs where its process died: only a new process goes on.
+    hung: std::sync::atomic::AtomicBool,
     violations: Mutex<Vec<String>>,
     read_hold: Hold,
     ensure_hold: Hold,
@@ -269,7 +282,10 @@ impl Store {
             completing: Mutex::default(),
             seeds: Mutex::default(),
             reads: Mutex::default(),
+            reattach_commits: Mutex::default(),
             written: Mutex::default(),
+            kill: Mutex::default(),
+            hung: std::sync::atomic::AtomicBool::new(false),
             violations: Mutex::default(),
             read_hold: Hold::default(),
             ensure_hold: Hold::default(),
@@ -328,10 +344,13 @@ impl Store {
 
     /// Whether `of`'s record names no generation that still serves: written
     /// while nothing served the index, or naming one a hand deletion freed
-    /// (the alias then went to another, or the number was taken again). The
-    /// marker can't be judged against it, so it is never taken for finished,
-    /// and a live-only one is never reattached: the dead end of issue #492,
-    /// left out of the liveness checks.
+    /// (the alias then went to another, or the number was taken again), or
+    /// one that is gone: a seed killed after its alias moved and dropped the
+    /// old generation, before its marker (the review of #498, round 2: a
+    /// rebuild's record left naming it). The marker can't be judged against
+    /// it, so it is never taken for finished, and a live-only one is never
+    /// reattached: the dead end of issue #492 and its kin, left out of the
+    /// liveness checks.
     fn names_no_serving(&self, of: &str) -> bool {
         let found = self.peek(of);
         let named = self
@@ -356,8 +375,17 @@ impl Store {
                     index == of && *deleted == generation && now.as_deref() != Some(uuid.as_str())
                 })
         });
+        // Not a finished rebuild's leftover, beside a marker seeded on the
+        // generation reads see: that one recovers (`Decision::Forget`).
+        let finished = {
+            let meta = self.meta();
+            meta.is_seeded(of) && meta.active(of) == meta.serving(of)
+        };
+        let gone = !finished && named.is_some_and(|generation| !self.meta().exists(of, generation));
         found.record.is_some()
-            && (freed || matches!(found.marker, Some(sink::MarkerAt::Elsewhere { .. }) | None))
+            && (freed
+                || gone
+                || matches!(found.marker, Some(sink::MarkerAt::Elsewhere { .. }) | None))
     }
 
     /// Whether `of`'s marker says seeded on a generation that exists.
@@ -497,6 +525,67 @@ impl Store {
         }
     }
 
+    /// The uuid of the generation `of`'s writes go to now, if it exists.
+    fn target_uuid(&self, of: &str) -> Option<String> {
+        let target = self
+            .targets
+            .lock()
+            .unwrap()
+            .get(of)
+            .copied()
+            .unwrap_or(Target::Alias);
+        let meta = self.meta();
+        let generation = match target {
+            Target::Alias => meta.serving(of)?,
+            Target::Generation(generation) => generation,
+        };
+        meta.uuid(of, generation).map(str::to_owned)
+    }
+
+    /// The uuid of the generation another process's writes of `of` go to,
+    /// as its staging would target them: the one the marker names while it
+    /// is unseeded, else the one the alias serves.
+    fn applied_into(&self, of: &str) -> Option<String> {
+        let meta = self.meta();
+        let generation = match meta.active(of) {
+            Some(generation) if !meta.is_seeded(of) && meta.exists(of, generation) => generation,
+            _ => meta.serving(of)?,
+        };
+        meta.uuid(of, generation).map(str::to_owned)
+    }
+
+    /// Whether `of`'s change at `at` was written into any generation.
+    fn wrote(&self, of: &str, at: u64) -> bool {
+        self.written
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(index, written, _)| index == of && *written == at)
+    }
+
+    /// Whether `of`'s change at `at` reaches reads of the generation `uuid`:
+    /// written into it. After a hand deletion of the index, written into any
+    /// generation, as before #493: a generation number freed by hand and
+    /// taken again lets a stale uuid delete and recreate the one reads see,
+    /// a known dead end that is not judged (#492).
+    fn seen(&self, of: &str, at: u64, uuid: &str) -> bool {
+        let deleted_by_hand = self
+            .hand_deleted
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(index, ..)| index == of);
+        self.written
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(index, written, into)| {
+                index == of
+                    && *written == at
+                    && (deleted_by_hand || into.as_deref().is_none_or(|into| into == uuid))
+            })
+    }
+
     /// The generation `of`'s writes go to, deleted from under the sink.
     fn lose_target(&self, of: &str) {
         let target = self
@@ -555,6 +644,57 @@ impl Store {
         sink::Stamp::new("another process", *others)
     }
 
+    /// The writes the operation starting now makes before its process dies:
+    /// taken once.
+    fn killing(&self) -> Option<usize> {
+        self.kill.lock().unwrap().take()
+    }
+
+    /// For an operation of one write (a reattach's gap, its forget): whether
+    /// the process dies before it lands (`Some(false)`) or once it landed
+    /// (`Some(true)`); `None`: it goes on, the kill counting it.
+    fn killing_one(&self) -> Option<bool> {
+        let mut kill = self.kill.lock().unwrap();
+        match *kill {
+            None => None,
+            Some(0) => {
+                kill.take();
+                Some(false)
+            }
+            Some(1) => {
+                kill.take();
+                Some(true)
+            }
+            Some(left) => {
+                *kill = Some(left - 1);
+                None
+            }
+        }
+    }
+
+    /// The call never returns: its process died there.
+    async fn hang(&self) -> ! {
+        self.hung.store(true, Ordering::SeqCst);
+        loop {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    /// Run `operation` with its first `after` writes landing, then die: the
+    /// call never returns.
+    async fn die<T>(
+        &self,
+        of: &str,
+        after: usize,
+        operation: impl FnOnce(&mut MemoryMeta) -> T,
+    ) -> ! {
+        self.write(of, true, |meta| {
+            meta.die_after(after);
+            let _ = operation(meta);
+        });
+        self.hang().await
+    }
+
     /// Whether this write fails, and when: `Some(true)` after it lands,
     /// `Some(false)` before. Taken once.
     fn failing(&self) -> Option<bool> {
@@ -581,8 +721,12 @@ impl Store {
 
     /// Another process detached `of` from `through` (where its reads stood,
     /// as the adapter records it) and dropped its changes, through the
-    /// sink's own detach.
+    /// sink's own detach. A process of this version records no `through`
+    /// while the marker is off the generation reads see: its lane wrote a
+    /// rebuild, so its own place is past what reads saw (#493,
+    /// `SinkEngine::detach_place`).
     fn dropped(&self, of: &str, through: Option<String>) {
+        let through = through.filter(|_| !self.marker_moved(of));
         let detach = sink::Detach::new("another process's writes were refused")
             .live_only(self.live_only())
             .through(through)
@@ -677,7 +821,11 @@ impl Sink for Store {
             }
             let at: u64 = envelope.id.parse().unwrap();
             self.judge(of, Some(at));
-            self.written.lock().unwrap().insert((of.to_owned(), at));
+            let into = self.target_uuid(of);
+            self.written
+                .lock()
+                .unwrap()
+                .insert((of.to_owned(), at, into));
         }
         Ok(report)
     }
@@ -729,6 +877,9 @@ impl sink::Records for Store {
             meta.active(of)
                 .is_none_or(|generation| !meta.exists(of, generation))
         };
+        if creates && let Some(after) = self.killing() {
+            self.die(of, after, |meta| meta.ensure(of, stamp)).await;
+        }
         let fails = creates.then(|| self.failing()).flatten();
         if fails == Some(false) {
             return Err(Self::failed(false));
@@ -792,6 +943,10 @@ impl sink::Records for Store {
         if detach.stamp.is_none() {
             return Err(sink::SinkError::Write("an unstamped detach".to_owned()));
         }
+        if let Some(after) = self.killing() {
+            self.die(of, after, |meta| meta.detach(of, detach, "now"))
+                .await;
+        }
         self.write(of, true, |meta| meta.detach(of, detach, "now"))
             .map_err(sink::SinkError::Write)?;
         if fails == Some(true) || self.detach_fails.lock().unwrap().remove(of) {
@@ -821,12 +976,29 @@ impl sink::Records for Store {
         if !finished {
             self.touch(of, "a delete");
         }
+        let killed = self.killing_one();
+        if killed == Some(false) {
+            self.hang().await;
+        }
         let fails = self.failing();
         if fails == Some(false) {
             return Err(Self::failed(false));
         }
         self.write(of, true, |meta| meta.forget(of, version, stamp))
             .map_err(sink::SinkError::Write)?;
+        // A reattach's commit point: the gap kept open, then the record
+        // forgotten. What the gap holds is given up from here, attached or
+        // not (a process may end before its `Attached`, S3).
+        if matches!(
+            found.record,
+            Some(DetachRecord::Detached { live_only: true })
+        ) && self.peek(of).gaps.iter().any(|gap| gap.to.is_none())
+        {
+            self.reattach_commits.lock().unwrap().push(of.to_owned());
+        }
+        if killed == Some(true) {
+            self.hang().await;
+        }
         Self::landed(fails, ())
     }
 
@@ -837,6 +1009,10 @@ impl sink::Records for Store {
         stamp: &sink::Stamp,
     ) -> sink::Result<Vec<sink::Gap>> {
         let of = mapping.index.as_ref();
+        let killed = self.killing_one();
+        if killed == Some(false) {
+            self.hang().await;
+        }
         let fails = self.failing();
         if fails == Some(false) {
             return Err(Self::failed(false));
@@ -844,6 +1020,9 @@ impl sink::Records for Store {
         let gaps = self
             .write(of, true, |meta| meta.record_gaps(of, decide, stamp))
             .map_err(sink::SinkError::Write)?;
+        if killed == Some(true) {
+            self.hang().await;
+        }
         Self::landed(fails, gaps)
     }
 
@@ -854,6 +1033,10 @@ impl sink::Records for Store {
     ) -> sink::Result<u64> {
         let of = mapping.index.as_ref();
         self.touch(of, "a rebuild");
+        if let Some(after) = self.killing() {
+            self.die(of, after, |meta| meta.begin_rebuild(of, stamp, "now"))
+                .await;
+        }
         let fails = self.failing();
         if fails == Some(false) {
             return Err(Self::failed(false));
@@ -872,6 +1055,10 @@ impl sink::Records for Store {
     ) -> sink::Result<()> {
         let of = mapping.index.as_ref();
         self.touch(of, "a demotion");
+        if let Some(after) = self.killing() {
+            self.die(of, after, |meta| meta.demote(of, live_only, stamp, "now"))
+                .await;
+        }
         let fails = self.failing();
         if fails == Some(false) {
             return Err(Self::failed(false));
@@ -891,6 +1078,23 @@ impl sink::Records for Store {
             return Err(Self::failed(false));
         }
         self.judge(name, None);
+        if let Some(after) = self.killing() {
+            // Once the alias moved, reads see the generation the backfill
+            // filled: what the seed covers is as for one that completed.
+            self.write_as(name, true, true, |meta| {
+                meta.die_after(after);
+                let _ = meta.seed(name, stamp, true);
+            });
+            if after > 0 {
+                self.targets
+                    .lock()
+                    .unwrap()
+                    .insert(name.to_owned(), Target::Alias);
+                let began = self.completing.lock().unwrap().remove(name).unwrap_or(0);
+                self.seeds.lock().unwrap().push((name.to_owned(), began));
+            }
+            self.hang().await;
+        }
         // As OpenSearch: the record's delete is best effort; a failed one
         // leaves it beside the seeded marker, and the seed returns `Ok`.
         let forget = !std::mem::take(&mut *self.seed_keeps_record.lock().unwrap());
@@ -1067,10 +1271,28 @@ enum Event {
     WaitUnwritten {
         lane: usize,
     },
+    /// A wait on `lane` at the newest change of its index the store got, in
+    /// whatever generation.
+    WaitWritten {
+        lane: usize,
+    },
     /// `sink`'s `backfill` flips, for the next process to start (the review
     /// of round 11, S-1: an operator turning it on, then off again).
     FlipBackfill {
         sink: usize,
+    },
+    /// `--skip-backfill` flips, for the next process to start (issue #493).
+    SkipBackfill,
+    /// Issue #493: a reindex of `lane` (a `primary` lane) is staged, its
+    /// generation created and written; before its seed the next process
+    /// starts with `--skip-backfill` (`skip`) or with `backfill` turned off.
+    /// A change follows and a wait on it: reads still see the old
+    /// generation. Then the flag is dropped and the backfill seeds, or the
+    /// lane is reattached; a change and a wait follow. Expanded before the
+    /// run.
+    ReindexThenNoBackfill {
+        lane: usize,
+        skip: bool,
     },
     /// The review of round 11, S-1: `lane` of the `backfill = false` sink is
     /// detached and reattached, keeping a gap; `backfill` is turned on and
@@ -1203,6 +1425,29 @@ enum Event {
     /// the stream ends and opens again. Expanded before the run.
     SeedLeavesRecord {
         lane: usize,
+    },
+    /// The next operation of several record or marker writes `sink` makes
+    /// lands its first `after` writes, and the process dies inside it. Made
+    /// by `Killed`, never drawn alone.
+    KillAt {
+        sink: usize,
+        after: usize,
+    },
+    /// The review of #498, round 2: this process dies inside an operation of
+    /// several writes on `lane`'s index (`op`: 0 a detach, 1 a rebuild's
+    /// begin, 2 a demotion, 3 a seed, 4 an ensure creating its generation,
+    /// all on a `primary` lane but a detach; 5 a reattach, its gap then its
+    /// forget, on an `audit` lane), after `after` of them, with a reindex
+    /// under way first when `rebuilding`. The next process starts
+    /// as it was (`then` 0), with `--skip-backfill` (1) or with `backfill`
+    /// flipped (2); a change and a wait on it follow, then a detach of the
+    /// lane and a wait on the last change it wrote. Expanded before the run.
+    Killed {
+        lane: usize,
+        op: u8,
+        after: usize,
+        rebuilding: bool,
+        then: u8,
     },
     /// G8 drawn often: a backfill of `lane`'s index asked, the stream ends
     /// with another process dropping `lane`, the backfill completes with no
@@ -1410,6 +1655,153 @@ impl Event {
                     Event::NewProcess,
                     opens,
                     Event::Elapse,
+                    Event::Apply { index },
+                    Event::Elapse,
+                    Event::WaitNewest { lane },
+                ]);
+                return events;
+            }
+            Event::Killed {
+                lane,
+                op,
+                after,
+                rebuilding,
+                then,
+            } => {
+                let lane = match op {
+                    0 => lane,
+                    5 => lane % 2,
+                    _ => 2 + lane % 2,
+                };
+                let index = lane % 2;
+                let sink = lane / 2;
+                let kill = Event::KillAt { sink, after };
+                let detaches = [
+                    Event::Detach { lane, fails: false },
+                    Event::Apply { index },
+                    Event::Elapse,
+                    Event::Elapse,
+                ];
+                let mut events = vec![opens.clone()];
+                if rebuilding && sink == 1 && op != 1 {
+                    events.extend([
+                        Event::Reindex { sink, index },
+                        Event::Elapse,
+                        Event::Apply { index },
+                        Event::Elapse,
+                    ]);
+                }
+                match op {
+                    0 => {
+                        events.push(kill);
+                        events.extend(detaches.clone());
+                    }
+                    1 => {
+                        events.extend(detaches.clone());
+                        events.extend([
+                            Event::Unblock { lane },
+                            kill,
+                            Event::Reindex { sink, index },
+                            Event::Elapse,
+                        ]);
+                    }
+                    2 => {
+                        // A rebuild found at a start of a sink that can't
+                        // seed it is put back to detached.
+                        events.extend(detaches.clone());
+                        events.extend([
+                            Event::Unblock { lane },
+                            Event::Reindex { sink, index },
+                            Event::Elapse,
+                            Event::FlipBackfill { sink },
+                            Event::NewProcess,
+                            kill,
+                            opens.clone(),
+                            Event::Elapse,
+                            Event::FlipBackfill { sink },
+                        ]);
+                    }
+                    3 => {
+                        if !rebuilding {
+                            events.extend([Event::Reindex { sink, index }, Event::Elapse]);
+                        }
+                        events.extend([kill, Event::Seed { lane }, Event::Elapse]);
+                    }
+                    4 => events.extend([kill, Event::Reindex { sink, index }, Event::Elapse]),
+                    _ => {
+                        events.extend(detaches.clone());
+                        events.extend([
+                            Event::Unblock { lane },
+                            kill,
+                            Event::Reattach { sink, index },
+                            Event::Elapse,
+                        ]);
+                    }
+                }
+                events.push(Event::Unblock { lane });
+                match then {
+                    1 => events.push(Event::SkipBackfill),
+                    2 => events.push(Event::FlipBackfill { sink }),
+                    _ => {}
+                }
+                events.extend([
+                    Event::NewProcess,
+                    opens.clone(),
+                    Event::Elapse,
+                    Event::Apply { index },
+                    Event::Elapse,
+                    Event::WaitNewest { lane },
+                ]);
+                events.extend(detaches);
+                events.extend([
+                    Event::Elapse,
+                    Event::WaitNewest { lane },
+                    Event::WaitWritten { lane },
+                    Event::Unblock { lane },
+                ]);
+                return events;
+            }
+            Event::ReindexThenNoBackfill { lane, skip } => {
+                let index = lane % 2;
+                let sink = lane / 2;
+                let starts = if skip {
+                    Event::SkipBackfill
+                } else {
+                    Event::FlipBackfill { sink }
+                };
+                let mut events = vec![
+                    opens.clone(),
+                    Event::Reindex { sink, index },
+                    Event::Elapse,
+                    Event::Apply { index },
+                    Event::Elapse,
+                    starts,
+                    Event::NewProcess,
+                    opens.clone(),
+                    Event::Elapse,
+                    Event::Apply { index },
+                    Event::Elapse,
+                    Event::WaitNewest { lane },
+                    Event::Wait {
+                        lane,
+                        whole_sink: true,
+                        searchable: true,
+                        at: 140,
+                    },
+                ];
+                if skip {
+                    events.extend([
+                        Event::SkipBackfill,
+                        Event::NewProcess,
+                        opens,
+                        Event::Elapse,
+                        Event::Seed { lane },
+                        Event::Elapse,
+                    ]);
+                } else {
+                    events.extend([Event::Reattach { sink, index }, Event::Elapse]);
+                }
+                events.extend([
                     Event::Apply { index },
                     Event::Elapse,
                     Event::WaitNewest { lane },
@@ -1676,7 +2068,22 @@ fn event() -> impl Strategy<Value = Event> {
         2 => (0usize..2).prop_map(|lane| Event::LiveOnlyBesideMoved { lane }),
         2 => (2usize..4).prop_map(|lane| Event::ReindexThenDetach { lane }),
         2 => (0usize..4).prop_map(|lane| Event::SameDetachElsewhere { lane }),
+        2 => (2usize..4, any::<bool>()).prop_map(|(lane, skip)| Event::ReindexThenNoBackfill { lane, skip }),
+        4 => killed(),
     ]
+}
+
+/// A process killed inside an operation of several writes (`Event::Killed`).
+fn killed() -> impl Strategy<Value = Event> {
+    (0usize..4, 0u8..6, 0usize..4, any::<bool>(), 0u8..3).prop_map(
+        |(lane, op, after, rebuilding, then)| Event::Killed {
+            lane,
+            op,
+            after,
+            rebuilding,
+            then,
+        },
+    )
 }
 
 type Run = (JoinHandle<engine::Result<()>>, mpsc::Sender<SinkControl>);
@@ -1728,6 +2135,12 @@ struct World {
     /// How often this process stopped for another process's change to the
     /// records (the cut of 2026-11-27), each time followed by a new process.
     stops: usize,
+    /// The next process starts with `--skip-backfill` (issue #493).
+    skip_backfill: bool,
+    /// Per lane, the tick of each reattach that reached its commit point
+    /// with no attach seen yet: its open gap ends at the next opening, where
+    /// the read while the slot is held settles it.
+    committed: Vec<Vec<u64>>,
 }
 
 /// One process's pipeline over the stores.
@@ -1742,8 +2155,10 @@ struct Pipeline {
 }
 
 impl Pipeline {
-    /// A process's pipeline, its capture starting where the slot `confirmed`.
-    fn new(confirmed: u64, stores: &[Arc<Store>]) -> Self {
+    /// A process's pipeline, its capture starting where the slot `confirmed`,
+    /// its sink engines asking no backfill at their staging with
+    /// `skip_backfill` (`--skip-backfill`).
+    fn new(confirmed: u64, stores: &[Arc<Store>], skip_backfill: bool) -> Self {
         let source = Arc::new(NumberedSource::starting_at(confirmed));
         let source = &source;
         let lanes = lanes();
@@ -1762,8 +2177,10 @@ impl Pipeline {
             Arc::new(FenceObserver::new(fence.clone())) as Arc<dyn engine::Observer>,
             Arc::clone(&tap) as Arc<dyn engine::Observer>,
         ]));
+        // Lanes as a deployment's (`ChannelStream::from_config`): a world
+        // send never waits on a full one.
         let stream = Arc::new(ChannelStream::over(
-            256,
+            stream_channel::LANE_BACKSTOP,
             INDEXES.map(index),
             SINKS.map(sink),
         ));
@@ -1785,6 +2202,7 @@ impl Pipeline {
                     .with_options(sink::SinkOptions {
                         backfill: !store.live_only(),
                     })
+                    .skip_backfill(skip_backfill)
                     .with_observer(Arc::clone(&observer) as Arc<dyn engine::Observer>)
                     .with_rereads(Arc::clone(&rereads))
                     .with_positions(Arc::new(engine::CapturePositions(
@@ -1812,7 +2230,7 @@ impl World {
             .iter()
             .map(|name| Arc::new(Store::new(*name == "audit", Arc::clone(&holding))))
             .collect();
-        let pipeline = Pipeline::new(0, &stores);
+        let pipeline = Pipeline::new(0, &stores, false);
         Self {
             stores,
             lanes: lanes(),
@@ -1837,6 +2255,8 @@ impl World {
             existing: BTreeMap::new(),
             asked: vec![None; 4],
             stops: 0,
+            skip_backfill: false,
+            committed: vec![Vec::new(); 4],
         }
     }
 
@@ -1860,6 +2280,10 @@ impl World {
         for at in 0..2 {
             self.stop(at).await;
         }
+        for store in &self.stores {
+            store.kill.lock().unwrap().take();
+            store.hung.store(false, Ordering::SeqCst);
+        }
         let confirmed = self.confirmed;
         let mut replay: Vec<(usize, u64)> = (0..2)
             .flat_map(|index| {
@@ -1871,7 +2295,7 @@ impl World {
             .collect();
         replay.sort_by_key(|(_, at)| *at);
         self.holding.holds.store(false, Ordering::SeqCst);
-        let pipeline = Pipeline::new(confirmed, &self.stores);
+        let pipeline = Pipeline::new(confirmed, &self.stores, self.skip_backfill);
         self.source = pipeline.source;
         self.progress = pipeline.progress;
         self.rereads = pipeline.rereads;
@@ -1943,6 +2367,24 @@ impl World {
     /// stores, as an orchestrator restarts it, and settles in turn.
     async fn settle(&mut self) {
         while self.settle_once().await {}
+        self.note_reattach_commits();
+    }
+
+    /// Each reattach that reached its commit point since the last look gives
+    /// up what its lane missed before it, as an attach does: its gap is
+    /// kept, and the record that held the lane off is gone.
+    fn note_reattach_commits(&mut self) {
+        for sink in 0..2 {
+            let committed =
+                std::mem::take(&mut *self.stores[sink].reattach_commits.lock().unwrap());
+            for of in committed {
+                if let Some(at) = INDEXES.iter().position(|index| *index == of) {
+                    self.tick += 1;
+                    self.attached[sink * 2 + at].push(self.tick);
+                    self.committed[sink * 2 + at].push(self.tick);
+                }
+            }
+        }
     }
 
     /// One pass of [`settle`](Self::settle): whether this process stopped.
@@ -1950,6 +2392,8 @@ impl World {
         let mut requests = self.stream.requests().unwrap().consumer;
         for _ in 0..4 {
             tokio::time::sleep(Duration::from_millis(20)).await;
+            // `None` is "nothing ready now": the receive is cancel-safe and
+            // the loop looks again after each sleep.
             while let Some(Ok(Some(delivery))) = requests.recv().now_or_never() {
                 let (request, handle) = delivery.into_parts();
                 match request {
@@ -1965,16 +2409,13 @@ impl World {
                         if let Some(lane) = self.lane_of(&key)
                             && self.stores[Self::sink_of(lane)].live_only()
                         {
+                            // The attach ends the gap a commit point opened.
+                            self.committed[lane].clear();
                             self.tick += 1;
                             self.attached[lane].push(self.tick);
                             self.attached_at[lane].push((self.tick, self.horizon));
                         }
-                        if let Ok(lane) = self.stream.lane(&key) {
-                            let _ = lane
-                                .producer
-                                .publish(LaneItem::Attached { attempt })
-                                .now_or_never();
-                        }
+                        self.send(&key, LaneItem::Attached { attempt });
                     }
                     Request::Backfill {
                         index,
@@ -2070,12 +2511,7 @@ impl World {
         };
         let given_up = |when: u64| self.attached[lane].iter().any(|attach| *attach > when);
         for (at, when) in self.changes[lane % 2].iter().filter(|(at, _)| *at <= p) {
-            let written = store
-                .written
-                .lock()
-                .unwrap()
-                .contains(&(of.to_owned(), *at));
-            if !(written || seeded(*at) || given_up(*when)) {
+            if !(store.wrote(of, *at) || seeded(*at) || given_up(*when)) {
                 return Err(format!("the change at {at} is not held"));
             }
         }
@@ -2099,15 +2535,13 @@ impl World {
             .lock()
             .unwrap()
             .insert(of.to_owned(), began);
-        if let Ok(at) = self.stream.lane(&self.lanes[lane]) {
-            let _ = at
-                .producer
-                .publish(LaneItem::SnapshotComplete {
-                    index: index(of),
-                    ticket,
-                })
-                .now_or_never();
-        }
+        self.send(
+            &self.lanes[lane],
+            LaneItem::SnapshotComplete {
+                index: index(of),
+                ticket,
+            },
+        );
     }
 
     /// Another process held the slot over `(from, to]`: it applied every
@@ -2129,13 +2563,7 @@ impl World {
                 .iter()
                 .map(|(at, _)| *at)
                 .filter(|at| *at > confirmed && *at <= from)
-                .filter(|at| {
-                    !store
-                        .written
-                        .lock()
-                        .unwrap()
-                        .contains(&(of.to_owned(), *at))
-                })
+                .filter(|at| !store.wrote(of, *at))
                 // A change a seed walked past is in the index too.
                 .filter(|at| {
                     !store
@@ -2174,11 +2602,12 @@ impl World {
                     .as_ref()
                     .is_none_or(|kept| kept.detachment.record.is_none());
             if applies {
-                store
-                    .written
-                    .lock()
-                    .unwrap()
-                    .extend(unwritten.iter().map(|at| (of.to_owned(), *at)));
+                let into = store.applied_into(of);
+                store.written.lock().unwrap().extend(
+                    unwritten
+                        .iter()
+                        .map(|at| (of.to_owned(), *at, into.clone())),
+                );
                 continue;
             }
             let held_to = from;
@@ -2349,12 +2778,6 @@ impl World {
         let change = self.source.emit(position);
         for sink_at in 0..2 {
             let key = &self.lanes[sink_at * 2 + at];
-            self.progress
-                .published(key, stream::ItemKey::new(change.seq), change, change);
-        }
-        self.progress.routed(change);
-        for sink_at in 0..2 {
-            let key = &self.lanes[sink_at * 2 + at];
             let item = LaneItem::Batch(Batch {
                 key: Some(stream::ItemKey::new(change.seq)),
                 position: Some(change),
@@ -2368,9 +2791,24 @@ impl World {
                 .into(),
                 ..Batch::default()
             });
-            if let Ok(lane) = self.stream.lane(key) {
-                let _ = lane.producer.publish(item).now_or_never();
-            }
+            // As the engine's `publish`: registered once its own send landed.
+            self.send(key, item);
+            self.progress
+                .published(key, stream::ItemKey::new(change.seq), change, change);
+        }
+        self.progress.routed(change);
+    }
+
+    /// Send `item` on `key`'s lane, as the ingest engine does: it lands, or
+    /// the world is wrong (the review of #498, round 3, F2: a send dropped
+    /// after its registration let the lane answer past a change it never
+    /// got). Unconstrained: a world step sends a whole replay in one poll,
+    /// and tokio's per-poll budget would answer a send with room pending.
+    fn send(&self, key: &LaneKey, item: LaneItem) {
+        let lane = self.stream.lane(key).unwrap();
+        match tokio::task::unconstrained(lane.producer.publish(item)).now_or_never() {
+            Some(Ok(())) => {}
+            other => panic!("the world's send on {key} did not land: {other:?}"),
         }
     }
 
@@ -2385,6 +2823,18 @@ impl World {
     /// it, a reattach after the drop gives it up.
     /// The first change of `lane`'s index its store never got and no seed
     /// covers; the newest change when there is none.
+    /// The newest change of `lane`'s index its store got, else the newest.
+    fn last_written(&self, lane: usize) -> u64 {
+        let store = &self.stores[Self::sink_of(lane)];
+        let of = Self::index_of(lane);
+        self.changes[lane % 2]
+            .iter()
+            .map(|(at, _)| *at)
+            .filter(|at| store.wrote(of, *at))
+            .max()
+            .unwrap_or(self.horizon)
+    }
+
     fn first_unwritten(&self, lane: usize) -> u64 {
         let store = &self.stores[Self::sink_of(lane)];
         let of = Self::index_of(lane);
@@ -2392,11 +2842,7 @@ impl World {
             .iter()
             .map(|(at, _)| *at)
             .find(|at| {
-                !store
-                    .written
-                    .lock()
-                    .unwrap()
-                    .contains(&(of.to_owned(), *at))
+                !store.wrote(of, *at)
                     && !store
                         .seeds
                         .lock()
@@ -2405,6 +2851,53 @@ impl World {
                         .any(|(index, began)| index == of && began >= at)
             })
             .unwrap_or(self.horizon)
+    }
+
+    /// Issue #493: a lane vouches only for writes in the generation reads
+    /// see. Each change at or before `p` its store took went there, or is
+    /// held for reads as `holds` holds a change never written: a seed whose
+    /// walk began after it, or a reattach since that gave it up (the gap
+    /// the operator accepted). Judged whether the index is seeded or not,
+    /// since a sink that asks no backfill never seeds a rebuild it writes
+    /// into.
+    fn writes_seen(&self, lane: usize, p: u64) -> std::result::Result<(), String> {
+        let store = &self.stores[Self::sink_of(lane)];
+        let of = Self::index_of(lane);
+        let Some((_, reads_see)) = store.meta().read_by(of) else {
+            return Ok(());
+        };
+        let seeded = |at: u64| {
+            store
+                .seeds
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(index, began)| index == of && *began >= at)
+        };
+        let given_up = |when: u64| self.attached[lane].iter().any(|attach| *attach > when);
+        for (at, when) in self.changes[lane % 2].iter().filter(|(at, _)| *at <= p) {
+            if !store.wrote(of, *at)
+                || store.seen(of, *at, &reads_see)
+                || seeded(*at)
+                || (given_up(*when) && *at < p)
+            {
+                continue;
+            }
+            return Err(format!(
+                "the change at {at} went into {:?}, but reads see {reads_see}; meta {:?}; targets {:?}",
+                store
+                    .written
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(index, written, _)| index == of && written == at)
+                    .map(|(_, _, into)| into.clone())
+                    .collect::<Vec<_>>(),
+                store.meta(),
+                store.targets.lock().unwrap(),
+            ));
+        }
+        Ok(())
     }
 
     fn holds(&self, lane: usize, p: u64) -> std::result::Result<(), String> {
@@ -2432,12 +2925,12 @@ impl World {
         // (a backfill writes only the rows that exist).
         let reads_see = store.meta().read_by(of).map(|(_, uuid)| uuid);
         for (at, when) in self.changes[lane % 2].iter().filter(|(at, _)| *at <= p) {
-            let written = store
-                .written
-                .lock()
-                .unwrap()
-                .contains(&(of.to_owned(), *at));
-            if written {
+            // Only a write into the generation reads see holds the change
+            // for them (issue #493).
+            if reads_see
+                .as_deref()
+                .is_some_and(|uuid| store.seen(of, *at, uuid))
+            {
                 continue;
             }
             if is_delete(*at) {
@@ -2492,6 +2985,9 @@ impl World {
     /// This process opens its stream at `start`; a failed opening leaves its
     /// capture closed, as a failed `live()` leaves no stream.
     async fn open(&mut self, ok: bool, start: u64) -> std::result::Result<(), ()> {
+        // A commit point a process reached as it was stopped (a reattach a
+        // released hold let go on) is settled by this opening's read.
+        self.note_reattach_commits();
         self.holding.holds.store(false, Ordering::SeqCst);
         let source = Arc::clone(&self.source);
         let opened = self
@@ -2516,6 +3012,15 @@ impl World {
             self.live = true;
             for (index, at) in std::mem::take(&mut self.replay) {
                 self.publish(index, at);
+            }
+        }
+        if opened.is_ok() {
+            // Settled at or before what this opening reached: the oracle errs
+            // on the strict side.
+            for lane in 0..4 {
+                for tick in std::mem::take(&mut self.committed[lane]) {
+                    self.attached_at[lane].push((tick, self.horizon));
+                }
             }
         }
         opened
@@ -2568,6 +3073,12 @@ async fn run(events: Vec<Event>, solo: bool) -> std::result::Result<usize, TestC
                 whole_sink: false,
                 searchable: false,
                 at: world.first_unwritten(lane),
+            },
+            Event::WaitWritten { lane } => Event::Wait {
+                lane,
+                whole_sink: false,
+                searchable: false,
+                at: world.last_written(lane),
             },
             event => event,
         };
@@ -2684,6 +3195,10 @@ async fn run(events: Vec<Event>, solo: bool) -> std::result::Result<usize, TestC
                 let store = &world.stores[at];
                 store.live_only.store(!store.live_only(), Ordering::SeqCst);
             }
+            Event::SkipBackfill => world.skip_backfill = !world.skip_backfill,
+            Event::KillAt { sink: at, after } => {
+                *world.stores[at].kill.lock().unwrap() = Some(after);
+            }
             Event::Reindex {
                 sink: on,
                 index: at,
@@ -2718,10 +3233,15 @@ async fn run(events: Vec<Event>, solo: bool) -> std::result::Result<usize, TestC
             | Event::GapThroughRebuild { .. }
             | Event::RebuildFromLiveOnly { .. }
             | Event::LiveOnlyBesideMoved { .. }
-            | Event::ReindexThenDetach { .. } => {
+            | Event::ReindexThenDetach { .. }
+            | Event::Killed { .. }
+            | Event::ReindexThenNoBackfill { .. } => {
                 unreachable!("expanded before the run")
             }
-            Event::WaitNewest { .. } | Event::WaitDropped { .. } | Event::WaitUnwritten { .. } => {
+            Event::WaitNewest { .. }
+            | Event::WaitDropped { .. }
+            | Event::WaitUnwritten { .. }
+            | Event::WaitWritten { .. } => {
                 unreachable!("made a wait above")
             }
             Event::Finishes { lane } => world.finishes(lane),
@@ -2766,6 +3286,15 @@ async fn run(events: Vec<Event>, solo: bool) -> std::result::Result<usize, TestC
                     }
                 }
                 if let Ok(FenceOutcome::Reached { .. }) = answer {
+                    for lane in &selected {
+                        let seen = world.writes_seen(*lane, at);
+                        prop_assert!(
+                            seen.is_ok(),
+                            "the fence passed a wait for {at} on {}: {}",
+                            world.lanes[*lane],
+                            seen.unwrap_err(),
+                        );
+                    }
                     // A fence never covers a backfill (ADR 0009): a lane
                     // whose index backfills is judged once it is seeded.
                     let selected: Vec<usize> = selected
@@ -2811,6 +3340,23 @@ async fn run(events: Vec<Event>, solo: bool) -> std::result::Result<usize, TestC
         *store.reads_answered_first.lock().unwrap() = false;
         store.read_hold.release();
         store.ensure_hold.release();
+    }
+    // A process hung where it died is gone: a new one starts.
+    if world
+        .stores
+        .iter()
+        .any(|store| store.hung.load(Ordering::SeqCst))
+    {
+        world.new_process().await;
+    }
+    for store in &world.stores {
+        store.kill.lock().unwrap().take();
+    }
+    // A process started with `--skip-backfill` is restarted without it, as
+    // an operator does once the start is done (issue #493).
+    if world.skip_backfill {
+        world.skip_backfill = false;
+        world.new_process().await;
     }
     let start = world.horizon;
     world.open(true, start).await.unwrap();
@@ -2931,6 +3477,12 @@ async fn run(events: Vec<Event>, solo: bool) -> std::result::Result<usize, TestC
             .await;
         let reached = matches!(answer, Ok(FenceOutcome::Reached { .. }));
         if reached {
+            let seen = world.writes_seen(lane, newest);
+            prop_assert!(
+                seen.is_ok(),
+                "{key} vouched for {newest}: {}",
+                seen.unwrap_err()
+            );
             let held = world.holds(lane, newest);
             prop_assert!(
                 held.is_ok(),
@@ -2958,8 +3510,9 @@ async fn run(events: Vec<Event>, solo: bool) -> std::result::Result<usize, TestC
         prop_assert!(
             reached,
             "{key}: readable, the slot held and settled, yet a wait for {newest} answered \
-             {answer:?}; health {:?}; rereads {:?}; reads {:?}; run finished {:?}",
+             {answer:?}; health {:?}; documents {:?}; rereads {:?}; reads {:?}; run finished {:?}",
             world.engines[World::sink_of(lane)].lane_health(&key),
+            world.stores[World::sink_of(lane)].meta().documents(of),
             world.rereads,
             world.stores[World::sink_of(lane)].reads.lock().unwrap(),
             world.runs[World::sink_of(lane)]
@@ -3015,6 +3568,8 @@ fn solo_event() -> impl Strategy<Value = Event> {
         2 => (0usize..2, any::<bool>()).prop_map(|(lane, moved)| Event::GapThroughRebuild { lane, moved }),
         2 => (0usize..2, any::<bool>()).prop_map(|(lane, flip_back)| Event::RebuildFromLiveOnly { lane, flip_back }),
         2 => (2usize..4).prop_map(|lane| Event::ReindexThenDetach { lane }),
+        2 => (2usize..4, any::<bool>()).prop_map(|(lane, skip)| Event::ReindexThenNoBackfill { lane, skip }),
+        4 => killed(),
     ]
 }
 
@@ -3228,6 +3783,142 @@ fn a_backfill_turned_back_on_over_a_gap_rebuilds_into_a_new_generation() {
         ]),
         0
     );
+}
+
+/// The review of #498, round 3, F2: the audit sink's reads held for the whole
+/// run, so the slot stays where it was and the new process replays every
+/// change in one step. The world's stand-in for the ingest engine dropped the
+/// sends past tokio's per-poll budget after registering them, and the lane
+/// answered past a change it never got. Its sends now land, then register.
+/// The world on `main` had this too.
+#[test]
+fn a_replay_past_the_per_poll_budget_reaches_every_lane() {
+    let opens = Event::Open {
+        ok: true,
+        jump: 0,
+        drop: None,
+        rebuild: false,
+    };
+    let mut events = vec![Event::HoldReads { sink: 0 }, opens];
+    events.extend(std::iter::repeat_n(Event::Apply { index: 0 }, 66));
+    events.push(Event::NewProcess);
+    assert_eq!(replay_solo(events), 0);
+}
+
+/// The review of #498, round 2, B1 (its probe `probe_killed_then_skip_backfill`):
+/// during a reindex, this process dies inside a detach of the lane, after
+/// the marker moved and before the record; the next start, with
+/// `--skip-backfill` (or as it was, or with `backfill` turned off), puts the
+/// marker back on the rebuild's generation. No wait may pass on what the
+/// lane writes there, and a detach of it records no place reads never saw.
+#[test]
+fn a_detach_killed_mid_rebuild_leaves_no_start_vouching_for_what_reads_miss() {
+    for then in [1, 0, 2] {
+        for after in 0..3 {
+            for lane in [2, 3] {
+                let killed = Event::Killed {
+                    lane,
+                    op: 0,
+                    after,
+                    rebuilding: true,
+                    then,
+                };
+                assert_eq!(replay_solo(vec![killed]), 0);
+            }
+        }
+    }
+}
+
+/// The review of #498, round 2, B1's second half: in the start that put the
+/// marker back on the rebuild's generation, the lane writes there, then
+/// detaches. Its record names no place where reads stood: once `backfill`
+/// is off, a new process reattaches it, and the gap covers what it wrote
+/// into the rebuild, so no wait passes on it.
+#[test]
+fn a_detach_after_a_kill_mid_rebuild_records_no_place_reads_never_saw() {
+    let opens = Event::Open {
+        ok: true,
+        jump: 0,
+        drop: None,
+        rebuild: false,
+    };
+    let mut events = Event::Killed {
+        lane: 2,
+        op: 0,
+        after: 1,
+        rebuilding: true,
+        then: 1,
+    }
+    .expand();
+    events.extend([
+        Event::SkipBackfill,
+        Event::FlipBackfill { sink: 1 },
+        Event::NewProcess,
+        opens,
+        Event::Elapse,
+        Event::Reattach { sink: 1, index: 0 },
+        Event::Elapse,
+        Event::Apply { index: 0 },
+        Event::Elapse,
+        // The last change the lane wrote into the rebuild, before its detach.
+        Event::Wait {
+            lane: 2,
+            whole_sink: false,
+            searchable: false,
+            at: 15,
+        },
+        Event::WaitNewest { lane: 2 },
+    ]);
+    assert_eq!(replay_solo(events), 0);
+}
+
+/// The review of #498, round 2: a process killed after each write of each
+/// operation of several writes, a reindex under way or not, and a new one
+/// started as it was, with `--skip-backfill` or with `backfill` flipped:
+/// every lane still vouches only for what it holds, and a single process
+/// never stops.
+#[test]
+fn a_process_killed_inside_any_operation_vouches_for_nothing_it_lost() {
+    for op in 0..6 {
+        // A detach on both sinks, so also during a rebuild on `primary`.
+        let lanes: &[usize] = if op == 0 { &[0, 2, 3] } else { &[2] };
+        for &lane in lanes {
+            for after in 0..4 {
+                for rebuilding in [true, false] {
+                    for then in 0..3 {
+                        let killed = Event::Killed {
+                            lane,
+                            op,
+                            after,
+                            rebuilding,
+                            then,
+                        };
+                        assert_eq!(
+                            replay_solo(vec![killed]),
+                            0,
+                            "{op} {lane} {after} {rebuilding} {then}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Issue #493: a start in the middle of a reindex that asks no backfill
+/// (`--skip-backfill`, or `backfill` turned off) writes into a generation
+/// reads don't see. No wait may pass on what it writes there, and the index
+/// is served again once the backfill seeds it, or once it is reattached.
+#[test]
+fn a_start_mid_rebuild_with_no_backfill_vouches_for_nothing_reads_miss() {
+    for lane in [2, 3] {
+        for skip in [true, false] {
+            assert_eq!(
+                replay_solo(vec![Event::ReindexThenNoBackfill { lane, skip }]),
+                0
+            );
+        }
+    }
 }
 
 /// The review of round 13, F: a detach during a reindex, then `backfill`
@@ -4268,6 +4959,354 @@ fn a_drop_under_a_kept_record_loses_only_what_the_lane_still_held() {
             whole_sink: false,
             searchable: false,
             at: 126,
+        },
+    ]);
+}
+
+/// Issue #493, found by the sweep (seeds `18326897525979228589` and
+/// `17614123550157451709` of `a_single_process_never_stops` at 50,000 cases,
+/// shrunk): a start with `backfill` off takes a lane detached to put back a
+/// reindex's rebuild once the slot is held; the generation reads see is
+/// deleted by hand before then. The read once the slot is held must still
+/// put it back, from the records alone, and not leave the lane detached
+/// with nothing recorded.
+#[test]
+fn a_put_back_waiting_for_the_slot_is_decided_from_the_records_alone() {
+    for (first, lane) in [
+        (Event::Readable { sink: 0 }, 3),
+        (Event::Release { sink: 0 }, 2),
+    ] {
+        assert_eq!(
+            replay_solo(vec![
+                first,
+                Event::HoldEnsure { sink: 1 },
+                Event::ReindexThenDetach { lane },
+                Event::Missing { lane },
+            ]),
+            0
+        );
+    }
+}
+
+/// Issue #493, found by this round's runs (seed `3781419970520853500` of
+/// `a_single_process_never_stops` at 50,000 cases, and a default run of
+/// `gate_world`, shrunk): a lane detached during a reindex, before its seed,
+/// recorded where it stood, past what reads saw. Once `backfill` was off its
+/// rebuild was put back, and a reattach's gap, starting there, left the
+/// changes between the reindex and the detach out: a wait inside them
+/// passed. A detach during a rebuild now records no place.
+#[test]
+fn a_detach_during_a_rebuild_records_no_place_reads_never_saw() {
+    assert_eq!(
+        replay_solo(vec![
+            Event::Unreadable { lane: 2 },
+            Event::ReindexThenNoBackfill {
+                lane: 2,
+                skip: true,
+            },
+            Event::RestartLost { lane: 2 },
+            Event::ReindexThenDetach { lane: 2 },
+            Event::Wait {
+                lane: 2,
+                whole_sink: false,
+                searchable: false,
+                at: 25,
+            },
+        ]),
+        0
+    );
+    replay(vec![
+        Event::Reindex { sink: 1, index: 1 },
+        Event::Open {
+            ok: true,
+            jump: 0,
+            drop: None,
+            rebuild: false,
+        },
+        Event::Apply { index: 1 },
+        Event::Apply { index: 1 },
+        Event::StreamEnds {
+            jump: 10,
+            drop: Some(1),
+            rebuild: true,
+        },
+        Event::Open {
+            ok: true,
+            jump: 0,
+            drop: None,
+            rebuild: false,
+        },
+        Event::Apply { index: 1 },
+        Event::Detach {
+            lane: 3,
+            fails: false,
+        },
+        Event::Apply { index: 1 },
+        Event::Elapse,
+        Event::FlipBackfill { sink: 1 },
+        Event::NewProcess,
+        Event::Open {
+            ok: true,
+            jump: 0,
+            drop: None,
+            rebuild: false,
+        },
+        Event::StreamEnds {
+            jump: 10,
+            drop: Some(3),
+            rebuild: false,
+        },
+        Event::Reattaches { lane: 3 },
+        Event::Open {
+            ok: true,
+            jump: 0,
+            drop: None,
+            rebuild: false,
+        },
+        Event::Wait {
+            lane: 2,
+            whole_sink: true,
+            searchable: false,
+            at: 95,
+        },
+    ]);
+}
+
+/// Found by the final sweep (seed `9111572300668652237` of `gate_world` at
+/// 50,000 cases, shrunk), a model case: a generation deleted by hand, its
+/// number taken again, and a marker carrying the deleted one's uuid made an
+/// ensure delete and recreate the generation reads saw (#492). The world
+/// does not judge writes into an index a hand deletion touched.
+#[test]
+fn a_write_lost_to_a_reused_generation_number_is_not_judged() {
+    replay(vec![
+        Event::GapOverOwed { lane: 2 },
+        Event::Missing { lane: 2 },
+        Event::RebuildLost { lane: 2 },
+        Event::ReindexThenDetach { lane: 3 },
+        Event::HoldReads { sink: 1 },
+        Event::HolderFinishes {
+            lane: 2,
+            reattach: true,
+        },
+        Event::HolderFinishes {
+            lane: 0,
+            reattach: false,
+        },
+        Event::Block { lane: 0 },
+    ]);
+}
+
+/// Found by the final sweep (seed `3087972380560706234` of `gate_world` at
+/// 50,000 cases, shrunk), a model case: a reattach waiting on unreadable
+/// records reached its commit point (the gap kept open, the record deleted)
+/// just before the process was replaced, so no `Attached` came. The gap holds
+/// what the lane missed; the world now counts the commit point as giving it
+/// up, as an attach does.
+#[test]
+fn a_reattach_that_committed_gives_up_its_gap_before_any_attach() {
+    replay(vec![
+        Event::Open {
+            ok: true,
+            jump: 10,
+            drop: Some(2),
+            rebuild: true,
+        },
+        Event::Restart {
+            sink: 1,
+            unreadable: 3,
+        },
+        Event::HoldReadsAnswered { sink: 0 },
+        Event::ReindexThenNoBackfill {
+            lane: 2,
+            skip: false,
+        },
+        Event::RestartLost { lane: 2 },
+        Event::Missing { lane: 0 },
+        Event::HolderFinishes {
+            lane: 0,
+            reattach: false,
+        },
+    ]);
+}
+
+/// Found by the fix round's sweep (seed `3105793137239102906` of `gate_world`
+/// at 50,000 cases, shrunk), a model case: another process dropped a lane
+/// while its marker stood on a rebuild's generation and recorded where the
+/// lane stood, as `main` did. A process of this version records nothing
+/// there (`detach_place`); the world's other process now does as it does.
+#[test]
+fn another_process_mid_rebuild_records_no_place_where_reads_stood() {
+    replay(vec![
+        Event::BackfillFlips { lane: 0 },
+        Event::RebuildLost { lane: 2 },
+        Event::Horizon { by: 1 },
+        Event::HolderFinishes {
+            lane: 2,
+            reattach: true,
+        },
+        Event::Reindex { sink: 1, index: 1 },
+        Event::GapThroughRebuild {
+            lane: 1,
+            moved: false,
+        },
+        Event::HolderFinishes {
+            lane: 3,
+            reattach: true,
+        },
+        Event::ReindexThenDetach { lane: 3 },
+        Event::Wait {
+            lane: 3,
+            whole_sink: false,
+            searchable: false,
+            at: 66,
+        },
+    ]);
+}
+
+/// The review of #498, round 2, found by the kill events: a seed killed
+/// after its alias moved (dropping the old generation) and before its marker,
+/// beside a rebuild's record. A start with `--skip-backfill`, then one with
+/// `backfill` off, demotes the record, which still names the dropped
+/// generation: every reattach is refused, the lane stays detached (no wait
+/// passes on it), a dead end reported, not fixed (`names_no_serving`).
+#[test]
+fn a_seed_killed_after_its_alias_moved_beside_a_rebuild_record_stays_detached() {
+    let killed = |op, after, then| Event::Killed {
+        lane: 2,
+        op,
+        after,
+        rebuilding: false,
+        then,
+    };
+    assert_eq!(
+        replay_solo(vec![
+            killed(0, 0, 1),
+            killed(3, 1, 0),
+            Event::ReindexThenNoBackfill {
+                lane: 2,
+                skip: false
+            },
+        ]),
+        0
+    );
+}
+
+/// The review of #498, round 3, m6: the dead end above ends the way its
+/// refusal now says: `backfill = true` on the sink and a start, which
+/// rebuilds the index (no reindex needed).
+#[test]
+fn the_dead_end_of_a_seed_killed_after_its_alias_moved_ends_with_backfill_on_and_a_start() {
+    let killed = |op, after, then| Event::Killed {
+        lane: 2,
+        op,
+        after,
+        rebuilding: false,
+        then,
+    };
+    let opens = Event::Open {
+        ok: true,
+        jump: 0,
+        drop: None,
+        rebuild: false,
+    };
+    let mut events = vec![
+        killed(0, 0, 1),
+        killed(3, 1, 0),
+        Event::ReindexThenNoBackfill {
+            lane: 2,
+            skip: false,
+        },
+        Event::FlipBackfill { sink: 1 },
+        Event::NewProcess,
+        opens,
+    ];
+    events.extend(std::iter::repeat_n(Event::Elapse, 6));
+    events.extend([
+        Event::Apply { index: 0 },
+        Event::Elapse,
+        Event::Elapse,
+        Event::WaitNewest { lane: 2 },
+    ]);
+    assert_eq!(replay_solo(events), 0);
+}
+
+/// The review of #498, round 2, found by the kill events: a reattach held
+/// at its ensure reaches its commit point as the liveness phase lets the
+/// hold go, while its process is being stopped. The next process's opening
+/// settles its gap: what the lane missed before it is given up from there.
+#[test]
+fn a_reattach_committed_as_its_process_stops_gives_up_its_gap() {
+    assert_eq!(
+        replay(vec![
+            Event::Killed {
+                lane: 3,
+                op: 0,
+                after: 0,
+                rebuilding: false,
+                then: 1,
+            },
+            Event::HoldEnsure { sink: 1 },
+            Event::ReindexThenDetach { lane: 2 },
+        ]),
+        0
+    );
+}
+
+/// The review of #498, round 2, found by the kill events: a detach deleted
+/// an unserved generation, a rebuild took its number again, and the seed was
+/// killed after its alias moved there and before its marker, which kept the
+/// old generation's uuid in `detaching_from`. A live-only demotion put the
+/// marker back with that uuid, and the next ensure took the generation reads
+/// see for an auto-created impostor and deleted it. The ensure keeps the
+/// generation the alias serves and records its uuid.
+#[test]
+fn an_ensure_never_deletes_the_generation_reads_see_under_a_number_taken_again() {
+    let killed = |lane, op, after| Event::Killed {
+        lane,
+        op,
+        after,
+        rebuilding: false,
+        then: 1,
+    };
+    assert_eq!(
+        replay_solo(vec![
+            Event::Reindex { sink: 1, index: 0 },
+            Event::SeedLeavesRecord { lane: 3 },
+            killed(0, 1, 0),
+            killed(2, 3, 1),
+            Event::ReindexThenDetach { lane: 2 },
+        ]),
+        0
+    );
+}
+
+/// The review of #498, round 3, F1: the served generation deleted by hand,
+/// a rebuild taking its number again, its seed killed after the alias move,
+/// then a start with `backfill` off. The live-only demotion once put the
+/// marker back seeded under the deleted generation's uuid, the read after it
+/// forgot the record, and the lane, taken detached at the start, kept
+/// dropping with no record while the slot confirmed. The demotion now takes
+/// nothing a number alone names, and a lane is never left dropping with no
+/// record.
+#[test]
+fn a_demotion_over_a_number_taken_again_drops_nothing_unrecorded() {
+    replay(vec![
+        Event::SeedLeavesRecord { lane: 2 },
+        Event::Open {
+            ok: false,
+            jump: 0,
+            drop: None,
+            rebuild: false,
+        },
+        Event::GapOverOwed { lane: 2 },
+        Event::RestartLost { lane: 2 },
+        Event::Killed {
+            lane: 0,
+            op: 3,
+            after: 1,
+            rebuilding: false,
+            then: 2,
         },
     ]);
 }

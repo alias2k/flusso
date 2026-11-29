@@ -197,6 +197,18 @@ impl Store {
                     }
                 }
             }
+            ("GET", path) if path.ends_with("/_settings/index.uuid") => {
+                let index = path.trim_start_matches('/').split('/').next().unwrap();
+                let uuid = format!("u{}", index.rsplit('_').next().unwrap());
+                if self.generations.contains(index) {
+                    (
+                        200,
+                        json!({ index: { "settings": { "index": { "uuid": uuid } } } }).to_string(),
+                    )
+                } else {
+                    (404, "{}".to_owned())
+                }
+            }
             ("DELETE", path) => {
                 let index = path.trim_start_matches('/');
                 if self.generations.remove(index) {
@@ -798,6 +810,43 @@ async fn a_demotion_puts_a_rebuild_back_to_detached() {
         assert_eq!(read.marker_stamp, Some(stamp()), "{live_only}");
         assert_eq!(read.record_stamp, Some(stamp()), "{live_only}");
     }
+}
+
+/// A live-only demotion reads the uuid of the generation reads see before it
+/// writes: that read failing is a [`sink::SinkError::Read`], and nothing is
+/// written.
+#[tokio::test]
+async fn a_failed_read_of_the_serving_uuid_fails_a_demotion_as_a_read() {
+    let store = Arc::new(Mutex::new(detached_store()));
+    let stub = serve(&store).await;
+    stub.sink()
+        .begin_rebuild(&mapping(), &stamp())
+        .await
+        .unwrap();
+    let before = store.lock().unwrap().doc(ALIAS);
+    let routed = Arc::clone(&store);
+    let failing = Stub::start(move |line, body| {
+        if line.starts_with("GET ") && line.contains("/_settings/index.uuid") {
+            return (500, json!({ "error": "unavailable" }).to_string());
+        }
+        routed.lock().unwrap().answer(line, body)
+    })
+    .await;
+    let demoted = failing.sink().demote(&mapping(), true, &stamp()).await;
+    assert!(
+        matches!(demoted, Err(sink::SinkError::Read(_))),
+        "{demoted:?}"
+    );
+    let read = stub.sink().detachment(&mapping(), &stamp()).await.unwrap();
+    assert_eq!(
+        read.record,
+        Some(DetachRecord::Rebuilding { live_only: false })
+    );
+    assert_eq!(
+        store.lock().unwrap().doc(ALIAS),
+        before,
+        "the marker is untouched"
+    );
 }
 
 /// r4's last write: the seed forgets the finished rebuild's record on the
@@ -1404,6 +1453,102 @@ async fn a_live_only_demotion_after_a_detach_during_a_reindex_keeps_the_serving_
         deletes.is_empty(),
         "marker after the demotion {marker}; ensure {ensured:?}; the serving generation deleted: {deletes:?}; generations left {:?}",
         store.lock().unwrap().generations
+    );
+}
+
+/// The review of #498, round 2: a seed killed between its alias move and
+/// its marker leaves a marker on a generation number taken again since its
+/// uuid was recorded. The next `ensure_index` finds the generation the hash
+/// alias serves under another uuid: that is the one reads see, never an
+/// auto-created impostor. It is kept, and its uuid recorded on the marker.
+#[tokio::test]
+async fn an_ensure_keeps_the_generation_reads_see_under_another_uuid() {
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let logs = Captured::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_target(false)
+        .with_writer({
+            let logs = logs.clone();
+            move || logs.clone()
+        })
+        .finish();
+    let _logging = tracing::subscriber::set_default(subscriber);
+    let mut store = Store::seeded();
+    store.put(
+        ALIAS,
+        json!({ "active_generation": 3, "seeded": false, "uuid": "u-stale" }),
+    );
+    let store = Arc::new(Mutex::new(store));
+    let routed = Arc::clone(&store);
+    let stub = Stub::start(move |line, body| {
+        let (method, target) = line.split_once(' ').unwrap();
+        let path = target.split_once('?').map_or(target, |(path, _)| path);
+        if method == "GET" && path.starts_with("/flusso_meta/_doc/") {
+            let id = path.trim_start_matches("/flusso_meta/_doc/");
+            return match routed.lock().unwrap().doc(id) {
+                Some(source) => (
+                    200,
+                    json!({ "_id": id, "found": true, "_source": source }).to_string(),
+                ),
+                None => (404, json!({ "found": false }).to_string()),
+            };
+        }
+        if method == "HEAD" {
+            return (404, String::new());
+        }
+        if method == "GET" && path.ends_with("/_settings/index.uuid") {
+            let index = path.trim_start_matches('/').split('/').next().unwrap();
+            let uuid = format!("u{}", index.rsplit('_').next().unwrap());
+            return if routed.lock().unwrap().generations.contains(index) {
+                (
+                    200,
+                    json!({ index: { "settings": { "index": { "uuid": uuid } } } }).to_string(),
+                )
+            } else {
+                (404, "{}".to_owned())
+            };
+        }
+        let known = path.starts_with("/flusso_meta/")
+            || path.starts_with("/_alias/")
+            || path.starts_with("/_cat/indices/")
+            || method == "DELETE";
+        if known {
+            routed.lock().unwrap().answer(line, body)
+        } else {
+            (200, "{}".to_owned())
+        }
+    })
+    .await;
+    let ensured = sink::Records::ensure_index_as(&stub.sink(), &mapping(), &stamp()).await;
+    let lines = stub.lines();
+    assert!(
+        !lines.iter().any(|line| line.starts_with("DELETE ")),
+        "ensure {ensured:?}: {lines:?}"
+    );
+    assert_eq!(
+        store.lock().unwrap().doc(ALIAS).unwrap()["uuid"],
+        "u3",
+        "ensure {ensured:?}: {lines:?}"
+    );
+    let logged = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+    assert!(
+        logged.lines().any(|line| line.contains(" WARN ")
+            && line.ends_with(
+                ": the generation reads see has another index.uuid than the seed marker recorded; \
+                 keeping it and recording its uuid index=\"users_00000001_3\""
+            )),
+        "{logged}"
     );
 }
 

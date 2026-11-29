@@ -49,7 +49,7 @@
 //! | `reindex` at a `Fresh` source's staging (`reindex_at_a_fresh_start`) | safe: it runs before `prepare` creates the slot (#120), so no slot exists for another process to hold |
 //! | `begin_rebuild` (every generation but the serving one deleted, the marker moved, the record rewritten) | gated: the rebuild is owed |
 //! | `demote` (every generation but the serving one deleted with its checkpoint, the marker and the record rewritten) | gated (the sixth re-check, S-2): what it deletes may be the rebuild the holder walks. A staging with no slot takes the lane as detached, its decision left to the first read while the slot is held, which demotes (`LaneState.undecided`); the read again runs only then |
-//! | `detach` (the marker moved, the record written, every generation but the serving one deleted), staging's `DetachAgain` | gated, as `demote`: a refused lane stays as it was; a staging with no slot takes it as detached and undecided, as for `demote` |
+//! | `detach` (the marker moved, the record written, every generation but the serving one deleted), staging's `DetachAgain`, and its `PutBack` of a rebuild nothing recorded on a sink that can't seed it (#493) | gated, as `demote`: a refused lane stays as it was; a staging with no slot takes it as detached and undecided, as for `demote` |
 //! | `ensure_index` (the marker written whole, the generation created) | safe: the marker is written whole only when no marker names an existing generation. Nothing anyone holds is there: no rows, so neither a checkpoint nor a gap means anything; `detaching_from` matters only with no record, and losing it leaves an unseeded generation to backfill while reads stay on the serving one. As on `main` |
 //! | `ensure_index` deleting an unseeded generation whose `index.uuid` isn't the one recorded | safe: such a generation was recreated by a write under auto-create, not built by any process; a process writing to it restages. As on `main` |
 //! | `detachment`, the read, putting a half-moved marker back (`PUT` on the marker read) | safe: only where the marker carries `detaching_from` and no record stands, on the version read. A detach is gated, so one between its two writes is the holder's (or one in flight as its stream ended: #490). Its record landing after the put back still says detached, and the next read detaches again (`DetachAgain`) |
@@ -132,6 +132,12 @@ impl Plain {
 
     pub(super) async fn seeding(&self, index: &IndexName) -> sink::Result<Seeding> {
         self.0.seeding(index).await
+    }
+
+    /// Whether the sink keeps detach records (`Sink::records`): its records
+    /// read then says whether a rebuild is under way.
+    pub(super) fn keeps_records(&self) -> bool {
+        self.0.records().is_some()
     }
 
     pub(super) async fn is_rebuilding(&self, index: &IndexName) -> sink::Result<bool> {

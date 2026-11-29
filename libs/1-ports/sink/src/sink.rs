@@ -353,6 +353,11 @@ pub struct Detachment {
     /// The seed marker carries a `detaching_from` this version can't read
     /// (why): nothing was put back, and the index is staged as before.
     pub unreadable_marker: Option<String>,
+    /// No record, and the seed marker names an unseeded copy while reads
+    /// see another: a rebuild nothing recorded (an operator's reindex, or a
+    /// rebuild over a gap) whose seed is still to come. Writes go to the
+    /// marker's copy, reads to the other (issue #493).
+    pub unrecorded_rebuild: bool,
     /// Where the seed marker stands against the record's serving copy, read
     /// beside a record: `None` with no record, or no marker.
     pub marker: Option<MarkerAt>,

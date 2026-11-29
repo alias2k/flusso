@@ -127,6 +127,8 @@ async fn a_read_after_a_fence_sees_the_commit() {
             others_open: others_gated,
         }),
         seeds: None,
+        seeds_refused: false,
+        primary_backfill: true,
     });
     let mut config = config();
     config.indexes.insert(
@@ -369,6 +371,8 @@ async fn a_fence_never_covers_a_commit_read_before_it_was_visible() {
                 others_open: gated,
             }),
             seeds: None,
+            seeds_refused: false,
+            primary_backfill: true,
         }),
     )
     .start()
@@ -888,6 +892,12 @@ struct RealBackends {
     audit: Arc<GatedSink>,
     /// When set, `primary`'s seeds wait while it is closed.
     seeds: Option<watch::Receiver<bool>>,
+    /// `primary`'s seeds are refused while `seeds` is closed, as a block on
+    /// the generation they retire refuses them, instead of waiting: a stop
+    /// then leaves the index unseeded.
+    seeds_refused: bool,
+    /// `primary`'s `backfill`.
+    primary_backfill: bool,
 }
 
 #[async_trait]
@@ -951,6 +961,7 @@ impl Backends for RealBackends {
             Some(open) => Arc::new(SeedGated {
                 inner: opensearch,
                 open: open.clone(),
+                refused: self.seeds_refused,
             }),
             None => Arc::new(opensearch),
         };
@@ -958,7 +969,9 @@ impl Backends for RealBackends {
             SinkParts {
                 name: primary,
                 sink: opensearch,
-                options: SinkOptions::default(),
+                options: SinkOptions {
+                    backfill: self.primary_backfill,
+                },
             },
             SinkParts {
                 name: SinkName::try_new("audit").unwrap(),
@@ -998,6 +1011,21 @@ impl Sink for GatedSink {
 struct SeedGated {
     inner: OpensearchSink,
     open: watch::Receiver<bool>,
+    /// A seed while the gate is closed is refused, not held, and the sink
+    /// keeps its detach records as the one `flusso run` builds does.
+    refused: bool,
+}
+
+impl SeedGated {
+    /// The refusal a seed meets while the gate is closed, when `refused`.
+    fn refusal(&self, index: &IndexName) -> Option<sink::SinkError> {
+        (self.refused && !*self.open.borrow()).then(|| sink::SinkError::RetireBlocked {
+            new: format!("{index}'s new generation"),
+            old: format!("{index}'s serving generation"),
+            block: "the test holds the seed back".to_owned(),
+            deletable: false,
+        })
+    }
 }
 
 #[async_trait]
@@ -1043,6 +1071,9 @@ impl Sink for SeedGated {
     }
 
     async fn mark_seeded(&self, index: &IndexName) -> sink::Result<()> {
+        if let Some(refused) = self.refusal(index) {
+            return Err(refused);
+        }
         let mut open = self.open.clone();
         let _ = open.wait_for(|open| *open).await;
         self.inner.mark_seeded(index).await
@@ -1054,6 +1085,89 @@ impl Sink for SeedGated {
 
     fn ordered(&self) -> bool {
         self.inner.ordered()
+    }
+
+    fn records(&self) -> Option<&dyn sink::Records> {
+        self.refused.then_some(self as &dyn sink::Records)
+    }
+}
+
+/// The OpenSearch sink's records, its stamped seed refused while the gate is
+/// closed, as `mark_seeded` is.
+#[async_trait]
+impl sink::Records for SeedGated {
+    async fn ensure_index_as(
+        &self,
+        mapping: &kernel::IndexMapping,
+        stamp: &sink::Stamp,
+    ) -> sink::Result<sink::Ensured> {
+        self.inner.ensure_index_as(mapping, stamp).await
+    }
+
+    async fn detachment(
+        &self,
+        mapping: &kernel::IndexMapping,
+        stamp: &sink::Stamp,
+    ) -> sink::Result<sink::Detachment> {
+        self.inner.detachment(mapping, stamp).await
+    }
+
+    async fn detach(
+        &self,
+        mapping: &kernel::IndexMapping,
+        detach: &sink::Detach,
+    ) -> sink::Result<sink::Recorded> {
+        sink::Records::detach(&self.inner, mapping, detach).await
+    }
+
+    async fn forget_detachment(
+        &self,
+        mapping: &kernel::IndexMapping,
+        version: &sink::RecordVersion,
+        stamp: &sink::Stamp,
+    ) -> sink::Result<()> {
+        self.inner.forget_detachment(mapping, version, stamp).await
+    }
+
+    async fn record_gaps(
+        &self,
+        mapping: &kernel::IndexMapping,
+        decide: &sink::DecideGaps<'_>,
+        stamp: &sink::Stamp,
+    ) -> sink::Result<Vec<sink::Gap>> {
+        self.inner.record_gaps(mapping, decide, stamp).await
+    }
+
+    async fn begin_rebuild(
+        &self,
+        mapping: &kernel::IndexMapping,
+        stamp: &sink::Stamp,
+    ) -> sink::Result<u64> {
+        self.inner.begin_rebuild(mapping, stamp).await
+    }
+
+    async fn demote(
+        &self,
+        mapping: &kernel::IndexMapping,
+        live_only: bool,
+        stamp: &sink::Stamp,
+    ) -> sink::Result<()> {
+        self.inner.demote(mapping, live_only, stamp).await
+    }
+
+    async fn mark_seeded_as(&self, index: &IndexName, stamp: &sink::Stamp) -> sink::Result<()> {
+        if let Some(refused) = self.refusal(index) {
+            return Err(refused);
+        }
+        self.inner.mark_seeded_as(index, stamp).await
+    }
+
+    async fn reindex_as(
+        &self,
+        mapping: &kernel::IndexMapping,
+        stamp: &sink::Stamp,
+    ) -> sink::Result<()> {
+        self.inner.reindex_as(mapping, stamp).await
     }
 }
 
@@ -1109,7 +1223,12 @@ struct Running {
 
 impl Running {
     async fn start(backends: &Arc<RealBackends>) -> Self {
+        Self::start_with(backends, DaemonOptions::default()).await
+    }
+
+    async fn start_with(backends: &Arc<RealBackends>, options: DaemonOptions) -> Self {
         let running = Daemon::new(config(), Arc::clone(backends) as Arc<dyn Backends>)
+            .with_options(options)
             .start()
             .await
             .unwrap();
@@ -1170,6 +1289,8 @@ async fn a_fence_holds_while_the_index_is_seeded_or_rebuilt() {
             others_open: audit_open,
         }),
         seeds: Some(seeds_open),
+        seeds_refused: false,
+        primary_backfill: true,
     });
 
     // ── a first backfill: nothing is vouched for until the seed ──────────────
@@ -1258,5 +1379,206 @@ async fn a_fence_holds_while_the_index_is_seeded_or_rebuilt() {
     assert_eq!(client.get(3).await.as_deref(), Some("gap"));
     assert_eq!(client.get(4).await.as_deref(), Some("since"));
 
+    running.stop().await;
+}
+
+/// A fence on `things` at `primary`, searchable, bounded at 1.5 s.
+async fn searchable(fence: &Fence, position: &str) -> FenceOutcome {
+    fence
+        .wait(&FenceRequest {
+            position: position.to_owned(),
+            level: FenceLevel::Searchable,
+            sink: PRIMARY.map(|name| SinkName::try_new(name).unwrap()),
+            indexes: vec![things()],
+            timeout: Duration::from_millis(1_500),
+        })
+        .await
+        .unwrap()
+}
+
+/// The generations behind `things`' hash alias, by name, and the ones the
+/// alias serves.
+async fn generations(http: &reqwest::Client, os_url: &str) -> (Vec<String>, Vec<String>) {
+    let indices: serde_json::Value = http
+        .get(format!(
+            "{os_url}/_cat/indices/things_*?format=json&h=index"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut names: Vec<String> = indices
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|index| index["index"].as_str().unwrap().to_owned())
+        .collect();
+    names.sort();
+    let aliases: serde_json::Value = http
+        .get(format!("{os_url}/_alias/things"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut serving: Vec<String> = aliases.as_object().unwrap().keys().cloned().collect();
+    serving.sort();
+    (names, serving)
+}
+
+/// Stage a reindex of `things` on `primary` whose seed is refused, then stop:
+/// the next start finds the marker on a new generation, unseeded, while the
+/// alias still serves the old one.
+async fn stopped_mid_reindex(backends: &Arc<RealBackends>, seeds: &watch::Sender<bool>) {
+    let running = Running::start(backends).await;
+    let client = Client {
+        pool: PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&backends.pg_url)
+            .await
+            .unwrap(),
+        fence: running.fence.clone(),
+        http: reqwest::Client::new(),
+        os_url: backends.os_url.clone(),
+    };
+    let before = client.rename(1, "before the reindex").await;
+    client.fence(&before, FenceLevel::Searchable, PRIMARY).await;
+    seeds.send(false).unwrap();
+    running
+        .control
+        .reindex(things(), Some(&SinkName::try_new("primary").unwrap()))
+        .unwrap();
+    eventually("the reindex to start", async || {
+        let probe = client.rename(9, "probe").await;
+        unserved_as(&held(&running.fence, &probe).await, Unserved::Rebuilding)
+    })
+    .await;
+    running.stop().await;
+}
+
+/// Issue #493: a start in the middle of a reindex whose sink asks for no
+/// backfill writes into the new generation while the alias serves the old
+/// one. A fence must not vouch for what it writes there: with
+/// `--skip-backfill` the index answers `rebuilding` until a start without it
+/// seeds the rebuild; with `backfill = false` the rebuild is put back, the
+/// index detached, live only, on the generation reads see. Each fence is
+/// followed by one read through the alias, no polling.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Docker (starts Postgres and OpenSearch containers)"]
+async fn a_start_mid_reindex_that_asks_no_backfill_vouches_for_nothing_reads_miss() {
+    let (_postgres, pg_port, pg_url) = start_postgres().await;
+    let pool = PgPoolOptions::new()
+        .max_connections(8)
+        .connect(&pg_url)
+        .await
+        .unwrap();
+    let (_opensearch, os_url) = start_opensearch().await;
+    exec(&pool, "CREATE TABLE things (id int PRIMARY KEY, name text)").await;
+    exec(
+        &pool,
+        "INSERT INTO things SELECT n, 'seed' FROM generate_series(1, 10) n",
+    )
+    .await;
+    exec(&pool, "CREATE PUBLICATION flusso FOR TABLE things").await;
+    let (_audit_gate, audit_open) = watch::channel(true);
+    let (seeds, seeds_open) = watch::channel(true);
+    let backends = |primary_backfill: bool| {
+        Arc::new(RealBackends {
+            pg_url: pg_url.clone(),
+            pg_port,
+            os_url: os_url.clone(),
+            audit: Arc::new(GatedSink {
+                open: audit_open.clone(),
+                others_open: audit_open.clone(),
+            }),
+            seeds: Some(seeds_open.clone()),
+            seeds_refused: true,
+            primary_backfill,
+        })
+    };
+    let http = reqwest::Client::new();
+
+    // ── `--skip-backfill` mid-reindex: the rebuild waits, nothing vouched ────
+    stopped_mid_reindex(&backends(true), &seeds).await;
+    let running = Running::start_with(
+        &backends(true),
+        DaemonOptions {
+            skip_backfill: true,
+            ..DaemonOptions::default()
+        },
+    )
+    .await;
+    let client = Client {
+        pool: pool.clone(),
+        fence: running.fence.clone(),
+        http: http.clone(),
+        os_url: os_url.clone(),
+    };
+    let skipped = client.rename(2, "skipped").await;
+    let outcome = searchable(&running.fence, &skipped).await;
+    let read = client.get(2).await;
+    assert!(
+        !matches!(outcome, FenceOutcome::Reached { .. }) || read.as_deref() == Some("skipped"),
+        "the fence passed on {skipped}, then a read through the alias saw {read:?}"
+    );
+    assert!(
+        unserved_as(&outcome, Unserved::Rebuilding),
+        "reads see the old generation: {outcome:?}"
+    );
+    running.stop().await;
+
+    // ── the next start without it resumes the rebuild to its seed ────────────
+    seeds.send(true).unwrap();
+    let running = Running::start(&backends(true)).await;
+    let client = Client {
+        fence: running.fence.clone(),
+        ..client
+    };
+    client
+        .fence(&skipped, FenceLevel::Searchable, PRIMARY)
+        .await;
+    assert_eq!(client.get(2).await.as_deref(), Some("skipped"));
+    await_live(&running.status).await;
+    running.stop().await;
+
+    // ── `backfill = false` mid-reindex: put back on what reads see ───────────
+    let (_, serving_before) = generations(&http, &os_url).await;
+    stopped_mid_reindex(&backends(true), &seeds).await;
+    let (staged, _) = generations(&http, &os_url).await;
+    assert_eq!(
+        staged.len(),
+        2,
+        "the reindex staged a generation: {staged:?}"
+    );
+    let running = Running::start(&backends(false)).await;
+    let client = Client {
+        fence: running.fence.clone(),
+        ..client
+    };
+    let live_only = client.rename(3, "live only").await;
+    let outcome = searchable(&running.fence, &live_only).await;
+    let read = client.get(3).await;
+    assert!(
+        !matches!(outcome, FenceOutcome::Reached { .. }) || read.as_deref() == Some("live only"),
+        "the fence passed on {live_only}, then a read through the alias saw {read:?}"
+    );
+    assert!(
+        unserved_as(&outcome, Unserved::Detached),
+        "the rebuild can't seed: detached, live only: {outcome:?}"
+    );
+    eventually("the unseeded generation to go", async || {
+        generations(&http, &os_url).await == (serving_before.clone(), serving_before.clone())
+    })
+    .await;
+    let snapshot = serde_json::to_value(running.status.snapshot()).unwrap();
+    assert!(
+        snapshot["sinks"]["primary"]["lanes"]["things"]["health"]
+            .to_string()
+            .contains("detached"),
+        "{snapshot}"
+    );
     running.stop().await;
 }

@@ -116,6 +116,7 @@ These documents are flusso's own bookkeeping, not an interface: their fields can
 
 Every staging of an index (a start, a sink's restart, a reindex, and each of their retries) reads all three first, in one `POST /{prefix}flusso_meta/_mget`, before anything else touches the index:
 
+- **A rebuild nothing recorded** is looked for with one `GET /_alias/{prefix}{logical}_{hash}`, only while the seed marker is unseeded, no detach moved it, no detach record is kept, and it names a generation past the first: a marker on another generation than the alias serves is a [reindex](../operate/reindex.md) or a rebuild over a gap still to be seeded. A seeded index, a first backfill and a `backfill = false` sink that was never rebuilt make no such request. Its failure fails the read: `alias lookup failed: HTTP <status>: …`. The role already needs that alias read for seeding and reindexing.
 - **Nothing kept reads as empty**: the meta index missing (a `404` with OpenSearch's `index_not_found_exception`) or a document not found.
 - **Any other answer fails the staging**, and it's retried like any failed staging ([details](http.md#when-a-restart-cant-ensure-an-index)): a `403` (a role without `indices:data/read/mget`), a `404` that isn't OpenSearch's (a reverse proxy, a wrong path in the `url`), a timeout, a `5xx`. The error reads `reading the detach records failed: HTTP 403 Forbidden: …`.
 - **A meta index not ready yet** (just created, or its primary shard recovering) is waited for, on this read and every other read of `{prefix}flusso_meta`: flusso waits for an active primary and reads again until the read answers, under one deadline, the sink's `timeout_secs` less a fifth (at least 1 s), kept between 0.5 s and 30 s: 24 s at the default `timeout_secs = 30`. Past it the read fails with `the meta index's primary shard ({prefix}flusso_meta shard 0) was not ready within 24s: <the last refusal>`, and the staging is retried like any failed staging.
@@ -253,6 +254,7 @@ OpenSearch gives every index it creates its own `index.uuid`, and a new one each
 | --- | --- | --- |
 | Staging (every start, every restage) | `GET /{generation}/_settings/index.uuid` | See the table below. |
 | Seeding | the same, once more | The generation isn't the one staged: nothing is seeded. |
+| A live-only demotion (a detach put back on a `backfill = false` sink) | the same, of the generation the alias serves | Decides which seed-marker fields still describe that generation. |
 
 Creating a generation writes its meta doc twice: unseeded and naming no uuid **before** the create, then the new uuid after it. A staging that fails in between leaves an unseeded doc beside the new, empty generation, never a `seeded` marker or an older generation's uuid; the next start backfills it. A meta doc an older flusso wrote without a `uuid` gains it on the next start, and nothing is rebuilt.
 
@@ -267,6 +269,7 @@ A deleted or replaced generation never ends up seeded with rows missing. Each ca
 | An **unseeded** generation (first backfill, or a rebuild) deleted mid-backfill, auto-create forbidden | at the next write: `index_not_found_exception` | Stages that index again and backfills it **from the first row**. The backfill that was cut seeds nothing. |
 | An **unseeded** generation deleted mid-backfill, auto-create allowed | at the seed, or at the next start, whichever comes first: the next write silently recreated it with a dynamic mapping, under another uuid | Never seeds it. Deletes it, creates it again with the strict mapping, and backfills it from the first row. |
 | A **seeded** generation under another uuid: restored from a snapshot, or recreated by hand | at the next start | Keeps it and serves it as found, even empty, with an info line. Run [`flusso reindex <index>`](../operate/reindex.md) to rebuild it. |
+| An **unseeded** generation under another uuid that the hash alias serves (its number taken again since the marker recorded a uuid) | at the next start | Keeps it, with a warning, and records its uuid: a generation reads see is never deleted. No write auto-creates a generation with the alias on it. |
 
 A deletion while the sink engine restarts, or during a staging that fails part way, ends the same way: the next staging finds the new generation and asks for a full backfill. While the fresh backfill runs, the index stays `backfilling` in [`/status`](http.md#get-status) and `/wait` answers `503 backfilling` (`rebuilding` on a rebuild) for it until it is seeded.
 
@@ -278,6 +281,7 @@ The log says which case it is:
 | info | `a backfill cut short by a new target completed; it seeds nothing, the fresh one does` | the cut backfill's last page was written |
 | warn | `this generation is not the one flusso created (deleted, then recreated by a write under action.auto_create_index); deleting it and creating it again` | an auto-created generation found at staging |
 | info | `the seeded generation has another index.uuid than when it was created (restored from a snapshot, or recreated by hand?); keeping it` | a restored or hand-made seeded generation |
+| warn | `the generation reads see has another index.uuid than the seed marker recorded; keeping it and recording its uuid` | an unseeded generation the hash alias serves |
 
 ### Why forbid auto-create
 

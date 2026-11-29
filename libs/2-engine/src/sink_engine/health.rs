@@ -306,6 +306,12 @@ pub(crate) struct LaneState {
     /// (a demotion, a detach) waited for the slot: the first read while the
     /// slot is held decides it as if attached (`decide`).
     pub(crate) undecided: bool,
+    /// Taken as detached at a process's start to put back a rebuild nothing
+    /// recorded, which waits for the slot (#493): the first read while the
+    /// slot is held puts it back while the records still keep nothing,
+    /// whatever the alias serves by then (a generation deleted by hand in
+    /// between, #492).
+    pub(crate) put_back: bool,
 }
 
 /// A reindex whose staging failed, waiting for its retry.
@@ -357,6 +363,7 @@ impl LaneState {
             reattach: None,
             rebuild_owed: false,
             undecided: false,
+            put_back: false,
         }
     }
 
@@ -526,6 +533,19 @@ impl LaneState {
         *reason = format!("the rebuild could not begin: {why}; tried again in {retry_in:?}");
         self.rebuild_owed = true;
         true
+    }
+
+    /// A lane already detached takes `reason` when the records it was
+    /// decided on say why anew (a detach recorded again): its fence, since
+    /// and state stay. Whether the reason changed.
+    pub(crate) fn detached_for(&mut self, reason: String) -> bool {
+        match &mut self.health {
+            LaneHealth::Detached { reason: kept, .. } if *kept != reason => {
+                *kept = reason;
+                true
+            }
+            _ => false,
+        }
     }
 
     pub(crate) fn detach(&mut self, reason: String, through: Option<String>, now: Instant) -> bool {

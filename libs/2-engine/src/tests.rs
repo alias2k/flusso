@@ -2063,6 +2063,142 @@ async fn a_start_in_the_middle_of_a_rebuild_announces_it() {
     assert_eq!(*events.lock().unwrap(), ["requested users"], "a first seed");
 }
 
+/// Issue #493: a sink that asks for no backfill (`backfill = false`, or
+/// `--skip-backfill`) staged in the middle of a rebuild writes into a copy
+/// reads don't see, so the fence must hear the index is rebuilding: at the
+/// first staging, at a restage after a target went missing, and at an
+/// ensure again after a staging left the index out.
+#[tokio::test]
+async fn a_sink_that_asks_no_backfill_still_announces_a_rebuild_it_starts_in() {
+    let engine = |events: &Arc<Mutex<Vec<String>>>, backfill: bool, skip: bool| {
+        let sink = RecordingSink::seeded(false).with_events(events);
+        sink.rebuilding.store(true, Ordering::SeqCst);
+        let stream = Arc::new(ChannelStream::over(64, [users()], [sink_name("primary")]));
+        SinkEngine::new(
+            sink_name("primary"),
+            Arc::new(sink),
+            stream as Arc<dyn Stream>,
+            vec![mapping()],
+            Arc::new(Progress::of([users()], [sink_name("primary")])),
+        )
+        .with_options(sink::SinkOptions { backfill })
+        .skip_backfill(skip)
+        .with_observer(Arc::new(RebuildEvents(Arc::clone(events))))
+    };
+    for (backfill, skip) in [(false, false), (true, true), (false, true)] {
+        let case = format!("backfill = {backfill}, skip_backfill = {skip}");
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let staged = engine(&events, backfill, skip);
+        staged.stage(Continuity::Resumed).await.unwrap();
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["rebuilding users"],
+            "the first staging, {case}"
+        );
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let restaged = engine(&events, backfill, skip);
+        restaged.restage(&users()).await.unwrap();
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["rebuilding users"],
+            "a restage, {case}"
+        );
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let ensured = engine(&events, backfill, skip);
+        ensured.ensure_again(&users()).await.unwrap();
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["rebuilding users"],
+            "an ensure again, {case}"
+        );
+    }
+}
+
+/// The review of #498, m5: a start with `--skip-backfill` names each index
+/// it finds mid-rebuild and says its reads stay as of the reindex; the
+/// others stay unseeded as before.
+#[tokio::test]
+async fn a_skipped_backfill_names_each_index_mid_rebuild() {
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let lines = Captured::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer({
+            let lines = lines.clone();
+            move || lines.clone()
+        })
+        .finish();
+    let _logging = tracing::subscriber::set_default(subscriber);
+    let sink = RecordingSink::seeded(false);
+    sink.rebuilding.store(true, Ordering::SeqCst);
+    let stream = Arc::new(ChannelStream::over(64, [users()], [sink_name("primary")]));
+    let engine = SinkEngine::new(
+        sink_name("primary"),
+        Arc::new(sink),
+        stream as Arc<dyn Stream>,
+        vec![mapping()],
+        Arc::new(Progress::of([users()], [sink_name("primary")])),
+    )
+    .skip_backfill(true);
+    engine.stage(Continuity::Resumed).await.unwrap();
+    let logged = String::from_utf8_lossy(&lines.0.lock().unwrap()).into_owned();
+    assert!(
+        logged.contains(
+            "skipping backfill (skip_backfill set) of users, which is mid-rebuild: its writes go \
+             to the new copy, so reads stay as of the reindex until a start without \
+             skip_backfill (or `flusso reindex users`) seeds the rebuild index=users \
+             sink=primary"
+        ),
+        "{logged}"
+    );
+    assert!(!logged.contains("these indexes stay unseeded"), "{logged}");
+}
+
+/// Issue #493's control: an index reads see as it is written (never
+/// reindexed, never detached) is announced nothing on a sink that asks for
+/// no backfill, at any staging, exactly as before.
+#[tokio::test]
+async fn a_sink_that_asks_no_backfill_announces_nothing_outside_a_rebuild() {
+    for (seeded, backfill, skip) in [
+        (true, false, false),
+        (false, false, false),
+        (true, true, true),
+        (false, true, true),
+    ] {
+        let case = format!("seeded {seeded}, backfill = {backfill}, skip_backfill = {skip}");
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::new(RecordingSink::seeded(seeded).with_events(&events));
+        let stream = Arc::new(ChannelStream::over(64, [users()], [sink_name("primary")]));
+        let engine = SinkEngine::new(
+            sink_name("primary"),
+            Arc::clone(&sink) as Arc<dyn Sink>,
+            stream as Arc<dyn Stream>,
+            vec![mapping()],
+            Arc::new(Progress::of([users()], [sink_name("primary")])),
+        )
+        .with_options(sink::SinkOptions { backfill })
+        .skip_backfill(skip)
+        .with_observer(Arc::new(RebuildEvents(Arc::clone(&events))));
+        engine.stage(Continuity::Resumed).await.unwrap();
+        engine.restage(&users()).await.unwrap();
+        engine.ensure_again(&users()).await.unwrap();
+        assert!(events.lock().unwrap().is_empty(), "{case}: {events:?}");
+        assert!(sink.reindexed.lock().unwrap().is_empty(), "{case}");
+    }
+}
+
 /// Review of the second fix round: the slot counts as held from the opening
 /// until the ingest run's stream ends, and no longer once the run returned
 /// (its `Held` guard), so nothing settles a gap end on a stream gone.

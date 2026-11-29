@@ -2072,6 +2072,133 @@ The review (`target/review-482-round-14/`) confirmed F closed and found one bloc
 
 The sweeps stopped twice before that, on `8733b067` and `02113f6f`: the three model errors in the table, each pinned. With B-1 reverted on `2cda5d91`, both world properties fail 3 of 3 fresh seeds at 5,000 cases; with m-B reverted, both of its tests fail.
 
+### After #493: a start mid-rebuild that asks no backfill
+
+Found by the round-15 review of #482. A sink engine told the fence an index was rebuilding only in the staging branches that ask for a backfill. A start with `backfill = false` or `--skip-backfill` in the middle of a rebuild nothing recorded (an operator's reindex, or a rebuild over a gap, before its seed) announced nothing: the lane wrote into the new generation while the alias served the old one, and `/wait` vouched for writes no read could see.
+
+**Two parts, both needed.**
+- **The fence hears it.** Every staging (a start, a restage, an ensure again) tells the fence of each unseeded index whose reads see another copy than the one written, whether it asks for that backfill or not (`SinkEngine::announce_rebuilds`). Since the review of #498 (below), a sink that keeps records is answered by its records read, any other by `is_rebuilding`.
+- **A sink that can never seed it puts it back.** The records read reports a rebuild nothing recorded: no record, the marker unseeded, moved by no detach, on another generation than the alias serves (`Detachment::unrecorded_rebuild`; `plan::unrecorded_rebuild`, which `MemoryMeta` runs too; the OpenSearch sink asks the alias only for such a marker, past the first generation since the review of #498). `AtStaging::UnrecordedRebuild` on a `backfill = false` sink decides `PutBack`: a live-only `Records::detach` with no `through` (gated like any detach: with no slot the lane is taken detached and undecided, and the read again does it), then the records are read again and R14's live-only demotion puts the marker back on the generation reads see and deletes the partial. The lane is detached, live only: `reattach --accept-gap` accepts what the old generation missed, every change since the rebuild began.
+- **Without the second part** the first leaves the index `rebuilding` forever on a `backfill = false` sink, writing where no read looks. With it reverted, both world properties fail 3 of 3 seeds at 5,000 cases, on liveness.
+
+**Two more holes the world's new rule found**, both of this family, both fixed here:
+- **A detach during a rebuild recorded where the lane stood.** During a reindex the lane writes into the new generation, so its place is past what reads see, and nothing recorded where the reindex began. Once the rebuild was put back (a live-only demotion after `backfill` was turned off), a reattach's gap began at that place and left the changes between the reindex and the detach out; a wait inside them passed. A detach now records where *reads* stood: the lane's place unless the engine announced the index rebuilding and it wasn't seeded since (`SinkEngine::detach_place`), else nothing, so the gap starts at the first position. It reads nothing (since the review of #498, m1). The run's detach and staging's detach again both take it. Present on `main` too; the old world counted a write into any generation as held.
+- **A put-back that waited for the slot was decided again from the alias.** A start takes the lane detached and undecided; the read once the slot is held decides again. The put-back reads the alias, not only the records, so a generation deleted by hand in between (#492's ground) turned it into "as before", which never attaches a lane a start took detached: it stayed detached with nothing recorded. The lane now remembers the put-back it waits for (`LaneState.put_back`), and the read once the slot is held puts it back while the records still keep nothing, as every undecided decision is taken from the records alone.
+
+**Why no automatic gap.** The put-back could keep the lane attached and record the missed changes as a gap. Nobody accepted that loss, and flusso never accepts one by itself (O16): the operator's reattach does, as for every other live-only detach.
+
+**`--skip-backfill` keeps the rebuild.** O26 demotes a *recorded* rebuild at a start under `--skip-backfill`; a rebuild nothing recorded is left as it is. Live changes keep going into it, so it stays valid; the fence answers `rebuilding` for the index; the next start without the flag resumes its walk from its mark and seeds it, and `flusso reindex` in the meantime asks its backfill at once (R13). Dropping it instead (the O26 shape: detach, delete the partial) would throw away its progress and raise the detach alert for an index nothing is wrong with. The alternative is stated in the PR for the owner.
+
+**A deployment that never reindexes or detaches** announces nothing and puts nothing back (`a_sink_that_asks_no_backfill_announces_nothing_outside_a_rebuild`). What it requests is stated exactly in "After the review of #498" below.
+
+**The world sees it.** `Store.written` records the generation (uuid) each write went into, and a lane vouches only for writes in the generation reads see (`writes_seen`, judged seeded or not; `holds` counts only such writes too). A change is excused as `holds` excuses an unwritten one: a seed whose walk began after it, or a reattach since that gave it up. A write into a generation deleted by hand is not judged (#492). The world gets `--skip-backfill` (`Event::SkipBackfill`, per process; the liveness phase restarts without it, as an operator would) and a composite, `ReindexThenNoBackfill { lane, skip }`: a reindex of a `primary` lane, a start with `--skip-backfill` or `backfill` off before its seed, a change and two waits, then the flag dropped and the seed, or a reattach.
+
+| Finding | Outcome | Guard |
+| --- | --- | --- |
+| #493 no announcement under `backfill = false` / `--skip-backfill` | Every staging announces every unseeded index the sink reports rebuilding | engine `a_sink_that_asks_no_backfill_still_announces_a_rebuild_it_starts_in` (both flags, first staging, restage, ensure again), control `a_sink_that_asks_no_backfill_announces_nothing_outside_a_rebuild` |
+| A detach during a rebuild recorded the lane's place, past what reads saw | `detach_place`: no place while reads see another copy | engine `a_detach_during_a_rebuild_records_no_place_where_reads_stood`; world `a_detach_during_a_rebuild_records_no_place_reads_never_saw` (both fail with it reverted) |
+| A put-back waiting for the slot was decided again from the alias | `LaneState.put_back`: decided from the records alone | world `a_put_back_waiting_for_the_slot_is_decided_from_the_records_alone` (fails with it reverted) |
+| #493 a marker left on a generation a `backfill = false` sink never seeds | Put back live only, detached (`PutBack`) | engine `a_rebuild_nothing_recorded_is_put_back_where_no_backfill_can_seed_it`; plan `a_rebuild_nothing_recorded_is_an_unseeded_unmoved_marker_off_serving`; model `a_rebuild_nothing_recorded_is_read_until_it_is_seeded_or_put_back`; adapter `a_rebuild_nothing_recorded_is_told_by_the_alias`; world `a_start_mid_rebuild_with_no_backfill_vouches_for_nothing_reads_miss`; Docker `a_start_mid_reindex_that_asks_no_backfill_vouches_for_nothing_reads_miss` (reindex, `--skip-backfill`, fence, one read; the seed after; then `backfill = false`: detached, the partial gone) |
+
+**Runs.** With the whole engine fix reverted, both world properties fail 3 of 3 fresh seeds at 5,000 cases (`7301`, `88412`, `190557`); `gate_world` shrinks to `GapThroughRebuild { lane: 0, moved: false }`: #493's other road, a rebuild over a gap, then `backfill` off. The same 6 of 6 with the whole fix reverted on the final code (seeds `4417`, `62203`, `908115`, and again after the world's last change, `2711`, `40993`, `615877`). With only the put-back removed (announcements kept), both fail 3 of 3 on liveness. `detach_place` and the owed put-back reverted each fail their pinned case.
+
+The sweeps stopped three times before they passed, each pinned:
+- seed `9961624377074004993` of `gate_world` and `18326897525979228589`, `17614123550157451709` of the solo property, at 50,000 cases: the put-back decided again from the alias (fixed in the engine);
+- seed `3781419970520853500` of the solo property: the detach during a rebuild (fixed in the engine);
+- seed `9111572300668652237` of `gate_world`, a model case: a generation number freed by hand and taken again let a stale uuid on the marker make an ensure delete and recreate the generation reads saw (#492). The world judges no write into an index a hand deletion touched (`a_write_lost_to_a_reused_generation_number_is_not_judged`);
+- seed `3087972380560706234` of `gate_world`, a model case: a reattach reached its commit point (the gap kept open, the record deleted) and the process was replaced before its `Attached`; the world counted a change as given up only at an attach it answered. A commit point now gives up the gap, ending at the next opening, the strict side (`a_reattach_that_committed_gives_up_its_gap_before_any_attach`).
+
+**On `5129f494`, everything passes** (fresh seeds, the regression files set aside, one test binary):
+- `gate_world` at 50,000 cases: `13479145430108920865`, `6185339656524385048`, `11903229629547176583`;
+- `a_single_process_never_stops` at 50,000 cases: `4902040969824969397`, `7831149006128108384`, `10667332340105953053`.
+
+The fence e2e found its own harness gap: its seed-refusing wrapper forwarded no `Sink::records()`, so nothing could be put back there; the wrapper now keeps the records, as the sink `flusso run` builds does.
+
+### After the review of #498
+
+The review (`target/review-498/`) found no blocking issue; one fix round.
+
+**Who pays which request** (M1, the corrected statement). Against `main`, per index:
+- **The records read** (every staging step, and every read once the slot is held after an opening) adds one `GET /_alias/<hash alias>` only while the seed marker is unseeded, no detach moved it (`detaching_from`), no record is kept (a tombstone counts as none), and it names a generation past the first. A rebuild's marker always names a generation past every one that existed (the reindex's `next_after`), so past the one reads see, and a marker on the first generation names none (`plan::may_be_unrecorded_rebuild`).
+  - It pays: an index mid-rebuild with no record (a reindex, or a rebuild over a gap, before its seed), and an unseeded index on a later generation (a `backfill = false` sink whose marker a put-back or demotion left unseeded on generation 2 or later).
+  - It doesn't: a seeded index, a first backfill, a `backfill = false` sink that was never rebuilt (its marker stays on generation 1).
+  - Its failure is a `SinkError::Read` (m2) and fails that index's staging step like any records read: under `Resumed` the index restages alone, under `Fresh` the staging is retried.
+- **Staging asks a sink that keeps records nothing more** (`SinkEngine::reads_see_another_copy`): its records read answers, or a rebuild this engine announced since (a reindex moves the marker after that read). That covers the start, a restage, an ensure again and the gap check before a backfill. `main` asked `is_rebuilding` (one `GET /_alias`) per unseeded index at a start that asked its backfill, and per index keeping a gap before its backfill; those are gone. So a first backfill now makes one request fewer than on `main`, and an index mid-rebuild makes the same one.
+- **A sink that keeps no records** (stdout, stand-ins) is asked `is_rebuilding` per unseeded index at every staging; the trait's default answers `false` with no I/O.
+- **A detach** reads nothing (m1).
+
+| Finding | Outcome | Guard |
+| --- | --- | --- |
+| M1 a `backfill = false` sink paid two alias reads per index per staging | One at most, in the records read, and none on the first generation | adapter `a_marker_on_the_first_generation_or_seeded_asks_no_alias`, `a_rebuild_nothing_recorded_is_told_by_the_alias`; plan `a_rebuild_nothing_recorded_is_an_unseeded_unmoved_marker_off_serving`; engine `a_sink_keeping_records_is_asked_nothing_more_at_staging` (`is_rebuilding` never answers; a never-seeded `backfill = false` sink and a seeded `backfill = true` one, at a start, a restage and an ensure again) |
+| m1 `detach_place` awaited an alias read in the run loop | Decided from what the engine announced (`rebuilding`, cleared by a seed, a put-back or a demotion) | engine `a_detach_during_a_rebuild_records_no_place_where_reads_stood`, over a sink whose `is_rebuilding` never answers |
+| m2 the alias read failed as a write | `SinkError::Read` | adapter `an_alias_that_cannot_be_read_fails_the_records_read_as_a_read` |
+| m5 `--skip-backfill` mid-rebuild was visible to the fence alone | The start names each such index and says its reads stay as of the reindex; `/status` shows it `rebuilding` (`IndexState::Rebuilding`, per sink and in `indexes`; a backfill asked makes it `backfilling`, its seed `seeded`; it never holds the phase) | engine `a_skipped_backfill_names_each_index_mid_rebuild`; daemon `an_index_rebuilt_with_no_backfill_reads_rebuilding` |
+| m6 the put-back named one way out | Both, with the index and sink | engine `a_rebuild_nothing_recorded_is_put_back_where_no_backfill_can_seed_it` (the exact reason, on the lane and the record) |
+| m3 the PR said both item-4 holes are on `main` | Corrected: only `detach_place`'s; the put-back from the alias was a bug of this PR's first fix commit | — |
+| m7, m8 the world's hand-deletion exemption by index; a failed-detach clear counted as a reattach's commit point | Follow-up issues; the world is unchanged | — |
+
+**Runs** on the fix round's code (fresh seeds, the regression file set aside, 50,000 cases):
+- The first sweep stopped once, on seed `3105793137239102906` of `gate_world`, a model case: the world's other process, dropping a lane while its marker stood on a rebuild's generation, recorded where the lane stood, as `main`'s detach did. It now records no place there, as a process of this version does (`another_process_mid_rebuild_records_no_place_where_reads_stood`). It failed on the engine before the fix round too. With the whole engine fix reverted, the corrected world still fails 4 of 4 at 5,000 cases (seeds `8191`, `524287`, both properties).
+- **On `35f74091`, everything passes:** `gate_world` `2702757787003529945`, `2641564696358796017`; `a_single_process_never_stops` `14289047027478841441`, `1104392052282235638`.
+
+### After the second review of #498
+
+The second review (`target/review-498-round-2/`) found one blocking issue the fix round introduced.
+
+**B1.** The records read decided "a rebuild nothing recorded" on the seed marker as read. A detach of a rebuild killed between its marker move and its record leaves the marker moved (`detaching_from` naming the rebuild's generation), so the read answered "no rebuild" and then put the marker back there. The engine took that answer for the whole staging; a `--skip-backfill` start then vouched for writes into a generation reads don't see. Round 1 asked `is_rebuilding` there and caught it.
+- **The rule, now stated in `plan.rs`:** what a read reports describes the documents as the read left them. `plan::reading` decides on the marker as put back; the sink's read and `MemoryMeta`'s both go through it.
+- **The read again after an opening** that finds a rebuild on an attached lane now tells the fence (m1, `SinkEngine::heard_rebuild`). Either fix alone closes B1 in the world; the mutation reverts both.
+
+**The lane that writes a copy reads don't see** (m2) is its own mark now (`SinkEngine::writes_unseen`, `Observer::on_index_writes_unseen`, which `/status` reads). It is made only once the marker moved: a records read says so, or the `Rebuild` step's ensure created the generation. The fence still hears `on_index_rebuilding` before the marker moves and for a reindex owed (as on `main`), so:
+- a reindex owed whose staging moved nothing leaves `/status` as it was and a later detach records the lane's place;
+- a backfill asked stays `backfilling`.
+
+**The world kills a process inside an operation of several writes** (`Event::Killed`). `MemoryMeta::die_after` cuts every such operation:
+- a detach, a rebuild's begin and a demotion, after each plan step;
+- a seed after its alias move, its marker and its record's delete;
+- an ensure that creates its generation, after its marker rewrite, the create and the uuid record.
+
+The call then never returns, and the next process starts as it was, with `--skip-backfill` or with `backfill` flipped. What the kills found:
+
+| Found | Outcome | Guard |
+| --- | --- | --- |
+| B1, reached | Fixed (above) | `a_detach_killed_mid_rebuild_leaves_no_start_vouching_for_what_reads_miss`, `a_detach_after_a_kill_mid_rebuild_records_no_place_reads_never_saw`, `a_process_killed_inside_any_operation_vouches_for_nothing_it_lost`; adapter `a_marker_put_back_on_a_rebuild_is_read_as_the_rebuild`; plan `a_read_answers_as_a_read_of_what_it_left`; memory `a_read_that_puts_the_marker_back_answers_as_a_read_of_what_it_left` |
+| A detach deletes an unserved generation; a rebuild takes its number again; the seed is killed after its alias move. The marker keeps the old uuid in `detaching_from`, a live-only demotion puts it back, and the next `ensure_index` took the generation reads see for an auto-created impostor and **deleted it** | Fixed: the impostor rule never deletes the generation the hash alias serves (no write auto-creates one with the alias on it); it is kept and its uuid recorded (`adopt_uuid`) | adapter `an_ensure_keeps_the_generation_reads_see_under_another_uuid`; world `an_ensure_never_deletes_the_generation_reads_see_under_a_number_taken_again` |
+| A seed killed after its alias move, beside a rebuild's record: a demotion keeps the record naming the dropped generation, and on a `backfill = false` sink every reattach is refused ("the seed marker is not on the generation reads see") | Reported, not fixed: nothing is lost and no wait passes on the lane, which stays detached. The way out is `backfill = true` and a reindex. The liveness checks skip it, as #492's | world `a_seed_killed_after_its_alias_moved_beside_a_rebuild_record_stays_detached` |
+| A reattach held at its ensure reached its commit point while its process was being stopped; the world noted it only after the next opening | The world's ledger, fixed: commits are noted at an opening too | world `a_reattach_committed_as_its_process_stops_gives_up_its_gap` |
+| A seed killed after its alias move recorded nothing of what it covered | The world's ledger, fixed | — |
+
+**Runs** (fresh seeds, the regression file set aside for the mutation):
+- **B1's fix reverted** (`plan::reading` deciding on the marker as read, and no `heard_rebuild`): both properties fail on 3 of 3 fresh seeds at 5,000 cases, each with B1's message ("the change at 5 went into uuid-3, but reads see uuid-1"):
+  - `every_lane_vouches_only_for_what_it_holds`: `15295844145164667143`, `12062370252865839051`, `7094682782247313006`;
+  - `a_single_process_never_stops`: `10212506584472045594`, `7549178110602229502`, `2969271421322826972`.
+- **The adapter fix alone reverted** passes the pinned test: m1 closes B1 in the world too.
+- **On `e4521c90`, everything passes** at 50,000 cases, with the committed regression files:
+  - `every_lane_vouches_only_for_what_it_holds`: `11817095270580496133`, `18290653925888811529`, `6115113649744985968`;
+  - `a_single_process_never_stops`: `17219099106333539232`, `13979523749681357133`, `3338887650833189999`.
+
+### After the third review of #498
+
+The third review (`target/review-498-round-3/`) confirmed B1 closed at the cause and `adopt_uuid` safe, and found both world properties failing at 50,000 cases.
+
+**F2 was the world's, not the engine's** (and the world on `main` had it too). `World::publish` stands in for the ingest engine. It registered each item in `Progress`, then sent it with `now_or_never()` and dropped the result.
+- A replay is sent in one poll of the test task. Past tokio's per-poll budget (128 operations, 64 changes × 2 lanes), a send with room answers pending and was lost, while `Progress` already counted it on the lane.
+- The lane then answered past a change it never got. In the reviewer's run that was 325 on `orders/audit`, held back because `HoldReads { sink: 0 }` was never released, so every new process replayed everything since 5.
+- Four kinds of event reproduce it, on `main` (`b7510b057`) as here: hold the audit sink's reads, open, apply 66 changes, start a new process. Making the send unconstrained cleared it on both. The real engine sends first, then registers (`ingest/commit.rs`'s `publish`).
+- **Fix (world):** every world send runs unconstrained and must land (a send that doesn't is the world's error), an item registers only once its lane took it, and the lanes are a deployment's size. Pinned: `a_replay_past_the_per_poll_budget_reaches_every_lane`.
+
+| Found | Outcome | Guard |
+| --- | --- | --- |
+| m2: `restored()` took `seeded`/`uuid` from `detaching_from` by number; a number is taken again after a detach or a hand deletion freed it (F1's first defect, now shown to lose data) | The marker standing on serving is preferred (unless its uuid isn't the live one); `detaching_from` only when its uuid is the served generation's live one (`Kept.serving_uuid`, one `GET …/_settings/index.uuid` on a live-only demotion only); else unseeded with no uuid. Gaps come back from both places. `adopt_uuid` stays the second line of defence | plan `a_demotion_over_a_number_taken_again_takes_only_what_names_the_live_generation`, `a_demotion_carries_no_details_of_another_generation`; adapter `an_ensure_keeps_the_generation_reads_see_under_another_uuid` (now pins its warn text) |
+| F1's second defect: a lane a start took detached (undecided) kept dropping after the read once the slot was held decided `Forget`/`AsBefore`, its record forgotten | The detach is recorded where the lane's fence froze and the lane stays detached (attaching it would accept a loss nobody accepted, O16); the lane carries the record's reason | engine `a_lane_a_start_took_detached_is_never_left_dropping_with_no_record` (fails before the fix; pins the reason on the record and the lane). The world's `a_demotion_over_a_number_taken_again_drops_nothing_unrecorded` (the reviewer's five events) reaches this only with m2's fix reverted: with it in, m2 closes the case first, so in the world the two mask each other |
+| m1: `/status` kept `rebuilding` after a demotion | `rebuild_over` sends `Observer::on_index_writes_seen` for an index it had marked; `/status` puts back what the index read before | daemon `a_rebuild_put_back_reads_what_it_read_before`; engine `a_reindex_of_a_detached_index_rebuilds_it_to_the_seed` (marked once, ended once) |
+| m3: the exhaustive kill test killed a detach on `audit` only | It kills a detach on both sinks, so during a rebuild on `primary`; it fails with B1's fix reverted. The m2/`adopt_uuid` road needs several kills and a number taken again, which one kill can't reach; it is pinned by the two world cases above, and `an_ensure_never_deletes_…` fails with both reverted | world `a_process_killed_inside_any_operation_vouches_for_nothing_it_lost` |
+| m4: the model never cut a plan's best-effort deletes, nor a reattach's writes | `die_after` cuts the best-effort deletes too; the world's kill counts a reattach's gap and its forget (`Killed` op 5) | the kill test and the properties |
+| m5: the `gone` liveness skip hid a finished rebuild's leftover record | Narrowed: a record beside a marker seeded on what reads see is checked | the properties' liveness phase |
+| m6: the reattach refusal said "restart flusso, then reattach again", which loops when a start can't finish the demotion | It adds: if a start leaves it so (the generation the record names is gone), `backfill = true` on the sink and a restart rebuild the index | engine `a_reattach_is_refused_where_it_does_not_apply` (exact text); world `the_dead_end_of_a_seed_killed_after_its_alias_moved_ends_with_backfill_on_and_a_start` |
+
+**Runs** on `d7a94909` (50,000 cases, committed regression files): all pass. `every_lane_vouches_only_for_what_it_holds`: fresh `16516071857726387819`, `8022959306072357318`, `1569877525415676467`, and the review's `2026112831`, `2026112832`; `a_single_process_never_stops`: fresh `1199290264499838914`, `3048151744906105693`, `2647398944435999140`, and the review's `2026112833`, `2026112834`.
+
 ### Decided by the owner on 2026-11-26, from the review of step 2
 
 **O29: can a process that staged before another one's detach keep the lane attached? (S3)**

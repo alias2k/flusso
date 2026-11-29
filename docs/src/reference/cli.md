@@ -38,7 +38,7 @@ Like `cargo run`, it compiles first. With a `flusso.toml` present (the default p
 | `--manage-publication <bool>` | `[source] manage_publication`, else `true` | Whether flusso may issue publication DDL. |
 | `--manage-replica-identity <bool>` | `[source] manage_replica_identity`, else `true` | Whether flusso may set `REPLICA IDENTITY FULL` on every table an index reads (a `USING INDEX` identity carrying the primary key and every parent link is kept). |
 | `--strict` | off | Refuse to start on any error `check` reports from the schemas and the capture, not only on those no document builds past. See [--strict](checks.md#strict). |
-| `--skip-backfill` | off | Resume live capture only. A fresh slot then only warns instead of rebuilding. |
+| `--skip-backfill` | off | Resume live capture only. A fresh slot then only warns instead of rebuilding. Unseeded indexes stay unseeded, logged as `skipping backfill (skip_backfill set); these indexes stay unseeded`. An index **in the middle of a rebuild** (a reindex, or a rebuild over a gap, not seeded yet) keeps its rebuild: live changes go on into the new generation, reads stay on the old one, `/status` shows it `rebuilding`, and a `/wait` on it answers `503` `rebuilding`, until a start without the flag resumes and seeds it, or `flusso reindex <index>` asks its backfill now. Each such index logs a warning: ``skipping backfill (skip_backfill set) of <index>, which is mid-rebuild: its writes go to the new copy, so reads stay as of the reindex until a start without skip_backfill (or `flusso reindex <index>`) seeds the rebuild``. |
 | `--pretty` | off | Pretty-print every stdout sink's output (the default sink included). |
 | `--queue-capacity <n>` | `[stream] capacity` | Deprecated and ignored, with a warning: `--max-built-mib` bounds what the lanes hold. |
 | `--public-address <host:port>` | `[server] public_address`, else `127.0.0.1:9464` | Bind the public surface. |
@@ -229,7 +229,7 @@ Both schemas are also published per release at `https://alias2k.github.io/flusso
 
 ## indexes
 
-`GET /indexes` on a running server, printed as JSON: `{"users": "seeded", …}`. States are `pending`, `backfilling`, `seeded`.
+`GET /indexes` on a running server, printed as JSON: `{"users": "seeded", …}`. States are `pending`, `backfilling`, `rebuilding`, `seeded` ([what each means](http.md#get-status)).
 
 | Flag | Default | Meaning |
 | --- | --- | --- |

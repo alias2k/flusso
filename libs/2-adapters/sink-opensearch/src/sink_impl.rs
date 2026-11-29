@@ -501,7 +501,9 @@ impl OpensearchSink {
     ///   a "rebuild this index on the next start" signal, never a way to end up
     ///   serving an empty index that claims to be seeded.
     /// - **unseeded, but the generation is not the one flusso created** — its
-    ///   `index.uuid` differs from the one the meta doc recorded at creation.
+    ///   `index.uuid` differs from the one the meta doc recorded at creation,
+    ///   and the hash alias doesn't serve it (no write auto-creates one with
+    ///   the alias on it; the one reads see is kept and its uuid recorded).
     ///   An unseeded generation is written by its concrete name, so after it
     ///   is deleted, a write under OpenSearch's default
     ///   `action.auto_create_index` recreates it, dynamically mapped and
@@ -570,6 +572,7 @@ impl OpensearchSink {
         let index = generation_name(&hash_alias, generation);
         let convenience = self.convenience_alias(logical);
         let mut live = self.index_uuid(&index).await?;
+        let mut adopted = None;
         if let (Some(found), Some(made)) = (&live, &recorded)
             && found != made
         {
@@ -579,6 +582,16 @@ impl OpensearchSink {
                     "the seeded generation has another index.uuid than when it was created \
                      (restored from a snapshot, or recreated by hand?); keeping it"
                 );
+            } else if self.alias_holders(&hash_alias).await?.contains(&index) {
+                // No write auto-creates a generation with the hash alias on
+                // it: this is the one reads see, its number taken again since
+                // the marker's uuid was (the review of #498, round 2).
+                warn!(
+                    index,
+                    "the generation reads see has another index.uuid than the seed marker \
+                     recorded; keeping it and recording its uuid"
+                );
+                adopted = Some(made.clone());
             } else {
                 warn!(
                     index,
@@ -692,6 +705,9 @@ impl OpensearchSink {
         if exists {
             if meta.is_none() {
                 self.rewrite_marker(&hash_alias, generation, live.as_deref(), stamp)
+                    .await?;
+            } else if let (Some(stale), Some(uuid)) = (&adopted, &live) {
+                self.adopt_uuid(&hash_alias, generation, uuid, stale, stamp)
                     .await?;
             } else if recorded.is_none()
                 && let Some(uuid) = &live
