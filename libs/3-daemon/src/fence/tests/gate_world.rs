@@ -5905,3 +5905,56 @@ fn one_lanes_held_read_holds_only_that_lane() {
     replay(shrunk.clone());
     replay_solo(shrunk);
 }
+
+/// #499 and #502 together: a reattach made while the slot is held, its
+/// `Attached` taken once the stream ended, then the lane's read held at the
+/// next opening while changes reach it and its sibling. No gap changes and
+/// no marker is stamped with no stream held, no lane is served unread, and
+/// nothing of the lane is written before its own read lands.
+#[test]
+fn a_late_attached_and_a_held_read_hold_every_rule_at_once() {
+    let opens = Event::Open {
+        ok: true,
+        jump: 0,
+        drop: None,
+        rebuild: false,
+    };
+    for jump in [0, 10] {
+        let events = vec![
+            opens.clone(),
+            Event::Detach {
+                lane: 0,
+                fails: false,
+            },
+            Event::Apply { index: 0 },
+            Event::Elapse,
+            Event::Elapse,
+            Event::Unblock { lane: 0 },
+            Event::AttachesLate,
+            Event::Reattach { sink: 0, index: 0 },
+            Event::Elapse,
+            Event::StreamEnds {
+                jump,
+                drop: None,
+                rebuild: false,
+            },
+            Event::Elapse,
+            Event::HoldRead { lane: 0 },
+            opens.clone(),
+            Event::Apply { index: 0 },
+            Event::Apply { index: 1 },
+            Event::Elapse,
+            Event::WaitNewest { lane: 1 },
+            Event::ReleaseRead { lane: 0 },
+            Event::Elapse,
+            Event::Apply { index: 0 },
+            Event::Elapse,
+            Event::WaitUnwritten { lane: 0 },
+            Event::WaitNewest { lane: 0 },
+        ];
+        replay(events.clone());
+        if jump == 0 {
+            replay_solo(events);
+        }
+    }
+}
