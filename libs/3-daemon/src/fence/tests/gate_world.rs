@@ -3051,18 +3051,25 @@ impl World {
             self.holding.streams.fetch_add(1, Ordering::SeqCst);
             self.holding.holds.store(true, Ordering::SeqCst);
         }
+        let mut redelivered: [Option<u64>; 2] = [None, None];
         if opened.is_ok() && !self.live {
             self.live = true;
             for (index, at) in std::mem::take(&mut self.replay) {
+                let first = &mut redelivered[index];
+                *first = Some(first.map_or(at, |first| first.min(at)));
                 self.publish(index, at);
             }
         }
         if opened.is_ok() {
-            // Settled at or before what this opening reached: the oracle errs
-            // on the strict side.
+            // A commit point's open gap ends where what the lane lost ends:
+            // just before the first change of its index this opening
+            // redelivers (the replay starts at the slot's position, which
+            // can lag the horizon), else at what the opening reached. Exact,
+            // so an engine settling the end any earlier fails a wait.
             for lane in 0..4 {
+                let ended = redelivered[lane % 2].map_or(self.horizon, |first| first - 1);
                 for tick in std::mem::take(&mut self.committed[lane]) {
-                    self.attached_at[lane].push((tick, self.horizon));
+                    self.attached_at[lane].push((tick, ended));
                 }
             }
         }
