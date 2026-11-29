@@ -2224,6 +2224,16 @@ Parked and blocked lanes come only from writes, so only after the lane was serve
 
 **Runs** on `a614888d` (50,000 cases, committed regression files): all pass. `every_lane_vouches_only_for_what_it_holds`: fresh `4552888333922307430`, `10269852638523107571`, `18133120339525380048`, and `2718281828` (about 12 min each); `a_single_process_never_stops`: fresh `15030777870797451737`, `3247506698666200630`, `11489437534133549428`, and `2718281828` (about 10 min each). With the fix reverted and the regression file set aside, each property fails on 3 of 3 fresh seeds within a second, on `served_unread`.
 
+### Issue #508: a commit point's gap in the world
+
+`a_single_process_never_stops` failed on #504's branch at 50,000 cases (seeds `5499263349576069899` and `4991786111613773974`): "the row deleted at 10 still has its document in the generation reads see". The world's model, not the engine's.
+
+- **How.** A reattach of the `backfill = false` lane is killed after its commit point: the marker keeps the gap with an open end. Another lane holds the slot at 24 while the world's horizon is at 55. The next process replays everything past 24, its read settles the gap end where the lane stands, 24, and the lane writes 25 to 55 into the generation reads see. A wait at 25 is past the gap (4, 24], and the delete at 10 inside it is a loss the reattach accepted: the fence answers rightly.
+- **The world's rule.** `World::open` ended such a gap at the horizon (55), so `holds` read the delete as not accepted for any wait up to 55.
+- **Fix (world).** The gap ends just before the first change of the lane's index the opening redelivers, else at the horizon: exactly what the lane lost. An engine settling the end any earlier still fails a wait: by hand, with the end settled at the gap's start, the pinned wait inside the gap fails, and both properties fail within seconds on fresh seeds.
+- **Guards:** `a_gap_settled_under_a_replay_ends_where_the_replay_begins` (the shrunk case; fails before the fix), `a_wait_inside_a_gap_settled_under_a_replay_vouches_for_nothing_it_lost` (the same gap waited on inside it).
+- **The seeds** came from #504's event strategy, which adds `HoldRead`, `ReleaseRead` and `OneReadHeld`: on `main`'s strategy they make other cases, which pass.
+
 ### Decided by the owner on 2026-11-26, from the review of step 2
 
 **O29: can a process that staged before another one's detach keep the lane attached? (S3)**

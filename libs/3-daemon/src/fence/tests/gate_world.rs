@@ -3051,18 +3051,25 @@ impl World {
             self.holding.streams.fetch_add(1, Ordering::SeqCst);
             self.holding.holds.store(true, Ordering::SeqCst);
         }
+        let mut redelivered: [Option<u64>; 2] = [None, None];
         if opened.is_ok() && !self.live {
             self.live = true;
             for (index, at) in std::mem::take(&mut self.replay) {
+                let first = &mut redelivered[index];
+                *first = Some(first.map_or(at, |first| first.min(at)));
                 self.publish(index, at);
             }
         }
         if opened.is_ok() {
-            // Settled at or before what this opening reached: the oracle errs
-            // on the strict side.
+            // A commit point's open gap ends where what the lane lost ends:
+            // just before the first change of its index this opening
+            // redelivers (the replay starts at the slot's position, which
+            // can lag the horizon), else at what the opening reached. Exact,
+            // so an engine settling the end any earlier fails a wait.
             for lane in 0..4 {
+                let ended = redelivered[lane % 2].map_or(self.horizon, |first| first - 1);
                 for tick in std::mem::take(&mut self.committed[lane]) {
-                    self.attached_at[lane].push((tick, self.horizon));
+                    self.attached_at[lane].push((tick, ended));
                 }
             }
         }
@@ -5445,4 +5452,57 @@ fn a_reindex_restarted_with_its_records_unreadable_vouches_for_nothing_it_wrote(
         events.push(Event::WaitWritten { lane: 2 });
         assert_eq!(replay_solo(events), 0);
     }
+}
+
+/// Issue #508, `a_single_process_never_stops` at 50,000 cases, seed
+/// `5499263349576069899`, shrunk: a reattach of the `backfill = false` lane
+/// killed after its commit point, while another lane held the slot behind
+/// the horizon. The next process replays everything past the slot's
+/// position, so the lane lost only what came before it, and the engine
+/// settles the gap there. The world ended the gap at the horizon, so a wait
+/// past the real gap read as covering a delete the reattach had accepted.
+#[test]
+fn a_gap_settled_under_a_replay_ends_where_the_replay_begins() {
+    replay_solo(settled_under_a_replay(25));
+}
+
+/// The same gap, waited on inside it: the fence refuses it, and an engine
+/// settling the gap's end before what the lane lost (a mutation, by hand)
+/// vouches for it, which the world reports.
+#[test]
+fn a_wait_inside_a_gap_settled_under_a_replay_vouches_for_nothing_it_lost() {
+    replay_solo(settled_under_a_replay(15));
+}
+
+/// Issue #508's events, the wait at `at` on the `backfill = false` lane.
+fn settled_under_a_replay(at: u64) -> Vec<Event> {
+    vec![
+        Event::Killed {
+            lane: 0,
+            op: 5,
+            after: 0,
+            rebuilding: false,
+            then: 0,
+        },
+        Event::HoldReads { sink: 1 },
+        Event::Horizon { by: 5 },
+        Event::ReindexThenNoBackfill {
+            lane: 2,
+            skip: false,
+        },
+        Event::RestartLost { lane: 2 },
+        Event::Killed {
+            lane: 2,
+            op: 5,
+            after: 2,
+            rebuilding: false,
+            then: 0,
+        },
+        Event::Wait {
+            lane: 0,
+            whole_sink: false,
+            searchable: false,
+            at,
+        },
+    ]
 }
