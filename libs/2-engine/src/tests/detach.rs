@@ -129,7 +129,7 @@ struct Gate {
     slow_reads: Mutex<BTreeMap<String, Duration>>,
     /// A records read of one of these indexes opens the slot again before
     /// it answers, once: its answer lands for an opening already gone.
-    reopen_on_read: Mutex<BTreeSet<String>>,
+    reopen_on_read: Mutex<BTreeMap<String, Reopen>>,
     /// Records requests open now (a `detachment` call, or a `detachments`
     /// stream until dropped), and the most ever open at once.
     requests_open: std::sync::atomic::AtomicUsize,
@@ -191,6 +191,14 @@ impl Drop for Request<'_> {
     }
 }
 
+/// What a read hooked by `Gate::reopen_on_read` leaves: the records as they
+/// were, or changed to this (`None`: gone) once its answer was taken.
+#[derive(Clone, Debug)]
+enum Reopen {
+    Same,
+    Then(Option<Detachment>),
+}
+
 impl Gate {
     /// One index's records as a read of them finds them: each `detachment`,
     /// and each index of a `detachments` (which is one request).
@@ -228,8 +236,19 @@ impl Gate {
             .lock()
             .unwrap()
             .remove(mapping.index.as_ref());
-        if reopen && let Some(rereads) = self.rereads.get() {
+        if let Some(reopen) = reopen
+            && let Some(rereads) = self.rereads.get()
+        {
+            let answer = self.read_kept(mapping.index.as_ref());
+            if let Reopen::Then(then) = reopen {
+                let mut kept = self.kept.lock().unwrap();
+                match then {
+                    Some(record) => kept.insert(mapping.index.to_string(), record),
+                    None => kept.remove(mapping.index.as_ref()),
+                };
+            }
             rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+            return Ok(answer);
         }
         {
             let mut fails = self.reads_fail.lock().unwrap();
@@ -7426,7 +7445,7 @@ async fn a_read_answered_as_its_opening_is_given_up_leaves_the_run_writing() {
             .reopen_on_read
             .lock()
             .unwrap()
-            .insert(index.to_string());
+            .insert(index.to_string(), Reopen::Same);
         rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
         eventually("both lanes read under the last opening", || {
             read_all(&rig) && rig.sink.reopen_on_read.lock().unwrap().is_empty()
@@ -7442,6 +7461,43 @@ async fn a_read_answered_as_its_opening_is_given_up_leaves_the_run_writing() {
         .await;
         assert!(!task.is_finished(), "the run goes on");
     }
+    task.abort();
+}
+
+/// A read given up for a newer opening decides nothing, whatever it found:
+/// one that found another process's record, gone by the newer opening's own
+/// read, stops nothing (its answer can be older than this process's own
+/// writes since, which wait only for the newer read).
+#[tokio::test(start_paused = true)]
+async fn a_read_given_up_for_a_newer_opening_stops_nothing_whatever_it_found() {
+    let rig = Rig::new(64);
+    let engine = rig.engine();
+    engine.stage(Continuity::Resumed).await.unwrap();
+    let (task, _control) = spawn(&engine);
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    eventually("both lanes read", || read_all(&rig)).await;
+    let before = rig.sink.kept.lock().unwrap().get("users").cloned();
+    rig.sink
+        .kept
+        .lock()
+        .unwrap()
+        .insert("users".to_owned(), detached_record());
+    rig.sink
+        .reopen_on_read
+        .lock()
+        .unwrap()
+        .insert("users".to_owned(), Reopen::Then(before));
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    eventually("both lanes read under the last opening", || {
+        read_all(&rig) && rig.sink.reopen_on_read.lock().unwrap().is_empty()
+    })
+    .await;
+    rig.live(&users(), 1, 100).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    if task.is_finished() {
+        panic!("the run stopped: {:?}", task.await);
+    }
+    eventually("users is written", || rig.applied(&users()) == through(100)).await;
     task.abort();
 }
 
