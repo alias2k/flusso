@@ -124,6 +124,9 @@ struct Gate {
     reads_fail: Mutex<usize>,
     /// Indexes whose records can't be read.
     unreadable: Mutex<BTreeSet<String>>,
+    /// Records reads of these indexes take this long: a meta shard not
+    /// ready for them alone (#502).
+    slow_reads: Mutex<BTreeMap<String, Duration>>,
     /// The rereads the engine counts reads in, to judge each write by.
     rereads: std::sync::OnceLock<Arc<crate::Rereads>>,
     /// Each document written on a lane not read under the current stream.
@@ -425,6 +428,15 @@ impl sink::Records for Gate {
         let gate = self.read_gate.lock().unwrap().clone();
         if let Some(gate) = gate {
             gate.acquire().await.unwrap().forget();
+        }
+        let slow = self
+            .slow_reads
+            .lock()
+            .unwrap()
+            .get(mapping.index.as_ref())
+            .copied();
+        if let Some(slow) = slow {
+            tokio::time::sleep(slow).await;
         }
         {
             let mut fails = self.reads_fail.lock().unwrap();
@@ -3758,6 +3770,80 @@ async fn a_read_again_that_missed_a_lane_counts_no_read_of_it() {
     task.abort();
 }
 
+/// #502, point 1: after an opening, one index's records read that takes
+/// long (a meta shard not ready for it alone) holds only its own lane: its
+/// sibling is read, written and vouched for meanwhile.
+#[tokio::test(start_paused = true)]
+async fn after_an_opening_a_slow_records_read_holds_only_its_own_lane() {
+    let rig = Rig::new(64);
+    let engine = rig.engine();
+    engine.stage(Continuity::Resumed).await.unwrap();
+    let (task, _control) = spawn(&engine);
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    eventually("both lanes read", || read_all(&rig)).await;
+    rig.sink
+        .slow_reads
+        .lock()
+        .unwrap()
+        .insert("orders".to_owned(), Duration::from_secs(30));
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    rig.live(&users(), 1, 10).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        rig.rereads.current(&lane(users())),
+        "users was read again without waiting for orders"
+    );
+    assert!(
+        !rig.rereads.current(&lane(orders())),
+        "orders is still being read"
+    );
+    assert_eq!(
+        rig.applied(&users()),
+        through(10),
+        "users is written while orders' read takes long"
+    );
+    task.abort();
+}
+
+/// #502, point 2: after an opening, one index's records read that fails
+/// restages that lane alone (#471): the sink's run goes on, the sibling is
+/// written, and the lane opens once its records can be read.
+#[tokio::test(start_paused = true)]
+async fn after_an_opening_a_failed_records_read_restages_its_lane_alone() {
+    let rig = Rig::new(64);
+    let engine = rig.engine();
+    engine.stage(Continuity::Resumed).await.unwrap();
+    let (task, _control) = spawn(&engine);
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    eventually("both lanes read", || read_all(&rig)).await;
+    rig.sink
+        .unreadable
+        .lock()
+        .unwrap()
+        .insert("users".to_owned());
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    rig.live(&orders(), 1, 10).await;
+    rig.live(&users(), 2, 11).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!task.is_finished(), "the run goes on");
+    assert_eq!(rig.applied(&orders()), through(10), "orders is written");
+    assert!(
+        matches!(
+            engine.lane_health(&lane(users())),
+            LaneHealth::Restaging { .. }
+        ),
+        "users restages alone: {:?}",
+        engine.lane_health(&lane(users()))
+    );
+    rig.sink.unreadable.lock().unwrap().clear();
+    eventually("users opens once its records can be read", || {
+        engine.lane_health(&lane(users())).is_open() && rig.rereads.current(&lane(users()))
+    })
+    .await;
+    eventually("users is written", || rig.applied(&users()) == through(11)).await;
+    task.abort();
+}
+
 /// Whether every lane of `primary` counts as read.
 fn read_all(rig: &Rig) -> bool {
     [orders(), users()]
@@ -3832,6 +3918,41 @@ async fn a_restage_that_spans_an_opening_reads_again_before_its_lane_opens() {
             .contains(&"orders/7".to_owned())
     })
     .await;
+    assert!(rig.sink.unread_writes.lock().unwrap().is_empty());
+    task.abort();
+}
+
+/// #502, point 3: a lane whose restage spans an opening is read again on
+/// its own once the restage is done; a sibling's records read under the new
+/// opening, taking long, doesn't hold it.
+#[tokio::test(start_paused = true)]
+async fn a_restaged_lane_is_read_again_on_its_own_while_a_siblings_read_takes_long() {
+    let rig = Rig::new(64);
+    let (engine, task, gate) = restage_held_in_ensure(&rig).await;
+    rig.sink
+        .slow_reads
+        .lock()
+        .unwrap()
+        .insert("users".to_owned(), Duration::from_secs(30));
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    *rig.sink.ensure_gate.lock().unwrap() = None;
+    gate.add_permits(16);
+    rig.live(&orders(), 7, 7).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        engine.lane_health(&lane(orders())).is_open(),
+        "orders reopens"
+    );
+    assert!(
+        rig.rereads.current(&lane(orders())),
+        "orders is read again without waiting for users"
+    );
+    assert!(
+        !rig.rereads.current(&lane(users())),
+        "users is still being read"
+    );
+    assert_eq!(rig.applied(&orders()), through(7), "orders is written");
     assert!(rig.sink.unread_writes.lock().unwrap().is_empty());
     task.abort();
 }
