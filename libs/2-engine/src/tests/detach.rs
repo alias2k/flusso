@@ -127,6 +127,9 @@ struct Gate {
     /// Records reads of these indexes take this long: a meta shard not
     /// ready for them alone (#502).
     slow_reads: Mutex<BTreeMap<String, Duration>>,
+    /// Every records read begun, by index: when, and whether its lane counted
+    /// as read under the current opening then.
+    reads_begun: Mutex<Vec<(String, Instant, bool)>>,
     /// The rereads the engine counts reads in, to judge each write by.
     rereads: std::sync::OnceLock<Arc<crate::Rereads>>,
     /// Each document written on a lane not read under the current stream.
@@ -425,6 +428,13 @@ impl sink::Records for Gate {
             }
             return Ok(kept);
         }
+        let current = self.rereads.get().is_some_and(|rereads| {
+            rereads.current(&LaneKey::new(mapping.index.clone(), sink_name("primary")))
+        });
+        self.reads_begun
+            .lock()
+            .unwrap()
+            .push((mapping.index.to_string(), Instant::now(), current));
         let gate = self.read_gate.lock().unwrap().clone();
         if let Some(gate) = gate {
             gate.acquire().await.unwrap().forget();
@@ -832,6 +842,7 @@ impl crate::SourcePositions for Seqs {
 
 /// Two lanes, `orders` and `users`, of one sink `primary`.
 struct Rig {
+    indexes: Vec<IndexName>,
     stream: Arc<ChannelStream>,
     progress: Arc<Progress>,
     sink: Arc<Gate>,
@@ -847,12 +858,25 @@ impl Rig {
 
     /// Both indexes on each of `sinks`; `sink` is `primary`'s.
     fn over(capacity: usize, sinks: &[&str]) -> Self {
-        let indexes = [orders(), users()];
+        Self::of(capacity, sinks, vec![orders(), users()])
+    }
+
+    /// `primary` keeping `orders`, `wide` more indexes, then `users`, in
+    /// that lane order: more lanes than a sink stages at once.
+    fn wide(capacity: usize, wide: usize) -> Self {
+        let mut indexes = vec![orders()];
+        indexes.extend((0..wide).map(|at| index(&format!("wide{at}"))));
+        indexes.push(users());
+        Self::of(capacity, &["primary"], indexes)
+    }
+
+    fn of(capacity: usize, sinks: &[&str], indexes: Vec<IndexName>) -> Self {
         let sinks: Vec<_> = sinks.iter().map(|name| sink_name(name)).collect();
         let progress = Arc::new(Progress::of(indexes.clone(), sinks.clone()));
         let heard = Arc::new(Heard::default());
         let _ = heard.progress.set(Arc::clone(&progress));
         let rig = Self {
+            indexes: indexes.clone(),
             stream: Arc::new(ChannelStream::over(
                 capacity,
                 indexes.clone(),
@@ -908,7 +932,7 @@ impl Rig {
             sink_name(name),
             sink as Arc<dyn Sink>,
             Arc::clone(&self.stream) as Arc<dyn Stream>,
-            vec![mapping(orders()), mapping(users())],
+            self.indexes.iter().cloned().map(mapping).collect(),
             Arc::clone(&self.progress),
         )
         .with_writes(4)
@@ -6862,5 +6886,251 @@ async fn an_attach_end_refused_for_unreadable_records_is_written_once_they_read(
         rig.sink.gaps.lock().unwrap().last().cloned(),
         Some(("users".to_owned(), vec![gap(Some("1"), Some("3"))]))
     );
+    task.abort();
+}
+
+/// Whether every lane of `rig`'s `primary` counts as read.
+fn read_every(rig: &Rig) -> bool {
+    rig.indexes
+        .iter()
+        .all(|index| rig.rereads.current(&lane(index.clone())))
+}
+
+/// The reads begun of `index` since `since`: how long after, in whole
+/// seconds, and whether its lane counted as read then.
+fn reads_of(rig: &Rig, index: &str, since: Instant) -> Vec<(u64, bool)> {
+    rig.sink
+        .reads_begun
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(of, at, _)| of == index && *at >= since)
+        .map(|(_, at, current)| ((*at - since).as_secs(), *current))
+        .collect()
+}
+
+/// The review of #504, M1: after an opening, nothing of a lane whose read
+/// is out is written until that read lands, while its sibling is read and
+/// written meanwhile.
+#[tokio::test(start_paused = true)]
+async fn a_lane_whose_read_is_out_is_not_written_until_it_lands() {
+    let rig = Rig::new(64);
+    let engine = rig.engine();
+    engine.stage(Continuity::Resumed).await.unwrap();
+    let (task, _control) = spawn(&engine);
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    eventually("both lanes read", || read_all(&rig)).await;
+    rig.sink
+        .slow_reads
+        .lock()
+        .unwrap()
+        .insert("orders".to_owned(), Duration::from_secs(30));
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    rig.live(&orders(), 1, 10).await;
+    rig.live(&users(), 2, 11).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(rig.applied(&users()), through(11));
+    assert!(
+        rig.sink.writes_of(&orders()).is_empty(),
+        "orders written while unread"
+    );
+    assert!(rig.sink.unread_writes.lock().unwrap().is_empty());
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(rig.applied(&orders()), through(10));
+    assert!(rig.sink.unread_writes.lock().unwrap().is_empty());
+    task.abort();
+}
+
+/// The review of #504, m3: with more lanes than a sink stages at once, a
+/// lane is read after an opening without waiting behind slower reads.
+#[tokio::test(start_paused = true)]
+async fn a_lane_past_the_staging_bound_is_read_without_waiting_for_slower_ones() {
+    let rig = Rig::wide(64, 8);
+    let engine = rig.engine();
+    engine.stage(Continuity::Resumed).await.unwrap();
+    let (task, _control) = spawn(&engine);
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    eventually("every lane read", || read_every(&rig)).await;
+    for index in rig.indexes.iter().filter(|index| **index != users()) {
+        rig.sink
+            .slow_reads
+            .lock()
+            .unwrap()
+            .insert(index.to_string(), Duration::from_secs(30));
+    }
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    rig.live(&users(), 1, 10).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(rig.rereads.current(&lane(users())), "users is read at once");
+    assert_eq!(rig.applied(&users()), through(10), "and written");
+    task.abort();
+}
+
+/// The review of #504, m3: a read still out from an earlier opening counts
+/// for nothing now: the lane is read under the new opening at once, not
+/// after it.
+#[tokio::test(start_paused = true)]
+async fn a_read_left_from_an_earlier_opening_gives_way_to_the_new_one() {
+    let rig = Rig::new(64);
+    let engine = rig.engine();
+    engine.stage(Continuity::Resumed).await.unwrap();
+    let (task, _control) = spawn(&engine);
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    eventually("both lanes read", || read_all(&rig)).await;
+    rig.sink
+        .slow_reads
+        .lock()
+        .unwrap()
+        .insert("users".to_owned(), Duration::from_secs(30));
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    rig.sink.slow_reads.lock().unwrap().clear();
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    rig.live(&users(), 1, 10).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        rig.rereads.current(&lane(users())),
+        "users is read under the new opening at once"
+    );
+    assert_eq!(rig.applied(&users()), through(10));
+    task.abort();
+}
+
+/// The review of #504, m3: with more lanes than a sink stages at once, a
+/// lane's clear of a failed detach (which reads and may delete its record)
+/// waits for that lane's own read after an opening.
+#[tokio::test(start_paused = true)]
+async fn a_lanes_clear_waits_for_its_own_read_past_the_staging_bound() {
+    let rig = Rig::wide(64, 8);
+    rig.sink.records.lock().unwrap().push_back(Record::Fail);
+    rig.sink.block(&users(), true);
+    let engine = rig.engine();
+    engine.stage(Continuity::Resumed).await.unwrap();
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    let (task, control) = spawn(&engine);
+    eventually("every lane read", || read_every(&rig)).await;
+    control
+        .send(SinkControl::Detach { index: users() })
+        .await
+        .unwrap();
+    rig.live(&users(), 1, 1).await;
+    eventually("the detach failed", || rig.sink.detaches().len() == 1).await;
+    for index in rig.indexes.iter().filter(|index| **index != users()) {
+        rig.sink
+            .slow_reads
+            .lock()
+            .unwrap()
+            .insert(index.to_string(), Duration::from_secs(30));
+    }
+    let opened = Instant::now();
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let reads = reads_of(&rig, "users", opened);
+    assert!(
+        reads.len() >= 2 && reads.get(1).is_some_and(|(_, current)| *current),
+        "the run's read of users first, then the clear's, with users read: {reads:?}"
+    );
+    task.abort();
+}
+
+/// The review of #504, m4: after an opening, a read that fails on every
+/// lane alike (the destination down, a refused login) is the sink's failure,
+/// as before #502: the run fails, so the daemon's backoff and its error say
+/// so.
+#[tokio::test(start_paused = true)]
+async fn after_an_opening_every_lanes_read_failing_alike_fails_the_sinks_run() {
+    let rig = Rig::new(64);
+    let engine = rig.engine();
+    engine.stage(Continuity::Resumed).await.unwrap();
+    let (task, _control) = spawn(&engine);
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    eventually("both lanes read", || read_all(&rig)).await;
+    rig.sink
+        .unreadable
+        .lock()
+        .unwrap()
+        .extend(["orders".to_owned(), "users".to_owned()]);
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    eventually("the run fails", || task.is_finished()).await;
+    let failed = task.await.unwrap();
+    let Err(error) = failed else {
+        panic!("the run went on: {failed:?}");
+    };
+    assert!(error.to_string().contains("can't be read"), "{error}");
+}
+
+/// The review of #504, m1: a parked lane whose read again fails restages
+/// and reopens, and the run's count of lanes not open goes back to none
+/// (`advance` asserts it while every lane is open).
+#[tokio::test(start_paused = true)]
+async fn a_parked_lane_whose_read_again_fails_leaves_no_lane_counted_unhealthy() {
+    let rig = Rig::new(64);
+    let engine = rig.engine();
+    engine.stage(Continuity::Resumed).await.unwrap();
+    let (task, _control) = spawn(&engine);
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    eventually("both lanes read", || read_all(&rig)).await;
+    rig.sink.block(&users(), true);
+    rig.live(&users(), 1, 1).await;
+    eventually("users parks", || {
+        matches!(
+            engine.lane_health(&lane(users())),
+            LaneHealth::Parked { .. }
+        )
+    })
+    .await;
+    rig.sink
+        .unreadable
+        .lock()
+        .unwrap()
+        .insert("users".to_owned());
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    eventually("users restages", || {
+        matches!(
+            engine.lane_health(&lane(users())),
+            LaneHealth::Restaging { .. }
+        )
+    })
+    .await;
+    rig.sink.unreadable.lock().unwrap().clear();
+    rig.sink.block(&users(), false);
+    eventually("users opens", || {
+        engine.lane_health(&lane(users())).is_open()
+    })
+    .await;
+    eventually("users is written", || rig.applied(&users()) == through(1)).await;
+    rig.live(&orders(), 2, 2).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(!task.is_finished(), "the run goes on");
+    task.abort();
+}
+
+/// The review of #504, m2: a lane taken into the read again because it
+/// opened unread is read once; the read again then reads no lane twice.
+#[tokio::test(start_paused = true)]
+async fn a_lane_taken_in_after_its_restage_is_read_once_and_nothing_twice() {
+    let rig = Rig::new(64);
+    let (engine, task, gate) = restage_held_in_ensure(&rig).await;
+    rig.sink
+        .slow_reads
+        .lock()
+        .unwrap()
+        .insert("users".to_owned(), Duration::from_secs(30));
+    let opened = Instant::now();
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    *rig.sink.ensure_gate.lock().unwrap() = None;
+    gate.add_permits(16);
+    rig.live(&orders(), 7, 7).await;
+    tokio::time::sleep(Duration::from_secs(70)).await;
+    assert!(engine.lane_health(&lane(orders())).is_open());
+    let times = |index| -> Vec<u64> {
+        reads_of(&rig, index, opened)
+            .into_iter()
+            .map(|(at, _)| at)
+            .collect()
+    };
+    assert_eq!(times("users"), [0], "users read once");
+    assert_eq!(times("orders"), [1], "orders read once, as it reopened");
     task.abort();
 }

@@ -765,6 +765,13 @@ impl<'a> Run<'a> {
     /// reindex once nothing is in flight, and start what may start. An error
     /// here is the run's failure: the caller lets the writes in flight finish.
     async fn advance(&mut self) -> Result<()> {
+        // The count of lanes not open drives the loop's fast paths: it is
+        // none whenever every lane is open.
+        debug_assert!(
+            self.unhealthy == 0 || !self.lanes.iter().all(|run| run.health.is_open()),
+            "{} lanes counted unhealthy with every lane open",
+            self.unhealthy
+        );
         // Another process changed the records (a read found it, here or in a
         // flight's staging): the deployment stops, with nothing more granted
         // and the lanes' reads under this stream uncounted.
