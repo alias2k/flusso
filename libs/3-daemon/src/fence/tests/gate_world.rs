@@ -5597,3 +5597,42 @@ fn a_commit_point_gap_settled_behind_a_restaging_lane_ends_at_its_start() {
         0
     );
 }
+
+/// Issue #511, `every_lane_vouches_only_for_what_it_holds` at 50,000 cases,
+/// seed `6481029531395605213`, shrunk: this process applied `orders/primary`
+/// to 115, its stream ended, and another process took the slot from 109 and
+/// dropped the lane's 110 to 125. The wait at 111, before this process opens
+/// again, is right: everything of `orders` at or below 111 is written where
+/// reads see it, or is 110, which this process's own reattach gap already
+/// accepted as lost. The world started the dropped range at 109, counting
+/// that change; it starts it past what a reattach gave up, as it does for a
+/// lane already under a record.
+#[test]
+fn another_process_dropping_a_change_a_reattach_gave_up_takes_nothing_more() {
+    replay(vec![
+        Event::LiveOnlyBesideMoved { lane: 0 },
+        Event::GapOverOwed { lane: 3 },
+        Event::Restart {
+            sink: 0,
+            unreadable: 1,
+        },
+        Event::Open {
+            ok: true,
+            jump: 10,
+            drop: Some(2),
+            rebuild: true,
+        },
+        Event::ReindexThenDetach { lane: 2 },
+        Event::Unheld {
+            lane: 2,
+            rebuild: false,
+            then: 0,
+        },
+        Event::Wait {
+            lane: 2,
+            whole_sink: false,
+            searchable: false,
+            at: 111,
+        },
+    ]);
+}
