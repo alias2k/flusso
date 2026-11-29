@@ -1224,11 +1224,6 @@ fn in_gap(position: &str, from: &str, to: Option<&str>) -> Result<FenceOutcome, 
     })
 }
 
-/// Review of step 3, S3, for `reattach --accept-gap`: the lane vouches as
-/// usual from its attach on and as before up to its detach; a position
-/// inside the gap between them is refused at once, naming the gap. After a
-/// restart the gap is heard from the sink's own records, and refuses the
-/// same positions.
 /// #499's second point. A detach during a rebuild records no place where
 /// reads stood (#498), so its reattach's gap starts at an unknown position
 /// and refuses every position up to its end: one the rebuild's freeze still
@@ -1307,6 +1302,11 @@ async fn a_gap_with_no_start_refuses_up_to_its_end_what_the_detach_still_vouched
     }
 }
 
+/// Review of step 3, S3, for `reattach --accept-gap`: the lane vouches as
+/// usual from its attach on and as before up to its detach; a position
+/// inside the gap between them is refused at once, naming the gap. After a
+/// restart the gap is heard from the sink's own records, and refuses the
+/// same positions.
 #[tokio::test(start_paused = true)]
 async fn a_reattached_lane_vouches_only_from_its_attach() {
     let rig = fence(&["primary"]);

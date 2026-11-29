@@ -4706,8 +4706,6 @@ fn release(slot: &Mutex<Option<Arc<tokio::sync::Semaphore>>>, gate: &tokio::sync
     gate.add_permits(64);
 }
 
-/// The sixth re-check, B-1: the slot is checked immediately before each
-/// request that may erase a record, not once ahead of the awaits before it.
 /// What a test sink keeps of `index`: its record, its marker's gaps, the gap
 /// writes, the ensures and the forgets, as a reattach could change them.
 fn kept_of(sink: &Gate, index: &str) -> String {
@@ -4778,6 +4776,8 @@ async fn a_reattach_refused_for_the_slot_writes_nothing() {
     }
 }
 
+/// The sixth re-check, B-1: the slot is checked immediately before each
+/// request that may erase a record, not once ahead of the awaits before it.
 /// A reattach that passed its check with the slot held waits in
 /// `ensure_index` while the stream ends: its delete is refused, and the
 /// record stays.
