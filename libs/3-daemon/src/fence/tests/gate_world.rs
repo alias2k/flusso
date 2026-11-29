@@ -5492,6 +5492,74 @@ fn a_seed_killed_after_its_alias_moved_beside_a_rebuild_record_stays_detached() 
     );
 }
 
+/// Issue #515: a rebuild's seed killed past its alias move leaves the
+/// record naming the generation the seed dropped. A start with
+/// `--skip-backfill` demotes the rebuild, a delete is dropped while the lane
+/// is detached, a reindex begins another rebuild, a start with `backfill`
+/// off is killed inside its live-only demotion after it put the marker back
+/// on the generation reads see. The next start must not take that
+/// generation, which holds the deleted row's document, for a rebuild's own
+/// and seed it in place.
+#[test]
+fn a_rebuild_is_never_backfilled_into_the_generation_reads_saw_while_it_dropped_changes() {
+    assert_eq!(
+        replay_solo(vec![
+            Event::RestartLost { lane: 2 },
+            Event::Killed {
+                lane: 0,
+                op: 3,
+                after: 1,
+                rebuilding: false,
+                then: 1,
+            },
+            Event::Reindex { sink: 1, index: 0 },
+            Event::Killed {
+                lane: 1,
+                op: 2,
+                after: 2,
+                rebuilding: false,
+                then: 1,
+            },
+        ]),
+        0
+    );
+}
+
+/// Issue #515 as the sweep found it (seed `4732375028986136423`).
+#[test]
+fn a_rebuild_over_a_killed_seed_and_a_killed_demotion_vouches_for_no_deleted_row() {
+    assert_eq!(
+        replay_solo(vec![
+            Event::Killed {
+                lane: 0,
+                op: 1,
+                after: 0,
+                rebuilding: false,
+                then: 2,
+            },
+            Event::ReindexThenDetach { lane: 2 },
+            Event::Seed { lane: 0 },
+            Event::RestartLost { lane: 2 },
+            Event::Killed {
+                lane: 0,
+                op: 3,
+                after: 1,
+                rebuilding: true,
+                then: 1,
+            },
+            Event::Reindex { sink: 1, index: 0 },
+            Event::Killed {
+                lane: 1,
+                op: 2,
+                after: 2,
+                rebuilding: false,
+                then: 1,
+            },
+        ]),
+        0
+    );
+}
+
 /// The review of #498, round 3, m6: the dead end above ends the way its
 /// refusal now says: `backfill = true` on the sink and a start, which
 /// rebuilds the index (no reindex needed).
