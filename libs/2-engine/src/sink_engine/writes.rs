@@ -2388,7 +2388,13 @@ impl<'a> Run<'a> {
                     .owed_seed_returned(landed.flight, result, landed.took)
                     .await;
             }
-            Outcome::Read(found) => return self.read_returned(landed.flight, found).await,
+            Outcome::Read(found) => {
+                if let Some(at) = self.abandoned.iter().position(|id| *id == landed.flight) {
+                    self.abandoned.swap_remove(at);
+                    return Ok(());
+                }
+                return self.read_returned(landed.flight, found).await;
+            }
             Outcome::GaveUp => {
                 if let Some(at) = self.abandoned.iter().position(|id| *id == landed.flight) {
                     self.abandoned.swap_remove(at);
@@ -3365,14 +3371,20 @@ impl<'a> Run<'a> {
         self.reads_pending() && self.unread(lane)
     }
 
-    /// Whether `lane` waits for its records to be read under the opening
-    /// held now: nothing of it is written before (O29).
+    /// Whether `lane` waits for its records to be read: under the opening
+    /// held now (O29), or by a read again still to land for it, even once
+    /// the stream ended meanwhile, as `main`'s read held every lane. Nothing
+    /// of it is written before.
     fn unread(&self, lane: usize) -> bool {
-        self.engine.rereads.may_erase_records()
-            && self
-                .lanes
-                .get(lane)
-                .is_some_and(|run| !self.engine.rereads.current(&run.key))
+        self.lanes.get(lane).is_some_and(|run| {
+            self.lane_reading(lane)
+                || self
+                    .reading_again
+                    .as_ref()
+                    .is_some_and(|again| again.due.contains(&lane))
+                || (self.engine.rereads.may_erase_records()
+                    && !self.engine.rereads.current(&run.key))
+        })
     }
 
     /// Read every index's detach records again: the slot opened since they
