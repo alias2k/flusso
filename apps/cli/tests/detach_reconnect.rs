@@ -795,7 +795,8 @@ async fn a_stop_during_a_failed_reconnect_drains_its_backlog_and_exits_at_once()
     let (code, body) = flusso.wait(&applied, "searchable").await;
     assert_eq!(code, 200, "{body}");
 
-    // The backlog: a change read, its write held.
+    // The backlog: a change read, its write held. Only a write sent after
+    // the rule counts: the one that made `applied` searchable went before.
     let held = alias.clone();
     proxy.rule(move |seen| {
         if seen.bulk_to(&held) {
@@ -804,6 +805,7 @@ async fn a_stop_during_a_failed_reconnect_drains_its_backlog_and_exits_at_once()
             Act::Pass
         }
     });
+    let written = proxy.count(|seen| seen.bulk_to(&alias));
     live::commit(&pool, "UPDATE t SET name = 'in the backlog' WHERE id = 2").await;
     live::eventually(
         "the change's write is held",
@@ -811,7 +813,7 @@ async fn a_stop_during_a_failed_reconnect_drains_its_backlog_and_exits_at_once()
         || {
             let proxy = proxy.clone();
             let alias = alias.clone();
-            async move { proxy.count(|seen| seen.bulk_to(&alias)) > 0 }
+            async move { proxy.count(|seen| seen.bulk_to(&alias)) > written }
         },
     )
     .await;
