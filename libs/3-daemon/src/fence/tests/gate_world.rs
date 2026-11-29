@@ -426,11 +426,44 @@ impl Store {
         let marker_before = meta.documents(of).0.cloned();
         let gaps_before = os_meta::read(marker_before.as_ref(), None, None).gaps;
         let in_place = meta.serving(of).is_some() && meta.active(of) == meta.serving(of);
+        let names_a_generation = marker_before
+            .as_ref()
+            .and_then(|marker| marker.get("active_generation"))
+            .and_then(serde_json::Value::as_u64)
+            .is_some_and(|generation| meta.exists(of, generation));
         let out = write(&mut meta);
         let after = record_in(&meta, of);
         let now = meta.read_by(of);
-        let gaps_after = os_meta::read(meta.documents(of).0, None, None).gaps;
+        let marker_after = meta.documents(of).0.cloned();
+        let gaps_after = os_meta::read(marker_after.as_ref(), None, None).gaps;
         drop(meta);
+        // #499 and the review of #503 (M1): with no stream held, another
+        // process may hold the slot and judge the marker by its stamp and
+        // gaps, as it last read them. So this process adds, settles or drops
+        // no gap then, and stamps no marker another process may have read:
+        // one naming a generation that exists. Its own read's put-back of a
+        // half-moved marker is no write here (`detachment`), and an ensure
+        // writes a marker whole only when it names no existing generation.
+        if ours && !self.holding.holds() {
+            let stamp = |marker: &Option<serde_json::Value>| {
+                marker
+                    .as_ref()
+                    .and_then(|marker| marker.get("stamp"))
+                    .cloned()
+            };
+            if gaps_before != gaps_after {
+                self.violations.lock().unwrap().push(format!(
+                    "the gaps of {of} changed with no stream held: {gaps_before:?} -> \
+                     {gaps_after:?}"
+                ));
+            } else if names_a_generation && stamp(&marker_before) != stamp(&marker_after) {
+                self.violations.lock().unwrap().push(format!(
+                    "{of}'s marker stamped by this process with no stream held: {:?} -> {:?}",
+                    stamp(&marker_before),
+                    stamp(&marker_after)
+                ));
+            }
+        }
         if seed && let Some((_, uuid)) = &now {
             self.seeded_ever.lock().unwrap().insert(uuid.clone());
         }
@@ -1017,19 +1050,11 @@ impl sink::Records for Store {
         if fails == Some(false) {
             return Err(Self::failed(false));
         }
-        let kept = self.peek(of).gaps.len();
+        // No gap is added, settled or dropped with no stream held: judged
+        // by `write_as`, as every marker write is.
         let gaps = self
             .write(of, true, |meta| meta.record_gaps(of, decide, stamp))
             .map_err(sink::SinkError::Write)?;
-        // #499: an operation refused for the slot changes no document. A gap
-        // is added only by a reattach, which is refused with no stream held;
-        // settling or completing one's end changes an entry, never adds one.
-        if !self.holding.holds() && gaps.len() > kept {
-            self.violations.lock().unwrap().push(format!(
-                "a gap added to {of} with no stream held: a reattach refused for the slot \
-                 writes nothing ({gaps:?})"
-            ));
-        }
         if killed == Some(true) {
             self.hang().await;
         }
@@ -1171,6 +1196,17 @@ enum Event {
         jump: u64,
         drop: Option<usize>,
         rebuild: bool,
+    },
+    /// The next attaches the builder makes are published only once this
+    /// process's stream ends (`StreamEnds`): an `Attached` taken under no
+    /// stream (the review of #503, M1).
+    AttachesLate,
+    /// A reattach of `lane` (on the sink that can't backfill) made while the
+    /// slot is held, whose `Attached` arrives once the stream ended, with
+    /// another process holding the slot over `jump`.
+    AttachAfterTheEnd {
+        lane: usize,
+        jump: u64,
     },
     /// This process's stream ends (its walsender dropped), and another
     /// process holds the slot over `jump` before this one's next opening
@@ -1479,6 +1515,33 @@ impl Event {
             rebuild: false,
         };
         match self {
+            Event::AttachAfterTheEnd { lane, jump } => {
+                let index = lane % 2;
+                return vec![
+                    opens.clone(),
+                    Event::Detach { lane, fails: false },
+                    Event::Apply { index },
+                    Event::Elapse,
+                    Event::Elapse,
+                    Event::Unblock { lane },
+                    Event::AttachesLate,
+                    Event::Reattach { sink: 0, index },
+                    Event::Elapse,
+                    Event::StreamEnds {
+                        jump,
+                        drop: None,
+                        rebuild: false,
+                    },
+                    Event::Elapse,
+                    Event::Apply { index },
+                    Event::Elapse,
+                    opens,
+                    Event::Elapse,
+                    Event::Apply { index },
+                    Event::Elapse,
+                    Event::WaitUnwritten { lane },
+                ];
+            }
             Event::HolderFinishes { lane, reattach } => {
                 return vec![
                     Event::StreamEnds {
@@ -2080,6 +2143,8 @@ fn event() -> impl Strategy<Value = Event> {
         2 => (0usize..4).prop_map(|lane| Event::SameDetachElsewhere { lane }),
         2 => (2usize..4, any::<bool>()).prop_map(|(lane, skip)| Event::ReindexThenNoBackfill { lane, skip }),
         4 => killed(),
+        1 => Just(Event::AttachesLate),
+        2 => (0usize..2, 0u64..2).prop_map(|(lane, jump)| Event::AttachAfterTheEnd { lane, jump: jump * 10 }),
     ]
 }
 
@@ -2154,6 +2219,11 @@ struct World {
     /// Every panic an engine task ended with (issue #510): a panic is a
     /// bug, never a failed run the daemon restarts, so it fails the case.
     panics: Vec<String>,
+    /// The attaches the builder made are published only at the next stream
+    /// end (`Event::AttachesLate`).
+    late: bool,
+    /// Those attaches, by lane and attempt, waiting for that end.
+    late_attaches: Vec<(LaneKey, u64)>,
 }
 
 /// One process's pipeline over the stores.
@@ -2271,6 +2341,8 @@ impl World {
             skip_backfill: false,
             committed: vec![Vec::new(); 4],
             panics: Vec::new(),
+            late: false,
+            late_attaches: Vec::new(),
         }
     }
 
@@ -2309,6 +2381,9 @@ impl World {
             .collect();
         replay.sort_by_key(|(_, at)| *at);
         self.holding.holds.store(false, Ordering::SeqCst);
+        // An attach of the stopped process's builder dies with it.
+        self.late = false;
+        self.late_attaches.clear();
         let pipeline = Pipeline::new(confirmed, &self.stores, self.skip_backfill);
         self.source = pipeline.source;
         self.progress = pipeline.progress;
@@ -2449,7 +2524,11 @@ impl World {
                             self.attached[lane].push(self.tick);
                             self.attached_at[lane].push((self.tick, self.horizon));
                         }
-                        self.send(&key, LaneItem::Attached { attempt });
+                        if self.late {
+                            self.late_attaches.push((key, attempt));
+                        } else {
+                            self.send(&key, LaneItem::Attached { attempt });
+                        }
                     }
                     Request::Backfill {
                         index,
@@ -3069,6 +3148,12 @@ impl World {
     /// This process opens its stream at `start`; a failed opening leaves its
     /// capture closed, as a failed `live()` leaves no stream.
     async fn open(&mut self, ok: bool, start: u64) -> std::result::Result<(), ()> {
+        // An attach published late with no stream end since: published as
+        // it would have been, before this opening.
+        self.late = false;
+        for (key, attempt) in std::mem::take(&mut self.late_attaches) {
+            self.send(&key, LaneItem::Attached { attempt });
+        }
         // A commit point a process reached as it was stopped (a reattach a
         // released hold let go on) is settled by this opening's read.
         self.note_reattach_commits();
@@ -3194,6 +3279,17 @@ async fn run(events: Vec<Event>, solo: bool) -> std::result::Result<usize, TestC
             } => {
                 world.rereads.closed();
                 world.holding.holds.store(false, Ordering::SeqCst);
+                // An `Attached` published under the stream that ended is
+                // taken after it, while the capture still places the lanes
+                // (Postgres's keeps its positions across streams).
+                world.late = false;
+                let late = std::mem::take(&mut world.late_attaches);
+                if !late.is_empty() {
+                    for (key, attempt) in late {
+                        world.send(&key, LaneItem::Attached { attempt });
+                    }
+                    world.settle().await;
+                }
                 world.source.close();
                 let start = world.horizon + jump;
                 if jump > 0 {
@@ -3201,6 +3297,7 @@ async fn run(events: Vec<Event>, solo: bool) -> std::result::Result<usize, TestC
                 }
                 world.horizon = start;
             }
+            Event::AttachesLate => world.late = true,
             Event::Detach { lane, fails } => {
                 let store = &world.stores[World::sink_of(lane)];
                 let of = World::index_of(lane).to_owned();
@@ -3326,7 +3423,8 @@ async fn run(events: Vec<Event>, solo: bool) -> std::result::Result<usize, TestC
             | Event::LiveOnlyBesideMoved { .. }
             | Event::ReindexThenDetach { .. }
             | Event::Killed { .. }
-            | Event::ReindexThenNoBackfill { .. } => {
+            | Event::ReindexThenNoBackfill { .. }
+            | Event::AttachAfterTheEnd { .. } => {
                 unreachable!("expanded before the run")
             }
             Event::WaitNewest { .. }
@@ -3685,6 +3783,8 @@ fn solo_event() -> impl Strategy<Value = Event> {
         2 => (2usize..4).prop_map(|lane| Event::ReindexThenDetach { lane }),
         2 => (2usize..4, any::<bool>()).prop_map(|(lane, skip)| Event::ReindexThenNoBackfill { lane, skip }),
         4 => killed(),
+        1 => Just(Event::AttachesLate),
+        2 => (0usize..2).prop_map(|lane| Event::AttachAfterTheEnd { lane, jump: 0 }),
     ]
 }
 
@@ -5665,4 +5765,15 @@ fn a_reattach_refused_for_the_slot_writes_no_gap() {
         },
         Event::LiveOnlyBesideMoved { lane: 1 },
     ]);
+}
+
+/// The review of #503, M1: a reattach made while the slot is held, its
+/// `Attached` taken once the stream ended. The attach writes no gap end with
+/// no stream held; the next read while the slot is held settles it.
+#[test]
+fn an_attached_taken_after_the_stream_ended_writes_no_gap_end() {
+    for jump in [0, 10] {
+        replay(vec![Event::AttachAfterTheEnd { lane: 0, jump }]);
+    }
+    replay_solo(vec![Event::AttachAfterTheEnd { lane: 0, jump: 0 }]);
 }
