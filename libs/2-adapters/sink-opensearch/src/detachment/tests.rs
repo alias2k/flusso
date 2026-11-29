@@ -575,6 +575,68 @@ async fn a_rebuild_nothing_recorded_is_told_by_the_alias() {
     assert_eq!(stub.lines(), ["POST /flusso_meta/_mget"]);
 }
 
+/// Issue #515: beside a record, an unseeded marker no detach moved, off the
+/// generation the record names, is judged against the one the alias serves,
+/// asked once: on it, the marker is on serving. A marker on the record's
+/// generation, a seeded one or a moved one asks nothing more.
+#[tokio::test]
+async fn a_marker_off_its_records_generation_is_judged_by_the_alias() {
+    let record = || {
+        found(
+            DETACH,
+            json!({ "state": "rebuilding", "live_only": false, "serving": 1, "attempts": 2 }),
+        )
+    };
+    let marker = |doc: Value| found(ALIAS, doc);
+    for (serves, at) in [
+        (
+            json!({ "users_00000001_2": { "aliases": { ALIAS: {} } } }),
+            sink::MarkerAt::Serving { seeded: false },
+        ),
+        (
+            json!({ "users_00000001_1": { "aliases": { ALIAS: {} } } }),
+            sink::MarkerAt::Newer { seeded: false },
+        ),
+    ] {
+        let alias = serves.to_string();
+        let (stub, read) = read(move |line, _| {
+            if line.starts_with("GET /_alias/") {
+                (200, alias.clone())
+            } else {
+                mget([
+                    marker(json!({ "active_generation": 2, "seeded": false })),
+                    record(),
+                    missing(STUCK),
+                ])
+            }
+        })
+        .await;
+        assert_eq!(read.unwrap().marker, Some(at), "{serves}");
+        assert_eq!(
+            stub.lines(),
+            ["POST /flusso_meta/_mget", "GET /_alias/users_00000001"],
+            "{serves}"
+        );
+    }
+    for doc in [
+        json!({ "active_generation": 1, "seeded": false, "uuid": "u1" }),
+        json!({ "active_generation": 2, "seeded": true, "uuid": "u2" }),
+        json!({
+            "active_generation": 2, "seeded": false,
+            "detaching_from": { "generation": 1, "seeded": true, "uuid": "u1" },
+        }),
+    ] {
+        let found_marker = marker(doc.clone());
+        let (stub, read) = read(move |line, _| {
+            assert!(!line.starts_with("GET /_alias/"), "{line}");
+            mget([found_marker.clone(), record(), missing(STUCK)])
+        })
+        .await;
+        read.unwrap();
+        assert_eq!(stub.lines(), ["POST /flusso_meta/_mget"], "{doc}");
+    }
+}
+
 /// The review of #498, round 2, B1: a detach of a rebuild that died after
 /// moving the marker leaves `detaching_from` naming the rebuild's unseeded
 /// generation. The read puts the marker back there, and reports what it

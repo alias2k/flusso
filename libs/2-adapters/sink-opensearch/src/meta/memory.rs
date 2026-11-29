@@ -731,6 +731,80 @@ mod tests {
         assert!(put_back > 0, "some read puts the marker back");
     }
 
+    /// A rebuild of generation 1 into generation 2 whose seed was killed
+    /// past its alias move: reads see 2, 1 is gone, the marker is still the
+    /// rebuild's, and the record still names 1.
+    fn a_seed_killed_past_its_alias_move() -> MemoryMeta {
+        let mut meta = MemoryMeta::default();
+        meta.ensure("users", &stamp());
+        meta.seed("users", &stamp(), true).unwrap();
+        meta.detach("users", &sink::Detach::new("blocked").stamp(stamp()), "now")
+            .unwrap();
+        meta.begin_rebuild("users", &stamp(), "now").unwrap();
+        meta.ensure("users", &stamp());
+        meta.die_after(1);
+        meta.seed("users", &stamp(), true).unwrap_err();
+        assert_eq!(meta.serving("users"), Some(2));
+        assert!(!meta.exists("users", 1));
+        meta
+    }
+
+    /// Issue #515: the first read after a seed killed past its alias move
+    /// still finds the rebuild under way, so a start that can backfill
+    /// resumes it in place: its generation holds every write since the
+    /// rebuild began.
+    #[test]
+    fn a_seed_killed_past_its_alias_move_still_reads_as_its_rebuild() {
+        let mut meta = a_seed_killed_past_its_alias_move();
+        let read = meta.read("users", &stamp()).unwrap();
+        assert_eq!(
+            read.record,
+            Some(sink::DetachRecord::Rebuilding { live_only: false })
+        );
+        assert_eq!(read.marker, Some(sink::MarkerAt::Newer { seeded: false }));
+    }
+
+    /// Issue #515: a demotion of that rebuild names the generation reads see,
+    /// so a live-only demotion killed after its put-back leaves a marker the
+    /// next read finds on serving, never a rebuild's own generation.
+    #[test]
+    fn a_demotion_after_a_seed_killed_past_its_alias_move_names_what_reads_see() {
+        for live_only in [false, true] {
+            let mut meta = a_seed_killed_past_its_alias_move();
+            meta.demote("users", live_only, &stamp(), "now").unwrap();
+            let (_, record) = meta.documents("users");
+            assert_eq!(record.unwrap()["serving"], 2, "live only {live_only}");
+        }
+        let mut meta = a_seed_killed_past_its_alias_move();
+        meta.demote("users", false, &stamp(), "now").unwrap();
+        meta.begin_rebuild("users", &stamp(), "now").unwrap();
+        meta.ensure("users", &stamp());
+        meta.die_after(2);
+        meta.demote("users", true, &stamp(), "now").unwrap_err();
+        assert_eq!(meta.active("users"), Some(2), "put back on what reads see");
+        let read = meta.read("users", &stamp()).unwrap();
+        assert_eq!(
+            read.record,
+            Some(sink::DetachRecord::Rebuilding { live_only: false })
+        );
+        assert_eq!(read.marker, Some(sink::MarkerAt::Serving { seeded: false }));
+    }
+
+    /// Issue #515: a record written before the fix still names the generation
+    /// a killed seed dropped. A marker put back on the generation reads see
+    /// beside it reads as on serving, judged against the alias.
+    #[test]
+    fn a_marker_put_back_beside_a_record_naming_a_dropped_generation_is_on_serving() {
+        let mut meta = a_seed_killed_past_its_alias_move();
+        meta.put("users", meta::whole_marker(2, false, None), Some(&stamp()));
+        let read = meta.read("users", &stamp()).unwrap();
+        assert_eq!(
+            read.record,
+            Some(sink::DetachRecord::Rebuilding { live_only: false })
+        );
+        assert_eq!(read.marker, Some(sink::MarkerAt::Serving { seeded: false }));
+    }
+
     /// B-1: a seed of the generation the alias already served keeps the
     /// gaps; a seed of a generation created since drops them.
     #[test]

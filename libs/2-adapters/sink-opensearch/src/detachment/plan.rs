@@ -1032,6 +1032,114 @@ mod tests {
         assert!(!rebuild(&first, None, Some(2)));
     }
 
+    /// Where the read of `marker` beside `record` says the marker stands,
+    /// the alias serving `serving` when the read asks for it.
+    fn standing(marker: &Value, record: &Value, serving: Option<u64>) -> Option<MarkerAt> {
+        let read = reading(Some(marker), Some(record), Some("7:1"));
+        let asked = read.asks_serving().and(serving);
+        read.serving(asked).marker
+    }
+
+    /// Issue #515: a record's `serving` is only where reads stood when it was
+    /// first written. An unseeded marker no detach moved, off that
+    /// generation, is judged against the generation the alias serves: on it,
+    /// the marker is on serving (a rebuild's own generation is never one
+    /// reads see), so the rebuilding record beside it is detached again, not
+    /// backfilled in place.
+    #[test]
+    fn a_marker_on_the_generation_the_alias_serves_beside_a_record_naming_another_is_on_serving() {
+        let put_back = json!({ "active_generation": 2, "seeded": false });
+        let rebuilding = record("rebuilding", false, 1);
+        let detached = record("detached", false, 1);
+        for record in [&rebuilding, &detached] {
+            assert_eq!(
+                standing(&put_back, record, Some(2)),
+                Some(MarkerAt::Serving { seeded: false }),
+                "{record}"
+            );
+            assert_eq!(
+                standing(&put_back, record, Some(1)),
+                Some(MarkerAt::Newer { seeded: false }),
+                "a rebuild's own generation, reads still on the record's: {record}"
+            );
+            assert_eq!(
+                standing(&put_back, record, None),
+                Some(MarkerAt::Newer { seeded: false }),
+                "nothing serves: {record}"
+            );
+        }
+        assert_eq!(
+            reading(Some(&put_back), Some(&rebuilding), None).asks_serving(),
+            Some(2)
+        );
+        // No alias read where the record already places the marker.
+        let on_the_record = record("rebuilding", false, 2);
+        assert_eq!(
+            reading(Some(&put_back), Some(&on_the_record), None).asks_serving(),
+            None
+        );
+        let seeded = json!({ "active_generation": 2, "seeded": true });
+        assert_eq!(
+            reading(Some(&seeded), Some(&rebuilding), None).asks_serving(),
+            None,
+            "seeded: a finished rebuild, by the marker alone"
+        );
+        // A rebuild's marker, moved by its detach, keeps reading as moved
+        // wherever the alias stands: the first start after its seed was
+        // killed past the alias move resumes the complete rebuild in place.
+        let killed_seed = json!({
+            "active_generation": 2, "seeded": false,
+            "detaching_from": { "generation": 1, "seeded": true, "uuid": "u1" },
+        });
+        assert_eq!(
+            reading(Some(&killed_seed), Some(&rebuilding), None).asks_serving(),
+            None
+        );
+        assert_eq!(
+            standing(&killed_seed, &rebuilding, Some(2)),
+            Some(MarkerAt::Newer { seeded: false })
+        );
+    }
+
+    /// Issue #515: a rebuild and a demotion write the record's `serving` from
+    /// the generation the alias serves, never a copy of the field read: a
+    /// seed killed past its alias move dropped the generation it named.
+    #[test]
+    fn a_rebuild_or_a_demotion_records_the_generation_the_alias_serves() {
+        let killed_seed = json!({
+            "active_generation": 2, "seeded": false, "uuid": "u2",
+            "detaching_from": { "generation": 1, "seeded": true, "uuid": "u1" },
+        });
+        let rebuilding = record("rebuilding", false, 1);
+        let detached = record("detached", false, 1);
+        let records_of = |plan: &Plan| -> Vec<Value> {
+            plan.steps
+                .iter()
+                .filter_map(|step| match step {
+                    Step::Record(doc) => Some(doc["serving"].clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let read = kept(&killed_seed, Some(&rebuilding), 2, &[2]);
+        for live_only in [false, true] {
+            let plan = demote(&read, live_only).unwrap();
+            assert_eq!(records_of(&plan), [json!(2)], "live only {live_only}");
+            assert!(
+                !plan.steps.contains(&Step::Delete(2)),
+                "live only {live_only}"
+            );
+        }
+        let (plan, _) = begin_rebuild(&kept(&killed_seed, Some(&detached), 2, &[2])).unwrap();
+        assert_eq!(records_of(&plan), [json!(2)]);
+        // The alias unknown: the record keeps what it said.
+        let unknown = Kept {
+            serving: None,
+            ..kept(&killed_seed, Some(&rebuilding), 2, &[2])
+        };
+        assert_eq!(records_of(&demote(&unknown, false).unwrap()), [json!(1)]);
+    }
+
     /// The review of #498, round 2, B1: what a read reports describes the
     /// documents as it left them. Over every marker, record and generation
     /// the alias serves the plan tests use, a read that puts the marker back
