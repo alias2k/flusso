@@ -6417,3 +6417,58 @@ async fn an_attached_taken_after_the_stream_ended_writes_its_gap_end_only_once_h
     assert!(end >= 3, "settled at or past the attach: {settled:?}");
     task.abort();
 }
+
+/// The second review of #503, F1: an `Attached` taken once the stream
+/// ended, its end refused at the gate, and the lane applies 4 and 5 (which
+/// this process vouches for) before the slot is held again. The read while
+/// the slot is held writes the end at the attach, 3, not where the lane
+/// stands then: nothing the lane applied is refused afterwards.
+#[tokio::test(start_paused = true)]
+async fn the_settle_of_a_refused_attach_end_writes_the_attach_place() {
+    let rig = Rig::new(64);
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    let (engine, task, control) = detached_live_only(&rig).await;
+    control.send(reattach(users())).await.unwrap();
+    let stream::Request::Attach { attempt, .. } = next_request(&rig).await else {
+        panic!("the reattach asks for its attach");
+    };
+    let written = rig.sink.gaps.lock().unwrap().clone();
+    rig.rereads.closed();
+    rig.progress.routed(Position::new(3));
+    assert_eq!(
+        rig.progress.attach(&lane(users()), attempt),
+        crate::Attach::Attached
+    );
+    publish(&rig, LaneItem::Attached { attempt }).await;
+    eventually("the lane opens", || {
+        engine.lane_health(&lane(users())).is_open()
+    })
+    .await;
+    rig.live(&users(), 4, 4).await;
+    rig.live(&users(), 5, 5).await;
+    eventually("the lane is written", || {
+        rig.applied(&users()) == through(5)
+    })
+    .await;
+    rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    eventually("the end is written once the slot is held", || {
+        rig.sink.gaps.lock().unwrap().len() > written.len()
+    })
+    .await;
+    assert_eq!(
+        rig.sink.gaps.lock().unwrap().last().cloned(),
+        Some(("users".to_owned(), vec![gap(Some("1"), Some("3"))])),
+        "the end is the attach's place"
+    );
+    assert_eq!(
+        rig.heard
+            .gaps
+            .lock()
+            .unwrap()
+            .last()
+            .map(|(_, gaps, _)| gaps.clone()),
+        Some(vec![gap(Some("1"), Some("3"))]),
+        "the fence keeps vouching for what the lane applied"
+    );
+    task.abort();
+}
