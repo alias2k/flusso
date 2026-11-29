@@ -1994,9 +1994,19 @@ is the one concrete piece.
   `Erasing::record_gaps`, as is a read's settle in `known_gaps`: no gap list changes with no stream
   held, the review of #503, M1; a failure fails the run and the restage completes it). An `Attached`
   taken once the stream ended is still taken (the builder routes the lane's items to it), its end
-  left open in the records until the next read while the slot is held settles it where the lane
-  stands, at or past the attach (guards: `tests::detach`'s
-  `an_attached_taken_after_the_stream_ended_writes_its_gap_end_only_once_held`, the world's
+  left open in the records; the next read while this process holds the slot writes the attach's
+  place it remembers (`SinkEngine::refused_ends`: the gate passes only with the records as this
+  process knows them), and a later process, with no memory, settles it where its lane stands, at or
+  past the attach (the second review of #503, F1). A refusal's line names its reason
+  (`NotHeld::reason`). An `ensure_index` recording a generation's uuid keeps the marker's stamp
+  (`set_uuid`, F2: the holder reads the marker as it last read it). Guards: `tests::detach`'s
+  `an_attached_taken_after_the_stream_ended_writes_its_gap_end_only_once_held`,
+  `the_settle_of_a_refused_attach_end_writes_the_attach_place`,
+  `a_refused_attach_end_settled_by_a_later_process_is_where_its_lane_stands`,
+  `a_refused_attach_end_is_not_written_over_another_processs_change`,
+  `a_settle_refused_at_the_gate_writes_nothing_and_says_why`,
+  `an_attach_end_refused_for_unreadable_records_*`; the adapter's
+  `whole_marker_writes_carry_their_stamp_and_partial_ones_keep_it`; the world's
   `an_attached_taken_after_the_stream_ended_writes_no_gap_end`, `AttachesLate`/`AttachAfterTheEnd`,
   and its rule that this process changes no gap and stamps no marker naming an existing generation
   with no stream held). The gaps live in the seed marker (`gaps: [{from, to}]`, OpenSearch `_update`;
