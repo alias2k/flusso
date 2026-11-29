@@ -2149,22 +2149,39 @@ is the one concrete piece.
   before its marker write; `begin_rebuild`/`demote` delete generations before their conditional
   writes), and the time before this process notices Postgres dropped its walsender. **The read
   again:** after every opening, only while the slot is held, `Run::read_again` reads each lane's
-  records in a flight of its own (`Outcome::Read`, at most `STAGE_CONCURRENCY` out, no write slot)
-  and decides each when it lands (`read_landed`) with the function staging uses
+  records in a flight of its own (`Outcome::Read`, all at once with no bound: one small request per
+  index, once per opening, where a bound queued every lane behind the slow ones; no write slot) and
+  decides each when it lands (`read_landed`) with the function staging uses
   (`decide`/`act_on_records`); another process's rebuild is taken over only at a process's first
-  staging. Nothing of a lane is granted, seeded or substituted until its own read under the held
-  opening (`Run::unread`, checked in `pick`, `runnable_complete` and `awaits_a_substitute`), so one
-  index's slow read holds only its lane (#502); a failed read restages that lane alone with
-  ensure's rules (`left_unread`, #471's rule), never the sink's run. A lane's read waits while a write
-  of its records is out (`records_in_flight`), and its reattach, owed rebuild, detach, clear,
-  restage and `Attached` wait for its read (`lane_reading`). A lane stored open while unread
-  (`store_lane`, `opened_unread`) is read in the same go (`ReadAgain.taken`). The daemon's first
-  staging is unchanged: it still ends only when every index is staged or set aside (#120's order,
-  and the startup backfill coalescing), so a start whose one index's meta read retries holds its
-  siblings for that read's bound (24 s), where a reconnect holds them for nothing. Guards:
-  `tests::detach`'s `after_an_opening_a_slow_records_read_holds_only_its_own_lane`,
+  staging. A read still out for an earlier opening is given up (`give_up_reads_before`, aborted,
+  landing as `Outcome::GaveUp`), so the lane is read under the new one at once. Nothing of a lane is
+  granted, seeded or substituted until its own read under the held opening (`Run::unread`, checked
+  in `pick`, `runnable_complete` and `awaits_a_substitute`), and its owed seed, detach, clear,
+  reattach and owed rebuild wait for it too (`waits_for_its_read`), so one index's slow read holds
+  only its lane (#502). Read failures are decided when the read again ends (`read_again_done`): a
+  failed lane is restaged alone with ensure's rules (`left_unread`, #471's rule), but when every
+  lane's read failed with the same `SinkError` variant (`same_kind`: the destination down, a refused
+  login) the sink's run fails, as before #502, for the daemon's backoff and `last_error`; a detached
+  lane's failure leaves it unread (`given_up`). A lane's read starts only once no write of its
+  records is out (`records_in_flight`; a checkpoint starting while it is out is harmless, the read
+  being judged by who wrote), and its restage and `Attached` wait for its read (`lane_reading`). A
+  lane stored open while unread (`store_lane`, `opened_unread`) is read in the same go, which clears
+  `opened_unread` (`unread_taken_in`), so no second full read follows. `advance` asserts (debug)
+  that no lane counts unhealthy while every lane is open. The daemon's first staging is unchanged:
+  it still ends only when every index is staged or set aside (#120's order, and the startup
+  backfill coalescing), so a start whose one index's meta read retries holds its siblings for that
+  read's bound (24 s), where a reconnect holds them for nothing. Guards: `tests::detach`'s
+  `after_an_opening_a_slow_records_read_holds_only_its_own_lane`,
   `after_an_opening_a_failed_records_read_restages_its_lane_alone`,
-  `a_restaged_lane_is_read_again_on_its_own_while_a_siblings_read_takes_long`, and
+  `a_restaged_lane_is_read_again_on_its_own_while_a_siblings_read_takes_long`,
+  `a_lane_whose_read_is_out_is_not_written_until_it_lands`, the ten-lane
+  `a_lane_past_the_staging_bound_is_read_without_waiting_for_slower_ones` and
+  `a_lanes_clear_waits_for_its_own_read_past_the_staging_bound`,
+  `a_read_left_from_an_earlier_opening_gives_way_to_the_new_one`,
+  `after_an_opening_every_lanes_read_failing_alike_fails_the_sinks_run`,
+  `a_parked_lane_whose_read_again_fails_leaves_no_lane_counted_unhealthy`,
+  `a_lane_taken_in_after_its_restage_is_read_once_and_nothing_twice`; the world's per-index read hold
+  (`HoldRead`, `OneReadHeld`, pinned `one_lanes_held_read_holds_only_that_lane`); and
   `detach_reconnect`'s item 17 (a `503`, a read block and a closed meta index). The fence keeps a
   rebuild across a detach heard again; `on_lane_rebuild` with none ends it. Still open, as on
   `main`: a late plain write from a process whose walsender Postgres dropped before it noticed

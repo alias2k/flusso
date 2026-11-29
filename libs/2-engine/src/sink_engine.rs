@@ -43,12 +43,13 @@
 //!   which the daemon doesn't restart. One deployment never meets it.
 //! - **What the records say is read again once the slot is held.** After
 //!   every opening, and only while the slot is held, the run reads each
-//!   lane's records (`Run::read_again`), each lane in a flight of its own,
-//!   deciding from them with the same function staging uses (`decide`,
-//!   executed by `act_on_records`) when that lane's read lands. Nothing of a
-//!   lane is written before its own read, and nothing else waits for it: a
-//!   slow read holds only its lane, and a failed one stages that lane again
-//!   on its own (#502). A lane stored open while its records count only for
+//!   lane's records (`Run::read_again`), every lane at once, each in a
+//!   flight of its own, deciding from them with the same function staging
+//!   uses (`decide`, executed by `act_on_records`) when that lane's read
+//!   lands. Nothing of a lane starts before its own read, and nothing else
+//!   waits for it: a slow read holds only its lane, and a failed one stages
+//!   that lane again on its own, unless every lane's read failed alike,
+//!   which fails the sink's run (#502). A lane stored open while its records count only for
 //!   an earlier stream (a restage, reindex or attach that spanned an
 //!   opening: `store_lane`) is read in the same go, before anything of it is
 //!   granted (`grant_once_read`, and `substituted` for a substitute, written
