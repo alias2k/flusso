@@ -102,40 +102,26 @@ impl MemoryMeta {
     /// The adapter's `record_uuid`: `uuid` recorded on the marker only while
     /// it still names `generation` and records no uuid (m-B); else nothing,
     /// and the next ensure records the live uuid of what the marker names.
-    fn record_uuid(&mut self, alias: &str, generation: u64, uuid: &str, stamp: &Stamp) {
-        self.set_uuid(alias, generation, uuid, None, stamp);
+    fn record_uuid(&mut self, alias: &str, generation: u64, uuid: &str) {
+        self.set_uuid(alias, generation, uuid, None);
     }
 
     /// `uuid` recorded in place of `stale`, as the adapter's `adopt_uuid`:
-    /// the marker written whole, with `stamp`.
-    fn set_uuid(
-        &mut self,
-        alias: &str,
-        generation: u64,
-        uuid: &str,
-        stale: Option<&str>,
-        stamp: &Stamp,
-    ) {
+    /// the marker keeps the stamp it was read with.
+    fn set_uuid(&mut self, alias: &str, generation: u64, uuid: &str, stale: Option<&str>) {
         let names = self.active(alias) == Some(generation);
         let recorded = self
             .doc(alias)
             .and_then(|marker| marker.get("uuid"))
             .filter(|uuid| !uuid.is_null())
             .and_then(Value::as_str);
-        if names
-            && recorded.is_none_or(|recorded| Some(recorded) == stale)
-            && let Some((mut doc, _)) = self.docs.get(alias).cloned()
-        {
-            if let Some(fields) = doc.as_object_mut() {
-                fields.insert("uuid".to_owned(), Value::from(uuid));
-            }
-            self.put(alias, doc, Some(stamp));
+        if names && recorded.is_none_or(|recorded| Some(recorded) == stale) {
+            self.update_marker(alias, "uuid", Value::from(uuid));
         }
     }
 
     /// A partial `_update` of one field of the marker: a new version, the
     /// stamp kept.
-    #[cfg(test)]
     fn update_marker(&mut self, alias: &str, key: &str, value: Value) {
         if let Some((doc, _)) = self.docs.get(alias).cloned() {
             let mut doc = doc;
@@ -401,7 +387,7 @@ impl MemoryMeta {
             if steps.next().is_err() {
                 return created(Some(uuid));
             }
-            self.record_uuid(alias, generation, &uuid, stamp);
+            self.record_uuid(alias, generation, &uuid);
             live = Some(uuid);
         } else if marker.is_none() {
             self.put(
@@ -410,11 +396,11 @@ impl MemoryMeta {
                 Some(stamp),
             );
         } else if let (Some(stale), Some(uuid)) = (&adopted, live.clone()) {
-            self.set_uuid(alias, generation, &uuid, Some(stale), stamp);
+            self.set_uuid(alias, generation, &uuid, Some(stale));
         } else if recorded.is_none()
             && let Some(uuid) = live.clone()
         {
-            self.record_uuid(alias, generation, &uuid, stamp);
+            self.record_uuid(alias, generation, &uuid);
         }
         if seeded || first {
             self.serving.insert(alias.to_owned(), generation);

@@ -411,15 +411,21 @@ impl OpensearchSink {
     /// `ensure_index` would delete the generation it names). A marker that
     /// moved meanwhile is left as it is: the next ensure records the uuid of
     /// what it names.
+    ///
+    /// The marker keeps the stamp it was read with (the review of #503, F2):
+    /// the uuid records a fact about the generation, not this process's
+    /// decision, and loosens nothing. Stamped by the caller, a uuid recorded
+    /// by a process without the slot would read, to the process holding it,
+    /// as another's change, and stop it. A read never relies on the stamp to
+    /// notice a uuid: `known` judges a marker by its stamp and gaps, and each
+    /// ensure reads the uuid afresh.
     pub(crate) async fn record_uuid(
         &self,
         hash_alias: &str,
         generation: u64,
         uuid: &str,
-        stamp: Option<&Stamp>,
     ) -> Result<()> {
-        self.set_uuid(hash_alias, generation, uuid, None, stamp)
-            .await
+        self.set_uuid(hash_alias, generation, uuid, None).await
     }
 
     /// Record `uuid` in place of `stale`, the uuid the marker named for
@@ -433,9 +439,8 @@ impl OpensearchSink {
         generation: u64,
         uuid: &str,
         stale: &str,
-        stamp: Option<&Stamp>,
     ) -> Result<()> {
-        self.set_uuid(hash_alias, generation, uuid, Some(stale), stamp)
+        self.set_uuid(hash_alias, generation, uuid, Some(stale))
             .await
     }
 
@@ -445,7 +450,6 @@ impl OpensearchSink {
         generation: u64,
         uuid: &str,
         stale: Option<&str>,
-        stamp: Option<&Stamp>,
     ) -> Result<()> {
         for _ in 0..CONFLICT_ROUNDS {
             let Kept { marker, .. } = self.read_kept(hash_alias).await?;
@@ -465,13 +469,13 @@ impl OpensearchSink {
             if !names || recorded.is_some_and(|recorded| Some(recorded) != stale) {
                 return Ok(());
             }
+            let kept = super::read_stamp(&found.source);
             let mut doc = found.source.clone();
             if let Some(fields) = doc.as_object_mut() {
-                fields.remove("stamp");
                 fields.insert("uuid".to_owned(), Value::from(uuid));
             }
             if let Written::Done = self
-                .put_if(hash_alias, &doc, marker.as_ref(), stamp)
+                .put_if(hash_alias, &doc, marker.as_ref(), kept.as_ref())
                 .await?
             {
                 return Ok(());

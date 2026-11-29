@@ -690,8 +690,7 @@ impl OpensearchSink {
                     "{index} was created but is gone again"
                 )));
             };
-            self.record_uuid(&hash_alias, generation, uuid, stamp)
-                .await?;
+            self.record_uuid(&hash_alias, generation, uuid).await?;
         }
 
         // Persist the active generation and its uuid, so a resumed run
@@ -707,13 +706,12 @@ impl OpensearchSink {
                 self.rewrite_marker(&hash_alias, generation, live.as_deref(), stamp)
                     .await?;
             } else if let (Some(stale), Some(uuid)) = (&adopted, &live) {
-                self.adopt_uuid(&hash_alias, generation, uuid, stale, stamp)
+                self.adopt_uuid(&hash_alias, generation, uuid, stale)
                     .await?;
             } else if recorded.is_none()
                 && let Some(uuid) = &live
             {
-                self.record_uuid(&hash_alias, generation, uuid, stamp)
-                    .await?;
+                self.record_uuid(&hash_alias, generation, uuid).await?;
             }
         }
 
