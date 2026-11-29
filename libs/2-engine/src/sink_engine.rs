@@ -1046,7 +1046,10 @@ impl SinkEngine {
     /// - a `to` becomes where the lane stands now: everything after it
     ///   reaches the lane while this process holds the slot, and the lane has
     ///   landed nothing since its attach, so the gap still covers what was
-    ///   dropped;
+    ///   dropped. Never below the gap's start: where reads stood at the
+    ///   detach can lie past the slot's position, another lane holding it
+    ///   behind, and the stream then redelivers everything the lane dropped,
+    ///   so it lost nothing and the gap ends at its start, empty (#510);
     /// - a `from` becomes unknown: the gap then reaches back from its `to`,
     ///   refusing only positions at or before it, all in the past.
     ///
@@ -1071,6 +1074,18 @@ impl SinkEngine {
         };
         let held = settle && self.rereads.holding();
         let place = if held { self.place(&lane) } else { None };
+        let at_or_past = |from: &Option<String>, place: &String| match from {
+            Some(from)
+                if self
+                    .positions
+                    .as_ref()
+                    .and_then(|positions| positions.compare(from, place))
+                    == Some(std::cmp::Ordering::Greater) =>
+            {
+                from.clone()
+            }
+            _ => place.clone(),
+        };
         let Some(place) = place.filter(|_| unsettled(&gaps)) else {
             // Left for the next read while the slot is held; one made then
             // whose source can't place the lane leaves it (no loop).
@@ -1091,7 +1106,7 @@ impl SinkEngine {
                                 gap.from = None;
                             }
                             if !readable(&gap.to) {
-                                gap.to = Some(place.clone());
+                                gap.to = Some(at_or_past(&gap.from, &place));
                             }
                             gap
                         })
@@ -1099,9 +1114,6 @@ impl SinkEngine {
                 })
             })
             .await?;
-        // The source answers a lane that routed nothing at or past where its
-        // stream started (`Landed::Idle`'s contract): a settled end is never
-        // below its gap's start.
         debug_assert!(
             settled.iter().all(|gap| match (&gap.from, &gap.to) {
                 (Some(from), Some(to)) =>

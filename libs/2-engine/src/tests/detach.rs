@@ -3461,9 +3461,10 @@ async fn a_staging_while_the_stream_is_closed_never_settles_a_gap_end() {
         rig.sink.gaps.lock().unwrap()
     );
     rig.rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+    // The stream started behind the gap's start: settled there (#510).
     eventually("settled once the slot is held", || {
         rig.sink.gaps.lock().unwrap().as_slice()
-            == [("users".to_owned(), vec![gap(Some("1"), Some("nothing"))])]
+            == [("users".to_owned(), vec![gap(Some("1"), Some("1"))])]
     })
     .await;
     task.abort();
@@ -3590,9 +3591,10 @@ async fn a_restaging_while_the_slot_is_held_settles_the_gap_without_a_new_openin
         "a staging never settles"
     );
     let (task, _control) = spawn(&engine);
+    // The stream started behind the gap's start: settled there (#510).
     eventually("settled by the run", || {
         rig.sink.gaps.lock().unwrap().as_slice()
-            == [("users".to_owned(), vec![gap(Some("1"), Some("nothing"))])]
+            == [("users".to_owned(), vec![gap(Some("1"), Some("1"))])]
     })
     .await;
     task.abort();
