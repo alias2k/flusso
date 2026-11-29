@@ -1175,7 +1175,7 @@ impl SinkEngine {
             refused
                 .iter()
                 .find(|ours| ours.from == gap.from && readable(&ours.to))
-                .and_then(|ours| self.not_below_start(&gap.from, ours.to.clone()))
+                .and_then(|ours| ours.to.clone())
                 .unwrap_or_else(|| place.clone())
         };
         let settling = self
