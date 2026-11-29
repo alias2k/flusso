@@ -614,6 +614,7 @@ impl SinkEngine {
         if changed {
             tracing::warn!(%lane, %why, "staged detached: nothing of the index is written, and reads of it are frozen at the detach; the other indexes go on");
         }
+        let changed = changed || state.detached_for(why);
         self.store_lane(&lane, &state, changed);
         self.progress.detach(&lane);
         self.forget_detached(&lane);

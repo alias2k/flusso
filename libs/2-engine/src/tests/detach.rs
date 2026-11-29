@@ -5045,11 +5045,19 @@ async fn a_lane_a_start_took_detached_is_never_left_dropping_with_no_record() {
     assert_eq!(index, "users");
     assert!(detach.live_only);
     assert_eq!(detach.through.as_deref(), Some("1"), "{detach:?}");
-    assert!(
-        engine.lane_health(&lane(users())).is_detached(),
-        "{:?}",
-        engine.lane_health(&lane(users()))
-    );
+    const WHY: &str = "this process took the index detached at its start, while what its records \
+         asked waited for the slot, and has dropped what reached it since; the records read once \
+         the slot is held no longer say so, so the detach is recorded where reads stood: a rebuild \
+         (a reindex, on a sink that can backfill) or a reattach ends it";
+    assert_eq!(detach.why, WHY);
+    eventually("the lane says why as its record does", || {
+        matches!(
+            engine.lane_health(&lane(users())),
+            LaneHealth::Detached { reason, through, .. }
+                if reason == WHY && through.as_deref() == Some("1")
+        )
+    })
+    .await;
     task.abort();
 }
 

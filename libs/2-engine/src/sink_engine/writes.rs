@@ -3613,6 +3613,9 @@ impl<'a> Run<'a> {
         let held = !run.health.held_for_seed.is_empty();
         let superseding = !run.health.superseded.is_empty();
         if !run.health.detach(why.clone(), through, now) {
+            if run.health.detached_for(why) {
+                self.engine.store_lane(&run.key, &run.health, true);
+            }
             return Ok(());
         }
         run.detach_due = None;

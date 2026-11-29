@@ -535,6 +535,19 @@ impl LaneState {
         true
     }
 
+    /// A lane already detached takes `reason` when the records it was
+    /// decided on say why anew (a detach recorded again): its fence, since
+    /// and state stay. Whether the reason changed.
+    pub(crate) fn detached_for(&mut self, reason: String) -> bool {
+        match &mut self.health {
+            LaneHealth::Detached { reason: kept, .. } if *kept != reason => {
+                *kept = reason;
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn detach(&mut self, reason: String, through: Option<String>, now: Instant) -> bool {
         if self.health.is_detached() {
             return false;
