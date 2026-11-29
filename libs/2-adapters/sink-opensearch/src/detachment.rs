@@ -67,6 +67,19 @@ enum Batched {
     Failed(SinkError),
 }
 
+/// Why a batched `_mget` failed as a whole.
+enum Refused {
+    /// The destination answered and refused it, or answered with something
+    /// other than its documents: one index's documents can cause that (a
+    /// proxy, a closed or unready shard), so each index is read alone.
+    Answered(String),
+    /// No answer (the connection failed, the request timed out), or the
+    /// destination refused the sink itself (its login or its permissions):
+    /// no index would read alone either, so every index still to read fails
+    /// at once.
+    Sink(String),
+}
+
 /// A [`OpensearchSink::read_detachments`] under way.
 struct Reading<'s> {
     mappings: Vec<IndexMapping>,
@@ -182,7 +195,10 @@ impl<'s> Reading<'s> {
                         self.pending.push(at);
                     }
                     Ok(Batched::Failed(refused)) => self.ready.push_back((at, Err(refused))),
-                    Err(_) => self.to_read_alone.push_back(at),
+                    Err(Refused::Answered(_)) => self.to_read_alone.push_back(at),
+                    Err(Refused::Sink(why)) => {
+                        self.ready.push_back((at, Err(SinkError::Read(why))))
+                    }
                 }
             }
         }
@@ -309,11 +325,15 @@ impl OpensearchSink {
     /// indexes), each index decided from its own documents and yielded as
     /// soon as it is. Indexes whose documents say the meta index's shard is
     /// not ready wait for it together, one health wait for all of them, then
-    /// are read again, up to the read's bound. A request refused whole (its
-    /// status, or an answer that isn't its documents) is read again index by
-    /// index, at most [`sink::READS_AT_ONCE`] at once, each as
+    /// are read again, up to the read's bound. A request the destination
+    /// answered and refused whole (its status, or an answer that isn't its
+    /// documents) is read again index by index, at most
+    /// [`sink::READS_AT_ONCE`] at once, each as
     /// [`read_detachment`](Self::read_detachment) reads it: a refusal that
-    /// comes from one index's documents then holds only that index.
+    /// comes from one index's documents then holds only that index. One that
+    /// gets no answer (a connection failure, a timeout) or whose login or
+    /// permissions are refused fails every index still to read at once,
+    /// with no further request: reading each alone would only repeat it.
     pub(crate) fn read_detachments(
         &self,
         mappings: Vec<IndexMapping>,
@@ -343,23 +363,33 @@ impl OpensearchSink {
 
     /// The documents of each of `aliases`, in `_mget`s of at most
     /// [`RECORDS_PER_MGET`] indexes, one after another: per alias, what its
-    /// documents say, or `Err` with its request's failure when the request
-    /// was refused whole.
-    async fn read_kept_batch(&self, aliases: &[&str]) -> Vec<Result<Batched>> {
+    /// documents say, or why its request failed as a whole. After a
+    /// [`Refused::Sink`] no further request is sent: every alias left gets it.
+    async fn read_kept_batch(
+        &self,
+        aliases: &[&str],
+    ) -> Vec<std::result::Result<Batched, Refused>> {
         let mut answers = Vec::with_capacity(aliases.len());
         for chunk in aliases.chunks(RECORDS_PER_MGET) {
             match self.read_kept_chunk(chunk).await {
                 Ok(got) => answers.extend(got.into_iter().map(Ok)),
-                Err(refused) => {
-                    let text = refused.to_string();
-                    answers.extend(chunk.iter().map(|_| Err(SinkError::Read(text.clone()))));
+                Err(Refused::Answered(why)) => {
+                    answers.extend(chunk.iter().map(|_| Err(Refused::Answered(why.clone()))));
+                }
+                Err(Refused::Sink(why)) => {
+                    let left = aliases.len() - answers.len();
+                    answers.extend((0..left).map(|_| Err(Refused::Sink(why.clone()))));
+                    break;
                 }
             }
         }
         answers
     }
 
-    async fn read_kept_chunk(&self, aliases: &[&str]) -> Result<Vec<Batched>> {
+    async fn read_kept_chunk(
+        &self,
+        aliases: &[&str],
+    ) -> std::result::Result<Vec<Batched>, Refused> {
         let ids: Vec<[String; 3]> = aliases
             .iter()
             .map(|alias| {
@@ -373,16 +403,14 @@ impl OpensearchSink {
         let url = format!("{}/{}/_mget", self.base_url, self.meta_index());
         let context = "reading the detach records failed";
         let flat: Vec<&String> = ids.iter().flatten().collect();
+        let unanswered = |e| Refused::Sink(as_read(request_error(context, e)).to_string());
         let response = self
             .maybe_auth(self.client.post(&url).json(&json!({ "ids": flat })))
             .send()
             .await
-            .map_err(|e| as_read(request_error(context, e)))?;
+            .map_err(unanswered)?;
         let status = response.status();
-        let text = response
-            .text()
-            .await
-            .map_err(|e| as_read(request_error(context, e)))?;
+        let text = response.text().await.map_err(unanswered)?;
         if status == reqwest::StatusCode::NOT_FOUND && is_index_not_found(&text) {
             return Ok(aliases
                 .iter()
@@ -395,18 +423,26 @@ impl OpensearchSink {
                 })
                 .collect());
         }
+        if matches!(
+            status,
+            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+        ) {
+            return Err(Refused::Sink(format!("{context}: HTTP {status}: {text}")));
+        }
         if !status.is_success() {
-            return Err(SinkError::Read(format!("{context}: HTTP {status}: {text}")));
+            return Err(Refused::Answered(format!(
+                "{context}: HTTP {status}: {text}"
+            )));
         }
         let body: Value = serde_json::from_str(&text)
-            .map_err(|e| SinkError::Read(format!("{context}: {e}: {text}")))?;
+            .map_err(|e| Refused::Answered(format!("{context}: {e}: {text}")))?;
         let docs = body
             .get("docs")
             .and_then(Value::as_array)
             .map(Vec::as_slice)
             .unwrap_or_default();
         if docs.len() != flat.len() {
-            return Err(SinkError::Read(format!(
+            return Err(Refused::Answered(format!(
                 "{context}: expected {} documents, got {}: {text}",
                 flat.len(),
                 docs.len()
