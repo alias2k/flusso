@@ -63,7 +63,8 @@ A **gap** is the run of changes a reattach accepted as missing: from where reads
 - **Several detaches, several gaps.** Each reattach adds its own to the list kept with the seed marker.
 - **An empty gap** has its `to` equal to its `from`: the index lost nothing. It shows after a reattach cut short by a crash, when the restarted stream replayed everything the lane had dropped. It is listed until a seed, and no wait is refused for it.
 - **Only a rebuild ends them**, once seeded: [Ending a gap](#ending-a-gap).
-- **`settling: true`** on a gap means its end isn't known yet (a reattach cut short). flusso settles it at its next read of the records while it holds the slot; meanwhile every position after `from` is refused.
+- **An attach that completes after flusso lost the slot** (Postgres restarted during a reattach): the lane opens and is written as usual, and this process's `/status` and fences take the gap as ending at the attach. The records keep the end open meanwhile, so another process reading them refuses every position past the gap's start. The log says `the gap's end can't be written at the attach (this process holds no slot): the records keep it open, refusing every position past its start, until a read while this process holds the slot writes the attach's place (a later process writes where its lane stands then)`. Once flusso holds the slot again it writes the attach's place; a later process, which never saw the attach, writes where its own lane stands.
+- **`settling: true`** on a gap means its end isn't known yet (a reattach cut short). flusso settles it at its next read of the records while it holds the slot; meanwhile every position after `from` is refused. A settle the slot's loss cuts short logs, at `INFO`, `a gap's end is not settled now (<why>); the next read while this process holds the slot settles it`, and waits for the next read.
 
 ## Ending a gap
 

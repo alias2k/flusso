@@ -56,7 +56,7 @@ Between the end of a stream and the next opening (Postgres dropped the connectio
 | A backfill that completes | Its documents are all written; only the seed marker waits, and the index stays `backfilling`. It lands once the slot is held and the records are read again. A stop meanwhile drains, and the next start backfills the index again. |
 | A [reindex](reindex.md) | Owed: the lane turns `restaging`, its reason `the reindex could not stage: … the reindex waits: <why>`, and it is staged again on the [`[backoff]`](../reference/config-toml.md#backoff) schedule. |
 | A [rebuild](detached-index.md) of a detached index | Owed: the lane stays `detached`, its reason `the rebuild could not begin: <why>; tried again in <d>`. |
-| A [reattach](detached-index.md) | Refused with `409`, the reason saying why: ask again. |
+| A [reattach](detached-index.md) | Refused with `409`, the reason saying why, with nothing written, its gap included: ask again. One whose attach completes after the slot went keeps its gap's end open in the records until the slot is back: [What a gap means](detached-index.md#what-a-gap-means). |
 | Putting back a detach or another process's rebuild, found at staging | The lane is held `detached` or `restaging` (`the records ask for a demotion or a detach, which waits until this process holds the slot`), nothing of it dropped. |
 
 `<why>` is one of:
