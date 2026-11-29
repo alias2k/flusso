@@ -1746,7 +1746,7 @@ impl SinkEngine {
         // A stop that came while ensuring makes this staging ensure only too
         // (X21): nothing asked for, no restaging lane reopened.
         if self.stop.is_requested() {
-            self.staged(started);
+            self.staged(started, &unensured);
             return Ok(());
         }
 
@@ -1759,7 +1759,7 @@ impl SinkEngine {
                 .collect();
             self.announce_rebuilds(&unseeded).await?;
             self.reopen_restaged(&unensured);
-            self.staged(started);
+            self.staged(started, &unensured);
             return Ok(());
         }
 
@@ -1814,7 +1814,7 @@ impl SinkEngine {
             tracing::info!("every index is seeded; no backfill needed");
         }
         self.reopen_restaged(&unensured);
-        self.staged(started);
+        self.staged(started, &unensured);
         Ok(())
     }
 
@@ -1835,8 +1835,8 @@ impl SinkEngine {
             .await;
         self.observer
             .on_indexes_ensured(&self.name, tried.done.len());
-        self.leave_restaging(tried.failed, tried.not_started, true);
-        self.staged(started);
+        let left_out = self.leave_restaging(tried.failed, tried.not_started, true);
+        self.staged(started, &left_out);
     }
 
     /// Ensure every index on its own (#471, R1): an index that can't be
@@ -1928,7 +1928,17 @@ impl SinkEngine {
         }
     }
 
-    fn staged(&self, started: Instant) {
+    /// The staging is done: `left_out` are the indexes it set aside, each
+    /// of whose lanes was reported `Restaging` (or `Detached`) already, as
+    /// [`Observer::on_sink_started`]'s contract asks.
+    fn staged(&self, started: Instant, left_out: &BTreeSet<IndexName>) {
+        debug_assert!(
+            left_out.iter().all(|index| matches!(
+                self.lane_health(&LaneKey::new(index.clone(), self.name.clone())),
+                LaneHealth::Restaging { .. } | LaneHealth::Detached { .. }
+            )),
+            "a lane the staging left out is reported restaging before the sink starts"
+        );
         self.observer
             .on_startup_step(StartupStep::Stage, Some(&self.name), started.elapsed());
         self.observer.on_sink_started(&self.name);

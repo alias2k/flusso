@@ -1125,7 +1125,17 @@ is the one concrete piece.
   (searchable never above applied), and keeps each level monotonic across a reopened source stream.
   (4) **It vouches only for what reads see (#379, `fence-rebuilding.md`).** Each lane's `Serving`
   (beside its `Furthest`, same mutex) is set by the sink engine's events through `FenceObserver`:
-  `on_sink_started` serves a `Pending` lane, `on_backfill_requested` makes it `Backfilling` (a
+  `on_sink_started` serves a `Pending` lane, but **not one the staging left out** (its last health
+  `restaging`: records unread or index not ensured, the one state staging leaves an unstaged lane
+  in, `leave_restaging`), which its opening serves (`on_lane_health` `Open`, after its own staging
+  read its records and announced any rebuild they show; #505: served at the sink's start, a rebuild
+  heard later froze at the new stream's start, past changes an earlier process wrote into a
+  generation reads don't see; the world's `served_unread` holds it for every lane after every event:
+  nothing but `Pending` or a `Rebuilding` frozen at nothing, which a reindex of a lane still left out
+  announces before any read, before this process read the lane's records; guards
+  `a_lane_its_start_left_out_*`, `a_reindex_restarted_with_its_records_unreadable_*`, the
+  `detach_reconnect` e2e `a_start_with_a_rebuilds_records_unreadable_vouches_only_for_what_reads_see`),
+  `on_backfill_requested` makes it `Backfilling` (a
   `Rebuilding` lane stays), `on_index_rebuilding` (emitted in the `Rebuild` staging step **before**
   `Sink::reindex`, and at every staging (a start, a restage, an ensure again) for an unseeded index
   whose reads see another copy than the one written, `SinkEngine::reads_see_another_copy`: on a sink

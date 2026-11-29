@@ -2975,6 +2975,49 @@ impl World {
         Ok(())
     }
 
+    /// Issue #505: the fence serves a lane only once this process read the
+    /// lane's records, by the world's own account of the reads that got
+    /// through. A rebuild this process announced before any read (a reindex
+    /// of a lane its start left out) vouches for nothing, so it may say
+    /// `rebuilding` unread.
+    fn served_unread(&self) -> Vec<String> {
+        (0..4)
+            .filter(|lane| {
+                let key = &self.lanes[*lane];
+                let serving = self
+                    .fence
+                    .inner
+                    .lanes
+                    .get(key)
+                    .map_or(Serving::Pending, |furthest| lock(furthest).serving);
+                !matches!(
+                    serving,
+                    Serving::Pending
+                        | Serving::Rebuilding {
+                            through: (None, None)
+                        }
+                ) && !self.read_here(*lane)
+            })
+            .map(|lane| {
+                format!(
+                    "{} is served before this process read its records",
+                    self.lanes[lane]
+                )
+            })
+            .collect()
+    }
+
+    /// Whether this process read `lane`'s records (a read that got through).
+    fn read_here(&self, lane: usize) -> bool {
+        let of = Self::index_of(lane);
+        self.stores[Self::sink_of(lane)]
+            .reads
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(index, _)| index == of)
+    }
+
     fn violations(&self) -> Vec<String> {
         self.stores
             .iter()
@@ -3287,6 +3330,11 @@ async fn run(events: Vec<Event>, solo: bool) -> std::result::Result<usize, TestC
                 }
                 if let Ok(FenceOutcome::Reached { .. }) = answer {
                     for lane in &selected {
+                        prop_assert!(
+                            world.read_here(*lane),
+                            "the fence passed a wait for {at} on {} before this process read its records",
+                            world.lanes[*lane],
+                        );
                         let seen = world.writes_seen(*lane, at);
                         prop_assert!(
                             seen.is_ok(),
@@ -3324,6 +3372,8 @@ async fn run(events: Vec<Event>, solo: bool) -> std::result::Result<usize, TestC
         world.confirm();
         let violations = world.violations();
         prop_assert!(violations.is_empty(), "after {event:?}: {violations:?}");
+        let unread = world.served_unread();
+        prop_assert!(unread.is_empty(), "after {event:?}: {unread:?}");
         let unheld = world.unheld_confirmations();
         prop_assert!(unheld.is_empty(), "after {event:?}: {unheld:?}");
     }
@@ -3386,6 +3436,8 @@ async fn run(events: Vec<Event>, solo: bool) -> std::result::Result<usize, TestC
     world.settle().await;
     let violations = world.violations();
     prop_assert!(violations.is_empty(), "at the end: {violations:?}");
+    let unread = world.served_unread();
+    prop_assert!(unread.is_empty(), "at the end: {unread:?}");
     // The operator's way out (the review of the closing round, D): on a sink
     // that can't rebuild, a detached lane is attached again by a reattach,
     // or by a start and a reattach, as the refusal tells them; but for a
@@ -5309,4 +5361,88 @@ fn a_demotion_over_a_number_taken_again_drops_nothing_unrecorded() {
             then: 2,
         },
     ]);
+}
+
+/// Issue #505, `a_single_process_never_stops` at 50,000 cases, seed
+/// `2718281828`, shrunk: a rebuild over a gap, then a process started while
+/// the index's records couldn't be read. Its staging left the lane out, and
+/// the sink's end of staging served it all the same: once its records read,
+/// the rebuild froze the fence at the new stream's start, past changes the
+/// earlier process wrote into the rebuild's generation. A lane a staging
+/// left out is now served only once it opens.
+#[test]
+fn a_lane_its_start_left_out_vouches_for_nothing_written_into_a_rebuild() {
+    assert_eq!(
+        replay_solo(vec![
+            Event::SeedLeavesRecord { lane: 2 },
+            Event::ReindexThenDetach { lane: 2 },
+            Event::ReindexThenNoBackfill {
+                lane: 2,
+                skip: false,
+            },
+            Event::BackfillFlips { lane: 0 },
+            Event::Unreadable { lane: 2 },
+            Event::Killed {
+                lane: 0,
+                op: 0,
+                after: 0,
+                rebuilding: false,
+                then: 0,
+            },
+            Event::Restart {
+                sink: 1,
+                unreadable: 2,
+            },
+            Event::Wait {
+                lane: 2,
+                whole_sink: false,
+                searchable: false,
+                at: 30,
+            },
+        ]),
+        0
+    );
+}
+
+/// Issue #505 in its plainest form: a reindex writes into its new
+/// generation, and the next process starts while the index's records can't
+/// be read. Whether the lane's own restage or a restart of its sink's run
+/// reads them, a wait on a change written before the restart is never
+/// vouched for while reads see the old generation.
+#[test]
+fn a_reindex_restarted_with_its_records_unreadable_vouches_for_nothing_it_wrote() {
+    let opens = Event::Open {
+        ok: true,
+        jump: 0,
+        drop: None,
+        rebuild: false,
+    };
+    let readable = [
+        vec![Event::Restart {
+            sink: 1,
+            unreadable: 0,
+        }],
+        vec![
+            Event::Readable { sink: 1 },
+            Event::Elapse,
+            Event::Elapse,
+            Event::Elapse,
+        ],
+    ];
+    for readable in readable {
+        let mut events = vec![
+            opens.clone(),
+            Event::Reindex { sink: 1, index: 0 },
+            Event::Elapse,
+            Event::Apply { index: 0 },
+            Event::Elapse,
+            Event::Unreadable { lane: 2 },
+            Event::NewProcess,
+            opens.clone(),
+            Event::Elapse,
+        ];
+        events.extend(readable);
+        events.push(Event::WaitWritten { lane: 2 });
+        assert_eq!(replay_solo(events), 0);
+    }
 }

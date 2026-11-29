@@ -2102,3 +2102,126 @@ fn proptest_cases(default: u32) -> u32 {
         .and_then(|cases| cases.parse().ok())
         .unwrap_or(default)
 }
+
+/// The health a staging gives a lane it left out: its records unread, its
+/// index not ensured.
+fn left_out() -> engine::LaneHealth {
+    engine::LaneHealth::Restaging {
+        since: Instant::now(),
+        reason: "could not be ensured: the records can't be read".to_owned(),
+    }
+}
+
+/// Issue #505: a lane its start left out is not served when its sink
+/// finishes staging. A rebuild its own staging finds later is heard before
+/// the lane opens: the fence vouches for nothing the previous process wrote
+/// into the rebuild, which reads don't see.
+#[tokio::test(start_paused = true)]
+async fn a_lane_its_start_left_out_vouches_for_nothing_until_its_own_staging() {
+    let rig = fence_unstaged(&["users"], &["primary"]);
+    rig.observer.on_lane_health(&lane("primary"), &left_out());
+    rig.observer.on_sink_started(&sink("primary"));
+    rig.source.idle_to(40);
+    assert_eq!(
+        rig.fence
+            .wait(&request("30", FenceLevel::Applied, None))
+            .await,
+        unserved("40", &[("users", "primary", Unserved::Starting)]),
+        "left out by its staging, the lane is not served"
+    );
+    rig.observer
+        .on_index_rebuilding(&sink("primary"), &index("users"));
+    rig.observer
+        .on_backfill_requested(&sink("primary"), &[index("users")]);
+    rig.observer
+        .on_lane_health(&lane("primary"), &engine::LaneHealth::Open);
+    assert_eq!(
+        rig.fence
+            .wait(&request("30", FenceLevel::Applied, None))
+            .await,
+        unserved("40", &[("users", "primary", Unserved::Rebuilding)]),
+        "a commit made before this process is not in the generation reads see"
+    );
+    rig.observer
+        .on_index_seeded(&sink("primary"), &index("users"));
+    assert_eq!(
+        rig.fence
+            .wait(&request("30", FenceLevel::Applied, None))
+            .await,
+        reached("40")
+    );
+}
+
+/// A lane its start left out, whose own staging finds it as before, is
+/// served once it opens.
+#[tokio::test(start_paused = true)]
+async fn a_lane_its_start_left_out_is_served_once_its_staging_opens_it() {
+    let rig = fence_unstaged(&["users"], &["primary"]);
+    rig.observer.on_lane_health(&lane("primary"), &left_out());
+    rig.observer.on_sink_started(&sink("primary"));
+    rig.observer.on_sink_started(&sink("primary"));
+    rig.source.idle_to(40);
+    rig.observer
+        .on_lane_health(&lane("primary"), &engine::LaneHealth::Open);
+    assert_eq!(
+        rig.fence
+            .wait(&request("30", FenceLevel::Applied, None))
+            .await,
+        reached("40")
+    );
+}
+
+/// A lane already served keeps serving while it is staged again: only a
+/// lane not served yet waits for its own staging.
+#[tokio::test(start_paused = true)]
+async fn a_served_lane_staged_again_keeps_serving() {
+    let rig = fence(&["primary"]);
+    rig.observer.on_lane_health(&lane("primary"), &left_out());
+    rig.observer.on_sink_started(&sink("primary"));
+    rig.source.idle_to(40);
+    assert_eq!(
+        rig.fence
+            .wait(&request("30", FenceLevel::Applied, None))
+            .await,
+        reached("40")
+    );
+}
+
+/// What breaking `Observer::on_sink_started`'s contract does (#505): a lane
+/// reported `Restaging` only after its sink started was already served, so a
+/// rebuild its later staging finds freezes at the new stream's start and a
+/// wait on a change the previous process wrote into it passes. The engine
+/// asserts the order in `SinkEngine::staged`; this pins why it must.
+#[tokio::test(start_paused = true)]
+async fn a_restaging_report_after_the_sink_started_breaks_the_contract_and_vouches() {
+    let rig = fence_unstaged(&["users"], &["primary"]);
+    let gate = unread(&rig).await;
+    rig.observer.on_sink_started(&sink("primary"));
+    rig.observer.on_lane_health(&lane("primary"), &left_out());
+    rig.source.idle_to(40);
+    let rereads = gate.inner.rereads.get().unwrap();
+    rereads.read(&lane("primary"), rereads.read_begins());
+    rig.observer
+        .on_index_rebuilding(&sink("primary"), &index("users"));
+    rig.observer
+        .on_lane_health(&lane("primary"), &engine::LaneHealth::Open);
+    let got = gate.wait(&request("30", FenceLevel::Applied, None)).await;
+    assert!(matches!(got, Ok(FenceOutcome::Reached { .. })), "{got:?}");
+}
+
+/// What breaking `Observer::on_lane_health`'s contract does (#505): an `Open`
+/// for a lane no staging staged serves it, records read or not of what it
+/// writes into. The engine reports `Open` only once a staging staged the
+/// lane; this pins why it must.
+#[tokio::test(start_paused = true)]
+async fn an_open_report_before_any_staging_breaks_the_contract_and_serves_the_lane() {
+    let rig = fence_unstaged(&["users"], &["primary"]);
+    let gate = unread(&rig).await;
+    rig.observer
+        .on_lane_health(&lane("primary"), &engine::LaneHealth::Open);
+    rig.source.idle_to(40);
+    let rereads = gate.inner.rereads.get().unwrap();
+    rereads.read(&lane("primary"), rereads.read_begins());
+    let got = gate.wait(&request("30", FenceLevel::Applied, None)).await;
+    assert!(matches!(got, Ok(FenceOutcome::Reached { .. })), "{got:?}");
+}

@@ -2199,6 +2199,31 @@ The third review (`target/review-498-round-3/`) confirmed B1 closed at the cause
 
 **Runs** on `d7a94909` (50,000 cases, committed regression files): all pass. `every_lane_vouches_only_for_what_it_holds`: fresh `16516071857726387819`, `8022959306072357318`, `1569877525415676467`, and the review's `2026112831`, `2026112832`; `a_single_process_never_stops`: fresh `1199290264499838914`, `3048151744906105693`, `2647398944435999140`, and the review's `2026112833`, `2026112834`.
 
+### Issue #505: a lane its start left out
+
+`a_single_process_never_stops` failed at 50,000 cases on seed `2718281828` (found by the review of #504): a fence passed a change written into a generation reads don't see. The fence's, not the world's, and one ordinary deployment reaches it.
+
+- **How.** A reindex writes into its new generation and the slot confirms past it. The next process starts while that index's records can't be read (`_mget` failing: a read-blocked or closed meta index, a shard recovering past the read's deadline), so staging leaves the lane restaging (#471). The sink's end of staging, `Fence::started`, served every lane not yet served, this one included. When the lane's own restage (or a restart of the sink's run) read the records, it announced the rebuild, and `rebuilding()` froze a lane that served its writes and was read at what it had reached: the new stream's start, past the changes the earlier process wrote into the rebuild.
+- **Plainest form:** a reindex, a write, the records unreadable, a new process, the records readable again, a wait on the write (`a_reindex_restarted_with_its_records_unreadable_vouches_for_nothing_it_wrote`, by the restage and by a run restart).
+- **Fix (fence).** `started()` skips a lane whose last health is `restaging`, the one state staging leaves an unstaged lane in (`leave_restaging`: an ensure refused, a records read failing, an index not tried after another failed, a staging during the stop). The lane's opening (`on_lane_health` `Open`) serves it, and its staging announces any rebuild the records show before it opens. A lane already served keeps serving while it is staged again.
+- **The rule, held by the world.** The fence serves a lane only once this process read the lane's records (`served_unread`, after every event, and at every wait that passes). The one state allowed before a read is `Rebuilding` frozen at nothing: a reindex of a lane still left out announces it before its staging can read, and it vouches for nothing.
+- **Every way out of `Pending`, and what it rests on:**
+
+| Transition | Signal |
+| --- | --- |
+| `started`: `Pending` → `Writes` | The sink's staging staged the lane: ensured, its records read, a rebuild they show announced first. Not a lane left `restaging` |
+| `attached`: `Pending` → `Writes` | The lane opened: its own staging staged it, as above |
+| `rebuilding`: `Pending` → `Rebuilding` at nothing | A rebuild announced: a records read saying so, the sink's `is_rebuilding` on a sink keeping no records, or this process's reindex. Vouches for nothing until the seed |
+| `detached`: `Pending` → `Detached` at nothing | A records read saying detached (or waiting for the slot). Vouches for nothing past nothing |
+| `backfilling`: `Pending` → `Backfilling` | A backfill asked by a staging that read the records. Vouches for nothing until the seed |
+| `seeded`: → `Writes` | `mark_seeded` returned: reads see every write |
+
+Parked and blocked lanes come only from writes, so only after the lane was served. A `backfill = false` sink and one keeping no records stage through the same `leave_restaging`.
+
+- **#504** (each lane's records read on its own after an opening) neither widens nor narrows this. A lane its read again restages there was served earlier in the process, after a read; a rebuild its next read finds is this process's own, already heard, or another's, which stops the deployment (O29). The first staging is unchanged by it.
+
+**Runs** on `a614888d` (50,000 cases, committed regression files): all pass. `every_lane_vouches_only_for_what_it_holds`: fresh `4552888333922307430`, `10269852638523107571`, `18133120339525380048`, and `2718281828` (about 12 min each); `a_single_process_never_stops`: fresh `15030777870797451737`, `3247506698666200630`, `11489437534133549428`, and `2718281828` (about 10 min each). With the fix reverted and the regression file set aside, each property fails on 3 of 3 fresh seeds within a second, on `served_unread`.
+
 ### Decided by the owner on 2026-11-26, from the review of step 2
 
 **O29: can a process that staged before another one's detach keep the lane attached? (S3)**

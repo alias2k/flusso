@@ -453,6 +453,12 @@ pub trait Observer: std::fmt::Debug + Send + Sync {
     }
 
     /// A sink engine finished staging and is following its lane.
+    ///
+    /// **Contract (#505).** Every lane this staging left out (its records
+    /// unread or its index not ensured) has already been reported through
+    /// [`on_lane_health`](Self::on_lane_health) as `Restaging` (or `Detached`)
+    /// before this call: a fence takes that report to mean the lane is not
+    /// staged yet, and serves it only when it is reported `Open`.
     fn on_sink_started(&self, sink: &SinkName) {
         let _ = sink;
     }
@@ -510,6 +516,12 @@ pub trait Observer: std::fmt::Debug + Send + Sync {
     /// block), a probe failed and the next one is scheduled, it is staged
     /// again after its target went missing, or it opened. See
     /// [`LaneHealth`](crate::LaneHealth).
+    ///
+    /// **Contract (#505).** A lane a staging leaves out is reported
+    /// `Restaging` before [`on_sink_started`](Self::on_sink_started), and a
+    /// lane is reported `Open` only once a staging staged it (its records
+    /// read, any rebuild they show announced first): a fence serves a lane not
+    /// served yet at its first `Open`.
     fn on_lane_health(&self, lane: &LaneKey, health: &crate::LaneHealth) {
         let _ = (lane, health);
     }

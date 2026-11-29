@@ -33,6 +33,15 @@
 //! one place the ingest engine opens its stream) marks every lane unread
 //! before the stream can answer. Guard: the property test `gate_property`.
 //!
+//! **A lane is served only once staging staged it (#505).** A sink's end of
+//! staging serves its lanes, but not one the staging left out (restaging:
+//! its records unread or its index not ensured): that one is served when it
+//! opens, after its own staging read its records and announced any rebuild
+//! they show. Served at the sink's start instead, it would freeze at the
+//! new stream's start when that rebuild is heard, past changes an earlier
+//! process wrote into a generation reads don't see. Guard: the world's
+//! `served_unread`.
+//!
 //! The daemon owns the wait; putting it on a wire is the transport's job
 //! (the CLI serves it as `GET /wait`).
 //!
@@ -301,6 +310,10 @@ struct Furthest {
     applied: Option<SourcePosition>,
     searchable: Option<SourcePosition>,
     serving: Serving,
+    /// The lane's last health was `restaging`: a staging left it out, its
+    /// records unread or its index not ensured. A lane not served yet is
+    /// served only once it reopens (#505).
+    restaging: bool,
     /// The changes each reattach accepted as missing, `(from, to)`: a
     /// position after a gap's `from` and at or before its `to` is refused at
     /// once; one between two gaps is vouched as usual. An end that is `None`
@@ -543,14 +556,25 @@ impl Fence {
         self.moved();
     }
 
-    /// `lane` is attached again and open (ADR 0012 stage 10, R8): reads see
-    /// its writes from here, so it vouches as it reaches. A lane that was not
-    /// detached keeps what it served.
+    /// `lane` is open: attached again (ADR 0012 stage 10, R8), or opened by
+    /// the staging that left it out (#505). Reads see its writes from here,
+    /// so it vouches as it reaches. A lane that was neither keeps what it
+    /// served: a rebuild that staging found was heard before the lane opens.
     fn attached(&self, lane: &LaneKey) {
         self.serve(lane, |furthest| match furthest.serving {
-            Serving::Detached { .. } => Serving::Writes,
+            Serving::Detached { .. } | Serving::Pending => Serving::Writes,
             other => other,
         });
+    }
+
+    /// `lane`'s last health is `restaging` (`true`: a staging left it out,
+    /// its records unread or its index not ensured, and `started` doesn't
+    /// serve it while it isn't served yet) or another (`false`), as each
+    /// health event says.
+    fn restaging(&self, lane: &LaneKey, restaging: bool) {
+        if let Some(furthest) = self.inner.lanes.get(lane) {
+            lock(furthest).restaging = restaging;
+        }
     }
 
     /// A snapshot was requested for `lane`: a rebuild stays one, and so does
@@ -583,11 +607,14 @@ impl Fence {
         })
     }
 
-    /// `sink` finished staging: its lanes not seeding serve their writes.
+    /// `sink` finished staging: its lanes not seeding serve their writes,
+    /// but a lane the staging left out (`restaging`): what reads of it see
+    /// is known only once its own staging read its records, and a rebuild
+    /// that staging finds is announced before the lane opens (#505).
     fn started(&self, sink: &SinkName) {
         for lane in self.inner.lanes.keys().filter(|lane| &lane.sink == sink) {
             self.serve(lane, |furthest| match furthest.serving {
-                Serving::Pending => Serving::Writes,
+                Serving::Pending if !furthest.restaging => Serving::Writes,
                 other => other,
             });
         }
@@ -919,6 +946,8 @@ impl Observer for FenceObserver {
     }
 
     fn on_lane_health(&self, lane: &LaneKey, health: &engine::LaneHealth) {
+        self.fence
+            .restaging(lane, matches!(health, engine::LaneHealth::Restaging { .. }));
         if let engine::LaneHealth::Detached { through, .. } = health {
             self.fence.detached(lane, through.as_deref());
         } else if health.is_open() {
