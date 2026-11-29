@@ -229,7 +229,7 @@ Both schemas are also published per release at `https://alias2k.github.io/flusso
 
 ## indexes
 
-`GET /indexes` on a running server, printed as JSON: `{"users": "seeded", …}`. States are `pending`, `backfilling`, `seeded`.
+`GET /indexes` on a running server, printed as JSON: `{"users": "seeded", …}`. States are `pending`, `backfilling`, `rebuilding`, `seeded` ([what each means](http.md#get-status)).
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
