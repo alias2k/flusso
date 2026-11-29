@@ -2151,7 +2151,7 @@ is the one concrete piece.
   the world on `main` had this too): `World::send` runs each lane send unconstrained by tokio's
   per-poll budget and requires it to land (a world step sends a whole replay in one poll), an item is
   registered in `Progress` only once its lane took it, as `ingest/commit.rs`'s `publish` does, and the
-  lanes are a deployment's size (`LANE_BACKSTOP`); guard `a_replay_past_the_per_poll_budget_reaches_every_lane`. The engine's `Gate` (`tests::detach`) keeps what it is
+  lanes are a deployment's size (`LANE_BACKSTOP`); guard `a_replay_past_the_per_poll_budget_reaches_every_lane`. **A commit point's open gap ends where the replay begins** (#508): a reattach killed after its commit point leaves its gap open, settled by the next opening's read where the lane stands, so the world's `World::open` ends it just before the first change of the lane's index that opening redelivers (the replay starts at the slot's position, which can lag the horizon), else at the horizon: exact, so an engine settling the end earlier fails a wait (guards `a_gap_settled_under_a_replay_ends_where_the_replay_begins`, `a_wait_inside_a_gap_settled_under_a_replay_vouches_for_nothing_it_lost`). The engine's `Gate` (`tests::detach`) keeps what it is
   asked and nothing more (item 1). A staging that finds the index seeded on another target than its outstanding backfill
   asked for is foreign too. Every read tells the fence its gap list, empty included (a created
   generation drops the gaps). Open (#490, an owner lease, and reconciliation if ever): a sink call
