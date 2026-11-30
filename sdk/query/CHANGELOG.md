@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.0](https://github.com/alias2k/flusso/compare/flusso-query-v0.18.0...flusso-query-v0.19.0) - 2026-11-30
+
+### Fixed
+
+- *(query-derive)* the array advice names aggregates and constants, which hold one value
+- *(query-derive)* an array type at a single-valued field leads with `array: true`
+
+### Other
+
+- the release trains share a minor
+
 ## [0.18.0](https://github.com/alias2k/flusso/compare/flusso-query-v0.17.0...flusso-query-v0.18.0) - 2026-11-19
 
 ### Added
