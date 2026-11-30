@@ -5,10 +5,12 @@ on:
     branches: [main]
   pull_request:
 
-# Newer pushes to the same ref supersede in-flight runs.
+# A newer push to a pull request supersedes its run. A run on `main` is never
+# cancelled: it checks only its own push's range (change_class.py), so a
+# cancelled one would leave that range untested.
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always

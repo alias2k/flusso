@@ -24,7 +24,9 @@ these files, a copy that fails, any other event or an unreadable diff runs every
    crate; the lock check runs;
 3. a workspace crate: the longest member directory holding the file (its README included: it is
    compiled in as doctests), except a `CHANGELOG.md`, which release-plz writes and nothing reads;
-4. `RUST_READS`: a file outside the crates a crate's tests or build read, which affects that crate;
+4. `RUST_READS`: a file outside the crates a crate's tests or build read, which affects that crate
+   (`test_change_class.py` finds such reads in Rust string literals and in config files naming
+   `../` paths; anything else, as the query derive's walk up to `flusso.toml`, is listed by hand);
 5. `NOTHING_RUST`: files no crate reads, by decision; the job rules below may still take them;
 6. anything else is **unplaced** and affects everything (`test_change_class.py` fails on a tracked
    file this leaves unplaced).
@@ -138,10 +140,17 @@ RUST_READS = (
         None,
     ),
     RustRead(
-        "the bench scenarios build the dev store's schema in",
+        "the bench scenarios build the dev store's schema in, and the `reference` scenario's flusso.toml"
+        " loads the dev schemas (listed by hand: a config file, not a Rust literal)",
         "flusso-bench",
-        ("dev/postgres/init/01_schema.sql",),
+        ("dev/postgres/init/01_schema.sql", "dev/*.schema.yml"),
         None,
+    ),
+    RustRead(
+        "the repository's own lock holds no carriage return",
+        "flusso-config",
+        ("flusso.lock",),
+        "binary(line_endings) & test(=an_lf_lock_keeps_every_index_name)",
     ),
 )
 
@@ -169,7 +178,6 @@ NOTHING_RUST = (
     "docker-compose.yml",
     "docker-compose.demo.yml",
     "justfile",  # no CI job calls it
-    "flusso.lock",
     "scripts/**",  # by-hand release tools
     "deploy/**",  # the alerts job's
     "libs/README.md",  # the crate map, a landing page no crate includes

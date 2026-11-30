@@ -412,7 +412,12 @@ Postgres wrote: a mapped number field is an item-level rejection `on_error` deci
   the change's own) and gates its steps on `run != 'false'`, so each reports green with why in its
   summary; a job skips only on an explicit `false`. The change is the whole change: a PR's merge
   commit against `HEAD^1` (its `HEAD^2` must be the PR head), a push to `main` against
-  `github.event.before` (an ancestor, deepened if needed; else everything). `plan` passes the affected
+  `github.event.before` (an ancestor, deepened if needed; else everything). Runs on `main` are never
+  cancelled (`cancel-in-progress` only for pull requests), but a run that fails or is cancelled by hand
+  still leaves its range unchecked: the next push's range starts at the previous tip whatever its run
+  did. The base's-copy guarantee doesn't cover the action's bootstrap (`action.yml`'s `run:` block)
+  or the workflows, which are the change's own; the bootstrap runs everything when the change touches
+  it or the two scripts. `plan` passes the affected
   crates (`packages`) and the tests reading a changed file (`tests`) to `test-parts.py matrix|check
   --packages … --tests …`, which scopes every part and drops a part holding none of them; `build`
   archives only `archive`'s packages; `lint`/`doctests` need an affected crate (`crates`); jobs that
@@ -420,8 +425,9 @@ Postgres wrote: a mapped number field is an item-level rejection `on_error` deci
   `CHANGELOG.md` affects nothing; `build`
   always runs `check-release-trains.py` and, when a `Cargo.toml`/`Cargo.lock` changed,
   `cargo metadata --locked`. `test_change_class.py` fails on an unplaced tracked file and on a Rust
-  string literal naming a file outside its crate that `RUST_READS` doesn't cover nor `NOT_READS`
-  explain (literals only: the derive's `flusso.toml` discovery is listed by hand). Exception:
+  string literal naming a tracked file outside its crate that `RUST_READS` doesn't cover nor
+  `NOT_READS` explain, and on a config file in a crate quoting a `../` path the rule doesn't reach
+  (anything else, as the derive's `flusso.toml` discovery, is listed by hand). Exception:
   `release.yml`'s PR `plan` keeps a `paths:` filter. Manual: `docs/src/contribute/testing.md`
   ("Which jobs run").
   A `docs` job builds the mdBook (`mdbook build docs`), link-checks it (`lychee --offline

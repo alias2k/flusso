@@ -6,8 +6,9 @@ Three parts: the rule over hand-written change sets (placement, the dependency g
 job on each side, versions-only manifests, mixed changes, renames, deletions); the action end to
 end over throwaway repositories (the whole change of a pull request or a push, the base's copy
 judging, failures running everything); and guards over this checkout that keep the rule true as
-the repo moves: every tracked file is placed, and every file outside a crate that a Rust source
-names is covered by `RUST_READS`.
+the repo moves: every tracked file is placed, and every tracked file outside a crate that a Rust
+string literal or a crate's config file names is covered by `RUST_READS` (a read from anything
+else, as the derive's walk up to `flusso.toml`, is listed there by hand).
 """
 import functools
 import importlib.util
@@ -124,7 +125,61 @@ class Placement(unittest.TestCase):
         self.assertEqual(unplaced, [], "place each in change_class.py: a crate, RUST_READS or NOTHING_RUST")
 
 
+class PathRules(unittest.TestCase):
+    """One case per `PATH_JOBS` pattern: a placed path it matches runs its job."""
+
+    CASES = {
+        ("designer", "apps/design/frontend/**"): "apps/design/frontend/src/App.tsx",
+        ("designer", "apps/design/dist/**"): "apps/design/dist/index.html",
+        ("manual", "docs/**"): "docs/src/SUMMARY.md",
+        ("manual", "**.md"): "plugin/README.md",
+        ("manual", "**.rs"): "libs/0-kernel/src/lib.rs",
+        ("manual", "**.toml"): "release-plz.toml",
+        ("manual", "**.yml"): "dev/grafana/provisioning/datasources/prometheus.yml",
+        ("manual", "**.yaml"): "deploy/helm/flusso/values.yaml",
+        ("scripts", ".github/**"): ".github/dependabot.yml",
+        ("scripts", "**.rs"): "libs/0-kernel/src/lib.rs",
+        ("scripts", "**Cargo.toml"): "libs/0-kernel/Cargo.toml",
+        ("scripts", "**Cargo.lock"): "Cargo.lock",
+        ("scripts", "release-plz.toml"): "release-plz.toml",
+        ("scripts", ".config/**"): ".config/nextest.toml",
+        ("scripts", "rust-toolchain.toml"): "rust-toolchain.toml",
+        ("scripts", "deploy/**"): "deploy/helm/flusso/values.yaml",
+        ("scripts", "dev/prometheus/**"): "dev/prometheus/prometheus.yml",
+        ("alerts", "deploy/helm/flusso/**"): "deploy/helm/flusso/values.yaml",
+        ("alerts", "dev/prometheus/**"): "dev/prometheus/rules/flusso.rules.yml",
+    }
+
+    def test_every_pattern_has_a_case(self) -> None:
+        self.assertEqual(set(self.CASES), {(job, p) for job, patterns in rule.PATH_JOBS.items() for p in patterns})
+
+    def test_each_pattern_runs_its_job(self) -> None:
+        placer = rule.Placer(REPO, None)
+        for (job, pattern), path in self.CASES.items():
+            with self.subTest(job=job, pattern=pattern):
+                self.assertTrue(rule.matches(path, pattern), path)
+                self.assertIn(path, tracked(path))
+                self.assertFalse(placer.place(path, True).unplaced, path)
+                self.assertTrue(classify(m(path)).run(job), path)
+
+
 class Graph(unittest.TestCase):
+    def test_a_build_dependency_is_an_edge_of_both_closures(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            files = {
+                "Cargo.toml": '[workspace]\nmembers = ["libs/*"]\n',
+                "libs/a/Cargo.toml": '[package]\nname = "a"\n[build-dependencies]\nb = { path = "../b" }\n',
+                "libs/b/Cargo.toml": '[package]\nname = "b"\n',
+                "libs/c/Cargo.toml": '[package]\nname = "c"\n[dev-dependencies]\nb = { path = "../b" }\n',
+            }
+            for path, text in files.items():
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_text(text)
+            graph = rule.Workspace(root)
+            self.assertEqual(graph.affected({"b"}), {"a", "b", "c"})
+            self.assertEqual(graph.affected({"b"}, dev=False), {"a", "b"})
+
     def test_a_kernel_change_affects_every_crate_that_builds_on_it(self) -> None:
         affected = classify(m("libs/0-kernel/src/lib.rs")).affected
         self.assertEqual(set(workspace().members) - affected, {"flusso-bench", "flusso-test-postgres"})
@@ -181,7 +236,7 @@ class Jobs(unittest.TestCase):
                 self.assertEqual(skipped.why(job), "nothing it checks changed")
 
     def test_a_script_of_a_job_runs_that_job(self) -> None:
-        self.assertEqual(ran(classify(m(".github/scripts/check-alerts.sh"))), {"alerts", "scripts", "manual"} - {"manual"} | {"alerts", "scripts"})
+        self.assertEqual(ran(classify(m(".github/scripts/check-alerts.sh"))), {"alerts", "scripts"})
         self.assertIn("bench", ran(classify(m(".github/scripts/bench-compare.py"))))
         self.assertIn("scenarios", ran(classify(m(".github/scripts/bench-regression.py"))))
         self.assertIn("manual", ran(classify(m(".github/scripts/check-manual-links.sh"))))
@@ -212,8 +267,22 @@ class Jobs(unittest.TestCase):
 
     def test_a_mixed_change_runs_what_each_file_needs(self) -> None:
         plan = classify(m("docs/src/SUMMARY.md"), m("libs/2-engine/src/ingest.rs"), m("apps/design/frontend/x.ts"))
-        self.assertTrue({"test", "manual", "designer", "fuzz"} - {"fuzz"} <= ran(plan))
+        self.assertTrue({"test", "manual", "designer"} <= ran(plan))
         self.assertFalse(plan.run("alerts"))
+
+    def test_the_root_lock_runs_the_test_that_reads_it(self) -> None:
+        # libs/1-config/tests/line_endings.rs reads ../../flusso.lock: a CR added there must run it.
+        for change in (m("flusso.lock"), Change("D", "flusso.lock")):
+            with self.subTest(change):
+                plan = classify(change)
+                self.assertTrue(plan.run("test"))
+                self.assertIn("package(flusso-config) & binary(line_endings)", plan.test_filter)
+
+    def test_a_dev_schema_runs_the_scenarios_that_load_it(self) -> None:
+        # dev/bench/scenarios/reference/flusso.toml names ../../../users.schema.yml.
+        plan = classify(m("dev/users.schema.yml"), event="push")
+        self.assertIn("flusso-bench", plan.affected)
+        self.assertTrue(plan.run("scenarios"))
 
     def test_a_crates_changelog_affects_no_crate(self) -> None:
         self.assertEqual(ran(classify(m("libs/0-kernel/CHANGELOG.md"))), {"manual"})
@@ -538,6 +607,13 @@ class Action(unittest.TestCase):
         self.assertEqual(verdict(out), "true")
         self.assertIn("not an ancestor", summary)
 
+    def test_a_push_whose_previous_tip_is_missing_says_so(self) -> None:
+        self.base()
+        self.commit({"docs/src/page.md": "x\n"})
+        out, summary = self.run_action(event="push", before="1" * 40)
+        self.assertEqual(verdict(out), "true")
+        self.assertIn("not in the history fetched", summary)
+
     def test_a_push_with_no_previous_tip_runs_everything(self) -> None:
         self.base()
         self.commit({"docs/src/page.md": "x\n"})
@@ -591,20 +667,28 @@ class Action(unittest.TestCase):
                 self.assertEqual(verdict(out), "true")
 
     def test_the_bases_copy_decides_not_the_changes(self) -> None:
+        # The base's rule skips everything; the change's own copy is never run, and a change that
+        # leaves the rule's chain alone is judged by the base's.
         permissive = CLASSIFIER.replace("    def place(self, path: str, modified: bool) -> Place:\n",
                                         "    def place(self, path: str, modified: bool) -> Place:\n        return Place('x')\n")
         self.assertNotEqual(permissive, CLASSIFIER)
         self.base(classifier=permissive)
-        self.merge({".github/scripts/change_class.py": CLASSIFIER, "libs/a/src/lib.rs": "pub fn c() {}\n"})
+        self.merge({"libs/a/src/lib.rs": "pub fn c() {}\n"})
         out, _ = self.run_action()
         self.assertEqual(verdict(out), "false")
 
-    def test_a_change_loosening_the_rule_is_judged_by_the_base(self) -> None:
-        self.base()
+    def test_a_change_to_the_rules_chain_runs_everything_without_asking(self) -> None:
         forged = "#!/usr/bin/env bash\nprintf 'run=false\\n' >>\"$GITHUB_OUTPUT\"\n"
-        self.merge({".github/scripts/change-class.sh": forged, "libs/a/src/lib.rs": "pub fn d() {}\n"})
-        out, _ = self.run_action()
-        self.assertEqual(verdict(out), "true")
+        loose = "import sys\nopen(sys.argv[sys.argv.index('--output') + 1], 'a').write('run=false\\n')\n"
+        for files in ({".github/scripts/change-class.sh": forged}, {".github/scripts/change_class.py": loose},
+                      {".github/actions/change-class/action.yml": "runs: {}\n"}):
+            with self.subTest(files=list(files)):
+                self.setUp()
+                self.base()
+                self.merge({**files, "docs/src/page.md": "changed\n"})
+                out, summary = self.run_action()
+                self.assertEqual(out, "run=true\n")
+                self.assertIn("the rule's own chain", summary)
 
     def test_a_base_classifier_that_fails_or_writes_no_verdict_runs_everything(self) -> None:
         for classifier in ("raise SystemExit(3)\n", "pass\n",
@@ -648,24 +732,20 @@ NOT_READS = {
     ("apps/cli/tests/agent_docs_paths.rs", ".github/"): "a prefix it recognises in agent docs",
     ("apps/cli/tests/agent_docs_paths.rs", ".config/"): "a prefix it recognises in agent docs",
     ("apps/cli/tests/agent_docs_paths.rs", ".claude/"): "a prefix it recognises in agent docs",
-    ("apps/design/src/api.rs", ".git"): "a directory name the designer skips",
-    ("apps/design/src/commit/tests.rs", ".git"): "a directory the test makes in its own temp project",
     ("apps/cli/tests/check_report.rs", "deploy"): "a directory the test makes in its own temp dir",
     ("libs/0-kernel/src/common/index_prefix/tests.rs", "dev/"): "an index prefix the test rejects",
     ("libs/2-engine/tests/bytea_output.rs", "docs"): "a test table and index name",
-    ("libs/2-engine/src/rereads.rs", "../.."): "the repository root its walk starts from; the walk is in RUST_READS",
     ("libs/2-adapters/sink-opensearch/src/detachment.rs", "docs"): "a key of an OpenSearch response",
     ("libs/2-adapters/sink-opensearch/src/detachment/tests.rs", "docs"): "a key of an OpenSearch response",
     ("libs/2-adapters/sink-opensearch/src/detachment/tests/record.rs", "docs"): "a key of an OpenSearch response",
     ("libs/2-adapters/sink-opensearch/src/detachment/tests/batch.rs", "docs"): "a key of an OpenSearch response",
     ("libs/2-adapters/sink-opensearch/tests/document_ids.rs", "docs"): "a key of an OpenSearch response",
     ("libs/2-adapters/source-postgres/src/cdc/capture.rs", "plugin"): "a column of pg_replication_slots",
-    ("sdk/query-derive/tests/boundary.rs", "../.."): "the workspace root, for cargo; what it hashes is named",
     ("sdk/query-derive/tests/boundary.rs", "dev"): "a cargo profile name",
-    ("dev/bench/src/main.rs", "../.."): "the workspace root, to build the binary the scenarios run",
 }
-# `flusso.lock` is the default lock file name wherever a source names it, not the repo's root lock.
-NAMES_NOT_READ = {"flusso.lock"}
+# Bare names a source uses as a file name of its own (a default, or one a test writes in a temp
+# dir), never a path: only the exact literal is exempt, so `../../flusso.lock` is still checked.
+BARE_NAMES_NOT_READ = {"flusso.lock"}
 
 ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "0": "\0", "\\": "\\", '"': '"', "'": "'"}
 CHAR = re.compile(r"'(?:\\(?:u\{[0-9a-fA-F]+\}|x[0-9a-fA-F]{2}|.)|[^\\'\n])'")
@@ -741,7 +821,16 @@ def tree_literals() -> tuple[tuple[str, list[str]], ...]:
     return tuple((path, rust_literals((REPO / path).read_text(errors="replace"))) for path in tracked("*.rs"))
 
 
-TOP = tuple(sorted(p.name for p in REPO.iterdir() if p.name != ".git"))
+@functools.cache
+def tracked_paths() -> frozenset[str]:
+    """Every tracked file and every directory holding one: what a literal may name. Untracked files
+    (a local `target/`, `node_modules/`) are not the repository's."""
+    files = tracked()
+    dirs = {str(parent) for f in files for parent in pathlib.PurePosixPath(f).parents if str(parent) != "."}
+    return frozenset(files) | frozenset(dirs)
+
+
+TOP = tuple(sorted({p.split("/", 1)[0] for p in tracked()}))
 
 
 def resolve(source: str, literal: str, own: str) -> str | None:
@@ -760,10 +849,7 @@ def resolve(source: str, literal: str, own: str) -> str | None:
         bases = [pathlib.PurePosixPath(source).parent, pathlib.PurePosixPath(own), pathlib.PurePosixPath(".")]
     for base in bases:
         candidate = os.path.normpath(str(base / literal.lstrip("/")))
-        # Git's own metadata is no file of the repository (a worktree's `.git` is even a file).
-        if candidate.split("/", 1)[0] == ".git":
-            continue
-        if not candidate.startswith("..") and (REPO / candidate).exists():
+        if candidate in tracked_paths():
             return candidate
     return None
 
@@ -776,8 +862,9 @@ def covered(crate: str, path: str) -> bool:
     if owner is not None and crate in workspace().affected({owner}):
         return True
     reads = [p for read in rule.RUST_READS if read.package == crate for p in read.reads]
-    if (REPO / path).is_dir():
-        return any(pattern.startswith(path + "/") for pattern in reads)
+    if path not in tracked():
+        # A directory read (a walk) is covered only by a pattern taking all of it.
+        return any(pattern.startswith(path + "/**") for pattern in reads)
     return rule.any_match(path, tuple(reads))
 
 
@@ -793,7 +880,7 @@ def reads_not_covered(extra: dict[str, str] | None = None) -> list[str]:
             continue
         own = workspace().members[crate]
         for literal in in_source:
-            if (source, literal) in NOT_READS or pathlib.PurePosixPath(literal).name in NAMES_NOT_READ:
+            if (source, literal) in NOT_READS or literal in BARE_NAMES_NOT_READ:
                 continue
             path = resolve(source, literal, own)
             if path is None or path == own or path.startswith(own + "/") or covered(crate, path):
@@ -802,13 +889,62 @@ def reads_not_covered(extra: dict[str, str] | None = None) -> list[str]:
     return found
 
 
+CONFIG_PATH = re.compile(r"""["']((?:\.\./)+[^"'\s]+)["']""")
+
+
+def config_reads_not_covered() -> list[str]:
+    """Each `../` path a tracked config file in a crate quotes (a `flusso.toml`'s `schema`, a
+    fixture) that leaves the crate where the rule doesn't reach it. Cargo manifests are the
+    dependency graph's; comments (an editor's `$schema` modeline) name nothing a build reads."""
+    found = []
+    for config in tracked("*.toml", "*.yml", "*.yaml", "*.json"):
+        crate = workspace().crate_of(config)
+        if crate is None or pathlib.PurePosixPath(config).name in rule.MANIFESTS:
+            continue
+        own = workspace().members[crate]
+        for line in (REPO / config).read_text(errors="replace").splitlines():
+            if line.lstrip().startswith(("#", "//")):
+                continue
+            for literal in CONFIG_PATH.findall(line):
+                path = os.path.normpath(str(pathlib.PurePosixPath(config).parent / literal))
+                if path.startswith(own + "/") or covered(crate, path):
+                    continue
+                found.append(f"{config}: {literal!r} reads {path}, which no RUST_READS entry of `{crate}` covers")
+    return found
+
+
 class Repo(unittest.TestCase):
     """The rule against this checkout."""
+
+    def test_every_file_outside_a_crate_a_config_file_names_is_covered(self) -> None:
+        self.assertEqual(config_reads_not_covered(), [], "add a RustRead to change_class.py for each")
+
+    def test_the_guard_reads_only_tracked_files(self) -> None:
+        # An untracked `target/` or `node_modules/` beside a source names nothing the repo holds.
+        self.assertNotIn("target", tracked_paths())
+        self.assertIsNone(resolve("apps/cli/src/main.rs", "target", "apps/cli"))
+        self.assertEqual(resolve("libs/1-config/tests/line_endings.rs", "../../flusso.lock", "libs/1-config"), "flusso.lock")
+
+    def test_only_the_bare_lock_name_is_exempt(self) -> None:
+        fake = "libs/2-adapters/sink-stdout/src/fake.rs"
+        found = reads_not_covered({fake: 'fn f() { std::fs::read("../../../../flusso.lock"); let x = "flusso.lock"; }'})
+        self.assertEqual([f for f in found if f.startswith(fake)],
+                         [f"{fake}: '../../../../flusso.lock' reads flusso.lock, which no RUST_READS entry of `flusso-sink-stdout` covers"])
 
     def test_every_file_outside_a_crate_rust_reads_is_covered(self) -> None:
         self.assertEqual(
             reads_not_covered(), [], "add a RustRead to change_class.py for each, or list it in NOT_READS"
         )
+
+    def test_every_not_read_is_still_needed(self) -> None:
+        # An exemption the guard no longer flags only hides the next read under its name.
+        for source, literal in NOT_READS:
+            with self.subTest(source=source, literal=literal):
+                crate = workspace().crate_of(source)
+                own = workspace().members[crate]
+                path = resolve(source, literal, own)
+                self.assertIsNotNone(path)
+                self.assertFalse(path == own or path.startswith(own + "/") or covered(crate, path), path)
 
     def test_every_not_read_is_still_in_its_source(self) -> None:
         for (source, literal), why in NOT_READS.items():
