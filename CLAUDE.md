@@ -2174,7 +2174,7 @@ sorts are nesting-aware: `Sort::field::<S>` reads `nested_boundaries(S::PATH)` a
 recursive `nested:{path, nested:{…}}` chain (mode defaulted from direction), so a bare
 `flusso_user_query::Orders::placed_at().desc()` is correct at top level; `NestedProjection` (inner_hits) strips that
 wrapper. `SortBuilder` (`by`/`near`/`score`/`score_if`/`raw`/`tiebreak`/`or_default`/`build`,
-deduping by key) collapses request→`sort` mapping; `OrderBy`/`MaybeOrderBy` carry a direction +
+deduping by key; tiebreaks always last, and `or_default` applies when only tiebreaks were added) collapses request→`sort` mapping; `OrderBy`/`MaybeOrderBy` carry a direction +
 optionality (a request's `Option<dir>` self-skips). `Search`/`MultiSearch`/`NestedProjection` take
 plural `.sorts(..)`.
 
