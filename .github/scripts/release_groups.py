@@ -506,6 +506,50 @@ def made_elsewhere(root: pathlib.Path, names: list[str], version: Version, sha: 
     return found
 
 
+def dependency_groups(metadata: dict, workspace: dict[str, Crate], trains: dict[str, list[str]], group: str) -> list[str]:
+    """The other groups `group`'s crates depend on through normal and build dependencies, in file order."""
+    members = set(trains[group])
+    needed = set()
+    for package in metadata.get("packages", []):
+        if package["name"] not in members:
+            continue
+        for dependency in package.get("dependencies", []):
+            name = dependency["name"]
+            if dependency.get("kind") == "dev" or name in members or name not in workspace:
+                continue
+            other = group_of(trains, name)
+            if other is not None:
+                needed.add(other)
+    return [name for name in trains if name in needed]
+
+
+def unreleased_dependencies(root: pathlib.Path, trains: dict[str, list[str]], groups_needed: list[str], sha: str) -> list[str]:
+    """Each group `groups_needed` names that holds, at `sha`, a change no release of it holds.
+
+    The binaries build in-tree, with that change, while the published crate resolves the group
+    from crates.io without it, so the tag waits for that group's release. "Change" is the bump's
+    rule (`release_history.History.touches`).
+    """
+    import release_history
+
+    history = release_history.History(root, head=sha)
+    found = []
+    for other in groups_needed:
+        for name in trains[other]:
+            previous = release_history.previous_release(root, name, head=sha)
+            since = crate_tag(name, previous) if previous else None
+            touching = history.touching(name, since)
+            if touching:
+                newest = touching[0]
+                subject = newest.message.strip().splitlines()[0] if newest.message.strip() else ""
+                found.append(
+                    f"{other} ({name} has {len(touching)} change(s) since {since or 'its first commit'}, "
+                    f"newest {newest.sha[:12]} \"{subject}\")"
+                )
+                break
+    return found
+
+
 def check_tag(
     root: pathlib.Path,
     tag: str,
@@ -570,6 +614,13 @@ def check_tag(
         raise Refused(
             f"the {group} group depends on versions that are not on crates.io (or yanked): "
             f"{', '.join(missing)}; release those groups first, then re-run this tag's workflow"
+        )
+    unreleased = unreleased_dependencies(root, trains, dependency_groups(metadata, workspace, trains, group), sha)
+    if unreleased:
+        raise Refused(
+            f"the {group} group depends on groups holding changes no release holds at {sha[:12]}: "
+            f"{'; '.join(unreleased)}. Release those groups first (merge their bump pull request, tag "
+            f"it), then tag {group} on a commit with their release"
         )
     return group, version
 
@@ -662,24 +713,41 @@ def published_commit(name: str, version: str) -> str | None:
         return json.loads(member.read()).get("git", {}).get("sha1")
 
 
+def publish_command(names: list[str], dry_run: bool) -> list[str]:
+    """One `cargo publish` for every crate given: cargo (1.90 on) orders them, waits for each to
+    reach the index before its dependents, and in a dry run verifies a dependent against the
+    others' local packages. No `--locked`, as release-plz published before it."""
+    command = ["cargo", "publish"]
+    if dry_run:
+        command.append("--dry-run")
+    for name in names:
+        command += ["-p", name]
+    return command
+
+
 def publish(root: pathlib.Path, group: str, metadata: dict, dry_run: bool, published=None) -> list[str]:
-    """Publish every crate of `group` not yet in the registry, in dependency order; returns the commands run."""
+    """Publish every crate of `group` not yet in the registry, with one `cargo publish`; returns it.
+
+    A crate already on crates.io at its version is left out, so a run that failed partway is re-run
+    as it is. `dry_run` runs the same command with `--dry-run`: packaged and verified, nothing sent.
+    """
     published = published or is_published
     workspace = crates(root)
-    ran = []
+    pending = []
     for name in publish_order(metadata, groups(root)[group]):
         version = workspace[name].version
         if published(name, version):
             print(f"{name} {version} is on crates.io already; skipped")
-            continue
-        command = ["cargo", "publish", "--locked", "-p", name]
-        ran.append(" ".join(command))
-        if dry_run:
-            print("would run:", " ".join(command))
-            continue
-        print("running:", " ".join(command), flush=True)
-        subprocess.run(command, cwd=root, check=True)
-    return ran
+        else:
+            pending.append(name)
+    if not pending:
+        note = "::warning::nothing to rehearse: " if dry_run else ""
+        print(f"{note}every crate of the {group} group is on crates.io already at the version its manifest holds")
+        return []
+    command = publish_command(pending, dry_run)
+    print("running:", " ".join(command), flush=True)
+    subprocess.run(command, cwd=root, check=True)
+    return command
 
 
 def changelog_section(root: pathlib.Path, crate: Crate, version: str) -> str:
@@ -702,8 +770,9 @@ def tag_and_release(
 
     `tagger` is the (name, email) the tags are made by. One push per tag: GitHub starts no
     workflow for a push of more than three tags. A tag already on the remote at `sha` is kept, at
-    another commit it stops the run; a release that exists is kept. Only the binary crate's
-    release may become "latest", and only at the highest version.
+    another commit it stops the run; a release that exists is kept. The binary crate's release is
+    created as a draft, which release.yml publishes (maybe as "latest") once its binaries are
+    attached; no other release is ever "latest".
     """
     # The tagger of an annotated tag is git's committer identity, whose environment variables win
     # over any configuration, so they are what is set.
@@ -724,15 +793,24 @@ def tag_and_release(
         if subprocess.run(["gh", "release", "view", tag], capture_output=True, cwd=root).returncode == 0:
             print(f"release {tag} exists; kept")
             continue
-        latest = name == BINARY_CRATE and is_latest(Version.parse(version), remote_tags + [tag], f"{name}-v")
         notes = root / f".release-notes-{name}.md"
         notes.write_text(changelog_section(root, workspace[name], version))
+        # The binary crate's release stays a draft until release.yml attaches the binaries and
+        # publishes it (deciding "latest" then), so no reader ever finds it empty.
+        state = ["--draft"] if name == BINARY_CRATE else ["--latest=false"]
         subprocess.run(
-            ["gh", "release", "create", tag, "--verify-tag", "--title", tag,
-             "--notes-file", str(notes), f"--latest={'true' if latest else 'false'}"],
+            ["gh", "release", "create", tag, "--verify-tag", "--title", tag, "--notes-file", str(notes), *state],
             cwd=root, check=True,
         )
         notes.unlink()
+
+
+def missing_binaries(plan: dict, assets: list[str]) -> list[str]:
+    """Each target dist planned to build that no archive among `assets` is named for."""
+    include = (((plan.get("ci") or {}).get("github") or {}).get("artifacts_matrix") or {}).get("include") or []
+    targets = sorted({target for leg in include for target in leg.get("targets", [])})
+    archives = [name for name in assets if name.endswith((".tar.xz", ".tar.gz", ".zip"))]
+    return [target for target in targets if not any(target in name for name in archives)]
 
 
 # ─── versions in manifests ────────────────────────────────────────────────────
@@ -884,6 +962,8 @@ def main(argv: list[str]) -> int:
     check.add_argument("--check-runs", required=True, help="JSON of the commit's check runs")
     check.add_argument("--metadata", required=True, help="`cargo metadata --no-deps --format-version 1`")
     check.add_argument("--line-ref", help="the release branch ref (default origin/release/X.Y)")
+    check.add_argument("--report", action="store_true",
+                       help="a rehearsal: print what would refuse the tag as a warning and exit 0")
 
     publish_cmd = commands.add_parser("publish")
     publish_cmd.add_argument("--group", required=True)
@@ -901,6 +981,9 @@ def main(argv: list[str]) -> int:
     latest = commands.add_parser("latest")
     latest.add_argument("--prefix", required=True)
     latest.add_argument("--version", required=True)
+
+    binaries = commands.add_parser("binaries-check")
+    binaries.add_argument("--plan", required=True, help="dist's plan manifest (JSON); asset names on stdin")
 
     commands.add_parser("manual-tags")
     commands.add_parser("schema-tags")
@@ -922,13 +1005,19 @@ def main(argv: list[str]) -> int:
 
     try:
         if args.command == "check-tag":
-            group, version = check_tag(
-                args.root.resolve(), args.tag, args.sha,
-                json.loads(pathlib.Path(args.rules).read_text() or "[]"),
-                read_check_runs(pathlib.Path(args.check_runs).read_text()),
-                json.loads(pathlib.Path(args.metadata).read_text()),
-                args.line_ref,
-            )
+            try:
+                group, version = check_tag(
+                    args.root.resolve(), args.tag, args.sha,
+                    json.loads(pathlib.Path(args.rules).read_text() or "[]"),
+                    read_check_runs(pathlib.Path(args.check_runs).read_text()),
+                    json.loads(pathlib.Path(args.metadata).read_text()),
+                    args.line_ref,
+                )
+            except Refused as refusal:
+                if not args.report:
+                    raise
+                print(f"::warning::the tag would be refused: {refusal}")
+                group, version = parse_group_tag(args.tag, groups(args.root.resolve()))
             write_outputs(args.output, {"group": group, "version": str(version), "line": line_text(version.line)})
         elif args.command == "publish":
             publish(args.root.resolve(), args.group, json.loads(pathlib.Path(args.metadata).read_text()), args.dry_run)
@@ -941,6 +1030,11 @@ def main(argv: list[str]) -> int:
             if version is None:
                 raise Refused(f"`{args.version}` is no version")
             print("true" if is_latest(version, tag_names(sys.stdin.read()), args.prefix) else "false")
+        elif args.command == "binaries-check":
+            missing = missing_binaries(json.loads(pathlib.Path(args.plan).read_text()), sys.stdin.read().split())
+            if missing:
+                raise Refused(f"the release holds no archive for {', '.join(missing)}")
+            print("every planned target has its archive")
         elif args.command == "manual-tags":
             print("\n".join(manual_candidates(tag_names(sys.stdin.read()))))
         elif args.command == "schema-tags":
@@ -962,6 +1056,9 @@ def main(argv: list[str]) -> int:
                 print(f"wrote {path}")
     except (Refused, CommandFailed) as refusal:
         print(f"::error::{refusal}")
+        return 1
+    except (urllib.error.URLError, OSError, subprocess.CalledProcessError, json.JSONDecodeError) as failure:
+        print(f"::error::{args.command} failed: {failure}")
         return 1
     return 0
 

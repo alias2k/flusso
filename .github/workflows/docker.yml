@@ -61,6 +61,11 @@ jobs:
     with:
       version: ${{ needs.prepare.outputs.version }}
       tags: ${{ needs.prepare.outputs.tags }}
-      environment: release
+      # One switch (docs/src/contribute/releasing.md): the image pushes in the
+      # `docker` environment, which holds the Docker Hub secrets and asks no
+      # reviewer. Set the repository variable DOCKER_ENVIRONMENT to `release` to
+      # put it behind the publish's reviewers (two more approvals per cli
+      # release: the platform builds and the merge).
+      environment: ${{ vars.DOCKER_ENVIRONMENT || 'docker' }}
       sha-tag: true
     secrets: inherit

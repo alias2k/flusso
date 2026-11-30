@@ -3875,21 +3875,28 @@ Two CI guards in the `designer-frontend` job enforce this and will fail the buil
   (`made_elsewhere`: the tag, or the `.crate`'s `.cargo_vcs_info.json`; a version is one commit and a
   group tag is never moved), the version rules hold, the line's required checks (read from the
   branch's rules) passed on the commit, and every crate of another group it depends on is on
-  crates.io, not yanked, at the version there; then the `release` environment (**owner as required
-  reviewer**: the real gate, since the tag runs the tagged commit's `publish.yml`; plus a tag ruleset)
-  publishes in `cargo metadata` dependency order (`flusso-kernel-derive` before `flusso-kernel`),
-  skipping versions already published (re-runnable), and the `tag` job (workflow token: no
+  crates.io, not yanked, at the version there, and no group it depends on has a change no release of
+  it holds (`unreleased_dependencies`, the bump's rule); then the `release` environment (**the
+  organization's owners as required reviewers**, one approval, kept by hand in `RELEASING.md`: the
+  real gate, since the tag runs the tagged commit's `publish.yml`; plus tag rulesets) publishes the
+  group's pending crates in one `cargo publish -p … -p …` (cargo 1.90's multi-package publish, in
+  `cargo metadata` dependency order), skipping versions already published (re-runnable); a
+  `workflow_dispatch` (`tag`, run on the line) rehearses it: `verify --report` and the same command
+  with `--dry-run`, no environment, no token. The `tag` job (workflow token: no
   permissions) pushes the annotated per-crate tags, made by the App's bot user, one per push with the
   release App (`RELEASE_PLZ_APP_*`; a workflow-token push fires nothing, and GitHub fires nothing for
   >3 tags in one push), which start `docker.yml`/`release.yml`/`pages.yml` as before, plus a GitHub
-  release per crate. On every push to a line, `release-pr.yml` runs `release-bump.py` and opens
+  release per crate (`flusso-cli`'s a draft `release.yml` publishes once its binaries are in). On every push to a line, `release-pr.yml` runs `release-bump.py` and opens
   `release-bump/X.Y`: the next patch of each group a commit since its tag changed (`History.touches`:
   a file its package holds per `include`/`exclude`, so `apps/cli/ADOPTIONS.md` counts; an inherited
   non-dev `[workspace.dependencies]` entry or `[workspace.package]` key; for `flusso-cli` also
-  `[profile.*]`, an external package in `Cargo.lock`, `rust-toolchain.toml`); manifests, lock, exact
-  pin, `CHANGELOG.md` sections in release-plz's Keep a Changelog form with each entry's PR link from
-  its `Merge pull request #N` (idempotent, a section keeps its date); breaking and `feat` commits
-  flagged. Not release-plz: it diffs against crates.io's newest version (or the highest tag in
+  `[profile.*]`, `rust-toolchain.toml`, `Dockerfile`, `.dockerignore`, `dist-workspace.toml`,
+  `.cargo/`, and an external `Cargo.lock` package it reaches through normal/build dependencies,
+  `release_history.reached_from`; workflows never), in `.github/scripts/release_history.py`;
+  manifests, lock, exact pin, `CHANGELOG.md` sections in release-plz's Keep a Changelog form with each
+  entry's PR link from its `Merge pull request #N`, a `-x` backport naming its original pull request
+  on `main`, an unknown `#N` linking `/issues/` (idempotent, a section keeps its date); breaking and
+  `feat` commits flagged. Not release-plz: it diffs against crates.io's newest version (or the highest tag in
   `git_only`), whatever line, and has no patch-only mode. **The version rules**
   (`check-release-trains.py`, `release_groups.problems`, every build job): a group's crates share a
   version, groups share `major.minor`, every publishable crate is in a group, on `release/X.Y`
@@ -3905,15 +3912,17 @@ Two CI guards in the `designer-frontend` job enforce this and will fail the buil
   pre-release only once both passed; nothing on crates.io (the crates are a git dependency).
   `release.yml`'s jobs run the scripts under `actions/setup-python` (dist's runners are
   `ubuntu-22.04`, Python 3.10; the scripts need 3.11 and say so at start), which
-  `test_workflow_python.py` checks for every workflow; its `binaries uploaded` job fails a run whose
-  binaries didn't reach the release (issue #532: dist 0.32's `macos-14` default was retired, the leg
+  `test_workflow_python.py` checks step by step for every workflow (a setup-python after the step,
+  an inline import, a local composite action); its `binaries uploaded` job fails a run whose release
+  lacks an archive for a target dist planned (`release_groups.py binaries-check`) (issue #532: dist 0.32's `macos-14` default was retired, the leg
   cancelled, `host` skipped, no assets since 0.15.1; `dist-workspace.toml`'s
   `[dist.github-custom-runners]` sets `macos-15`/`macos-15-intel`), and its `workflow_dispatch` (`tag`)
   attaches binaries to an existing release. A libs fix reaches the docker/dist binaries only via a
   cli release: land a `fix(cli): adopt …` commit appending to `apps/cli/ADOPTIONS.md` (the binaries
   build in-tree from the tag, so they carry the line's libs). Tests: `test_release_groups.py`,
   `test_release_bump.py`, `test_check_release_trains.py`, `test_workflow_python.py` (CI's `scripts`
-  job; independent of the machine's git identity). The pre-0.16 names (`flusso-schema-core`, …) stay on
+  job; independent of the machine's git identity). `docker.yml` pushes in the `docker` environment
+  (no reviewer) unless the repository variable `DOCKER_ENVIRONMENT` names another (`release`). The pre-0.16 names (`flusso-schema-core`, …) stay on
   crates.io at their last release; `scripts/tombstone-crates.sh` publishes a final pointer README
   under each (manual, needs a token; ADR 0004).
 - **Agent-facing docs follow `writing-for-agents`, not `docs/STYLE.md`.** `plugin/**`,

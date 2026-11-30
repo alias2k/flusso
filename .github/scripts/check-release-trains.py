@@ -11,8 +11,8 @@ The rules are `release_groups.problems` (one home, shared with the publish workf
 - every publishable workspace crate is in a group (`publish = false` crates are exempt);
 - on `release/X.Y` (`--branch`, the pushed branch or a pull request's base) every publishable
   crate is `X.Y.*`: only the patch moves on a release line;
-- on the default branch every publishable crate is past the newest release line: same major,
-  greater minor. CI passes the lines it read with `git ls-remote --heads origin 'release/*'`, so
+- on the default branch every publishable crate is on the minor right after the newest release
+  line: same major, the next minor (0.20 after `release/0.19`). CI passes the lines it read with `git ls-remote --heads origin 'release/*'`, so
   the script makes no network call. No `--branch` checks the first three rules only.
 
 The members come from the root `Cargo.toml`'s `[workspace] members` (globs included) minus

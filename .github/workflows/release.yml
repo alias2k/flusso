@@ -425,7 +425,8 @@ jobs:
   # A release whose binaries did not upload must not end quietly cancelled or
   # skipped (issue #532: a runner GitHub no longer offers cancelled one leg, so
   # `host` was skipped and two releases shipped with no assets). This job fails
-  # the run unless `host` succeeded and the release holds assets.
+  # the run unless `host` succeeded and the release holds an archive for every
+  # target dist planned (release_groups.py `binaries-check`).
   binaries-uploaded:
     name: binaries uploaded
     needs:
@@ -442,17 +443,25 @@ jobs:
       LOCAL: ${{ needs.build-local-artifacts.result }}
       GLOBAL: ${{ needs.build-global-artifacts.result }}
       HOST: ${{ needs.host.result }}
+      PLAN: ${{ needs.plan.outputs.val }}
     steps:
-      - name: Check the release holds the binaries
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Python for the release scripts
+        id: python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Check the release holds an archive per planned target
+        env:
+          PYTHON: ${{ steps.python.outputs.python-path }}
         run: |
           set -euo pipefail
           if [ "$HOST" != success ]; then
             echo "::error::the binaries of $TARGET were not uploaded (build-local-artifacts: $LOCAL, build-global-artifacts: $GLOBAL, host: $HOST); see docs/src/contribute/releasing.md"
             exit 1
           fi
-          count=$(gh release view "$TARGET" --json assets --jq '.assets | length')
-          echo "$TARGET holds $count assets"
-          if [ "$count" -eq 0 ]; then
-            echo "::error::$TARGET holds no assets"
-            exit 1
-          fi
+          printf '%s' "$PLAN" > "$RUNNER_TEMP/plan.json"
+          gh release view "$TARGET" --json assets --jq '.assets[].name' \
+            | "$PYTHON" .github/scripts/release_groups.py binaries-check --plan "$RUNNER_TEMP/plan.json"

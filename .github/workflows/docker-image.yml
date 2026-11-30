@@ -23,9 +23,10 @@ on:
         type: string
       environment:
         description: >-
-          The environment the pushes run in. A release uses `release`, whose
-          deployment rules gate it; a pre-release uses `prerelease`, which holds
-          no crates.io token.
+          The environment the pushes run in, which holds the Docker Hub secrets.
+          A release uses `docker` (or `release` when the repository variable
+          DOCKER_ENVIRONMENT says so); a pre-release uses `prerelease`. Neither
+          `docker` nor `prerelease` holds a crates.io token.
         required: true
         type: string
       sha-tag:

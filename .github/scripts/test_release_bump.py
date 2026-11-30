@@ -22,6 +22,7 @@ spec.loader.exec_module(bump)
 rg = bump.rg
 
 REPO_URL = "https://github.com/alias2k/flusso"
+REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 CRATES = {
     "libs/kernel": ("flusso-kernel", "libs"),
     "libs/kernel/derive": ("flusso-kernel-derive", "libs"),
@@ -208,7 +209,7 @@ class Changelogs(unittest.TestCase):
 
 ### Fixed
 
-- *(query)* a sort keeps its default ([#520](https://github.com/alias2k/flusso/pull/520))
+- *(query)* a sort keeps its default ([#520](https://github.com/alias2k/flusso/issues/520))
 
 ### Other
 
@@ -378,8 +379,12 @@ class WhatCounts(unittest.TestCase):
 
     def test_an_external_package_in_the_lock_counts_for_the_binary_and_a_member_version_does_not(self) -> None:
         with Line() as line:
+            cli = line.root / "apps/cli/Cargo.toml"
+            cli.write_text(cli.read_text() + '\n[dependencies]\nopenssl = "0.10"\n')
             lock = line.root / "Cargo.lock"
-            lock.write_text(lock.read_text() + '\n[[package]]\nname = "openssl"\nversion = "0.10.70"\n'
+            lock.write_text(lock.read_text().replace('name = "flusso-cli"\nversion = "0.19.0"\n',
+                                                     'name = "flusso-cli"\nversion = "0.19.0"\ndependencies = ["openssl"]\n')
+                            + '\n[[package]]\nname = "openssl"\nversion = "0.10.70"\n'
                             'source = "registry+https://github.com/rust-lang/crates.io-index"\n')
             line.git("commit", "-qam", "chore: lock")
             line.retag()
@@ -392,6 +397,52 @@ class WhatCounts(unittest.TestCase):
             self.assertEqual(self.bumped(line), {"cli": "0.19.1"})
             self.assertIn("openssl 0.10.72 for an advisory", line.changelog("apps/cli"))
 
+    def test_a_lock_change_the_binary_never_reaches_moves_nothing(self) -> None:
+        with Line() as line:
+            lock = line.root / "Cargo.lock"
+            lock.write_text(lock.read_text() + '\n[[package]]\nname = "pulldown-cmark"\nversion = "0.13.0"\n'
+                            'source = "registry+https://github.com/rust-lang/crates.io-index"\n')
+            line.git("commit", "-qam", "test: a manual guard's parser")
+
+            self.assertEqual(self.bumped(line), {})
+
+    def test_a_dependency_of_a_reached_package_counts(self) -> None:
+        with Line() as line:
+            cli = line.root / "apps/cli/Cargo.toml"
+            cli.write_text(cli.read_text() + '\n[dependencies]\nreqwest = "0.13"\n')
+            lock = line.root / "Cargo.lock"
+            lock.write_text(lock.read_text().replace('name = "flusso-cli"\nversion = "0.19.0"\n',
+                                                     'name = "flusso-cli"\nversion = "0.19.0"\ndependencies = ["reqwest"]\n')
+                            + f'\n[[package]]\nname = "reqwest"\nversion = "0.13.0"\nsource = "{REGISTRY}"\n'
+                            'dependencies = ["rustls 0.23.1"]\n'
+                            f'\n[[package]]\nname = "rustls"\nversion = "0.23.1"\nsource = "{REGISTRY}"\n')
+            line.git("commit", "-qam", "chore: lock")
+            line.retag()
+            lock.write_text(lock.read_text().replace('"rustls 0.23.1"', '"rustls 0.23.2"').replace(
+                'name = "rustls"\nversion = "0.23.1"', 'name = "rustls"\nversion = "0.23.2"'))
+            line.git("commit", "-qam", "fix(deps): rustls 0.23.2")
+
+            self.assertEqual(self.bumped(line), {"cli": "0.19.1"})
+
+    def test_what_builds_the_binaries_counts_for_the_cli(self) -> None:
+        for path in ("Dockerfile", "dist-workspace.toml", ".cargo/config.toml", ".dockerignore"):
+            with self.subTest(path=path), Line() as line:
+                line.commit(path, "chore: how the binary is built")
+
+                self.assertEqual(self.bumped(line), {"cli": "0.19.1"})
+
+    def test_a_release_workflow_counts_for_nothing(self) -> None:
+        with Line() as line:
+            line.commit(".github/workflows/release.yml", "ci: a runner")
+
+            self.assertEqual(self.bumped(line), {})
+
+    def test_a_test_only_change_is_a_patch_of_its_crate(self) -> None:
+        with Line() as line:
+            line.commit("sdk/query/tests/sort.rs", "test(query): a sort case")
+
+            self.assertEqual(self.bumped(line), {"query": "0.19.1"})
+
     def test_the_toolchain_counts_for_the_binary(self) -> None:
         with Line() as line:
             line.commit("rust-toolchain.toml", "chore: a newer toolchain")
@@ -400,6 +451,35 @@ class WhatCounts(unittest.TestCase):
 
 
 class PullRequestLinks(unittest.TestCase):
+    def test_a_number_that_names_no_merged_pull_request_links_the_issue(self) -> None:
+        with Line() as line:
+            line.commit("sdk/query/lib.rs", "ci(query): the release process (#529)")
+
+            line.bump()
+
+            self.assertIn("([#529](https://github.com/alias2k/flusso/issues/529))", line.changelog("sdk/query"))
+
+    def test_a_backport_links_its_pull_request_and_the_original(self) -> None:
+        with Line() as line:
+            line.git("branch", "main")
+            line.git("switch", "-q", "-c", "work")
+            line.commit("sdk/query/lib.rs", "fix(query): a sort keeps its default")
+            original = line.git("rev-parse", "HEAD").strip()
+            line.git("switch", "-q", "main")
+            line.git("merge", "-q", "--no-ff", "work", "-m", "Merge pull request #520 from alias2k/fix/sort")
+            line.git("update-ref", "refs/remotes/origin/main", "main")
+            line.git("switch", "-q", "release/0.19")
+            line.git("switch", "-q", "-c", "backport")
+            line.git("cherry-pick", "-x", original)
+            line.git("switch", "-q", "release/0.19")
+            line.git("merge", "-q", "--no-ff", "backport", "-m", "Merge pull request #540 from alias2k/backport/sort")
+
+            line.bump()
+
+            self.assertIn("- *(query)* a sort keeps its default ([#540](https://github.com/alias2k/flusso/pull/540), "
+                          "backport of [#520](https://github.com/alias2k/flusso/pull/520))", line.changelog("sdk/query"))
+
+
     def test_an_entry_links_the_pull_request_that_merged_it(self) -> None:
         with Line() as line:
             line.git("switch", "-q", "-c", "fix/sort")

@@ -30,16 +30,34 @@ push libs-vX.Y.Z / cli-vX.Y.Z / query-vX.Y.Z on release/X.Y
 
 ## Environments
 
-- **`release`**: `publish.yml`'s `publish` job (crates.io) and `docker.yml`'s image pushes. Its
-  deployment rules must allow the group tags (`libs-v*`, `cli-v*`, `query-v*`) and `flusso-cli-v*`,
-  plus `main` for a manual Docker run. It has **one required reviewer, the owner**, and that is the
-  publish gate: a tag push runs `publish.yml` as it is at the tagged commit, so only the approval
-  keeps an edited copy away from `CARGO_REGISTRY_TOKEN`. Every publish and every release image
-  waits in the Actions UI until approved. What it does not cover is in the manual's
-  [Releasing](docs/src/contribute/releasing.md#who-can-release) page.
-- **`prerelease`**: the nightly and candidate image pushes (`prerelease.yml`). It holds no secret
-  (the Docker Hub secrets are repository secrets too); GitHub creates it on the first run. Restrict
-  it to `main` and `release/*` if you like.
+- **`release`**: `publish.yml`'s `publish` job (crates.io). Its deployment rules allow the group
+  tags (`libs-v*`, `cli-v*`, `query-v*`). Its **required reviewers are the alias2k organization's
+  owners**, one approval enough, self-review allowed, administrators not allowed to bypass: that is
+  the publish gate. A tag push runs `publish.yml` as it is at the tagged commit, so only the
+  approval keeps an edited copy away from `CARGO_REGISTRY_TOKEN`. What it does not cover is in the
+  manual's [Releasing](docs/src/contribute/releasing.md#who-can-release) page.
+
+  An environment names its reviewers one by one (at most six users or teams) and the organization
+  has no owners team, so the list is kept by hand. When the owners change, set it again:
+
+  ```sh
+  gh api "orgs/alias2k/members?role=admin" --jq '.[] | "\(.login) \(.id)"'   # the owners
+  gh api -X PUT repos/alias2k/flusso/environments/release --input - <<'JSON'
+  {"wait_timer": 0, "prevent_self_review": false, "can_admins_bypass": false,
+   "reviewers": [{"type": "User", "id": 76435964}, {"type": "User", "id": 102798539},
+                 {"type": "User", "id": 89390131}, {"type": "User", "id": 60776405}],
+   "deployment_branch_policy": {"protected_branches": false, "custom_branch_policies": true}}
+  JSON
+  ```
+
+  (the ids of `blazo1973`, `IlSerry`, `JakubWasilczyk-Alias2k` and `lomba80` on 2026-11-30.)
+- **`docker`**: `docker.yml`'s image pushes for a release, holding the Docker Hub secrets, with no
+  reviewer; its deployment rules allow `flusso-cli-v*` tags and `main` (a manual run). The
+  repository variable **`DOCKER_ENVIRONMENT`** switches the pushes to `release` instead, behind its
+  reviewers (two more approvals per cli release); `release` then needs the Docker Hub secrets and
+  `flusso-cli-v*` in its deployment rules too.
+- **`prerelease`**: the nightly and candidate image pushes (`prerelease.yml`). It holds the Docker
+  Hub secrets and no crates.io token; restrict it to `main` and `release/*`.
 
 ## The release GitHub App
 
@@ -55,9 +73,11 @@ secret **`RELEASE_PLZ_APP_PRIVATE_KEY`** (names kept from the release-plz setup)
 - The ruleset that protects `main` (pull requests, required checks, no force push or deletion)
   also covers `release/**`. `publish.yml` reads the required checks from the release branch's rules
   and refuses a tag whose commit hasn't passed them, so a line without rules can't release.
-- A tag ruleset on `refs/tags/libs-v*`, `refs/tags/cli-v*` and `refs/tags/query-v*` keeps creating,
-  moving and deleting a group tag to the owner. Admins bypass it, so it backs up the environment's
-  reviewer rather than replacing it.
+- A tag ruleset on `refs/tags/libs-v*`, `refs/tags/cli-v*`, `refs/tags/query-v*` and
+  `refs/tags/flusso-*-v*`, excluding `refs/tags/flusso-*-v*-nightly` and `refs/tags/flusso-*-v*-rc`
+  (the rolling pre-release tags, made with the workflow token): restrict creations, updates and
+  deletions, with the organization-owner role and the release App as bypass actors. Repository
+  administrators can edit it, so it backs up the environment's reviewers rather than replacing them.
 
 ## GHCR
 
@@ -68,8 +88,8 @@ No secret: the workflows authenticate with the built-in `GITHUB_TOKEN`. Set the
 
 The image also goes to `docker.io/alias2k/flusso`, with a Docker Hub **personal access token**
 (Read & Write) of a member of the **alias2k** org with write access to the `flusso` repo. The org
-namespace is the target; the login is the member. Secrets, in the `release` environment and as
-repository secrets (for `prerelease`):
+namespace is the target; the login is the member. Secrets, in the `docker` and `prerelease`
+environments (and `release` when `DOCKER_ENVIRONMENT` is `release`):
 
 - **`DOCKERHUB_USERNAME`**: the member's Docker Hub username (not `alias2k`).
 - **`DOCKERHUB_TOKEN`**: that token.
@@ -87,7 +107,8 @@ jobs install Python for the release scripts, its host job passes `--latest`, and
 `dist generate --check`; re-apply them after a `dist generate`. The build runners come from dist's
 defaults and `[dist.github-custom-runners]`: when GitHub retires a label, a leg is cancelled at
 start, so check them against [actions/runner-images](https://github.com/actions/runner-images).
-`create-release = false`: `publish.yml` creates the GitHub release, dist uploads onto it.
+`create-release = false`: `publish.yml` creates the GitHub release as a draft, dist uploads onto it
+and publishes it.
 
 ## First publish of a new crate
 

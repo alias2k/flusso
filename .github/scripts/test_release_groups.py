@@ -248,6 +248,7 @@ class CheckTag(unittest.TestCase):
     def check(self, repo: Repo, tag: str, sha: str | None = None, rules=RULES, runs=PASSED,
               available=None, published=None, commit_of=None) -> tuple:
         run(repo.root, "git", "update-ref", "refs/remotes/origin/release/0.19", "HEAD")
+        released(repo, "flusso-kernel", "flusso-config")
         return rg.check_tag(
             repo.root, tag, sha or repo.head(), rules, runs, METADATA,
             published=published or (lambda name, version: False),
@@ -299,6 +300,50 @@ class CheckTag(unittest.TestCase):
             with self.assertRaisesRegex(rg.Refused, "flusso-config 0.19.2 \\(`libs-v0.19.2`\\)"):
                 self.check(repo, "query-v0.19.1", available=lambda name, version: name != "flusso-config")
 
+    def test_a_dependency_group_with_a_change_no_release_holds_is_refused(self) -> None:
+        with Repo("0.19.1") as repo:
+            released(repo, "flusso-kernel", "flusso-config")
+            (repo.root / "libs/config/lib.rs").write_text("fixed")
+            run(repo.root, "git", "add", "-A")
+            run(repo.root, "git", "commit", "-qm", "fix(config): a fix after the libs release")
+
+            with self.assertRaisesRegex(rg.Refused, "libs \\(flusso-config has 1 change\\(s\\) since flusso-config-v0.19.1, "
+                                                    "newest [0-9a-f]{12} \"fix\\(config\\): a fix after the libs release\""):
+                self.check(repo, "query-v0.19.1")
+
+    def test_a_dependency_group_changed_only_where_no_package_reaches_passes(self) -> None:
+        with Repo("0.19.1") as repo:
+            released(repo, "flusso-kernel", "flusso-config")
+            (repo.root / "libs/config/CHANGELOG.md").write_text("notes")
+            (repo.root / "docs.md").write_text("docs")
+            run(repo.root, "git", "add", "-A")
+            run(repo.root, "git", "commit", "-qm", "docs: outside every package")
+
+            self.assertEqual(self.check(repo, "query-v0.19.1"), ("query", V("0.19.1")))
+
+    def test_a_group_depending_on_none_is_never_held_back(self) -> None:
+        with Repo("0.19.1") as repo:
+            self.assertEqual(rg.dependency_groups(METADATA, rg.crates(repo.root), rg.groups(repo.root), "libs"), [])
+            self.assertEqual(rg.dependency_groups(METADATA, rg.crates(repo.root), rg.groups(repo.root), "query"), ["libs"])
+
+    def test_report_mode_warns_and_still_names_the_group(self) -> None:
+        with Repo("0.19.1") as repo, tempfile.TemporaryDirectory() as base:
+            run(repo.root, "git", "update-ref", "refs/remotes/origin/release/0.19", "HEAD")
+            files = {name: pathlib.Path(base) / name for name in ("rules", "runs", "metadata", "out")}
+            files["rules"].write_text("[]")
+            files["runs"].write_text("")
+            files["metadata"].write_text(json.dumps(METADATA))
+            result = subprocess.run(
+                [sys.executable, str(HERE / "release_groups.py"), "check-tag", "--tag", "query-v0.19.1", "--sha",
+                 repo.head(), "--rules", str(files["rules"]), "--check-runs", str(files["runs"]), "--metadata",
+                 str(files["metadata"]), "--root", str(repo.root), "--output", str(files["out"]), "--report"],
+                capture_output=True, text=True,
+            )
+
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("::warning::the tag would be refused: `release/0.19` has no required status checks", result.stdout)
+            self.assertIn("group=query\nversion=0.19.1\n", files["out"].read_text())
+
     def test_a_dependency_published_then_yanked_is_missing(self) -> None:
         with Repo("0.19.1") as repo:
             os.environ["RELEASE_INDEX_URL"] = self.index_with_yanked(repo.root.parent)
@@ -343,6 +388,50 @@ class CheckTag(unittest.TestCase):
                 self.check(repo, "query-v0.19.1")
 
 
+class Binaries(unittest.TestCase):
+    PLAN = {"ci": {"github": {"artifacts_matrix": {"include": [
+        {"targets": ["aarch64-apple-darwin"]}, {"targets": ["x86_64-unknown-linux-gnu"]},
+        {"targets": ["x86_64-pc-windows-msvc"]},
+    ]}}}}
+
+    def test_every_planned_target_needs_its_archive(self) -> None:
+        assets = ["flusso-cli-aarch64-apple-darwin.tar.xz", "flusso-cli-x86_64-unknown-linux-gnu.tar.xz",
+                  "flusso-cli-x86_64-pc-windows-msvc.zip", "flusso-cli-installer.sh", "sha256.sum"]
+
+        self.assertEqual(rg.missing_binaries(self.PLAN, assets), [])
+
+    def test_a_missing_leg_is_named_even_beside_other_assets(self) -> None:
+        assets = ["flusso-cli-x86_64-unknown-linux-gnu.tar.xz", "flusso-cli-installer.sh",
+                  "flusso-cli-aarch64-apple-darwin.tar.xz.sha256"]
+
+        self.assertEqual(rg.missing_binaries(self.PLAN, assets), ["aarch64-apple-darwin", "x86_64-pc-windows-msvc"])
+
+    def test_the_command_fails_naming_the_missing_targets(self) -> None:
+        with tempfile.TemporaryDirectory() as base:
+            plan = pathlib.Path(base) / "plan.json"
+            plan.write_text(json.dumps(self.PLAN))
+            result = subprocess.run([sys.executable, str(HERE / "release_groups.py"), "binaries-check", "--plan", str(plan)],
+                                    input="flusso-cli-x86_64-unknown-linux-gnu.tar.xz\n", capture_output=True, text=True)
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("::error::the release holds no archive for aarch64-apple-darwin, x86_64-pc-windows-msvc", result.stdout)
+
+
+class Errors(unittest.TestCase):
+    def test_a_network_failure_is_an_error_line_not_a_traceback(self) -> None:
+        with Repo("0.19.1") as repo, tempfile.TemporaryDirectory() as base:
+            metadata = pathlib.Path(base) / "metadata.json"
+            metadata.write_text(json.dumps(METADATA))
+            env = {**os.environ, "RELEASE_INDEX_URL": "http://127.0.0.1:9"}
+            result = subprocess.run([sys.executable, str(HERE / "release_groups.py"), "publish", "--group", "query",
+                                     "--metadata", str(metadata), "--root", str(repo.root), "--dry-run"],
+                                    capture_output=True, text=True, env=env)
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("::error::publish failed:", result.stdout)
+        self.assertNotIn("Traceback", result.stderr)
+
+
 class Registry(unittest.TestCase):
     """The registry reads, over a `file://` copy of the index and of the download host."""
 
@@ -361,6 +450,14 @@ class Registry(unittest.TestCase):
                 self.assertIsNone(rg.published_commit("flusso-query", "0.19.9"))
             finally:
                 del os.environ["RELEASE_DOWNLOAD_URL"]
+
+
+def released(repo: "Repo", *names: str) -> None:
+    """Tag each crate at its version at HEAD, as publish.yml does after a release."""
+    for name in names:
+        version = rg.crates(repo.root)[name].version
+        if not run(repo.root, "git", "tag", "--list", f"{name}-v{version}").strip():
+            run(repo.root, "git", "tag", "-a", f"{name}-v{version}", "-m", "release")
 
 
 def write_crate(path: pathlib.Path, member: str, content: bytes) -> None:
@@ -407,14 +504,21 @@ class Publishing(unittest.TestCase):
         with Repo("0.19.1") as repo:
             ran = rg.publish(repo.root, "query", METADATA, dry_run=False)
 
-        self.assertEqual(ran, ["cargo publish --locked -p flusso-query"])
-        self.assertEqual(self.log.read_text(), "cargo publish --locked -p flusso-query\n")
+        self.assertEqual(ran, ["cargo", "publish", "-p", "flusso-query"])
+        self.assertEqual(self.log.read_text(), "cargo publish -p flusso-query\n")
 
-    def test_a_dry_run_runs_nothing(self) -> None:
+    def test_a_dry_run_runs_one_cargo_publish_dry_run_for_the_whole_group(self) -> None:
         with Repo("0.19.2") as repo:
             ran = rg.publish(repo.root, "query", METADATA, dry_run=True)
 
-        self.assertEqual(ran, ["cargo publish --locked -p flusso-query-derive", "cargo publish --locked -p flusso-query"])
+        self.assertEqual(ran, ["cargo", "publish", "--dry-run", "-p", "flusso-query-derive", "-p", "flusso-query"])
+        self.assertEqual(self.log.read_text(), "cargo publish --dry-run -p flusso-query-derive -p flusso-query\n")
+
+    def test_a_group_wholly_published_runs_nothing(self) -> None:
+        with Repo("0.19.1") as repo:
+            ran = rg.publish(repo.root, "query", METADATA, dry_run=False, published=lambda *_: True)
+
+        self.assertEqual(ran, [])
         self.assertFalse(self.log.exists())
 
 
@@ -463,17 +567,14 @@ printf '%s\\n' "$*" >> "{self.log}"
         self.assertEqual(len(calls), 2)
         self.assertTrue(all("--latest=false" in call and "--verify-tag" in call for call in calls))
 
-    def test_the_cli_release_is_latest_only_at_the_highest_version(self) -> None:
+    def test_the_cli_release_is_a_draft_until_its_binaries_publish_it(self) -> None:
         with self.repo("0.19.1") as repo:
             rg.tag_and_release(repo.root, "cli", "0.19.1", repo.head(), TAGGER)
-        with self.repo("0.18.2") as older:
-            rg.tag_and_release(older.root, "cli", "0.18.2", older.head(), TAGGER)
 
-        calls = self.log.read_text().splitlines()
-        self.assertIn("release create flusso-cli-v0.19.1", calls[0])
-        self.assertIn("--latest=true", calls[0])
-        self.assertIn("release create flusso-cli-v0.18.2", calls[1])
-        self.assertIn("--latest=false", calls[1])
+        [call] = self.log.read_text().splitlines()
+        self.assertIn("release create flusso-cli-v0.19.1", call)
+        self.assertIn("--draft", call)
+        self.assertNotIn("--latest", call)
 
     def test_a_rerun_keeps_what_exists(self) -> None:
         with self.repo("0.19.1") as repo:

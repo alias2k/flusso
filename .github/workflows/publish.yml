@@ -21,10 +21,20 @@ name: publish
 #            starts: docker.yml and release.yml on `flusso-cli-v*`, pages.yml on
 #            `flusso-{config,cli,query}-v*` (a push made with the workflow token
 #            would start nothing). Then one GitHub release per crate, its notes the
-#            crate's CHANGELOG.md section; only flusso-cli's, at the highest
-#            version, is marked latest.
+#            crate's CHANGELOG.md section. flusso-cli's is created as a draft:
+#            release.yml attaches its binaries and publishes it, marked latest
+#            only at the highest version.
 #
 # Nothing else publishes: a merge into `main` or `release/X.Y` never does.
+#
+# A rehearsal (`workflow_dispatch`, run on the line with `--ref release/X.Y`,
+# naming the tag to be) runs `verify` in report mode on the line's tip (each
+# refusal a warning) and `rehearse`: the exact `cargo publish` the publish job
+# would run, with `--dry-run`, in no environment, with no registry token and no
+# App token. It packages and builds every crate of the group as crates.io would
+# get it; it uploads, tags and approves nothing.
+#
+#   gh workflow run publish.yml --ref release/0.19 -f tag=query-v0.19.1
 
 on:
   push:
@@ -32,6 +42,12 @@ on:
       - 'libs-v[0-9]+.[0-9]+.[0-9]+'
       - 'cli-v[0-9]+.[0-9]+.[0-9]+'
       - 'query-v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The group tag to rehearse (`libs-v0.19.1`); run it with the line as the ref.
+        required: true
+        type: string
 
 # One run per tag, never cancelled: GitHub keeps one pending run per group and
 # cancels an older pending one, so a shared group would drop a tag pushed while
@@ -67,7 +83,8 @@ jobs:
         id: check
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+          REPORT: ${{ github.event_name == 'workflow_dispatch' && '--report' || '' }}
         run: |
           set -euo pipefail
           version="${TAG##*-v}"
@@ -81,11 +98,32 @@ jobs:
           cargo metadata --no-deps --format-version 1 > "$RUNNER_TEMP/metadata.json"
           python3 .github/scripts/release_groups.py check-tag --tag "$TAG" --sha "$GITHUB_SHA" \
             --rules "$RUNNER_TEMP/rules.json" --check-runs "$RUNNER_TEMP/check-runs.json" \
-            --metadata "$RUNNER_TEMP/metadata.json" --output "$GITHUB_OUTPUT"
+            --metadata "$RUNNER_TEMP/metadata.json" --output "$GITHUB_OUTPUT" $REPORT
+
+  rehearse:
+    name: rehearse the publish (dry run)
+    needs: verify
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/pinned-rust
+
+      - name: Publish the group with --dry-run
+        env:
+          GROUP: ${{ needs.verify.outputs.group }}
+        run: |
+          set -euo pipefail
+          cargo metadata --no-deps --format-version 1 > "$RUNNER_TEMP/metadata.json"
+          python3 .github/scripts/release_groups.py publish --group "$GROUP" --metadata "$RUNNER_TEMP/metadata.json" --dry-run
 
   publish:
     name: publish to crates.io
     needs: verify
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     environment: release
     permissions:
@@ -107,6 +145,7 @@ jobs:
   tag:
     name: tag the crates and create the releases
     needs: [verify, publish]
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     # Everything here pushes and writes with the App's token; the workflow
     # token needs nothing.
