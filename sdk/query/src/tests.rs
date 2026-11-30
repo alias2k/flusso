@@ -9,7 +9,7 @@
 use std::time::Duration;
 
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::query::Root;
 use crate::{
@@ -2489,6 +2489,93 @@ fn sort_builder_score_if_true_and_tiebreak() {
             json!({ "_score": { "order": "desc" } }),
             json!({ "orderCount": { "order": "desc" } }),
             json!({ "email": { "order": "asc" } }),
+        ]
+    );
+}
+
+fn rendered(sorts: &[Sort]) -> Vec<Value> {
+    sorts.iter().map(Sort::to_value).collect()
+}
+
+// Regression: #519.
+#[test]
+fn sort_builder_tiebreak_keeps_the_default_when_nothing_was_requested() {
+    let sorts = SortBuilder::new()
+        .by(User::order_count(), None::<OrderBy>)
+        .or_default(User::order_count().desc())
+        .tiebreak(User::email())
+        .build();
+
+    assert_eq!(
+        rendered(&sorts),
+        vec![
+            json!({ "orderCount": { "order": "desc" } }),
+            json!({ "email": { "order": "asc" } }),
+        ]
+    );
+}
+
+#[test]
+fn sort_builder_tiebreak_called_first_still_sorts_last() {
+    let sorts = SortBuilder::new()
+        .tiebreak(User::email())
+        .by(User::order_count(), SortOrder::Desc)
+        .score()
+        .raw(Keyword::<Root>::at("city").asc())
+        .build();
+
+    assert_eq!(
+        rendered(&sorts),
+        vec![
+            json!({ "orderCount": { "order": "desc" } }),
+            json!({ "_score": { "order": "desc" } }),
+            json!({ "city": { "order": "asc" } }),
+            json!({ "email": { "order": "asc" } }),
+        ]
+    );
+}
+
+#[test]
+fn sort_builder_tiebreak_on_the_defaults_field_is_dropped() {
+    let sorts = SortBuilder::new()
+        .tiebreak(User::email())
+        .or_default(User::email().desc())
+        .build();
+
+    assert_eq!(
+        rendered(&sorts),
+        vec![json!({ "email": { "order": "desc" } })]
+    );
+}
+
+#[test]
+fn sort_builder_tiebreak_on_a_requested_field_keeps_the_requested_direction() {
+    let sorts = SortBuilder::new()
+        .tiebreak(User::email())
+        .by(User::email(), SortOrder::Desc)
+        .build();
+
+    assert_eq!(
+        rendered(&sorts),
+        vec![json!({ "email": { "order": "desc" } })]
+    );
+}
+
+#[test]
+fn sort_builder_tiebreaks_keep_their_order_and_the_first_of_a_field() {
+    let sorts = SortBuilder::new()
+        .tiebreak(User::email())
+        .tiebreak(User::order_count())
+        .tiebreak(User::email())
+        .by(Keyword::<Root>::at("city"), SortOrder::Desc)
+        .build();
+
+    assert_eq!(
+        rendered(&sorts),
+        vec![
+            json!({ "city": { "order": "desc" } }),
+            json!({ "email": { "order": "asc" } }),
+            json!({ "orderCount": { "order": "asc" } }),
         ]
     );
 }

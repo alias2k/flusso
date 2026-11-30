@@ -1789,3 +1789,13 @@ fn the_docs_map_examples_are_the_tested_ones() {
     let manual = std::fs::read_to_string(root.join("docs/src/query/maps.md")).unwrap();
     assert!(manual.contains("docs_map_examples.rs:translation}}"));
 }
+
+/// The manual's `SortBuilder` example is the one `ui_pass/docs_sort_examples.rs`
+/// compiles, included by anchor.
+#[test]
+fn the_docs_sort_example_is_the_tested_one() {
+    let manual =
+        std::fs::read_to_string(Path::new(MANIFEST_DIR).join("../../docs/src/query/sorting.md"))
+            .unwrap();
+    assert!(manual.contains("ui_pass/docs_sort_examples.rs:builder}}"));
+}
