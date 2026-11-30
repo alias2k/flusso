@@ -400,10 +400,18 @@ jobs:
       # (test_check_ahash_seed.py, issue #355; the guard itself runs in
       # `test`), and the docs-only rule against this checkout
       # (test_change_class.py, issue #402), and the split of `clippy + tests`
-      # into parts with its guards (test_test_parts.py, issue #444), each
-      # picked up by the `test_*.py` pattern.
+      # into parts with its guards (test_test_parts.py, issue #444), and the
+      # guard that the release trains share a minor
+      # (test_check_release_trains.py), each picked up by the `test_*.py`
+      # pattern.
       - name: Test the CI scripts
         run: python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
+
+      # The release trains share `major.minor` (release-plz.toml's
+      # version_groups); a release PR that leaves one train on the old minor
+      # fails here until main bumps it.
+      - name: Check the release trains share a minor
+        run: python3 .github/scripts/check-release-trains.py
 
   # flusso's alert rules and the Helm chart, with promtool and helm from
   # their Docker images (Docker is on the runner; nothing to install): the

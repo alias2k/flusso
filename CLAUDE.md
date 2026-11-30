@@ -440,7 +440,8 @@ Postgres wrote: a mapped number field is an item-level rejection `on_error` deci
   `clippy + tests` through `.github/actions/rust-test-setup`, and a failing nightly maintains one issue
   via `.github/scripts/postgres-matrix.py` (unit-tested in the `scripts` job); the `query.rs` proptests need no special
   handling — they're ordinary tests caught by the test parts. A `scripts` job runs the stdlib unit
-  tests under `.github/scripts` (`python3 -m unittest discover -s .github/scripts -p 'test_*.py'`).
+  tests under `.github/scripts` (`python3 -m unittest discover -s .github/scripts -p 'test_*.py'`),
+  then `check-release-trains.py` (the trains share a minor; Conventions).
   Outside `ci.yml`, `audit.yml`'s
   `advisories (cargo deny)` job runs `cargo deny check advisories --all-features` weekly and on
   changes to a `Cargo.toml`/`Cargo.lock` — advisory only, never a required check — and
@@ -3836,7 +3837,17 @@ Two CI guards in the `designer-frontend` job enforce this and will fail the buil
   internal `[workspace.dependencies]` reqs are **minor-precision** (`"0.15"`) — that precision is
   load-bearing: release-plz rewrites a dependent's req only when the new version stops matching,
   so a libs *patch* releases nothing but libs, while a libs 0.x *minor* (breaking) legitimately
-  cascades a bump into the dependent trains. Never tighten those reqs to patch precision. A libs
+  cascades a bump into the dependent trains. Never tighten those reqs to patch precision. **The
+  trains share `major.minor`; patches stay independent.** When the release PR takes any train to
+  a new minor and leaves another on a patch, a commit on `main` bumps *every* train's manifests
+  (and the `[workspace.dependencies]` reqs, the derive's `=x.y.z` pin, `Cargo.lock`) to that
+  minor's `.0`: release-plz keeps a manifest version already above the published one and only
+  writes its changelog (`updater.rs`: "local version > registry version. Only changelog will be
+  updated"), then regenerates the PR. Every train, not only the lagging one, so `main` never
+  holds two minors. Guard: `.github/scripts/check-release-trains.py` (CI's `scripts` job; groups
+  read from `release-plz.toml`): a train whose members differ, trains differing in
+  `major.minor`, or a publishable crate in no group fails, so the release PR fails until that
+  commit lands. A libs
   fix reaches the docker/dist binaries only via a cli-train release: land a `fix(cli): adopt …`
   commit appending to `apps/cli/ADOPTIONS.md` (the binaries build in-tree from the tag, so they
   always carry main-tip libs). **Publish order within a train is still bottom-up** (a dep must be

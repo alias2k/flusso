@@ -1,6 +1,6 @@
 # Releasing
 
-The workspace publishes to crates.io as three independent release trains driven by release-plz, with binaries and images cut from the CLI train's tag.
+The workspace publishes to crates.io as three release trains driven by release-plz, sharing a minor and patched independently, with binaries and images cut from the CLI train's tag.
 
 ## The trains
 
@@ -15,6 +15,17 @@ Each crate owns its `version`; there is no shared `[workspace.package] version`.
 ## Why the trains stay decoupled
 
 Internal requirements in `[workspace.dependencies]` are **minor-precision** (`"0.15"`, never `"0.15.1"`). release-plz rewrites a dependent's requirement only when a new version stops matching, so a libs patch releases nothing but libs, while a libs 0.x minor (breaking) legitimately cascades a bump into the trains that depend on it. Never tighten those requirements to patch precision.
+
+## The trains share a minor
+
+Patches stay independent; `major.minor` doesn't. All three trains are on the same minor at every release, so a user reads one number across `flusso-cli`, the libs and `flusso-query`.
+
+release-plz decides each train's bump on its own, so a release PR can take libs and cli to a new minor while query gets a patch. When it does:
+
+1. On `main`, bump **every** train's manifests to that minor's `.0`: each crate's `version`, the `[workspace.dependencies]` requirements (`"0.19"`), the derive's exact pin in `sdk/query/Cargo.toml` (`=0.19.0`), and `Cargo.lock`. Bumping only the lagging train would leave `main` on two minors.
+2. release-plz regenerates the PR. A manifest version already above the one on crates.io is kept: release-plz only writes its changelog entry.
+
+`.github/scripts/check-release-trains.py` enforces the rule in CI's `scripts` job, reading the trains from `release-plz.toml`. It fails when a train's crates differ in version, when two trains differ in `major.minor`, or when a publishable crate is in no train. So the release PR fails until step 1 lands.
 
 ## Getting a libs fix into the binaries
 
