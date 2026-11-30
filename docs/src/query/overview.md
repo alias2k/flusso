@@ -28,7 +28,11 @@ Retype one of `Address`'s fields and you get two errors, one per embedding.
 ## A query, end to end
 
 ```rust
-{{#include ../../../dev/query-manual/tests/manual/overview.rs:query}}
+{{#include ../../../dev/query-manual/tests/manual/overview.rs:client}}
+
+{{#include ../../../dev/query-manual/tests/manual/overview.rs:search}}
+
+{{#include ../../../dev/query-manual/tests/manual/overview.rs:send}}
 ```
 
 What won't compile: `User::email().matches(..)` (a text operator on a keyword), `User::full_name().eq(..)` (exact match on analyzed text), `User::nmae()`, and a struct declaring `email: Option<String>` when the schema says required.

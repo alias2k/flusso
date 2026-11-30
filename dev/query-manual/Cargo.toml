@@ -18,6 +18,8 @@ workspace = true
 flusso-query = { path = "../../sdk/query", features = ["derive", "chrono", "decimal", "uuid", "diesel", "diesel-async"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+# The README's first example returns an `anyhow::Result`.
+anyhow.workspace = true
 futures.workspace = true
 axum = { workspace = true }
 # A local stand-in for OpenSearch that records what an example sends.

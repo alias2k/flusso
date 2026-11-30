@@ -33,9 +33,19 @@ Every Rust block in `docs/src/query/` is compiled code. It lives in `dev/query-m
 \{{#include ../../../dev/query-manual/tests/manual/sorting.rs:builder}}
 ```
 
-The examples compile against that crate's own `flusso.toml`, the manual's example store; an example needing a field the store lacks adds it there. Each block carries the `use` lines a reader needs to paste it, unless the page states the import in prose right there. One that talks to a cluster sits in a function nothing calls. Where the page says what an example does ("this builds `created_at desc, id asc`"), a test runs that example as written against a local stand-in for OpenSearch and checks what it sent: a wrong example that still compiles fails too.
+The examples compile against that crate's own `flusso.toml`, the manual's example store; an example needing a field the store lacks adds it there.
 
-`cargo nextest run -p flusso-query-manual` compiles them all, runs those checks, and fails on a Rust block that isn't such an include, unless the guard's `ALLOWED` list names it by the hash of its text with its reason (generated code shown as signatures, the shape of a library type). It finds code blocks as mdBook does: any fence, inside lists and quotes, `rust` or `rs` in any case, in any subfolder.
+- **Imports:** the first block of a page that uses a `flusso_query` item shows its `use` line; later blocks on the same page may rely on it. A trait the page names in prose right there (`AsQuery` on the composing page) needs no `use` line.
+- **Outcomes:** where the page says what an example does ("this builds `created_at desc, id asc`"), a test runs that example as written and checks it: one that talks to a cluster against a local stand-in for OpenSearch that records each request, one that only builds a query by rendering it. Make the test fail when the example's meaning changes the way its comment describes, not only its shape: a wrong example that still compiles fails too.
+
+`cargo nextest run -p flusso-query-manual` compiles them all, runs those checks, and fails on:
+
+- a Rust block that isn't such an include, unless the guard's `ALLOWED` list names it by the hash of its text with its reason (generated code shown as signatures, the shape of a library type);
+- an mdBook `\{{#include}}`, `\{{#rustdoc_include}}` or `\{{#playground}}` anywhere else on a query page, and raw HTML marked `language-rust`, since mdBook brings that text in unchecked;
+- a `flusso_query` name a block uses before any block of its page shows its import;
+- the `flusso-query` README's or the plugin's map example drifting from the anchor it repeats.
+
+It finds code blocks as mdBook does: any fence, inside lists and quotes, `rust` or `rs` in any case, in any subfolder.
 
 ## Where the book is published
 

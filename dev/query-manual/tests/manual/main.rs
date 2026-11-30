@@ -58,6 +58,8 @@ mod read_time_fields;
 #[rustfmt::skip]
 mod read_your_writes;
 #[rustfmt::skip]
+mod readme;
+#[rustfmt::skip]
 mod results_and_escape_hatch;
 #[rustfmt::skip]
 mod several_indexes;

@@ -1410,6 +1410,7 @@ dependencies = [
 name = "flusso-query-manual"
 version = "0.0.0"
 dependencies = [
+ "anyhow",
  "axum",
  "diesel",
  "diesel-async",

@@ -1,5 +1,5 @@
 //! `docs/src/query/read-time-fields.md`.
-use flusso_query::{Client, FlussoRoot, FlussoValue};
+use flusso_query::{Client, FlussoValue};
 
 use crate::stub::stub;
 
@@ -17,6 +17,7 @@ enum ContractState {
 
 // ANCHOR: context
 use flusso_query::chrono::{DateTime, Utc};
+use flusso_query::FlussoRoot;
 use serde::Deserialize;
 
 #[derive(Clone)]
@@ -90,11 +91,17 @@ async fn counts_come_in_the_stored_variants_then_the_values_the_rules_name() {
 
     let (client, sent) = stub().await;
     let cx = Viewing { now: DateTime::<Utc>::UNIX_EPOCH, viewer: "u1".to_owned(), rate: 1.0 };
+    let state = Contract::state(&cx);
+    let expiring_first = Contract::query(&cx)
+        .filter(state.eq(Expiring))
+        .sort(flusso_query::Sortable::asc(&state))
+        .body();
     let tabs = rule_field(cx, client).await.unwrap();
     let order: Vec<ContractState> = tabs.into_iter().map(|(state, _)| state).collect();
     assert_eq!(order, [Active, Suspended, Terminated, Draft, Closed, Expiring]);
     let all = sent.all();
     assert_eq!(all.len(), 2, "{all:?}");
+    assert_eq!(all[0].json(), expiring_first, "the search filters the expiring and sorts by state");
     assert!(all[1].line.contains("/_msearch"), "{all:?}");
     assert_eq!(all[1].lines().len(), 2 * order.len());
 }

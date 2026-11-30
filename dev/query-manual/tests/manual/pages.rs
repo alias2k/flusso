@@ -1,5 +1,6 @@
 //! The guard: every Rust block of a query manual page (any `.md` under
-//! `docs/src/query/`) is an include of an example this binary compiles.
+//! `docs/src/query/`) is an include of an example this binary compiles, and
+//! shows the imports a reader needs to paste it.
 //!
 //! Code blocks are found as mdBook finds them: parsed with `pulldown-cmark`,
 //! fenced with backticks or tildes, at any depth (a list, a blockquote). A
@@ -8,11 +9,29 @@
 //! is blank or an `{{#include ../../../dev/query-manual/tests/manual/<file>.rs:<anchor>}}`
 //! whose file holds that anchor. A block that cannot be compiled is named in
 //! [`ALLOWED`] by its page and the hash of its whole text, with its reason.
+//!
+//! mdBook expands its directives before it parses a page, so Rust can reach
+//! a page other ways: an `{{#include}}`, `{{#rustdoc_include}}` or
+//! `{{#playground}}` outside a Rust block brings a file in as written (a fence
+//! inside it included), and a raw HTML block can carry `language-rust` itself.
+//! Both are refused. What the guard can't see: an anchor placed where the
+//! compiler doesn't look (inside a string literal, a `#[cfg]`-disabled item, a
+//! macro never called). Proving the included text compiled would take
+//! expanding the crate.
+//!
 //! The other direction holds too: every anchor in the example files is
-//! included by a page, or is a plugin copy ([`PLUGIN_COPIES`]), kept equal to
-//! the skill's text.
+//! included by a page, or repeated elsewhere ([`COPIES`]: the plugin skill's
+//! map example, the `flusso-query` README's examples), kept equal to that text.
+//!
+//! **Imports** ([`unimported`]): the first block of a page that uses a
+//! `flusso_query` item shows its `use` line; later blocks on the page may rely
+//! on it. Checked by name, plus `Sortable` for a `.asc()`/`.desc()` call (a
+//! trait method names nothing). `AsQuery`'s `.and()`/`.or()` are left to the
+//! page's prose: `Query` and `Condition` have their own, so a call names no
+//! trait the text could check.
 
 use std::collections::BTreeSet;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
@@ -55,22 +74,51 @@ const ALLOWED: &[Allowed] = &[
     },
 ];
 
-/// A plugin skill block that repeats an anchored example verbatim.
-struct PluginCopy {
-    skill: &'static str,
+/// A Rust block outside the manual that repeats an anchored example verbatim.
+struct Repeated {
+    file: &'static str,
     block: usize,
     example: &'static str,
     anchor: &'static str,
 }
 
-const PLUGIN_COPIES: &[PluginCopy] = &[PluginCopy {
-    skill: "plugin/skills/flusso-query/maps.md",
-    block: 0,
-    example: "maps.rs",
-    anchor: "skill_copy",
-}];
+const COPIES: &[Repeated] = &[
+    Repeated {
+        file: "plugin/skills/flusso-query/maps.md",
+        block: 0,
+        example: "maps.rs",
+        anchor: "skill_copy",
+    },
+    Repeated {
+        file: "sdk/query/README.md",
+        block: 0,
+        example: "readme.rs",
+        anchor: "query",
+    },
+    Repeated {
+        file: "sdk/query/README.md",
+        block: 1,
+        example: "readme.rs",
+        anchor: "read_time",
+    },
+    Repeated {
+        file: "sdk/query/README.md",
+        block: 2,
+        example: "readme.rs",
+        anchor: "paging",
+    },
+    Repeated {
+        file: "sdk/query/README.md",
+        block: 3,
+        example: "readme.rs",
+        anchor: "fence",
+    },
+];
 
 const INCLUDE_PREFIX: &str = "{{#include ../../../dev/query-manual/tests/manual/";
+
+/// The mdBook directives that bring a file's text into a page.
+const DIRECTIVES: &[&str] = &["#include", "#rustdoc_include", "#playground"];
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -84,6 +132,10 @@ fn read(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
 }
 
+fn line_of(text: &str, offset: usize) -> usize {
+    text[..offset].matches('\n').count() + 1
+}
+
 /// FNV-1a, 64 bits: stable across Rust releases, unlike `DefaultHasher`.
 fn fnv1a(text: &str) -> u64 {
     text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
@@ -91,11 +143,20 @@ fn fnv1a(text: &str) -> u64 {
     })
 }
 
-/// A fenced code block: whether it is Rust, the line its fence opens on, its text.
+/// A fenced code block: whether it is Rust, the line its fence opens on, its
+/// text, and where that text sits in the page.
 struct Block {
     rust: bool,
     line: usize,
     text: String,
+    content: Vec<Range<usize>>,
+}
+
+/// What a page holds that the guard judges: its fenced blocks, and its raw
+/// HTML (line, text).
+struct Parsed {
+    blocks: Vec<Block>,
+    html: Vec<(usize, String)>,
 }
 
 /// Whether mdBook takes a fence's info string for Rust.
@@ -105,30 +166,39 @@ fn is_rust(info: &str) -> bool {
         .is_some_and(|token| token.eq_ignore_ascii_case("rust") || token.eq_ignore_ascii_case("rs"))
 }
 
-/// Every fenced code block of a markdown text.
-fn blocks(markdown: &str) -> Vec<Block> {
-    let mut found = Vec::new();
+fn parse(markdown: &str) -> Parsed {
+    let mut blocks = Vec::new();
+    let mut html = Vec::new();
     let mut open: Option<Block> = None;
     for (event, range) in Parser::new(markdown).into_offset_iter() {
         match event {
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) => {
-                let line = markdown[..range.start].matches('\n').count() + 1;
                 open = Some(Block {
                     rust: is_rust(&info),
-                    line,
+                    line: line_of(markdown, range.start),
                     text: String::new(),
+                    content: Vec::new(),
                 });
             }
             Event::Text(text) => {
                 if let Some(block) = open.as_mut() {
                     block.text.push_str(&text);
+                    block.content.push(range);
                 }
             }
-            Event::End(TagEnd::CodeBlock) => found.extend(open.take()),
+            Event::End(TagEnd::CodeBlock) => blocks.extend(open.take()),
+            Event::Html(text) | Event::InlineHtml(text) => {
+                html.push((line_of(markdown, range.start), text.into_string()));
+            }
             _ => {}
         }
     }
-    found
+    Parsed { blocks, html }
+}
+
+/// Every fenced code block of a markdown text.
+fn blocks(markdown: &str) -> Vec<Block> {
+    parse(markdown).blocks
 }
 
 /// Every markdown file under `dir`, subfolders included, relative to it.
@@ -173,18 +243,12 @@ fn anchored(text: &str, anchor: &str) -> String {
         .to_owned()
 }
 
-/// The manual's query pages, each with its Rust blocks.
-fn pages() -> Vec<(String, Vec<Block>)> {
+/// The manual's query pages: name (relative to `docs/src/query/`) and text.
+fn pages() -> Vec<(String, String)> {
     let dir = repo().join("docs/src/query");
-    let pages: Vec<(String, Vec<Block>)> = markdown_files(&dir)
+    let pages: Vec<(String, String)> = markdown_files(&dir)
         .into_iter()
-        .map(|page| {
-            let rust = blocks(&read(&dir.join(&page)))
-                .into_iter()
-                .filter(|block| block.rust)
-                .collect();
-            (page.to_string_lossy().into_owned(), rust)
-        })
+        .map(|page| (page.to_string_lossy().into_owned(), read(&dir.join(&page))))
         .collect();
     assert!(
         pages.len() >= 16,
@@ -200,28 +264,57 @@ fn allowed(page: &str, block: &Block) -> bool {
         .any(|allowed| allowed.page == page && allowed.hash == fnv1a(&block.text))
 }
 
+/// The includes of a Rust block: (example file, anchor).
+fn includes_of(block: &Block) -> Vec<(String, String)> {
+    block
+        .text
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix(INCLUDE_PREFIX))
+        .map(|rest| {
+            let target = rest.strip_suffix("}}").unwrap_or(rest);
+            let (file, anchor) = target.split_once(':').unwrap_or((target, ""));
+            (file.to_owned(), anchor.to_owned())
+        })
+        .collect()
+}
+
 /// Every include of every Rust block: (page, line, example file, anchor).
 fn includes() -> Vec<(String, usize, String, String)> {
     let mut found = Vec::new();
-    for (page, blocks) in pages() {
-        for block in blocks {
-            for line in block.text.lines() {
-                let Some(rest) = line.trim().strip_prefix(INCLUDE_PREFIX) else {
-                    continue;
-                };
-                let target = rest.strip_suffix("}}").unwrap_or(rest);
-                let (file, anchor) = target.split_once(':').unwrap_or((target, ""));
-                found.push((page.clone(), block.line, file.to_owned(), anchor.to_owned()));
+    for (page, text) in pages() {
+        for block in blocks(&text).iter().filter(|block| block.rust) {
+            for (file, anchor) in includes_of(block) {
+                found.push((page.clone(), block.line, file, anchor));
             }
         }
     }
     found
 }
 
-/// The problems with one page's Rust blocks.
-fn problems_of(page: &str, blocks: &[Block]) -> Vec<String> {
+/// Where each mdBook directive that brings in text starts, unescaped.
+fn directives(text: &str) -> Vec<usize> {
+    let mut found = Vec::new();
+    for (at, _) in text.match_indices("{{") {
+        if at > 0 && text.as_bytes().get(at - 1) == Some(&b'\\') {
+            continue;
+        }
+        let rest = text[at + 2..].trim_start();
+        if DIRECTIVES
+            .iter()
+            .any(|directive| rest.starts_with(directive))
+        {
+            found.push(at);
+        }
+    }
+    found
+}
+
+/// What is wrong with one page: a Rust block that is no include of a
+/// compiled example, a directive outside a Rust block, raw HTML marked Rust.
+fn page_problems(page: &str, text: &str) -> Vec<String> {
+    let parsed = parse(text);
     let mut problems = Vec::new();
-    for block in blocks.iter().filter(|block| block.rust) {
+    for block in parsed.blocks.iter().filter(|block| block.rust) {
         if allowed(page, block) {
             continue;
         }
@@ -239,14 +332,232 @@ fn problems_of(page: &str, blocks: &[Block]) -> Vec<String> {
             ));
         }
     }
+    let in_rust_block = |at: usize| {
+        parsed
+            .blocks
+            .iter()
+            .filter(|block| block.rust)
+            .any(|block| block.content.iter().any(|range| range.contains(&at)))
+    };
+    for at in directives(text) {
+        if !in_rust_block(at) {
+            problems.push(format!(
+                "{page}:{}: an mdBook directive outside a Rust block: mdBook brings the file in \
+                 before it reads the page, so its text is never compiled; include an anchor of \
+                 a compiled example inside a ```rust block instead",
+                line_of(text, at)
+            ));
+        }
+    }
+    for (line, html) in &parsed.html {
+        let lower = html.to_ascii_lowercase();
+        if lower.contains("language-rust") || lower.contains("language-rs") {
+            problems.push(format!(
+                "{page}:{line}: raw HTML marked as Rust, which nothing compiles; use a ```rust \
+                 block including a compiled example"
+            ));
+        }
+    }
     problems
+}
+
+/// The names `flusso_query` exports that a reader imports: every `pub use`
+/// of its `lib.rs` (but the derive's const-check vocabulary, `__` items and
+/// the date and uuid crates a reader names directly) and every `pub mod`.
+/// `Result` is left out: unimported, the name is the prelude's.
+fn exports() -> BTreeSet<String> {
+    let lib: String = read(&repo().join("sdk/query/src/lib.rs"))
+        .lines()
+        .filter(|line| {
+            let line = line.trim_start();
+            !line.starts_with("//") && !line.starts_with('#')
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut names = BTreeSet::new();
+    for statement in lib.split(';') {
+        let code = statement.trim();
+        if let Some(path) = code.strip_prefix("pub use ") {
+            if path.starts_with("check::") || path.contains("__") {
+                continue;
+            }
+            let items = match path.split_once('{') {
+                Some((_, items)) => items.trim_end_matches('}').to_owned(),
+                None => path.rsplit("::").next().unwrap_or(path).to_owned(),
+            };
+            names.extend(identifiers(&items));
+        } else if let Some(module) = code.strip_prefix("pub mod ") {
+            names.insert(module.trim().to_owned());
+        }
+    }
+    for left_out in ["chrono", "uuid", "Result"] {
+        names.remove(left_out);
+    }
+    names
+}
+
+fn identifiers(text: &str) -> Vec<String> {
+    text.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|word| {
+            word.chars()
+                .next()
+                .is_some_and(|c| c.is_alphabetic() || c == '_')
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A block's code with string literals and comments blanked.
+fn code_only(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '"' {
+            out.push(' ');
+            while let Some(inner) = chars.next() {
+                if inner == '\\' {
+                    chars.next();
+                } else if inner == '"' {
+                    break;
+                }
+            }
+        } else if c == '/' && chars.peek() == Some(&'*') {
+            let mut last = ' ';
+            for inner in chars.by_ref() {
+                if last == '*' && inner == '/' {
+                    break;
+                }
+                last = inner;
+            }
+            out.push(' ');
+        } else if c == '/' && chars.peek() == Some(&'/') {
+            for rest in chars.by_ref() {
+                if rest == '\n' {
+                    out.push('\n');
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Takes out every `use …;` statement and returns the names those of
+/// `flusso_query` import.
+fn take_uses(code: &mut String) -> BTreeSet<String> {
+    let mut imported = BTreeSet::new();
+    while let Some(at) = code
+        .match_indices("use ")
+        .map(|(at, _)| at)
+        .find(|&at| at == 0 || !code.as_bytes()[at - 1].is_ascii_alphanumeric())
+    {
+        let end = code[at..].find(';').map_or(code.len(), |end| at + end + 1);
+        let statement = code[at..end].to_owned();
+        if let Some(path) = statement.strip_prefix("use flusso_query::") {
+            imported.extend(identifiers(path));
+        }
+        code.replace_range(at..end, " ");
+    }
+    imported
+}
+
+/// Takes out every attribute and returns the names its `derive` lists.
+fn take_attributes(code: &mut String) -> Vec<String> {
+    let mut derived = Vec::new();
+    while let Some(at) = code.find("#[") {
+        let mut depth = 0;
+        let mut end = code.len();
+        for (offset, c) in code[at + 1..].char_indices() {
+            match c {
+                '[' => depth += 1,
+                ']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = at + 1 + offset + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(list) = code[at..end].strip_prefix("#[derive(") {
+            derived.extend(identifiers(list));
+        }
+        code.replace_range(at..end, " ");
+    }
+    derived
+}
+
+/// The names a block's code uses: identifiers not reached through `.` or `::`.
+fn used(code: &str) -> Vec<String> {
+    let bytes = code.as_bytes();
+    let mut names = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let c = bytes[at];
+        if c.is_ascii_alphabetic() || c == b'_' {
+            let start = at;
+            while at < bytes.len() && (bytes[at].is_ascii_alphanumeric() || bytes[at] == b'_') {
+                at += 1;
+            }
+            let before = code[..start].trim_end();
+            if !before.ends_with('.') && !before.ends_with("::") {
+                names.push(code[start..at].to_owned());
+            }
+        } else {
+            at += 1;
+        }
+    }
+    names
+}
+
+/// Each `flusso_query` name a page's blocks (in page order) use before a
+/// block shows its import: (block index, name).
+fn unimported(blocks: &[String], exports: &BTreeSet<String>) -> Vec<(usize, String)> {
+    let mut imported = BTreeSet::new();
+    let mut missing = Vec::new();
+    for (index, block) in blocks.iter().enumerate() {
+        let mut code = code_only(block);
+        imported.extend(take_uses(&mut code));
+        let mut names = take_attributes(&mut code);
+        names.extend(used(&code));
+        if code.contains(".asc(") || code.contains(".desc(") {
+            names.push("Sortable".to_owned());
+        }
+        for name in names {
+            if exports.contains(&name) && !imported.contains(&name) {
+                missing.push((index, name));
+                imported.insert(missing.last().unwrap().1.clone());
+            }
+        }
+    }
+    missing
+}
+
+/// A page's Rust blocks as a reader sees them, includes expanded, the
+/// allowed ones left out: (line, text).
+fn expanded(page: &str, text: &str) -> Vec<(usize, String)> {
+    blocks(text)
+        .iter()
+        .filter(|block| block.rust && !allowed(page, block))
+        .map(|block| {
+            let text = includes_of(block)
+                .iter()
+                .map(|(file, anchor)| anchored(&read(&examples_dir().join(file)), anchor))
+                .collect::<Vec<_>>()
+                .join("\n");
+            (block.line, text)
+        })
+        .collect()
 }
 
 #[test]
 fn every_rust_block_is_a_compiled_example() {
     let mut problems = Vec::new();
-    for (page, blocks) in pages() {
-        problems.extend(problems_of(&page, &blocks));
+    for (page, text) in pages() {
+        problems.extend(page_problems(&page, &text));
     }
     for (page, line, file, anchor) in includes() {
         let path = examples_dir().join(&file);
@@ -262,13 +573,30 @@ fn every_rust_block_is_a_compiled_example() {
 }
 
 #[test]
+fn every_page_shows_the_imports_its_examples_use() {
+    let exports = exports();
+    let mut problems = Vec::new();
+    for (page, text) in pages() {
+        let blocks = expanded(&page, &text);
+        let texts: Vec<String> = blocks.iter().map(|(_, text)| text.clone()).collect();
+        for (index, name) in unimported(&texts, &exports) {
+            problems.push(format!(
+                "{page}:{}: uses `{name}` before any block of the page shows `use flusso_query::…{name}…;`",
+                blocks[index].0
+            ));
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
 fn every_allowed_block_is_still_on_its_page() {
     let pages = pages();
     for allowed in ALLOWED {
         assert!(!allowed.why.is_empty() && !allowed.shows.is_empty());
-        let on_page = pages.iter().any(|(page, blocks)| {
+        let on_page = pages.iter().any(|(page, text)| {
             page == allowed.page
-                && blocks
+                && blocks(text)
                     .iter()
                     .any(|block| fnv1a(&block.text) == allowed.hash)
         });
@@ -291,7 +619,7 @@ fn every_example_is_on_a_page() {
         let path = entry.unwrap().path();
         let file = path.file_name().unwrap().to_string_lossy().into_owned();
         for anchor in anchors(&read(&path)) {
-            let copied = PLUGIN_COPIES
+            let copied = COPIES
                 .iter()
                 .any(|copy| copy.example == file && copy.anchor == anchor);
             if !copied && !included.contains(&(file.clone(), anchor.clone())) {
@@ -323,20 +651,35 @@ fn every_page_example_file_is_named_for_its_page() {
 }
 
 #[test]
-fn the_plugin_copies_are_the_tested_examples() {
-    for copy in PLUGIN_COPIES {
+fn every_repeated_example_is_the_tested_one() {
+    for copy in COPIES {
         let tested = anchored(&read(&examples_dir().join(copy.example)), copy.anchor);
-        let skill = read(&repo().join(copy.skill));
-        let block = blocks(&skill)
+        let text = read(&repo().join(copy.file));
+        let rust: Vec<Block> = blocks(&text)
             .into_iter()
             .filter(|block| block.rust)
-            .nth(copy.block)
-            .unwrap_or_else(|| panic!("{} has no Rust block {}", copy.skill, copy.block));
+            .collect();
+        let block = rust
+            .get(copy.block)
+            .unwrap_or_else(|| panic!("{} has no Rust block {}", copy.file, copy.block));
         assert_eq!(
             block.text, tested,
-            "{}'s example drifted from {}:{}",
-            copy.skill, copy.example, copy.anchor
+            "{}'s Rust block {} drifted from {}:{}",
+            copy.file, copy.block, copy.example, copy.anchor
         );
+    }
+    for file in COPIES.iter().map(|copy| copy.file).collect::<BTreeSet<_>>() {
+        let rust = blocks(&read(&repo().join(file)))
+            .into_iter()
+            .filter(|block| block.rust)
+            .count();
+        let covered = COPIES.iter().filter(|copy| copy.file == file).count();
+        if file.ends_with("README.md") {
+            assert_eq!(
+                rust, covered,
+                "every Rust block of {file} is a tested example"
+            );
+        }
     }
 }
 
@@ -419,9 +762,66 @@ fn the_guard_finds_every_spelling_of_a_rust_block() {
             "let i = 9;",
         ]
     );
-    let first = found.first().unwrap();
-    assert_eq!(first.line, 3);
-    assert_eq!(problems_of("sample.md", &found).len(), 9);
+    assert_eq!(found.first().unwrap().line, 3);
+    assert_eq!(page_problems("sample.md", FENCES).len(), 9);
+}
+
+/// Each way mdBook would put text on a page that no Rust block holds.
+const SMUGGLED: &str = r#"# A page
+
+{{#include smuggle.txt}}
+
+{{ #rustdoc_include ../../../dev/query-manual/tests/manual/sorting.rs:builder }}
+
+Inline {{#playground example.rs}} too.
+
+```text
+{{#include ../../../dev/query-manual/tests/manual/sorting.rs:builder}}
+```
+
+<pre><code class="language-rust">fn broken( {}</code></pre>
+
+<div class="Language-RS">x</div>
+
+```rust
+{{#include ../../../dev/query-manual/tests/manual/sorting.rs:builder}}{{#include smuggle.txt}}
+```
+
+Escaped: \{{#include ../../../dev/query-manual/tests/manual/sorting.rs:builder}}
+
+```rust
+{{#include ../../../dev/query-manual/tests/manual/sorting.rs:builder}}
+```
+"#;
+
+#[test]
+fn the_guard_refuses_text_mdbook_would_bring_in_outside_a_rust_block() {
+    let problems = page_problems("sample.md", SMUGGLED);
+    let lines: Vec<&str> = problems
+        .iter()
+        .map(|problem| problem.split(": ").next().unwrap())
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "sample.md:3",
+            "sample.md:5",
+            "sample.md:7",
+            "sample.md:10",
+            "sample.md:13",
+            "sample.md:15",
+        ],
+        "{problems:#?}"
+    );
+    let smuggled_in_a_rust_block = blocks(SMUGGLED)
+        .into_iter()
+        .filter(|block| block.rust)
+        .flat_map(|block| includes_of(&block))
+        .any(|(_, anchor)| anchor.contains("smuggle"));
+    assert!(
+        smuggled_in_a_rust_block,
+        "an include line naming another file fails its anchor check"
+    );
 }
 
 #[test]
@@ -433,17 +833,9 @@ fn an_allowed_block_is_matched_by_its_whole_text_not_its_first_line() {
         .find(|block| block.rust && fnv1a(&block.text) == allowed.hash)
         .unwrap();
     let first_line = block.text.lines().next().unwrap();
-    let lookalike = Block {
-        rust: true,
-        line: 1,
-        text: format!("{first_line}\n    pub fn added() {{}}\n}}\n"),
-    };
-    assert!(allowed_page_block(allowed.page, &block));
-    assert!(!allowed_page_block(allowed.page, &lookalike));
-}
-
-fn allowed_page_block(page: &str, block: &Block) -> bool {
-    problems_of(page, std::slice::from_ref(block)).is_empty()
+    let lookalike = format!("```rust\n{first_line}\n    pub fn added() {{}}\n}}\n```\n");
+    assert!(page_problems(allowed.page, &format!("```rust\n{}```\n", block.text)).is_empty());
+    assert_eq!(page_problems(allowed.page, &lookalike).len(), 1);
 }
 
 #[test]
@@ -458,5 +850,41 @@ fn the_guard_reads_pages_in_subfolders() {
     assert_eq!(
         found,
         [PathBuf::from("deeper/page.md"), PathBuf::from("top.md")]
+    );
+}
+
+#[test]
+fn the_import_check_reads_names_derives_and_trait_methods() {
+    let exports = exports();
+    for name in [
+        "Client",
+        "Sortable",
+        "FlussoRoot",
+        "Decimal",
+        "position",
+        "rules",
+    ] {
+        assert!(exports.contains(name), "{name} is an export");
+    }
+    for name in ["Result", "chrono", "children"] {
+        assert!(!exports.contains(name), "{name} is left out");
+    }
+    let blocks = [
+        "#[derive(serde::Deserialize, FlussoRoot)]\n#[flusso(index = \"users\")]\nstruct User {}"
+            .to_owned(),
+        "use flusso_query::{Client, FlussoRoot};\nlet c = Client::connect(\"x\")?; // Search\n"
+            .to_owned(),
+        "let q = Search::default(); User::query().sort(User::id().asc()); q.client::Client;"
+            .to_owned(),
+        "use flusso_query::{Search, Sortable};\nlet q: Search<User> = User::query();\nUser::id().desc();"
+            .to_owned(),
+    ];
+    assert_eq!(
+        unimported(&blocks, &exports),
+        [
+            (0, "FlussoRoot".to_owned()),
+            (2, "Search".to_owned()),
+            (2, "Sortable".to_owned()),
+        ]
     );
 }

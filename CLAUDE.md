@@ -370,17 +370,22 @@ Postgres wrote: a mapped number field is an item-level rejection `on_error` deci
   it), so it stays outside the layering.
 - **The query manual's Rust examples are compiled and checked** (issue #526). Every Rust block under
   `docs/src/query/` is an mdBook `{{#include}}` of an anchor in `dev/query-manual/tests/manual/<page>.rs`
-  (`flusso-query-manual`, unpublished), flush left (`#[rustfmt::skip]` on each page module), with the
-  `use` lines a reader needs inside it, compiled by that crate's one test binary against its own
-  `flusso.toml` (the manual's example store, which the derive finds by walking up; widen it there,
-  never the derive's fixtures). Where a page states what an example does, a test runs the example as
-  written: against `stub.rs` (a local stand-in for OpenSearch recording each request) or through the
-  `rendered!`/`bodies!` macros (each statement of a block rendered). The binary's `pages` module is the
-  guard: blocks found with `pulldown-cmark` as mdBook finds them (any fence, any depth, info string's
-  first token `rust`/`rs` in any case, subfolders), a Rust block that is no such include fails unless
-  `ALLOWED` names it (page, FNV-1a hash of its whole text, reason), as does an anchor no page includes,
-  and the plugin's map example drifting from the `skill_copy` anchor (`PLUGIN_COPIES`).
-  `change_class.py` runs the crate's tests on any `docs/src/query/**` change.
+  (`flusso-query-manual`, unpublished), flush left (`#[rustfmt::skip]` on each page module),
+  compiled by that crate's one test binary against its own `flusso.toml` (the manual's example store,
+  which the derive finds by walking up; widen it there, never the derive's fixtures). Where a page
+  states what an example does, a test runs the example as written and must fail when its meaning
+  changes: against `stub.rs` (a local stand-in for OpenSearch and flusso's `/wait`, recording each
+  request) or through the `rendered!`/`bodies!` macros (each statement of a block rendered). The
+  binary's `pages` module is the guard: blocks found with `pulldown-cmark` as mdBook finds them (any
+  fence, any depth, info string's first token `rust`/`rs` in any case, subfolders); a Rust block that is
+  no such include fails unless `ALLOWED` names it (page, FNV-1a hash of its whole text, reason), as does
+  an `{{#include}}`/`{{#rustdoc_include}}`/`{{#playground}}` outside a Rust block, raw HTML marked
+  `language-rust`, an anchor no page includes, a block repeated elsewhere drifting from its anchor
+  (`COPIES`: the plugin's map example and every Rust block of `sdk/query/README.md`, in `readme.rs`),
+  and a `flusso_query` name used before its page shows its import (`unimported`: the first block of a
+  page using a name shows its `use` line, later ones may rely on it; by name, plus `Sortable` for
+  `.asc()`/`.desc()`). Not caught: an anchor where the compiler doesn't look (a string literal, a
+  `#[cfg]`-off item). `change_class.py` runs the crate's tests on any `docs/src/query/**` change.
 - `apps/cli/tests/agent_docs_paths.rs` asserts every repo path named in `plugin/**`,
   `.claude/commands/**` and `.claude/skills/**` exists — the moved-file guard for those pointer-heavy trees. Ordinary test,
   caught by the nextest step.

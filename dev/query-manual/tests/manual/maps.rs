@@ -2,9 +2,9 @@
 //! (`plugin/skills/flusso-query/maps.md`, kept equal to the `skill_copy` anchor
 //! by `pages::the_plugin_copies_are_the_tested_examples`). The `Translation` and
 //! `Product` examples read a `null` map value (issue #294).
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
-use flusso_query::{FieldSpec, FlussoFragment, FlussoMap, FlussoRoot, KindTag};
+use flusso_query::{FieldSpec, FlussoRoot, KindTag};
 
 mod handles {
 use flusso_query::FlussoRoot;
@@ -70,6 +70,7 @@ Product::query().query(Product::name().contains("excav"));  // "Excavator", in a
 fn every_key_and_one_key_render_as_the_page_says() {
     let [one_key, every_key, ranged, has_key, any_key] = handles().try_into().unwrap();
     assert_eq!(one_key, json!({ "match": { "name.it": "scarpe" } }));
+    assert_eq!(every_key["multi_match"]["query"], json!("scarpe"));
     assert_eq!(every_key["multi_match"]["fields"], json!(["name.*"]));
     assert_eq!(ranged["query_string"]["fields"], json!(["prices.*"]));
     assert_eq!(ranged["query_string"]["query"], json!(r#"["10" TO "50"]"#));
@@ -90,9 +91,10 @@ fn a_key_is_a_plain_field_of_its_value_kind() {
 #[test]
 fn prefer_weights_a_key_and_only_preferred_drops_the_rest() {
     let [ranked, only_italian] = preferred().try_into().unwrap();
-    let fields = &ranked["multi_match"]["fields"];
-    assert!(fields.as_array().unwrap().contains(&json!("name.it^3")), "{fields}");
-    assert!(fields.as_array().unwrap().contains(&json!("name.*")), "{fields}");
+    assert_eq!(ranked["multi_match"]["query"], json!("scarpe"));
+    assert_eq!(ranked["multi_match"]["fields"], json!(["name.it^3", "name.en^1", "name.*"]));
+    assert_eq!(only_italian["multi_match"]["query"], json!("scarpe rosse"));
+    assert_eq!(only_italian["multi_match"]["type"], json!("phrase"));
     assert_eq!(only_italian["multi_match"]["fields"], json!(["name.it^1"]));
 }
 
@@ -100,8 +102,11 @@ fn prefer_weights_a_key_and_only_preferred_drops_the_rest() {
 fn subfield_views_render_over_every_keys_subfield() {
     let [exact, folded, analyzed] = views().try_into().unwrap();
     assert_eq!(exact["query_string"]["fields"], json!(["name.*.keyword"]));
+    assert_eq!(exact["query_string"]["query"], json!(r#""Red Shoes""#));
     assert_eq!(folded["query_string"]["fields"], json!(["labels.*.keyword_lowercase"]));
+    assert_eq!(folded["query_string"]["query"], json!(r#""sale""#));
     assert_eq!(analyzed["multi_match"]["fields"], json!(["labels.*.text"]));
+    assert_eq!(analyzed["multi_match"]["query"], json!("sale"));
 }
 
 /// "a `query_string` of `*excav*` on `name.*.keyword_lowercase`".
@@ -115,6 +120,10 @@ fn contains_is_a_query_string_over_every_keys_folded_subfield() {
 }
 
 // ANCHOR: translation
+use std::collections::BTreeMap;
+
+use flusso_query::{FlussoFragment, FlussoMap};
+
 #[derive(serde::Deserialize, FlussoMap)]
 #[flusso(text)]
 struct Translation {

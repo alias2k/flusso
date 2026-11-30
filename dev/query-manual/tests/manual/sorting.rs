@@ -45,14 +45,14 @@ User::query().sorts(sorts).send(&client).await?;
 }
 
 mod own_direction {
-use flusso_query::OrderBy;
-
 pub(super) enum Direction {
     Asc,
     Desc,
 }
 
 // ANCHOR: direction
+use flusso_query::OrderBy;
+
 impl From<Direction> for OrderBy {
     fn from(direction: Direction) -> Self {
         match direction {
