@@ -481,15 +481,36 @@ class TakenVersions(unittest.TestCase):
             [found] = line.bump()
 
             self.assertEqual((found.group, str(found.version)), ("query", "0.19.2"))
-            self.assertEqual(found.taken, [(rg.Version.parse("0.19.1"), made)])
+            self.assertEqual(found.taken, [bump.Taken(rg.Version.parse("0.19.1"), made, [])])
             text = line.changelog("sdk/query")
             v2 = text[text.index("## [0.19.2]"):text.index("## [0.19.1]")]
-            v1 = text[text.index("## [0.19.1]"):text.index("## [0.19.0]")]
             self.assertIn("the code the publish needed", v2)
-            self.assertNotIn("the first fix", v2)
-            self.assertIn("the first fix", v1)
-            self.assertNotIn("the code the publish needed", v1)
-            self.assertIn("query 0.19.1 is taken", bump.body(line.branch, [found], REPO_URL))
+            self.assertIn("the first fix", v2, "0.19.1 never shipped: its change is listed again")
+            self.assertIn("compare/flusso-query-v0.19.0...flusso-query-v0.19.2", v2)
+            self.assertIn("query 0.19.1 was used up with nothing published", bump.body(line.branch, [found], REPO_URL))
+
+    def test_a_crate_that_shipped_the_taken_version_lists_only_what_came_after(self) -> None:
+        with Line() as line:
+            line.commit("sdk/query-derive/lib.rs", "fix(derive): the first derive fix")
+            line.commit("sdk/query/lib.rs", "fix(query): the first query fix")
+            line.merge_bump()
+            made = line.head()
+            line.commit("sdk/query-derive/lib.rs", "fix(derive): a later derive fix")
+
+            [found] = line.bump(published=lambda name, version: (name, version) == ("flusso-query-derive", "0.19.1"),
+                                commit_of=lambda *_: made)
+
+            self.assertEqual(found.taken, [bump.Taken(rg.Version.parse("0.19.1"), made, ["flusso-query-derive"])])
+            derive = line.changelog("sdk/query-derive")
+            derive = derive[derive.index("## [0.19.2]"):derive.index("## [0.19.1]")]
+            self.assertIn("a later derive fix", derive)
+            self.assertNotIn("the first derive fix", derive)
+            self.assertIn("compare/flusso-query-derive-v0.19.1...flusso-query-derive-v0.19.2", derive)
+            query = line.changelog("sdk/query")
+            query = query[query.index("## [0.19.2]"):query.index("## [0.19.1]")]
+            self.assertIn("the first query fix", query, "flusso-query never shipped 0.19.1")
+            self.assertIn("compare/flusso-query-v0.19.0...flusso-query-v0.19.2", query)
+            self.assertIn("flusso-query-derive shipped it; flusso-query did not", bump.body(line.branch, [found], REPO_URL))
 
     def test_the_stuck_line_releases_again_through_the_next_patch(self) -> None:
         with Line() as line:
@@ -524,7 +545,7 @@ class TakenVersions(unittest.TestCase):
                                 commit_of=lambda *_: made)
 
             self.assertEqual(str(found.version), "0.19.2")
-            self.assertEqual(found.taken, [(rg.Version.parse("0.19.1"), made)])
+            self.assertEqual(found.taken, [bump.Taken(rg.Version.parse("0.19.1"), made, ["flusso-query-derive"])])
 
     def test_a_taken_version_with_nothing_new_since_is_left_for_the_press_to_finish(self) -> None:
         with Line() as line:
@@ -663,6 +684,40 @@ class CheckBump(unittest.TestCase):
 
             with self.assertRaisesRegex(rg.Refused, "carries no `Bump-Date:` trailer"):
                 self.check(line, head, tip)
+
+
+    def test_a_bump_whose_message_is_not_the_scripts_is_refused(self) -> None:
+        for message in (["chore(release): query 0.19.1 and more"],
+                        ["chore(release): query 0.19.1", "Bump-Date: 2026-12-01\nSigned-off-by: someone"]):
+            with Line() as line:
+                line.commit("sdk/query/lib.rs", "fix(query): a fix")
+                tip = line.head()
+                line.git("switch", "-q", "-c", "release-bump/0.19")
+                line.bump(published=lambda *_: False)
+                line.git("add", "-A")
+                line.git("commit", "-q", *[part for text in message for part in ("-m", text)],
+                         *([] if len(message) > 1 else ["-m", "Bump-Date: 2026-12-01"]))
+                head = line.head()
+
+                with self.assertRaisesRegex(rg.Refused, "message is not the one release-pr.yml writes"):
+                    self.check(line, head, tip)
+
+
+class NoBumpOwed(unittest.TestCase):
+    """With no bump pull request open, the button ends green only when the line owes none."""
+
+    def test_a_line_with_nothing_to_bump_passes(self) -> None:
+        with Line() as line:
+            line.commit("docs/page.md", "docs: nothing a package holds")
+            rg.no_bump_owed(line.root, "release/0.19", line.head(), published=lambda *_: False, commit_of=lambda *_: None)
+
+    def test_a_line_whose_bump_never_came_is_refused_naming_the_run(self) -> None:
+        with Line() as line:
+            line.commit("sdk/query/lib.rs", "fix(query): a fix nobody proposed to release")
+            with self.assertRaisesRegex(rg.Refused, r"(?s)no bump pull request is open.*query 0.19.1.*"
+                                                    r"release-pr.yml did not run or failed.*runs/7"):
+                rg.no_bump_owed(line.root, "release/0.19", line.head(), "https://github.com/o/r/actions/runs/7",
+                                published=lambda *_: False, commit_of=lambda *_: None)
 
 
 class PullRequestLinks(unittest.TestCase):

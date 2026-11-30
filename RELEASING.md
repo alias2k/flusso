@@ -18,8 +18,10 @@ flusso ships three ways:
   merge the bump, wait for CI, pending              │
         │                                      publish.yml
         └──────────────▶ publish-groups.yml ◀───────┘
-              verify ──▶ publish (release environment: group tags, cargo publish)
-                     ──▶ per-crate tags + GitHub releases
+              verify ──▶ rehearse (cargo publish --dry-run, no secret)
+                     ──▶ publish (release environment: cargo publish --no-verify)
+                     ──▶ tag (release-app environment: group tags, per-crate tags,
+                              GitHub releases)
                                 │
        flusso-cli-vX.Y.Z ───────┴─────────── flusso-{config,cli,query}-v*
               │                                        │
@@ -105,7 +107,18 @@ request into `main` or a line, which is why the buttons check what they merge th
 - **`main`** (ruleset 17781135): pull requests, required checks, no force push or deletion; the
   bypass list above.
 - **release lines**: the same rules on `refs/heads/release/**`, the bypass list above. Its required
-  checks are what the buttons and `verify` wait for, and a line without them can't release.
+  checks are what the buttons and `verify` wait for, and a line without them can't release. They
+  carry `do_not_enforce_on_create: true`, so the Cut button (the App, through the REST API) can
+  create a line. Whether the pull-request rule refuses a branch's creation GitHub's docs don't say;
+  if the first cut's *create the line* step answers 403 or 422 naming that rule, the owner creates
+  that one line by hand (`gh api -X POST repos/alias2k/flusso/git/refs -f ref=refs/heads/release/X.Y
+  -f sha=<main's tip>`) with the rule switched off for the moment, then presses again: the press
+  sees the line and only moves `main`.
+- **release line creation**: `refs/heads/release/**`, the one rule `creation`, the
+  organization-owner role and the release App as bypass actors (`always`). `release-app` lets runs
+  on any `release/*` branch read the App's key, so only those two may make such a branch. Today
+  every writer is a repository administrator, who can edit rulesets anyway; this one is what holds
+  once a writer who isn't one is added.
 - **bot branches**: `refs/heads/release-bump/**` and `refs/heads/release-cut/**`, restricting
   creation, update and deletion, the release App the only bypass actor.
 - **release tags**: `refs/tags/libs-v*`, `refs/tags/cli-v*`, `refs/tags/query-v*` and

@@ -7,8 +7,10 @@ name: Cut a release line
 #   gh workflow run cut-line.yml --ref main
 #
 #   plan    The run is on the default branch, the manifests share one minor X.Y
-#           (`cut_plan`; the version rules). When `release/X.Y` doesn't exist
-#           yet, `main`'s required checks on its tip are waited for.
+#           (`cut_plan`; the version rules), and when `release/X.Y` is still to
+#           be created, `main` holds something since the newest line was cut
+#           besides that cut's move (a second press right after a cut stops
+#           here). Then `main`'s required checks on its tip are waited for.
 #   cut     As the release App (environment `release-app`): `release/X.Y` at
 #           that tip. Skipped when the line exists: a cut that stopped before
 #           `main` moved, which this press finishes.
@@ -79,6 +81,7 @@ jobs:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
+          git fetch --force origin '+refs/heads/release/*:refs/remotes/origin/release/*'
           lines=$(git ls-remote --heads origin 'refs/heads/release/*' | awk '{print $2}')
           python3 .github/scripts/release_groups.py cut-plan --ref "$GITHUB_REF_NAME" \
             --default-branch "$DEFAULT_BRANCH" --release-lines "$lines" --output "$GITHUB_OUTPUT"
@@ -166,6 +169,10 @@ jobs:
           set -euo pipefail
           echo "tip=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           python3 .github/scripts/release_groups.py next-minor --version "$NEXT"
+          if git diff --quiet; then
+            echo "::error::main is at $NEXT already: another press moved it while this one waited, and there is nothing left to do"
+            exit 1
+          fi
           git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
             commit -qam "$TITLE"
 
@@ -280,6 +287,7 @@ jobs:
       - name: Merge it
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP: ${{ steps.app-token.outputs.app-slug }}
           NUMBER: ${{ needs.wait.outputs.number }}
           HEAD: ${{ needs.wait.outputs.head }}
           TIP: ${{ needs.wait.outputs.tip }}
@@ -290,6 +298,16 @@ jobs:
           now=$(gh api "repos/$GITHUB_REPOSITORY/branches/$BASE" --jq .commit.sha)
           if [ "$now" != "$TIP" ]; then
             echo "::error::$BASE moved from ${TIP:0:12} to ${now:0:12} after its move was checked; press the button again: it writes the move on the new tip"
+            exit 1
+          fi
+          # The pull request read again, right before the merge: retargeted, pushed
+          # to, closed, made a draft or handed to another author during the waits,
+          # it is no longer the one checked.
+          pull=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER" \
+            --jq '[.state, (.draft | tostring), .base.ref, .head.sha, .head.repo.full_name, .user.login] | join(" ")')
+          want="open false $BASE $HEAD $GITHUB_REPOSITORY ${APP}[bot]"
+          if [ "$pull" != "$want" ]; then
+            echo "::error::#$NUMBER changed after it was checked (state, draft, base, head, repository, author: $pull; checked: $want); nothing was merged, press the button again"
             exit 1
           fi
           if ! merged=$(gh api -X PUT "repos/$GITHUB_REPOSITORY/pulls/$NUMBER/merge" \

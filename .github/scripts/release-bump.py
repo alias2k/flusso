@@ -22,8 +22,10 @@ For each group of `release-groups.toml`:
   release, or a bump not yet tagged); a manifest at the previous release moves one patch when any
   crate of the group changed; otherwise the group is left alone. A version is **taken** once any
   piece of it exists (its group tag or a crate tag anywhere, or a crate on crates.io): a run that
-  stopped half-way made it from one commit, so changes after that commit go to the next patch, and
-  its section lists only those (`release_groups.taken_at`). Only the patch ever moves: a version off
+  stopped half-way made it from one commit, so its changes go to the next patch, each crate's
+  entries starting from the last version it shipped (on crates.io, else its crate tag): a crate that
+  shipped the taken version lists only the changes since the commit it was made from, one that never
+  shipped it lists them all again (`release_groups.taken_at`, `released_at`). Only the patch ever moves: a version off
   the branch's line is refused, and a breaking or `feat` commit is flagged in the body.
 - **The changelog**: a `## [version]` section per crate, written under `## [Unreleased]` and
   grouped by commit type in the Keep a Changelog form the files already use (release-plz's
@@ -101,13 +103,30 @@ def changes(history: rh.History, crate: str, since: str | None) -> list[Entry]:
     return found
 
 
+@dataclasses.dataclass(frozen=True)
+class Taken:
+    """A version of a group that can't be made again: `made` is the commit it was made from (`""`
+    unknown), `released` the crates of it on crates.io or tagged. The others never shipped it."""
+    version: rg.Version
+    made: str
+    released: list[str]
+
+
+def released_at(root: pathlib.Path, name: str, version: rg.Version, published=None) -> bool:
+    """Whether `name` shipped `version`: on crates.io, or (crates.io silent) its crate tag exists."""
+    if (published or rg.is_published)(name, str(version)):
+        return True
+    tag = f"refs/tags/{rg.crate_tag(name, version)}"
+    return bool(rg.git(root, "rev-parse", "--verify", "--quiet", tag, check=False).stdout.strip())
+
+
 @dataclasses.dataclass
 class GroupBump:
     group: str
     previous: rg.Version | None
     version: rg.Version
     crates: list[CrateBump]
-    taken: list[tuple[rg.Version, str]] = dataclasses.field(default_factory=list)
+    taken: list[Taken] = dataclasses.field(default_factory=list)
 
     @property
     def breaking(self) -> list[tuple[str, Entry]]:
@@ -274,14 +293,21 @@ def plan(root: pathlib.Path, branch: str, published=None, commit_of=None) -> lis
         else:
             continue
         taken = []
+        fresh = True
         while (made := rg.taken_at(root, group, version, names, published, commit_of)) is not None:
-            taken.append((version, made))
-            if made:
-                members = [CrateBump(member.name, member.previous,
-                                     changes(history, member.name, later(root, starts[member.name], made)))
-                           for member in members]
+            released = [member.name for member in members if released_at(root, member.name, version, published)]
+            taken.append(Taken(version, made, released))
+            fresh = False
+            for member in members:
+                since_made = later(root, starts[member.name], made) if made else starts[member.name]
+                newer = changes(history, member.name, since_made)
+                fresh = fresh or bool(newer)
+                if member.name in released:
+                    starts[member.name] = since_made
+                    member.previous = version
+                    member.entries = newer
             version = version.next_patch()
-        if taken and not any(member.entries for member in members):
+        if not fresh:
             continue
         bumps.append(GroupBump(group, previous, version, members, taken))
     return bumps
@@ -314,11 +340,19 @@ def body(branch: str, bumps: list[GroupBump], repo_url: str) -> str:
         lines += ["", "> [!WARNING]", "> A breaking commit is on a release line, where only the patch moves:"]
         lines += [f"> - {group} / {name}: {item.description} ({item.sha[:12]})" for group, name, item in breaking]
     for bump in bumps:
-        for version, made in bump.taken:
-            lines += ["", "> [!IMPORTANT]",
-                      f"> {bump.group} {version} is taken: a release of it started from "
-                      f"{made[:12] if made else 'an unknown commit'} and did not finish. This bump moves to "
-                      f"{bump.version}, whose sections list only the changes since; {version}'s stay as written."]
+        for taken in bump.taken:
+            source = taken.made[:12] if taken.made else "an unknown commit"
+            if not taken.released:
+                what = (f"> {bump.group} {taken.version} was used up with nothing published: a piece of it (its group "
+                        f"tag, made from {source}) exists, and a tag is never moved nor a version made twice. Nothing "
+                        f"of it reached crates.io, so its changes are listed again under {bump.version}.")
+            else:
+                left = [crate.name for crate in bump.crates if crate.name not in taken.released]
+                what = (f"> {bump.group} {taken.version} is taken: a release of it started from {source} and did not "
+                        f"finish ({', '.join(taken.released)} shipped it"
+                        + (f"; {', '.join(left)} did not, and list their changes again under {bump.version}" if left else "")
+                        + f"). {bump.version}'s sections start from what each crate last shipped.")
+            lines += ["", "> [!IMPORTANT]", what]
     features = [(bump.group, name, item) for bump in patches for name, item in bump.features]
     if features:
         lines += ["", "> [!NOTE]", "> A `feat` commit is on a release line, which takes fixes; check it belongs in a patch:"]

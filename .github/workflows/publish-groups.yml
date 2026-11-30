@@ -26,7 +26,11 @@ name: publish groups
 #              from the repository: `cargo publish --no-verify` over the crates
 #              `verify` named (packaging runs no build script; the build was
 #              `rehearse`'s), with the credential provider pinned so no
-#              `.cargo/config.toml` can name another. No App key, no Python.
+#              `.cargo/config.toml` can name another, and the toolchain named by
+#              the workflow. Right before it, each crate is looked up on
+#              crates.io: one already there from this commit is skipped (a re-run
+#              of this job finishes a partial publish), from another commit stops
+#              the run. No App key, no Python, no repository script.
 #   tag        As the release App (environment `release-app`): the group tags
 #              (with `push-group-tags`, carrying the button's trailer so
 #              publish.yml leaves them to this run), the per-crate tags, one push
@@ -76,6 +80,7 @@ jobs:
       checks: read
     outputs:
       crates: ${{ steps.plan.outputs.crates }}
+      versions: ${{ steps.plan.outputs.versions }}
     steps:
       # Branches and tags with fetch-depth 0: the line's history.
       - uses: actions/checkout@v7
@@ -171,40 +176,71 @@ jobs:
     environment: release
     permissions:
       contents: read
+    env:
+      # rust-toolchain.toml's channel, set here so cargo runs as `cargo +<channel>`
+      # and nothing in the checkout picks the toolchain; a guard test keeps the two equal.
+      RUST_CHANNEL: "1.95.0"
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.sha }}
           persist-credentials: false
 
-      # The pinned toolchain, read from rust-toolchain.toml by this step, not by
-      # a repository action: nothing from the repository runs in this job but
-      # cargo's packaging.
       - name: Install the pinned toolchain
         run: |
           set -euo pipefail
-          channel=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)
-          rustup toolchain install "$channel" --profile minimal --no-self-update
+          rustup toolchain install "$RUST_CHANNEL" --profile minimal --no-self-update
 
-      # `--no-verify`: packaging alone (cargo's docs: the build that runs build
-      # scripts is the verify step, which `rehearse` ran without this token).
-      # The credential provider is set here, so no `.cargo/config.toml` can hand
-      # the token to a program of its own.
+      # Asked of crates.io itself, here, right before the upload: a re-run of this
+      # job alone ("Re-run failed jobs") keeps `verify`'s list from before, and
+      # cargo stops at a crate already on crates.io. Each crate already there must
+      # have been packaged from this commit (its `.cargo_vcs_info.json`), else
+      # the run stops: a version is made of one commit. Any answer from crates.io
+      # but "there" or "not there" stops it too. Then `cargo publish --no-verify`
+      # over the rest: packaging alone (cargo's docs: the build that runs build
+      # scripts is the verify step, which `rehearse` ran without this token). The
+      # credential provider is set here, so no `.cargo/config.toml` can hand the
+      # token to a program of its own.
       - name: cargo publish --no-verify
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
           CARGO_REGISTRY_CREDENTIAL_PROVIDER: cargo:token
           CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS: cargo:token
-          CRATES: ${{ needs.verify.outputs.crates }}
+          VERSIONS: ${{ needs.verify.outputs.versions }}
+          SHA: ${{ inputs.sha }}
+          INDEX: https://index.crates.io
+          DOWNLOAD: https://static.crates.io/crates
         run: |
           set -euo pipefail
-          if [ -z "$CRATES" ]; then echo "every crate is on crates.io already"; exit 0; fi
           args=()
-          for crate in $CRATES; do
-            case "$crate" in flusso-*) ;; *) echo "::error::not a flusso crate: $crate"; exit 1 ;; esac
-            args+=(-p "$crate")
+          skipped=()
+          for pair in $VERSIONS; do
+            name="${pair%@*}"
+            version="${pair##*@}"
+            case "$name" in flusso-?*) ;; *) echo "::error::not a flusso crate: $pair"; exit 1 ;; esac
+            case "$version" in [0-9]*.[0-9]*.[0-9]*) ;; *) echo "::error::not a version: $pair"; exit 1 ;; esac
+            code=$(curl -sS --retry 3 -o "$RUNNER_TEMP/index" -w '%{http_code}' "$INDEX/${name:0:2}/${name:2:2}/$name")
+            case "$code" in
+              404) args+=(-p "$name"); continue ;;
+              200) ;;
+              *) echo "::error::crates.io's index answered HTTP $code for $name; nothing was published, re-run this job"; exit 1 ;;
+            esac
+            listed=$(jq -r --arg v "$version" 'select(.vers == $v) | .vers' "$RUNNER_TEMP/index")
+            if [ -z "$listed" ]; then args+=(-p "$name"); continue; fi
+            curl -sSfL --retry 3 -o "$RUNNER_TEMP/crate" "$DOWNLOAD/$name/$name-$version.crate"
+            made=$(tar -xzOf "$RUNNER_TEMP/crate" "$name-$version/.cargo_vcs_info.json" | jq -r '.git.sha1')
+            if [ "$made" != "$SHA" ]; then
+              echo "::error::$name $version is on crates.io from ${made:0:12}, not from ${SHA:0:12}: a version is made of one commit, so this one is finished by the next patch (releasing.md)"
+              exit 1
+            fi
+            skipped+=("$name $version")
           done
-          cargo publish --no-verify "${args[@]}"
+          {
+            for crate in "${skipped[@]}"; do echo "- skipped $crate: on crates.io already, from this commit"; done
+            if [ "${#args[@]}" -eq 0 ]; then echo "- nothing left to publish"; fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "${#args[@]}" -eq 0 ]; then echo "every crate is on crates.io already"; exit 0; fi
+          cargo +"$RUST_CHANNEL" publish --no-verify "${args[@]}"
 
   tag:
     name: tag the crates and create the releases

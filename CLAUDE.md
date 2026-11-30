@@ -3764,7 +3764,7 @@ Two CI guards in the `designer-frontend` job enforce this and will fail the buil
 | The query manual's Rust examples (compiled) + the guard that pages include them | `dev/query-manual/` (`flusso.toml` + schemas: the manual's example store; `tests/manual/<page>.rs`; `tests/manual/pages.rs`) |
 | The Postgres image tests and benches start (default tag, `FLUSSO_TEST_PG_TAG`, `Pinned` exceptions, `Container`) + its guard | `dev/test-postgres/` (`flusso-test-postgres`, `publish = false`, path-only dev-dependency), `.github/scripts/check-postgres-image.py` + `test_check_postgres_image.py`, `docs/src/contribute/testing.md` ("Which Postgres") |
 | Benchmarks: scenario harness, in-process + Docker benches, CI gate + history | `dev/bench/` (`flusso-bench`: `src/main.rs` phases, `scenario.rs` mixes, `scale.rs` presets, `startup.rs` time to `live`, `flusso.rs` child process, `scenarios/`), `libs/2-engine/benches/{engine,pipeline}.rs`, `libs/2-adapters/source-postgres/benches/{pgoutput,resolve,postgres,cases,review}.rs` + `tests/record_pgoutput.rs`, `libs/2-adapters/sink-opensearch/benches/{render,opensearch}.rs`, `.github/workflows/bench.yml`, `.github/scripts/bench-*.{py,sh}`, `.github/scripts/review-ab*.{sh,py}` (`just review-ab`, `review-digest`, `review-plans`; the two review modes' harness is `benches/review.rs`, over `cases.rs`'s roots), `docs/src/contribute/benchmarks.md`, ADR 0006 |
-| Releasing: groups, version rules, the "Release a line" and "Cut a release line" buttons, publish on a group tag, the bump PR, nightly/candidates, "latest" | `release-groups.toml`, `.github/scripts/release_groups.py` (+ `release_history.py`, `check-release-trains.py`, `release-bump.py`, `workflow_text.py` for the guard tests), `.github/workflows/{release-line,cut-line,publish-groups,publish,release-pr,prerelease,docker,docker-image,release}.yml`, `docs/src/contribute/releasing.md`, `RELEASING.md` (one-time setup) |
+| Releasing: groups, version rules, the "Release a line" and "Cut a release line" buttons, publish on a group tag, the bump PR, nightly/candidates, "latest" | `release-groups.toml`, `.github/scripts/release_groups.py` (+ `release_history.py`, `check-release-trains.py`, `release-bump.py`, `workflow_text.py`, PyYAML, for the guard tests), `.github/workflows/{release-line,cut-line,publish-groups,publish,release-pr,prerelease,docker,docker-image,release}.yml`, `docs/src/contribute/releasing.md`, `RELEASING.md` (one-time setup) |
 | Registry image / containerized demo | `Dockerfile` (`runtime` target = config-less registry image; `demo` target = + baked dev lock), `docker-compose.demo.yml` (override adding the `flusso` service, built from the `demo` target), `.dockerignore`; user-facing shipping recipes in `docs/src/deploy/docker.md` |
 | Kubernetes deploy (Helm chart) | `deploy/helm/flusso/` — `Chart.yaml`, `values.yaml`, `templates/`, `README.md` |
 | Agent-facing docs (the Claude plugin + internal commands) | `plugin/` — `ARCHITECTURE.md` is the contract (one corpus/three consumers, who owns which meaning, the self-containment rule), `skills/*/SKILL.md` the knowledge corpus (`flusso-query` discloses `migration.md`/`options.md`/`maps.md`/`read-time.md`), `commands/` thin workflow entries, `agents/flusso-expert.md`, `hooks/`; `.claude/commands/{implement,new-issue}.md` the internal spine; `.claude/skills/coordinator/SKILL.md` how a round of issues is driven through agents (order of work, the two independent reviews, merge and issue rules). Guarded by `apps/cli/tests/agent_docs_paths.rs` |
@@ -3948,12 +3948,20 @@ Two CI guards in the `designer-frontend` job enforce this and will fail the buil
   cli release: land a `fix(cli): adopt …` commit appending to `apps/cli/ADOPTIONS.md` (the binaries
   build in-tree from the tag, so they carry the line's libs). Tests: `test_release_groups.py`,
   `test_release_bump.py`, `test_check_release_trains.py`, `test_workflow_python.py`,
-  `test_release_workflows.py` (CI's `scripts` job; independent of the machine's git identity; the
-  last two read workflows through `workflow_text.py`, a stdlib reader checked against PyYAML where
-  installed, and pin structure: `publish` needs `verify` and `rehearse`, `tag` needs `publish` with
-  no status function, report mode only for a dry run, every secret in any spelling confined to its
-  job and environment, no other non-dry-run `cargo publish`, no token minted before a wait, the
-  merges pinning the checked head as live code, nothing pushing to `main` or a line). `docker.yml` pushes in the `docker` environment
+  `test_release_workflows.py` (CI's `scripts` job, which installs `python3-yaml`; independent of the
+  machine's git identity). `test_release_workflows.py` reads workflows with PyYAML through
+  `workflow_text.py` (YAML 1.2 booleans, one document; missing PyYAML fails it under GitHub Actions
+  and skips it loudly elsewhere) and pins structure: `publish` needs `verify` and `rehearse`, `tag`
+  needs `publish` with no status function, report mode only for a dry run, no `continue-on-error`,
+  `defaults` or `shell:` in a release workflow, each guarding step present with exactly its `if:`
+  (`GUARDS`), a secret read only as a plain `secrets.NAME` and only in its job and environment, the
+  registry token's job running only `PUBLISH_COMMANDS` and `cargo +"$RUST_CHANNEL" publish --no-verify`
+  (the channel rust-toolchain.toml's), no other non-dry-run `cargo publish`, nothing waiting after a
+  token is minted, nothing pushing to `main` or a line. It also **runs** each guarding step under
+  `bash -e` over stand-in commands: every refusal reaches its command and fails the step, each merge
+  refuses a moved tip or a retargeted, pushed, closed, draft, forked or foreign pull request (read
+  again right before it), and the publish skips a crate already on crates.io from the run's commit
+  and stops on one from another commit or any other answer from crates.io. `docker.yml` pushes in the `docker` environment
   (no reviewer) unless the repository variable `DOCKER_ENVIRONMENT` names another (`release`). The pre-0.16 names (`flusso-schema-core`, …) stay on
   crates.io at their last release; `scripts/tombstone-crates.sh` publishes a final pointer README
   under each (manual, needs a token; ADR 0004).

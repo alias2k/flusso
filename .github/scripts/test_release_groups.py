@@ -639,24 +639,31 @@ class BumpPull(unittest.TestCase):
     def test_other_branches_and_bases_are_not_bumps(self) -> None:
         self.assertIsNone(self.pick(pull(7, headRefName="fix/sort"), pull(8, baseRefName="release/0.18")))
 
+    def test_a_pull_request_retargeted_away_from_its_base_is_never_picked(self) -> None:
+        self.assertIsNone(self.pick(pull(7, baseRefName="main")))
+        moved = pull(9, headRefName="release-cut/0.21", baseRefName="release/0.20")
+        self.assertIsNone(rg.own_pull([moved], "alias2k/flusso", "release-cut/0.21", "main", "flusso-release"))
+        self.assertEqual(rg.own_pull([{**moved, "baseRefName": "main"}], "alias2k/flusso", "release-cut/0.21", "main",
+                                     "flusso-release")["number"], 9)
+
     def test_without_the_apps_slug_nothing_is_picked(self) -> None:
         with self.assertRaisesRegex(rg.Refused, "RELEASE_APP_SLUG"):
             rg.bump_pull([pull(7)], "alias2k/flusso", "release/0.19", "")
 
 
 class Aftermath(unittest.TestCase):
-    def say(self, repo: "Repo", sha: str, tip: str, remote: str = "", published=lambda *_: False) -> str:
+    def say(self, repo: "Repo", sha: str, tip: str, remote: str = "", published=lambda *_: False, made=None) -> str:
         return rg.aftermath(repo.root, ["query-v0.19.1"], sha, tip, remote, published=published,
-                            commit_of=lambda *_: sha)
+                            commit_of=lambda *_: made or sha)
 
-    def test_nothing_released_says_press_again_after_the_fix(self) -> None:
+    def test_nothing_released_says_fix_then_re_run_or_press_again(self) -> None:
         with Repo("0.19.1") as repo:
             text = self.say(repo, repo.head(), repo.head())
 
         self.assertIn("| flusso-query | 0.19.1 | not published | not pushed |", text)
         self.assertIn("**Nothing was released.**", text)
 
-    def test_a_half_release_on_an_unmoved_line_says_press_again(self) -> None:
+    def test_a_half_release_says_re_run_the_failed_jobs(self) -> None:
         with Repo("0.19.1") as repo:
             sha = repo.head()
             text = self.say(repo, sha, sha, f"{sha}\trefs/tags/query-v0.19.1\n",
@@ -664,24 +671,50 @@ class Aftermath(unittest.TestCase):
 
         self.assertIn(f"| flusso-query-derive | 0.19.1 | published (from {sha[:12]}) | not pushed |", text)
         self.assertIn("- group tag `query-v0.19.1`: pushed", text)
-        self.assertIn("**Press the button again**", text)
+        self.assertIn("**Re-run this run's failed jobs**", text)
+        self.assertNotIn("The line moved", text)
 
     def test_a_half_release_on_a_moved_line_says_re_run_or_next_patch(self) -> None:
         with Repo("0.19.1") as repo:
             sha = repo.head()
             text = self.say(repo, sha, "f" * 40, published=lambda *_: True)
 
-        self.assertIn("**The line moved**", text)
-        self.assertIn("re-run this run's failed jobs", text)
+        self.assertIn("**Re-run this run's failed jobs**", text)
+        self.assertIn("The line moved since", text)
         self.assertIn("next patch", text)
+
+    def test_a_crate_published_from_another_commit_says_next_patch_only(self) -> None:
+        with Repo("0.19.1") as repo:
+            text = self.say(repo, repo.head(), repo.head(), published=lambda *_: True, made="b" * 40)
+
+        self.assertIn("came from another commit", text)
+        self.assertNotIn("Re-run", text)
 
 
 class Cut(unittest.TestCase):
     def test_main_is_cut_at_its_minor_and_moves_to_the_next(self) -> None:
         with Repo("0.20.0") as repo:
+            run(repo.root, "git", "update-ref", "refs/remotes/origin/release/0.19", "HEAD")
+            run(repo.root, "git", "commit", "-q", "--allow-empty", "-m", "chore: main is 0.20")
+            run(repo.root, "git", "commit", "-q", "--allow-empty", "-m", "fix: a change since the cut")
             line, nxt, create = rg.cut_plan(repo.root, "main", "main", "refs/heads/release/0.19")
 
         self.assertEqual((line, str(nxt), create), ("release/0.20", "0.21.0", True))
+
+    def test_a_second_press_right_after_a_cut_is_refused(self) -> None:
+        with Repo("0.20.0") as repo:
+            run(repo.root, "git", "update-ref", "refs/remotes/origin/release/0.19", "HEAD")
+            run(repo.root, "git", "switch", "-q", "-c", "release-cut/0.20")
+            run(repo.root, "git", "commit", "-q", "--allow-empty", "-m", "chore: main is 0.20")
+            run(repo.root, "git", "switch", "-q", "main")
+            run(repo.root, "git", "merge", "-q", "--no-ff", "-m", "Merge pull request #9 from alias2k/release-cut/0.20",
+                "release-cut/0.20")
+            with self.assertRaisesRegex(rg.Refused, "gained nothing since but its move to 0.20"):
+                rg.cut_plan(repo.root, "main", "main", "refs/heads/release/0.19")
+
+    def test_a_line_below_that_is_not_fetched_is_refused(self) -> None:
+        with Repo("0.20.0") as repo, self.assertRaisesRegex(rg.Refused, "not fetched here"):
+            rg.cut_plan(repo.root, "main", "main", "refs/heads/release/0.19")
 
     def test_only_the_default_branch_is_cut(self) -> None:
         with Repo("0.20.0") as repo, self.assertRaisesRegex(rg.Refused, "cut from `main`; this run is on `release/0.20`"):
@@ -706,6 +739,10 @@ class Cut(unittest.TestCase):
             run(repo.root, "git", "add", "-A")
             run(repo.root, "git", "commit", "-q", "--amend", "--no-edit")
             with self.assertRaisesRegex(rg.Refused, "(?s)holds something else than moving.*build.rs"):
+                rg.check_move(repo.root, repo.head(), tip, V("0.21.0"))
+
+            run(repo.root, "git", "commit", "-q", "--amend", "-m", "chore: main is 0.21 and a bit more")
+            with self.assertRaisesRegex(rg.Refused, "message is not the one the button writes"):
                 rg.check_move(repo.root, repo.head(), tip, V("0.21.0"))
 
             run(repo.root, "git", "switch", "-q", "main")
@@ -883,7 +920,7 @@ class Publishing(unittest.TestCase):
                                     capture_output=True, text=True, env={**os.environ, **self.env})
 
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertEqual(out.read_text(), "crates=flusso-query\n")
+            self.assertEqual(out.read_text(), "crates=flusso-query\nversions=flusso-query@0.19.1\n")
         self.assertFalse(self.log.exists())
 
 

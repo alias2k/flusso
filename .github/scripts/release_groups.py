@@ -18,6 +18,7 @@
     release_groups.py aftermath --tag <tag>... --sha <sha> --tip <sha> [--root <repo>]
     release_groups.py cut-plan --ref <ref> --default-branch <name> --release-lines <listing> [--root <repo>]
     release_groups.py next-minor --version <X.Y.0> [--root <repo>]
+    release_groups.py no-bump-owed --line <release/X.Y> --tip <sha> [--last-run <url>] [--root <repo>]
     release_groups.py own-pull --prs <file> --repo <owner/name> --head <branch> --base <branch> --app <slug>
     release_groups.py check-move --head <sha> --tip <sha> --version <X.Y.0> [--root <repo>]
     release_groups.py checks-passed --rules <file> --check-runs <file> --sha <sha>
@@ -66,6 +67,7 @@ every CI run) and `release-bump.py` (the bump pull request).
 """
 import argparse
 import dataclasses
+import datetime
 import json
 import os
 import pathlib
@@ -851,17 +853,12 @@ def check_bump(root: pathlib.Path, line: str, head: str, tip: str, published=Non
     date = BUMP_DATE.search(message)
     if not date:
         raise Refused(f"the bump commit {head[:12]} carries no `Bump-Date:` trailer; it was not written by release-pr.yml")
-    bump = _release_bump()
-    with tempfile.TemporaryDirectory() as base:
-        tree_dir = pathlib.Path(base) / "tip"
-        git(root, "worktree", "add", "--quiet", "--detach", str(tree_dir), tip)
-        try:
-            bumps = bump.plan(tree_dir, line, published=published, commit_of=commit_of)
-            bump.apply(tree_dir, bumps, date.group(1), bump.repo_url())
-            git(tree_dir, "add", "-A")
-            written = git(tree_dir, "write-tree").stdout.strip()
-        finally:
-            git(root, "worktree", "remove", "--force", str(tree_dir), check=False)
+    written, title = _bump_on(root, line, tip, date.group(1), published, commit_of)
+    wanted = f"{title}\n\nBump-Date: {date.group(1)}"
+    if message.strip() != wanted:
+        raise Refused(f"the bump commit {head[:12]}'s message is not the one release-pr.yml writes "
+                      f"({wanted!r}): {message.strip()!r}. Start release-pr.yml to rebuild it "
+                      f"(`gh workflow run release-pr.yml --ref {line}`)")
     expected = git(root, "rev-parse", f"{head}^{{tree}}").stdout.strip()
     if written != expected:
         changed = git(root, "diff", "--stat", written, expected, check=False).stdout.strip()
@@ -871,6 +868,38 @@ def check_bump(root: pathlib.Path, line: str, head: str, tip: str, published=Non
             f"bump is merged; start release-pr.yml to rebuild it (`gh workflow run release-pr.yml --ref {line}`)"
         )
     print(f"the bump {head[:12]} is exactly what release-bump.py writes on {tip[:12]}")
+
+
+def _bump_on(root: pathlib.Path, line: str, tip: str, date: str, published=None, commit_of=None) -> tuple[str, str]:
+    """The tree `release-bump.py` writes on `tip` with `date`, and its commit title ("" for nothing)."""
+    bump = _release_bump()
+    with tempfile.TemporaryDirectory() as base:
+        tree_dir = pathlib.Path(base) / "tip"
+        git(root, "worktree", "add", "--quiet", "--detach", str(tree_dir), tip)
+        try:
+            bumps = bump.plan(tree_dir, line, published=published, commit_of=commit_of)
+            bump.apply(tree_dir, bumps, date, bump.repo_url())
+            git(tree_dir, "add", "-A")
+            written = git(tree_dir, "write-tree").stdout.strip()
+        finally:
+            git(root, "worktree", "remove", "--force", str(tree_dir), check=False)
+    return written, bump.title(bumps) if bumps else ""
+
+
+def no_bump_owed(root: pathlib.Path, line: str, tip: str, last_run: str = "", published=None, commit_of=None) -> None:
+    """`Refused` when no bump pull request is open but the bump script would write something on the
+    line's `tip`: the line has changes nobody proposed to release, so release-pr.yml didn't run or
+    failed, and "nothing to release" would be wrong."""
+    date = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+    written, title = _bump_on(root, line, tip, date, published, commit_of)
+    if written != git(root, "rev-parse", f"{tip}^{{tree}}").stdout.strip():
+        raise Refused(
+            f"no bump pull request is open into `{line}`, but the bump script would write one on {tip[:12]} "
+            f"({title or 'changelogs'}): release-pr.yml did not run or failed on the line's last push"
+            + (f" ({last_run})" if last_run else "")
+            + f". Re-run it, or start it (`gh workflow run release-pr.yml --ref {line}`), then press again"
+        )
+    print(f"no bump pull request, and none owed: the bump script writes nothing on {tip[:12]}")
 
 
 def cut_plan(root: pathlib.Path, ref: str, default_branch: str, lines_listing: str) -> tuple[str, Version, bool]:
@@ -890,10 +919,24 @@ def cut_plan(root: pathlib.Path, ref: str, default_branch: str, lines_listing: s
         raise Refused(f"the groups are on several minors: {sorted(minors)}")
     major, minor = minors.pop()
     line = f"release/{major}.{minor}"
-    return line, Version(major, minor + 1, 0), (major, minor) not in release_lines(lines_listing)
+    existing = release_lines(lines_listing)
+    create = (major, minor) not in existing
+    below = [each for each in existing if each < (major, minor)]
+    if create and below:
+        newest = f"release/{line_text(max(below))}"
+        ref = f"refs/remotes/origin/{newest}"
+        if not git(root, "rev-parse", "--verify", "--quiet", ref, check=False).stdout.strip():
+            raise Refused(f"`{newest}` is not fetched here (`{ref}`); the plan needs it to see what main gained since")
+        fork = git(root, "merge-base", "HEAD", ref).stdout.strip()
+        subjects = git(root, "log", "--no-merges", "--format=%s", f"{fork}..HEAD").stdout.splitlines()
+        if not [subject for subject in subjects if not MOVE_SUBJECT.match(subject)]:
+            raise Refused(f"`{newest}` was cut and main has gained nothing since but its move to {major}.{minor}: "
+                          f"there is nothing to cut `{line}` from. A second press right after a cut ends here")
+    return line, Version(major, minor + 1, 0), create
 
 
 MOVE_TITLE = "chore: main is {minor}"
+MOVE_SUBJECT = re.compile(r"^chore: main is [0-9]+\.[0-9]+$")
 
 
 def check_move(root: pathlib.Path, head: str, tip: str, version: Version) -> None:
@@ -907,6 +950,11 @@ def check_move(root: pathlib.Path, head: str, tip: str, version: Version) -> Non
             f"(its parents: {', '.join(p[:12] for p in parents) or 'none'}): main moved while the checks ran. "
             f"Press the button again: it writes the move on the new tip and merges that"
         )
+    message = git(root, "log", "-1", "--format=%B", head).stdout.strip()
+    wanted = MOVE_TITLE.format(minor=f"{version.major}.{version.minor}")
+    if message != wanted:
+        raise Refused(f"the move commit {head[:12]}'s message is not the one the button writes ({wanted!r}): "
+                      f"{message!r}. Press the button again")
     with tempfile.TemporaryDirectory() as base:
         tree_dir = pathlib.Path(base) / "tip"
         git(root, "worktree", "add", "--quiet", "--detach", str(tree_dir), tip)
@@ -997,6 +1045,7 @@ def aftermath(root: pathlib.Path, tags: list[str], sha: str, tip: str, remote_ta
     at = tag_commits(remote_tags)
     lines = ["| Crate | Version | crates.io | Crate tag |", "| --- | --- | --- | --- |"]
     anything = False
+    elsewhere = []
     group_rows = []
     for tag in tags:
         group, version = parse_group_tag(tag, trains)
@@ -1006,8 +1055,10 @@ def aftermath(root: pathlib.Path, tags: list[str], sha: str, tip: str, remote_ta
         for name in trains[group]:
             if published(name, str(version)):
                 anything = True
-                made = commit_of(name, str(version)) or "an unknown commit"
-                on_registry = f"published (from {made[:12]})"
+                made = commit_of(name, str(version))
+                if made and made != sha:
+                    elsewhere.append(f"{name} {version}")
+                on_registry = f"published (from {made[:12] if made else 'an unknown commit'})"
             else:
                 on_registry = "not published"
             crate = crate_tag(name, version)
@@ -1015,17 +1066,21 @@ def aftermath(root: pathlib.Path, tags: list[str], sha: str, tip: str, remote_ta
                 anything = True
             lines.append(f"| {name} | {version} | {on_registry} | {'pushed' if crate in at else 'not pushed'} |")
     lines += [""] + group_rows + [""]
-    if not anything:
-        lines.append("**Nothing was released.** Fix what the failed job says, then press the button again.")
-    elif sha == tip:
-        lines.append(f"**Press the button again**: the line is still at `{sha[:12]}`, so the next press continues "
-                     "here (a published crate is skipped, a tag already here is kept).")
+    if elsewhere:
+        lines.append(f"**{', '.join(elsewhere)} came from another commit than this run's `{sha[:12]}`**, so this "
+                     "version can't be finished here: a version is made of one commit. The next patch finishes it: "
+                     "once a change is on the line, the bump pull request proposes it (this version is taken).")
+    elif not anything:
+        lines.append("**Nothing was released.** Fix what the failed job says, then re-run this run's failed jobs "
+                     "(Actions → this run → Re-run failed jobs) or press the button again.")
     else:
-        lines.append(f"**The line moved** since this run's commit `{sha[:12]}` (now `{tip[:12]}`), so a press would "
-                     "refuse the half-made version. To finish it as it is, **re-run this run's failed jobs** (Actions → "
-                     "this run → Re-run failed jobs): they continue at its own commit. If finishing it needs new code, "
-                     "that is the next patch: once the code is on the line, the bump pull request proposes the next "
-                     "version (this one is taken), and a press releases it.")
+        moved = "" if sha == tip else (f" The line moved since (now `{tip[:12]}`), so a press would refuse the "
+                                       "half-made version; re-running is the way.")
+        lines.append(f"**Re-run this run's failed jobs** (Actions → this run → Re-run failed jobs): they continue at "
+                     f"`{sha[:12]}`, the publish asking crates.io again and skipping each crate already published from "
+                     f"it, then the tags and releases, those already made kept. It asks for the approval again.{moved} "
+                     "If finishing needs new code, that is the next patch: once the code is on the line, the bump pull "
+                     "request proposes the next version (this one is taken), and a press releases it.")
     return "\n".join(lines) + "\n"
 
 
@@ -1451,6 +1506,11 @@ def main(argv: list[str]) -> int:
     pulls.add_argument("--line", required=True)
     pulls.add_argument("--app", default="")
 
+    owed = commands.add_parser("no-bump-owed")
+    owed.add_argument("--line", required=True)
+    owed.add_argument("--tip", required=True)
+    owed.add_argument("--last-run", default="", help="the line's last release-pr.yml run, to name it")
+
     checked = commands.add_parser("check-bump")
     checked.add_argument("--line", required=True)
     checked.add_argument("--head", required=True)
@@ -1568,7 +1628,11 @@ def main(argv: list[str]) -> int:
         elif args.command == "publish-plan":
             left = unpublished(args.root.resolve(), args.group, json.loads(pathlib.Path(args.metadata).read_text()))
             print("to publish: " + (" ".join(left) if left else "nothing"))
-            write_outputs(args.output, {"crates": " ".join(left)})
+            workspace = crates(args.root.resolve())
+            write_outputs(args.output, {
+                "crates": " ".join(left),
+                "versions": " ".join(f"{name}@{workspace[name].version}" for name in left),
+            })
         elif args.command == "bump-pull":
             found = bump_pull(json.loads(pathlib.Path(args.prs).read_text() or "[]"), args.repo, args.line, args.app)
             print(f"the bump: #{found['number']} at {found['headRefOid'][:12]}" if found else "no bump pull request")
@@ -1577,6 +1641,8 @@ def main(argv: list[str]) -> int:
                 "head": found["headRefOid"] if found else "",
                 "url": found.get("url", "") if found else "",
             })
+        elif args.command == "no-bump-owed":
+            no_bump_owed(args.root.resolve(), args.line, args.tip, args.last_run)
         elif args.command == "own-pull":
             found = own_pull(json.loads(pathlib.Path(args.prs).read_text() or "[]"), args.repo, args.head, args.base, args.app)
             print(f"the pull request: #{found['number']} at {found['headRefOid'][:12]}" if found else "no pull request")

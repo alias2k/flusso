@@ -413,7 +413,7 @@ jobs:
         with:
           job: scripts
 
-      # Stdlib only, no Docker: the benchmark scripts over a snapshot of
+      # Stdlib plus PyYAML, no Docker: the benchmark scripts over a snapshot of
       # the real `main` history, review-ab's stamp and table
       # (test_review_ab.py), the PR bench gate over fake cargo and Criterion
       # runs (test_bench_gate.py), and the guard that every test and bench
@@ -428,6 +428,15 @@ jobs:
       # guard that the release trains share a minor
       # (test_check_release_trains.py), each picked up by the `test_*.py`
       # pattern.
+      # PyYAML reads the workflows for the release guards (workflow_text.py),
+      # as GitHub does; its absence fails them here (GITHUB_ACTIONS).
+      - name: PyYAML
+        if: steps.change.outputs.run != 'false'
+        run: |
+          python3 -c 'import yaml' 2> /dev/null && exit 0
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends python3-yaml
+
       - name: Test the CI scripts
         if: steps.change.outputs.run != 'false'
         run: python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v

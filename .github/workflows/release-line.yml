@@ -16,6 +16,9 @@ name: Release a line
 #            waited for (WAIT_MINUTES), then it must be one commit on the line's
 #            tip whose tree is exactly what release-bump.py writes there
 #            (`check_bump`): nothing else can ride in it, and a stale one is refused.
+#            With none open, the bump script must write nothing on the tip
+#            (`no_bump_owed`): a release-pr.yml run that failed is named, not
+#            read as "nothing to release".
 #   merge    Only then, as the release App (environment `release-app`, its token
 #            minted just before use): the tip read again must still be the
 #            bump's parent, and GitHub merges only the head that was checked.
@@ -143,6 +146,20 @@ jobs:
           git fetch --force origin "+refs/heads/$LINE:refs/remotes/origin/$LINE" "+refs/heads/main:refs/remotes/origin/main"
           echo "tip=$(git rev-parse "origin/$LINE")" >> "$GITHUB_OUTPUT"
 
+      # No bump pull request is "nothing to release" only when the line owes none:
+      # a release-pr.yml run that failed or never ran leaves changes unproposed.
+      - name: No bump owed
+        if: ${{ !steps.bump.outputs.number }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LINE: ${{ github.ref_name }}
+          TIP: ${{ steps.tip.outputs.tip }}
+        run: |
+          set -euo pipefail
+          last=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow release-pr.yml --branch "$LINE" --limit 1 \
+            --json url,conclusion --jq '.[0] | select(.) | "\(.url), \(.conclusion)"')
+          python3 .github/scripts/release_groups.py no-bump-owed --line "$LINE" --tip "$TIP" --last-run "$last"
+
       - name: The bump is exactly the bump script's, on the tip
         if: ${{ steps.bump.outputs.number }}
         env:
@@ -182,6 +199,7 @@ jobs:
         id: merge
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP: ${{ steps.app-token.outputs.app-slug }}
           LINE: ${{ github.ref_name }}
           NUMBER: ${{ needs.find.outputs.number }}
           HEAD: ${{ needs.find.outputs.head }}
@@ -191,6 +209,16 @@ jobs:
           now=$(gh api "repos/$GITHUB_REPOSITORY/branches/$LINE" --jq .commit.sha)
           if [ "$now" != "$TIP" ]; then
             echo "::error::$LINE moved from ${TIP:0:12} to ${now:0:12} after the bump was checked; the bump is rebuilt on the new tip, so press the button again once release-pr.yml has run"
+            exit 1
+          fi
+          # The pull request read again, right before the merge: retargeted, pushed
+          # to, closed, made a draft or handed to another author during the waits,
+          # it is no longer the one checked.
+          pull=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER" \
+            --jq '[.state, (.draft | tostring), .base.ref, .head.sha, .head.repo.full_name, .user.login] | join(" ")')
+          want="open false $LINE $HEAD $GITHUB_REPOSITORY ${APP}[bot]"
+          if [ "$pull" != "$want" ]; then
+            echo "::error::#$NUMBER changed after it was checked (state, draft, base, head, repository, author: $pull; checked: $want); nothing was merged, press the button again"
             exit 1
           fi
           if ! merged=$(gh api -X PUT "repos/$GITHUB_REPOSITORY/pulls/$NUMBER/merge" \
