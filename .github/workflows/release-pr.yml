@@ -1,0 +1,83 @@
+name: release-pr
+
+# The bump pull request of a release line (docs/src/contribute/releasing.md). On
+# every push to `release/X.Y`, .github/scripts/release-bump.py writes the next
+# patch of each release group that changed (manifests, Cargo.lock, the derive's
+# exact pin, each crate's CHANGELOG.md section); this workflow commits it on
+# `release-bump/X.Y` and opens or refreshes the pull request into the line. When
+# nothing is left to release, an open bump pull request is closed.
+#
+# Merging it publishes nothing: a release is the group tag pushed afterwards
+# (publish.yml). The branch is rebuilt from the line's tip on every run, so a
+# commit pushed to it by hand is overwritten.
+#
+# Authenticated as the release GitHub App (repository variable
+# RELEASE_PLZ_APP_CLIENT_ID, secret RELEASE_PLZ_APP_PRIVATE_KEY; contents and
+# pull-requests: write): a push or a pull request made with the workflow token
+# starts no CI, and the pull request needs the required checks.
+
+on:
+  push:
+    branches: ["release/**"]
+  workflow_dispatch:
+
+concurrency:
+  group: release-pr-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  bump:
+    name: bump pull request
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/heads/release/')
+    steps:
+      - name: Generate GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.RELEASE_PLZ_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_PLZ_APP_PRIVATE_KEY }}
+
+      # Tags and history: each crate's last release is its highest tag reachable
+      # from the line's tip.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token }}
+
+      - name: Write the next patches
+        id: bump
+        run: |
+          python3 .github/scripts/release-bump.py --branch "$GITHUB_REF_NAME" \
+            --body "$RUNNER_TEMP/body.md" --output "$GITHUB_OUTPUT"
+
+      - name: Open or refresh the pull request
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          CHANGED: ${{ steps.bump.outputs.changed }}
+          TITLE: ${{ steps.bump.outputs.title }}
+        run: |
+          set -euo pipefail
+          head="release-bump/${GITHUB_REF_NAME#release/}"
+          open=$(gh pr list --head "$head" --base "$GITHUB_REF_NAME" --state open --json number --jq '.[0].number // empty')
+          if [ "$CHANGED" != true ]; then
+            if [ -n "$open" ]; then
+              gh pr close "$open" --delete-branch --comment "Nothing is left to release on \`$GITHUB_REF_NAME\`."
+            fi
+            echo "nothing to release on $GITHUB_REF_NAME"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$head"
+          git add -A
+          git commit -m "$TITLE"
+          git push --force origin "HEAD:refs/heads/$head"
+          if [ -n "$open" ]; then
+            gh pr edit "$open" --title "$TITLE" --body-file "$RUNNER_TEMP/body.md"
+          else
+            gh pr create --base "$GITHUB_REF_NAME" --head "$head" --title "$TITLE" \
+              --body-file "$RUNNER_TEMP/body.md" --label "area: ci-release"
+          fi

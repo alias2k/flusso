@@ -1,0 +1,117 @@
+name: prerelease
+
+# Nightly and candidate builds (docs/src/contribute/releasing.md). Nothing goes to
+# crates.io; the crates are used as a git dependency instead.
+#
+#   main          `nightly`: once a day, only when `main` moved since the last one
+#                 (or on a dispatch with `force`). The Docker image `nightly` and
+#                 binaries on the rolling pre-release `flusso-cli-v<version>-nightly`.
+#   release/X.Y   a candidate: on every push. The Docker image `X.Y-rc` and binaries
+#                 on the rolling pre-release `flusso-cli-v<next patch>-rc`.
+#
+# The builds are the release ones: docker-image.yml (shared with docker.yml) and
+# release.yml (dist), called with the pre-release version. A pre-release's tag is
+# created with the workflow token, which starts no workflow, and it never matches
+# the stable `flusso-cli-vX.Y.Z` triggers of docker.yml, release.yml or pages.yml.
+# GitHub never marks a pre-release as the latest release.
+
+on:
+  schedule:
+    - cron: "41 2 * * *"
+  push:
+    branches: ["release/**"]
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Build even when this commit already has its pre-release.
+        type: boolean
+        default: false
+
+concurrency:
+  group: prerelease-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  plan:
+    name: plan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      build: ${{ steps.plan.outputs.build }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      docker_tags: ${{ steps.plan.outputs.docker_tags }}
+      stale: ${{ steps.plan.outputs.stale }}
+      channel: ${{ steps.plan.outputs.channel }}
+    steps:
+      # Tags come with fetch-depth 0: the last nightly's commit, and which
+      # versions of the line are released.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: What to build
+        id: plan
+        env:
+          FORCE: ${{ inputs.force && '--force' || '' }}
+        run: |
+          python3 .github/scripts/release_groups.py prerelease \
+            --ref "$GITHUB_REF" --sha "$GITHUB_SHA" $FORCE --output "$GITHUB_OUTPUT"
+          cat "$GITHUB_OUTPUT"
+
+  # Replaces the channel's pre-release: the earlier ones of this channel (another
+  # version) and this tag's own go, then this tag is made at this commit. The
+  # binaries job uploads into it.
+  release:
+    name: pre-release
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Replace the pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          STALE: ${{ needs.plan.outputs.stale }}
+          CHANNEL: ${{ needs.plan.outputs.channel }}
+        run: |
+          set -euo pipefail
+          for old in $STALE "$TAG"; do
+            gh release delete "$old" --cleanup-tag --yes 2>/dev/null \
+              || gh api -X DELETE "repos/$GH_REPO/git/refs/tags/$old" 2>/dev/null \
+              || true
+          done
+          if [ "$CHANNEL" = nightly ]; then
+            notes="The nightly build of \`main\` at ${GITHUB_SHA}. Unreleased: not on crates.io, may change or break."
+          else
+            notes="A release candidate of \`${GITHUB_REF_NAME}\` at ${GITHUB_SHA}. Not released yet: not on crates.io."
+          fi
+          gh release create "$TAG" --target "$GITHUB_SHA" --prerelease --latest=false \
+            --title "$TAG" --notes "$notes"
+
+  binaries:
+    needs: [plan, release]
+    uses: ./.github/workflows/release.yml
+    permissions:
+      contents: write
+    with:
+      tag: ${{ needs.plan.outputs.tag }}
+      version: ${{ needs.plan.outputs.version }}
+
+  docker:
+    needs: [plan, release]
+    uses: ./.github/workflows/docker-image.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      version: ${{ needs.plan.outputs.version }}
+      tags: ${{ needs.plan.outputs.docker_tags }}
+      environment: prerelease
+    secrets: inherit

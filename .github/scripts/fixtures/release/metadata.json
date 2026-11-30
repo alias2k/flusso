@@ -1,0 +1,520 @@
+{
+ "packages": [
+  {
+   "name": "flusso-kernel",
+   "version": "0.19.0",
+   "publish": null,
+   "dependencies": [
+    {
+     "name": "flusso-kernel-derive",
+     "kind": null,
+     "req": "^0.19"
+    }
+   ]
+  },
+  {
+   "name": "flusso-kernel-derive",
+   "version": "0.19.0",
+   "publish": null,
+   "dependencies": [
+    {
+     "name": "flusso-kernel",
+     "kind": "dev",
+     "req": "*"
+    }
+   ]
+  },
+  {
+   "name": "flusso-source",
+   "version": "0.19.0",
+   "publish": null,
+   "dependencies": [
+    {
+     "name": "flusso-kernel",
+     "kind": null,
+     "req": "^0.19"
+    }
+   ]
+  },
+  {
+   "name": "flusso-stream",
+   "version": "0.19.0",
+   "publish": null,
+   "dependencies": [
+    {
+     "name": "flusso-kernel",
+     "kind": null,
+     "req": "^0.19"
+    }
+   ]
+  },
+  {
+   "name": "flusso-sink",
+   "version": "0.19.0",
+   "publish": null,
+   "dependencies": [
+    {
+     "name": "flusso-kernel",
+     "kind": null,
+     "req": "^0.19"
+    }
+   ]
+  },
+  {
+   "name": "flusso-config",
+   "version": "0.19.0",
+   "publish": null,
+   "dependencies": [
+    {
+     "name": "flusso-kernel",
+     "kind": null,
+     "req": "^0.19"
+    }
+   ]
+  },
+  {
+   "name": "flusso-source-postgres",
+   "version": "0.19.0",
+   "publish": null,
+   "dependencies": [
+    {
+     "name": "flusso-kernel",
+     "kind": null,
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-source",
+     "kind": null,
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-config",
+     "kind": "dev",
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-kernel",
+     "kind": "dev",
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-sink",
+     "kind": "dev",
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-source",
+     "kind": "dev",
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-test-postgres",
+     "kind": "dev",
+     "req": "*"
+    }
+   ]
+  },
+  {
+   "name": "flusso-test-postgres",
+   "version": "0.0.0",
+   "publish": [],
+   "dependencies": []
+  },
+  {
+   "name": "flusso-stream-channel",
+   "version": "0.19.0",
+   "publish": null,
+   "dependencies": [
+    {
+     "name": "flusso-kernel",
+     "kind": null,
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-stream",
+     "kind": null,
+     "req": "^0.19"
+    }
+   ]
+  },
+  {
+   "name": "flusso-sink-opensearch",
+   "version": "0.19.0",
+   "publish": null,
+   "dependencies": [
+    {
+     "name": "flusso-kernel",
+     "kind": null,
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-sink",
+     "kind": null,
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-kernel",
+     "kind": "dev",
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-sink",
+     "kind": "dev",
+     "req": "^0.19"
+    }
+   ]
+  },
+  {
+   "name": "flusso-sink-stdout",
+   "version": "0.19.0",
+   "publish": null,
+   "dependencies": [
+    {
+     "name": "flusso-kernel",
+     "kind": null,
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-sink",
+     "kind": null,
+     "req": "^0.19"
+    }
+   ]
+  },
+  {
+   "name": "flusso-engine",
+   "version": "0.19.0",
+   "publish": null,
+   "dependencies": [
+    {
+     "name": "flusso-kernel",
+     "kind": null,
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-sink",
+     "kind": null,
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-source",
+     "kind": null,
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-stream",
+     "kind": null,
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-sink-opensearch",
+     "kind": "dev",
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-source-postgres",
+     "kind": "dev",
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-stream-channel",
+     "kind": "dev",
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-test-postgres",
+     "kind": "dev",
+     "req": "*"
+    }
+   ]
+  },
+  {
+   "name": "flusso-script",
+   "version": "0.19.0",
+   "publish": null,
+   "dependencies": [
+    {
+     "name": "flusso-kernel",
+     "kind": null,
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-source",
+     "kind": null,
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-config",
+     "kind": "dev",
+     "req": "^0.19"
+    }
+   ]
+  },
+  {
+   "name": "flusso-daemon",
+   "version": "0.19.0",
+   "publish": null,
+   "dependencies": [
+    {
+     "name": "flusso-config",
+     "kind": null,
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-engine",
+     "kind": null,
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-kernel",
+     "kind": null,
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-sink",
+     "kind": null,
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-source",
+     "kind": null,
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-stream",
+     "kind": null,
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-sink-opensearch",
+     "kind": "dev",
+     "req": "*"
+    },
+    {
+     "name": "flusso-source-postgres",
+     "kind": "dev",
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-stream-channel",
+     "kind": "dev",
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-test-postgres",
+     "kind": "dev",
+     "req": "*"
+    }
+   ]
+  },
+  {
+   "name": "flusso-query",
+   "version": "0.19.0",
+   "publish": null,
+   "dependencies": [
+    {
+     "name": "flusso-query-derive",
+     "kind": null,
+     "req": "=0.19.0"
+    }
+   ]
+  },
+  {
+   "name": "flusso-query-derive",
+   "version": "0.19.0",
+   "publish": null,
+   "dependencies": [
+    {
+     "name": "flusso-config",
+     "kind": null,
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-query",
+     "kind": "dev",
+     "req": "*"
+    }
+   ]
+  },
+  {
+   "name": "flusso-cli",
+   "version": "0.19.0",
+   "publish": null,
+   "dependencies": [
+    {
+     "name": "flusso-config",
+     "kind": null,
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-daemon",
+     "kind": null,
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-design",
+     "kind": null,
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-kernel",
+     "kind": null,
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-script",
+     "kind": null,
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-sink",
+     "kind": null,
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-sink-opensearch",
+     "kind": null,
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-sink-stdout",
+     "kind": null,
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-source",
+     "kind": null,
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-source-postgres",
+     "kind": null,
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-stream",
+     "kind": null,
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-stream-channel",
+     "kind": null,
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-query",
+     "kind": "dev",
+     "req": "*"
+    },
+    {
+     "name": "flusso-test-postgres",
+     "kind": "dev",
+     "req": "*"
+    }
+   ]
+  },
+  {
+   "name": "flusso-design",
+   "version": "0.19.0",
+   "publish": null,
+   "dependencies": [
+    {
+     "name": "flusso-config",
+     "kind": null,
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-kernel",
+     "kind": null,
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-script",
+     "kind": null,
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-sink",
+     "kind": null,
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-source",
+     "kind": null,
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-source-postgres",
+     "kind": null,
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-config",
+     "kind": "dev",
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-kernel",
+     "kind": "dev",
+     "req": "^0.19"
+    }
+   ]
+  },
+  {
+   "name": "flusso-dev-search-api",
+   "version": "0.15.1",
+   "publish": [],
+   "dependencies": [
+    {
+     "name": "flusso-query",
+     "kind": null,
+     "req": "*"
+    }
+   ]
+  },
+  {
+   "name": "flusso-query-e2e",
+   "version": "0.0.0",
+   "publish": [],
+   "dependencies": [
+    {
+     "name": "flusso-config",
+     "kind": "dev",
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-query",
+     "kind": "dev",
+     "req": "*"
+    },
+    {
+     "name": "flusso-kernel",
+     "kind": "dev",
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-sink",
+     "kind": "dev",
+     "req": "^0.19"
+    },
+    {
+     "name": "flusso-sink-opensearch",
+     "kind": "dev",
+     "req": "^0.19"
+    }
+   ]
+  },
+  {
+   "name": "flusso-bench",
+   "version": "0.0.0",
+   "publish": [],
+   "dependencies": [
+    {
+     "name": "flusso-test-postgres",
+     "kind": null,
+     "req": "*"
+    }
+   ]
+  }
+ ]
+}

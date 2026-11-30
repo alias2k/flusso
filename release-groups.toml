@@ -1,0 +1,41 @@
+# The release groups (issue #529). How a release happens: docs/src/contribute/releasing.md.
+#
+# A group's crates share one version and publish together, on one tag pushed to a
+# `release/X.Y` branch: `<group>-v<version>` (`libs-v0.19.1`, `cli-v0.19.1`, `query-v0.19.1`).
+# The groups share `major.minor`; only their patches differ.
+#
+#   libs  — every libs/* crate: one engine, one version. pages.yml reads the editor schemas
+#           at the `flusso-config-v*` tag the publish pushes.
+#   cli   — flusso-cli + flusso-design. The designer SPA is embedded in the binary, and the
+#           `flusso-cli-v*` tag drives the Docker image and the prebuilt binaries.
+#   query — flusso-query + flusso-query-derive. The derive is exact-pinned (`=x.y.z`),
+#           serde/serde_derive-style.
+#
+# Read by .github/scripts/release_groups.py (and through it check-release-trains.py and
+# release-bump.py). Every publishable workspace crate must be in exactly one group; the
+# `publish = false` crates (flusso-dev-search-api, flusso-query-e2e, flusso-bench,
+# flusso-test-postgres) are in none. Publish order inside a group comes from the
+# dependency graph, not from this list.
+
+[groups.libs]
+crates = [
+    "flusso-kernel",
+    "flusso-kernel-derive",
+    "flusso-source",
+    "flusso-stream",
+    "flusso-sink",
+    "flusso-config",
+    "flusso-source-postgres",
+    "flusso-stream-channel",
+    "flusso-sink-opensearch",
+    "flusso-sink-stdout",
+    "flusso-engine",
+    "flusso-script",
+    "flusso-daemon",
+]
+
+[groups.cli]
+crates = ["flusso-cli", "flusso-design"]
+
+[groups.query]
+crates = ["flusso-query", "flusso-query-derive"]

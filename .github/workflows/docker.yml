@@ -1,24 +1,22 @@
 name: docker
 
-# Builds the registry-ready `runtime` image from the Dockerfile and pushes it to
-# both GitHub Container Registry (ghcr.io) and Docker Hub (docker.io). Triggers on
-# the CLI's release tag (`flusso-cli-v*`, created by release-plz) and can be run
-# manually.
+# The release image: on the CLI's release tag (`flusso-cli-vX.Y.Z`, pushed by
+# publish.yml after the cli group is on crates.io) build the `runtime` image and
+# push it to ghcr.io and Docker Hub. The build is docker-image.yml, shared with
+# the nightly and candidate images (prerelease.yml); this workflow picks the tags.
 #
-# Each platform builds on its own native runner (amd64 + arm64), pushes by digest,
-# then a merge job assembles one multi-arch manifest list per registry. Native
-# arm64 avoids QEMU emulation (~75min → ~10min); see issue #33.
+# Tags (docs/src/deploy/docker.md):
+#   X.Y.Z    always
+#   X.Y      always: a tag is only ever pushed for the newest patch of its line
+#   latest   only when X.Y.Z is the highest stable flusso-cli version tagged, so a
+#            patch of an older line (0.18.2 after 0.19.0) leaves `latest` alone
+#
+# A manual run (`workflow_dispatch`, no tag) pushes `dev` + `sha-<short>`.
 
 on:
   push:
-    tags: ['flusso-cli-v*']
+    tags: ['flusso-cli-v[0-9]+.[0-9]+.[0-9]+']
   workflow_dispatch:
-
-env:
-  REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository }}
-  # Docker Hub target — the alias2k org namespace (not the login username).
-  DOCKERHUB_IMAGE: docker.io/alias2k/flusso
 
 jobs:
   prepare:
@@ -26,181 +24,41 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.ver.outputs.version }}
-      minor: ${{ steps.ver.outputs.minor }}
-      latest: ${{ steps.ver.outputs.latest }}
+      tags: ${{ steps.ver.outputs.tags }}
     steps:
-      # Strip the `flusso-cli-v` tag prefix to get a clean semver (e.g. 0.10.0).
-      # A stable release also yields a rolling minor tag (0.10.0 → 0.10) and moves
-      # `latest`; a prerelease (0.11.0-rc1) gets only its exact tag. On manual
-      # dispatch (no tag) fall back to a `dev` tag. The custom `flusso-cli-v`
-      # prefix is why we derive these here instead of metadata-action's
-      # `type=semver`, which only parses a bare `vX.Y.Z` git ref.
-      - name: Derive version
+      - uses: actions/checkout@v7
+
+      # The custom `flusso-cli-v` prefix is why the tags are derived here instead
+      # of metadata-action's `type=semver`, which only parses a bare `vX.Y.Z` ref.
+      - name: Derive version and tags
         id: ver
         run: |
-          ref="${GITHUB_REF_NAME}"
-          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
-            v="${ref#flusso-cli-v}"
-            echo "version=${v}" >> "$GITHUB_OUTPUT"
-            case "$v" in
-              *-*) ;;
-              *)
-                echo "minor=${v%.*}" >> "$GITHUB_OUTPUT"
-                echo "latest=true" >> "$GITHUB_OUTPUT"
-                ;;
-            esac
-          else
-            echo "version=dev" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
+            printf 'version=dev\ntags=dev\n' >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+          v="${GITHUB_REF_NAME#flusso-cli-v}"
+          latest=$(git ls-remote --tags origin 'refs/tags/flusso-cli-v*' \
+            | python3 .github/scripts/release_groups.py latest --prefix flusso-cli-v --version "$v")
+          {
+            echo "version=$v"
+            echo 'tags<<EOF'
+            echo "$v"
+            echo "${v%.*}"
+            [ "$latest" = true ] && echo latest
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
+          echo "latest: $latest"
 
-  build:
-    name: build & push (${{ matrix.platform }})
+  image:
     needs: prepare
-    runs-on: ${{ matrix.runner }}
-    # Same release gate as the crates.io publish; gates the digest push.
-    environment: release
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: linux/amd64
-            runner: ubuntu-latest
-          - platform: linux/arm64
-            runner: ubuntu-24.04-arm
+    uses: ./.github/workflows/docker-image.yml
     permissions:
       contents: read
       packages: write
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      # Filesystem-safe form of the platform (linux/amd64 → linux-amd64) for the
-      # per-platform cache scope and digest artifact name.
-      - name: Prepare platform slug
-        run: echo "PLATFORM_SLUG=${PLATFORM//\//-}" >> "$GITHUB_ENV"
-        env:
-          PLATFORM: ${{ matrix.platform }}
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-
-      - name: Log in to GHCR
-        uses: docker/login-action@v4
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      # Personal access token of an alias2k org member with write access; namespace
-      # is the org (DOCKERHUB_IMAGE below), not the login username.
-      - name: Log in to Docker Hub
-        uses: docker/login-action@v4
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      - name: Image metadata (OCI labels)
-        id: meta
-        uses: docker/metadata-action@v6
-        with:
-          images: |
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-            ${{ env.DOCKERHUB_IMAGE }}
-
-      - name: Build and push by digest (runtime target)
-        id: build
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          target: runtime
-          platforms: ${{ matrix.platform }}
-          labels: ${{ steps.meta.outputs.labels }}
-          build-args: |
-            VERSION=${{ needs.prepare.outputs.version }}
-            REVISION=${{ github.sha }}
-          # Digest-only push (no tags yet) to both registries; the merge job
-          # assembles the tagged manifest list from these digests.
-          outputs: type=image,"name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }},${{ env.DOCKERHUB_IMAGE }}",push-by-digest=true,name-canonical=true,push=true
-          # Per-platform scope so the two halves stop clobbering each other in the
-          # 10 GB gha cache.
-          cache-from: type=gha,scope=build-${{ env.PLATFORM_SLUG }}
-          cache-to: type=gha,mode=max,scope=build-${{ env.PLATFORM_SLUG }}
-
-      - name: Export digest
-        run: |
-          mkdir -p /tmp/digests
-          digest="${{ steps.build.outputs.digest }}"
-          touch "/tmp/digests/${digest#sha256:}"
-
-      - name: Upload digest
-        uses: actions/upload-artifact@v7
-        with:
-          name: digests-${{ env.PLATFORM_SLUG }}
-          path: /tmp/digests/*
-          if-no-files-found: error
-          retention-days: 1
-
-  merge:
-    name: merge manifest & push tags
-    needs: [prepare, build]
-    runs-on: ubuntu-latest
-    # Same release gate; gates the tagged-manifest push.
-    environment: release
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - name: Download digests
-        uses: actions/download-artifact@v8
-        with:
-          path: /tmp/digests
-          pattern: digests-*
-          merge-multiple: true
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-
-      - name: Log in to GHCR
-        uses: docker/login-action@v4
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Log in to Docker Hub
-        uses: docker/login-action@v4
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      - name: Image metadata (tags)
-        id: meta
-        uses: docker/metadata-action@v6
-        with:
-          images: |
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-            ${{ env.DOCKERHUB_IMAGE }}
-          tags: |
-            type=raw,value=${{ needs.prepare.outputs.version }}
-            type=raw,value=${{ needs.prepare.outputs.minor }},enable=${{ needs.prepare.outputs.minor != '' }}
-            type=raw,value=latest,enable=${{ needs.prepare.outputs.latest == 'true' }}
-            type=sha,format=short
-
-      # A manifest list is registry-local, so assemble one per registry from the
-      # per-platform digests pushed by the build job. Tags are filtered per
-      # registry from the metadata-action output.
-      - name: Create and push manifest lists
-        working-directory: /tmp/digests
-        run: |
-          docker buildx imagetools create \
-            $(jq -cr '.tags | map(select(startswith("${{ env.REGISTRY }}")) | "-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
-            $(printf '${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@sha256:%s ' *)
-
-          docker buildx imagetools create \
-            $(jq -cr '.tags | map(select(startswith("docker.io")) | "-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
-            $(printf '${{ env.DOCKERHUB_IMAGE }}@sha256:%s ' *)
-
-      - name: Inspect manifests
-        run: |
-          docker buildx imagetools inspect ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.prepare.outputs.version }}
-          docker buildx imagetools inspect ${{ env.DOCKERHUB_IMAGE }}:${{ needs.prepare.outputs.version }}
+    with:
+      version: ${{ needs.prepare.outputs.version }}
+      tags: ${{ needs.prepare.outputs.tags }}
+      environment: release
+    secrets: inherit

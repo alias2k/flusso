@@ -54,14 +54,29 @@ on:
   push:
     tags:
       # Hand-narrowed from dist's default '**[0-9]+.[0-9]+.[0-9]+*'. flusso-cli is
-      # the only dist-able package, but release-plz pushes a per-crate tag for every
-      # crate in the train being released (release-plz.toml); the broad glob fires
+      # the only dist-able package, but publish.yml pushes a per-crate tag for every
+      # crate of the group it releases (release-groups.toml); the broad glob fires
       # this workflow on every library tag (building nothing, then failing the empty
-      # upload). Restricting to the
-      # cli tag fires dist exactly once, on the release the binaries belong to.
-      # Allowed by `allow-dirty = ["ci"]` in dist-workspace.toml (dist skips its
-      # release.yml consistency check); re-narrow if you ever `dist generate`.
-      - 'flusso-cli-v[0-9]+.[0-9]+.[0-9]+*'
+      # upload). Restricting to the stable cli tag fires dist exactly once, on the
+      # release the binaries belong to; a nightly or candidate calls this workflow
+      # instead (below). Allowed by `allow-dirty = ["ci"]` in dist-workspace.toml
+      # (dist skips its release.yml consistency check); re-apply these edits if you
+      # ever `dist generate`.
+      - 'flusso-cli-v[0-9]+.[0-9]+.[0-9]+'
+  # A nightly or a candidate (prerelease.yml): the caller has created the GitHub
+  # pre-release `tag` names, and every job sets flusso-cli's version to `version`
+  # before dist reads the workspace, so dist's tag, the binary's `--version` and
+  # the installer's download URL agree.
+  workflow_call:
+    inputs:
+      tag:
+        description: The pre-release's tag, `flusso-cli-v<version>`.
+        required: true
+        type: string
+      version:
+        description: flusso-cli's version for this build (`0.20.0-nightly`, `0.19.1-rc`).
+        required: true
+        type: string
 
 jobs:
   # Run 'dist plan' (or host) to determine what tasks we need to do
@@ -69,8 +84,8 @@ jobs:
     runs-on: "ubuntu-22.04"
     outputs:
       val: ${{ steps.plan.outputs.manifest }}
-      tag: ${{ !github.event.pull_request && github.ref_name || '' }}
-      tag-flag: ${{ !github.event.pull_request && format('--tag={0}', github.ref_name) || '' }}
+      tag: ${{ inputs.tag || (!github.event.pull_request && github.ref_name) || '' }}
+      tag-flag: ${{ inputs.tag && format('--tag={0}', inputs.tag) || (!github.event.pull_request && format('--tag={0}', github.ref_name)) || '' }}
       publishing: ${{ !github.event.pull_request }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -79,6 +94,14 @@ jobs:
         with:
           persist-credentials: false
           submodules: recursive
+      - name: Set the pre-release version
+        if: ${{ inputs.version }}
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          python=$(command -v python3 || command -v python)
+          "$python" .github/scripts/release_groups.py set-version flusso-cli "$VERSION" --root .
       - name: Install dist
         # we specify bash to get pipefail; it guards against the `curl` command
         # failing. otherwise `sh` won't catch that `curl` returned non-0
@@ -139,6 +162,14 @@ jobs:
         with:
           persist-credentials: false
           submodules: recursive
+      - name: Set the pre-release version
+        if: ${{ inputs.version }}
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          python=$(command -v python3 || command -v python)
+          "$python" .github/scripts/release_groups.py set-version flusso-cli "$VERSION" --root .
       - name: Install Rust non-interactively if not already installed
         if: ${{ matrix.container }}
         run: |
@@ -198,6 +229,14 @@ jobs:
         with:
           persist-credentials: false
           submodules: recursive
+      - name: Set the pre-release version
+        if: ${{ inputs.version }}
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          python=$(command -v python3 || command -v python)
+          "$python" .github/scripts/release_groups.py set-version flusso-cli "$VERSION" --root .
       - name: Install cached dist
         uses: actions/download-artifact@v8
         with:
@@ -248,6 +287,14 @@ jobs:
         with:
           persist-credentials: false
           submodules: recursive
+      - name: Set the pre-release version
+        if: ${{ inputs.version }}
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          python=$(command -v python3 || command -v python)
+          "$python" .github/scripts/release_groups.py set-version flusso-cli "$VERSION" --root .
       - name: Install cached dist
         uses: actions/download-artifact@v8
         with:
@@ -285,15 +332,29 @@ jobs:
         run: |
           # Remove the granular manifests
           rm -f artifacts/*-dist-manifest.json
+      # GitHub marks a release published without `--latest` as the latest one,
+      # whatever its version; only the highest stable flusso-cli version is
+      # (release_groups.py `latest`), so a patch of an older line never is.
+      - name: Is this the latest release?
+        id: latest
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          latest=$(git ls-remote --tags origin 'refs/tags/flusso-cli-v*' \
+            | python3 .github/scripts/release_groups.py latest --prefix flusso-cli-v --version "${TAG#flusso-cli-v}")
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+          echo "latest: $latest"
       - name: Create GitHub Release
         env:
           PRERELEASE_FLAG: "${{ fromJson(steps.host.outputs.manifest).announcement_is_prerelease && '--prerelease' || '' }}"
           RELEASE_COMMIT: "${{ github.sha }}"
+          LATEST: ${{ steps.latest.outputs.latest }}
         run: |
           # If we're editing a release in place, we need to upload things ahead of time
-          gh release upload "${{ needs.plan.outputs.tag }}" artifacts/*
+          gh release upload --clobber "${{ needs.plan.outputs.tag }}" artifacts/*
 
-          gh release edit "${{ needs.plan.outputs.tag }}" --target "$RELEASE_COMMIT" $PRERELEASE_FLAG --draft=false
+          gh release edit "${{ needs.plan.outputs.tag }}" --target "$RELEASE_COMMIT" $PRERELEASE_FLAG --draft=false "--latest=$LATEST"
 
   announce:
     needs:
@@ -311,3 +372,11 @@ jobs:
         with:
           persist-credentials: false
           submodules: recursive
+      - name: Set the pre-release version
+        if: ${{ inputs.version }}
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          python=$(command -v python3 || command -v python)
+          "$python" .github/scripts/release_groups.py set-version flusso-cli "$VERSION" --root .

@@ -2,21 +2,22 @@ name: pages
 
 # Publish the GitHub Pages site at https://alias2k.github.io/flusso/. Its parts:
 #
-#   /            the mdBook user manual as of the newest release (any train)
+#   /            the mdBook user manual as of the newest release of the highest line
 #   /main/       the same manual as of main's tip: unreleased, banner + noindex
 #   /schemas/    the editor-assist JSON Schemas, one immutable directory per release
 #   /bench/      the benchmark history dashboards, from the `benchmarks` data branch
 #
 # Every run rebuilds the whole site, whatever fired it (GitHub Pages deploys one
 # artifact). The two manuals come from .github/scripts/build-manuals.sh: the root
-# from `docs/` at the newest stable `flusso-{config,cli,query}-v*` tag by creation
-# date, `/main/` from `docs/` at origin/main. The overlays that add the banner and
+# from `docs/` at the newest stable `flusso-{config,cli,query}-v*` tag of the
+# highest released `major.minor` (a patch of an older line never moves it),
+# `/main/` from `docs/` at origin/main. The overlays that add the banner and
 # the cross links live in docs/channels/ and are taken from main, so an old tag
 # builds unchanged. The schema tree is rebuilt from EVERY release tag on every
 # run (idempotent), so a new release never drops older versions.
 #
-# A release redeploys the site through the tag triggers below: release-plz pushes
-# its tags with a GitHub App token (release-plz.yml), and an App-pushed tag fires
+# A release redeploys the site through the tag triggers below: publish.yml pushes
+# the per-crate tags with a GitHub App token, and an App-pushed tag fires
 # workflows (the default GITHUB_TOKEN's would not). The `github-pages`
 # environment deploys only from main, so a run fired from any other ref (a tag,
 # the `benchmarks` branch) deploys nothing itself: it dispatches this workflow on
@@ -32,11 +33,11 @@ name: pages
 #
 #   schemas/v0.3.0/index.schema.yml   exact version — immutable
 #   schemas/v0.3/index.schema.yml     newest 0.3.x patch — recommended pin
-#   schemas/latest/index.schema.yml   newest version overall
+#   schemas/latest/index.schema.yml   highest version overall (not the newest tag)
 #   (same three forms for config.schema.json)
 #
 # The schema files live in the config crate, so the schema tree follows the
-# `libs` train's `flusso-config-v*` tags (pre-0.16, the two parser crates'
+# `libs` group's `flusso-config-v*` tags (pre-0.16, the two parser crates'
 # `flusso-schema-*` tags). Versions
 # whose tag predates the in-crate schema layout are skipped (their files lived elsewhere)
 # — the schema tree effectively starts at the first release after that move.
@@ -50,7 +51,7 @@ on:
       # dispatches this workflow explicitly; the trigger covers manual pushes
       # (and redeploys through main, like a tag).
       - benchmarks
-    # One crate per release train; its tag changes the root manual (and, for
+    # One crate per release group; its tag changes the root manual (and, for
     # flusso-config, the schema tree).
     tags:
       - 'flusso-config-v[0-9]+.[0-9]+.[0-9]+'
@@ -151,9 +152,12 @@ jobs:
           latest=""
           # Versions come from the config crate's tags (both schema files live
           # in it since 0.16; before that they were split across the two parser
-          # crates whose tags are also listed). Ascending order, so a minor alias
-          # ends on its highest patch and the final tag overall is `latest`.
-          for tag in $(git tag --list 'flusso-schema-index-yaml-v[0-9]*.[0-9]*.[0-9]*' 'flusso-config-v[0-9]*.[0-9]*.[0-9]*' --sort=version:refname); do
+          # crates whose tags are also listed), in ascending version order
+          # (release_groups.py `schema-tags`), so a minor alias ends on its
+          # highest patch and `latest` on the highest version, whatever order
+          # the tags were pushed in.
+          for tag in $(git tag --list 'flusso-schema-index-yaml-v[0-9]*.[0-9]*.[0-9]*' 'flusso-config-v[0-9]*.[0-9]*.[0-9]*' \
+                         | python3 .github/scripts/release_groups.py schema-tags); do
             ver="${tag##*-v}"
             case "$tag" in
               flusso-config-v*)
@@ -174,15 +178,14 @@ jobs:
               git show "${tag}:${idx}"     > "site/schemas/${dest}/index.schema.yml"
               git show "${cfg_tag}:${cfg}" > "site/schemas/${dest}/config.schema.json"
             done
-            latest="${ver}"
+            latest="v${ver}"
           done
           if [ -z "$latest" ]; then
             echo "No release tags carry the in-crate schemas yet; nothing to publish." >&2
             exit 1
           fi
-          mkdir -p site/schemas/latest
-          git show "${tag}:${idx}"     > site/schemas/latest/index.schema.yml
-          git show "${cfg_tag}:${cfg}" > site/schemas/latest/config.schema.json
+          echo "schemas/latest: $latest"
+          cp -r "site/schemas/${latest}" site/schemas/latest
           {
             echo "<!doctype html><meta charset=utf-8><title>flusso editor schemas</title>"
             echo "<h1>flusso editor-assist schemas</h1>"

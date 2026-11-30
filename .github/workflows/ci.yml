@@ -1,8 +1,13 @@
 name: CI
 
+# A release line (`release/X.Y`, docs/src/contribute/releasing.md) runs the same jobs as
+# `main`, on its pushes and on the pull requests into it; the change classifier runs
+# everything there (a push to, or a pull request into, a branch other than the default).
+# A release tag is refused unless the required checks passed on its commit, which only a
+# push run reports.
 on:
   push:
-    branches: [main]
+    branches: [main, "release/**"]
   pull_request:
 
 # A newer push to a pull request supersedes its run. A run on `main` is never
@@ -106,11 +111,19 @@ jobs:
         if: needs.plan.outputs.run == 'false' && needs.plan.outputs.lock_check == 'true'
         uses: ./.github/actions/pinned-rust
 
-      # The release trains (release-plz.toml's version_groups) share
-      # `major.minor`: a release PR that leaves one on the old minor fails here
-      # until main bumps it.
-      - name: Check the release trains share a minor
-        run: python3 .github/scripts/check-release-trains.py
+      # The release groups (release-groups.toml) share `major.minor`; on
+      # `release/X.Y` every manifest is `X.Y.*`, and on `main` every manifest is
+      # past the newest release line. The branch is the pushed one, or a pull
+      # request's base; the lines are read here, so the script makes no call.
+      - name: Check the version rules
+        env:
+          BRANCH: ${{ github.event_name == 'pull_request' && github.base_ref || github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          lines=$(git ls-remote --heads origin 'refs/heads/release/*' | awk '{print $2}')
+          python3 .github/scripts/check-release-trains.py --branch "$BRANCH" \
+            --default-branch "$DEFAULT_BRANCH" --release-lines "$lines"
 
       # The workspace resolves with the committed lock and every exact pin
       # (`=x.y.z`) holds, without compiling: a stale lock or an unsatisfiable

@@ -105,7 +105,7 @@ class Placement(unittest.TestCase):
                          {"flusso-cli", "flusso-query-manual"})
 
     def test_files_no_crate_reads(self) -> None:
-        for path in ("docs/src/SUMMARY.md", "README.md", "release-plz.toml", "deploy/helm/flusso/values.yaml",
+        for path in ("docs/src/SUMMARY.md", "README.md", "release-groups.toml", "deploy/helm/flusso/values.yaml",
                      "Dockerfile", "justfile", ".github/scripts/test_change_class.py",
                      ".github/ISSUE_TEMPLATE/bug_report.md", "libs/README.md", "scripts/tombstone-crates.sh"):
             with self.subTest(path):
@@ -134,14 +134,14 @@ class PathRules(unittest.TestCase):
         ("manual", "docs/**"): "docs/src/SUMMARY.md",
         ("manual", "**.md"): "plugin/README.md",
         ("manual", "**.rs"): "libs/0-kernel/src/lib.rs",
-        ("manual", "**.toml"): "release-plz.toml",
+        ("manual", "**.toml"): "release-groups.toml",
         ("manual", "**.yml"): "dev/grafana/provisioning/datasources/prometheus.yml",
         ("manual", "**.yaml"): "deploy/helm/flusso/values.yaml",
         ("scripts", ".github/**"): ".github/dependabot.yml",
         ("scripts", "**.rs"): "libs/0-kernel/src/lib.rs",
         ("scripts", "**Cargo.toml"): "libs/0-kernel/Cargo.toml",
         ("scripts", "**Cargo.lock"): "Cargo.lock",
-        ("scripts", "release-plz.toml"): "release-plz.toml",
+        ("scripts", "release-groups.toml"): "release-groups.toml",
         ("scripts", ".config/**"): ".config/nextest.toml",
         ("scripts", "rust-toolchain.toml"): "rust-toolchain.toml",
         ("scripts", "deploy/**"): "deploy/helm/flusso/values.yaml",
@@ -305,7 +305,7 @@ class Jobs(unittest.TestCase):
         self.assertEqual(ran(classify(m("libs/0-kernel/CHANGELOG.md"))), {"manual"})
 
     def test_code_wins_over_a_versions_only_bump(self) -> None:
-        plan = classify(m("release-plz.toml"), m("libs/2-engine/src/ingest.rs"))
+        plan = classify(m("release-groups.toml"), m("libs/2-engine/src/ingest.rs"))
         self.assertTrue(plan.run("test"))
 
     def test_a_deletion_runs_the_agent_docs_check_the_manual_and_the_scripts(self) -> None:
