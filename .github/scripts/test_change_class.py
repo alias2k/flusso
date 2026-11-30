@@ -760,6 +760,9 @@ def resolve(source: str, literal: str, own: str) -> str | None:
         bases = [pathlib.PurePosixPath(source).parent, pathlib.PurePosixPath(own), pathlib.PurePosixPath(".")]
     for base in bases:
         candidate = os.path.normpath(str(base / literal.lstrip("/")))
+        # Git's own metadata is no file of the repository (a worktree's `.git` is even a file).
+        if candidate.split("/", 1)[0] == ".git":
+            continue
         if not candidate.startswith("..") and (REPO / candidate).exists():
             return candidate
     return None
