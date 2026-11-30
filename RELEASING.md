@@ -112,10 +112,11 @@ request into `main` or a line, which is why the buttons check what they merge th
   checks are what the buttons and `verify` wait for, and a line without them can't release. They
   carry `do_not_enforce_on_create: true`, so the Cut button (the App, through the REST API) can
   create a line. Whether the pull-request rule refuses a branch's creation GitHub's docs don't say;
-  if the first cut's *create the line* step answers 403 or 422 naming that rule, the owner creates
-  that one line by hand (`gh api -X POST repos/alias2k/flusso/git/refs -f ref=refs/heads/release/X.Y
-  -f sha=<main's tip>`) with the rule switched off for the moment, then presses again: the press
-  sees the line and only moves `main`.
+  if the first cut's *create the line* step answers 403 or 422 naming that rule, an owner switches
+  the lines ruleset off for the moment (`enforcement: disabled`), creates that one line by hand
+  (`gh api -X POST repos/alias2k/flusso/git/refs -f ref=refs/heads/release/X.Y -f sha=<main's tip>`),
+  switches the ruleset back on, then presses Cut again: the press sees the line and only moves
+  `main`. The App is never given an `always` bypass on this ruleset.
 - **release line creation**: `refs/heads/release/**`, the one rule `creation`, the
   organization-owner role and the release App as bypass actors (`always`). `release-app` lets runs
   on any `release/*` branch read the App's key, so only those two may make such a branch. Today

@@ -138,7 +138,7 @@ jobs:
           set -euo pipefail
           if ! gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/heads/$LINE" -f sha="$TIP" \
               > /dev/null 2> "$RUNNER_TEMP/ref.err"; then
-            echo "::error::creating $LINE failed: $(tr '\n' ' ' < "$RUNNER_TEMP/ref.err") (a 422 'Reference already exists': someone cut it meanwhile, press again to finish; a 403: the release App may not create release/* branches, RELEASING.md)"
+            echo "::error::creating $LINE failed: $(tr '\n' ' ' < "$RUNNER_TEMP/ref.err"). A 422 'Reference already exists': someone cut it meanwhile, press again to finish. A refusal naming the pull-request rule of the release lines ruleset: an owner switches that ruleset off for the moment, creates $LINE at ${TIP:0:12}, switches it back on, then presses Cut again, which sees the line and only moves main (RELEASING.md, release lines). Any other 403: the release App may not create release/* branches (RELEASING.md, release line creation)"
             exit 1
           fi
           echo "created $LINE at $TIP" | tee -a "$GITHUB_STEP_SUMMARY"
