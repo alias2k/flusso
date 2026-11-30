@@ -430,7 +430,7 @@ The answer waits for the sink engine's verdict, given between two batches, for a
 | `the lane is not detached` | Nothing to reattach. |
 | `the lane is being attached already` | A reattach or rebuild is under way. |
 | `the sink keeps no detach record of the index: it is not detached` | The records say otherwise than the lane. |
-| `the seed marker is not on the generation reads see (a demotion not finished); restart flusso: …. If a start leaves it so (the generation the record names is gone), set backfill = true on sink <sink> and restart flusso: the start rebuilds the index` | Restart flusso, which puts the record back to detached, live only, on the generation reads see; then reattach again. If the refusal comes back after the restart, set `backfill = true` on the sink and restart: the start rebuilds the index. |
+| `the seed marker is not on the generation reads see (a demotion not finished); restart flusso: …. If a start leaves it so (the generation the record names is gone), set backfill = true on sink <sink> and restart flusso: the start rebuilds the index` | Restart flusso, which puts the record back to detached, live only, on the generation reads see; then reattach again. The refusal comes back after the restart only once a generation index of the index was deleted by hand, so the record names a generation that is gone ([a known limit](../operate/detached-index.md#a-known-limit)). The way out the reason names, `backfill = true` and a restart, then starts a rebuild that may never be taken as finished. |
 | `the record was written while this sink could rebuild; restart flusso: …` | The same. |
 | `the record says <record>, not detached; restart flusso: …` | The same. |
 | `the record was read without its version` | Ask again. |
