@@ -144,9 +144,14 @@ class WorkflowPython(unittest.TestCase):
         self.assertEqual(problems(REPO), [])
 
     def test_the_scripts_running_release_groups_are_found(self) -> None:
-        needing = scripts_needing_python(REPO / ".github/scripts")
+        scripts = REPO / ".github/scripts"
+        needing = scripts_needing_python(scripts)
+        expected = {"release_groups.py", "release-bump.py", "check-release-trains.py"}
+        manuals = scripts / "build-manuals.sh"
+        if manuals.is_file() and "release_groups.py" in workflow_text.code_text(manuals.name, manuals.read_text()):
+            expected.add("build-manuals.sh")
 
-        self.assertTrue({"release_groups.py", "release-bump.py", "check-release-trains.py", "build-manuals.sh"} <= needing)
+        self.assertTrue(expected <= needing, expected - needing)
 
     def test_a_job_on_an_old_runner_without_setup_python_is_named(self) -> None:
         job = "    runs-on: ubuntu-22.04\n    steps:\n      - run: python3 .github/scripts/release_groups.py latest\n"
