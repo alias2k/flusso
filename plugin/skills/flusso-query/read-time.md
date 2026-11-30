@@ -18,7 +18,7 @@ Two kinds, declared on the root struct only (never on a fragment):
 #[derive(Clone)]
 struct Viewing { now: DateTime<Utc>, viewer: String }
 
-#[derive(Clone, serde::Deserialize, FlussoRoot)]
+#[derive(serde::Deserialize, FlussoRoot)]
 #[flusso(index = "contracts", context = Viewing)]
 struct Contract {
     id: String,

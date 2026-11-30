@@ -131,7 +131,6 @@ pub trait FlussoMultiDocument: Sized {
 /// blended list, not each index. Terminals: [`send`](Self::send) for a typed
 /// page of union values, [`count`](Self::count) for the total matches across
 /// all the indexes.
-#[derive(Debug, Clone)]
 pub struct MultiSearch<U> {
     /// The comma-joined physical index list the request addresses.
     path: String,
@@ -141,6 +140,53 @@ pub struct MultiSearch<U> {
     from: Option<u64>,
     size: Option<u64>,
     _marker: PhantomData<fn() -> U>,
+}
+
+// By hand, not derived: a derive would ask `U: Clone`/`U: Debug` of the
+// document type, which the search only names (issue #530).
+impl<U> Clone for MultiSearch<U> {
+    fn clone(&self) -> Self {
+        let Self {
+            path,
+            bool_query,
+            raw,
+            sort,
+            from,
+            size,
+            _marker: _,
+        } = self;
+        Self {
+            path: path.clone(),
+            bool_query: bool_query.clone(),
+            raw: raw.clone(),
+            sort: sort.clone(),
+            from: *from,
+            size: *size,
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<U> std::fmt::Debug for MultiSearch<U> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            path,
+            bool_query,
+            raw,
+            sort,
+            from,
+            size,
+            _marker: _,
+        } = self;
+        f.debug_struct("MultiSearch")
+            .field("path", path)
+            .field("bool_query", bool_query)
+            .field("raw", raw)
+            .field("sort", sort)
+            .field("from", from)
+            .field("size", size)
+            .finish()
+    }
 }
 
 impl<U: FlussoMultiDocument> MultiSearch<U> {
@@ -367,11 +413,40 @@ impl<U: FlussoMultiDocument> MultiSearch<U> {
 /// A [`MultiSearch`] paged by [`PageCursor`] — built by
 /// [`MultiSearch::cursor`]. Only the keep-alive and [`send`](Self::send) are
 /// reachable: the query is fixed and the cursor owns the page position.
-#[derive(Debug, Clone)]
 pub struct MultiCursorSearch<U> {
     search: MultiSearch<U>,
     cursor: Option<PageCursor>,
     pin: Option<Duration>,
+}
+
+impl<U> Clone for MultiCursorSearch<U> {
+    fn clone(&self) -> Self {
+        let Self {
+            search,
+            cursor,
+            pin,
+        } = self;
+        Self {
+            search: search.clone(),
+            cursor: cursor.clone(),
+            pin: *pin,
+        }
+    }
+}
+
+impl<U> std::fmt::Debug for MultiCursorSearch<U> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            search,
+            cursor,
+            pin,
+        } = self;
+        f.debug_struct("MultiCursorSearch")
+            .field("search", search)
+            .field("cursor", cursor)
+            .field("pin", pin)
+            .finish()
+    }
 }
 
 /// The tiebreak that makes a blended sort total: ids are unique only within

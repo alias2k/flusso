@@ -20,7 +20,7 @@ enum ContractState {
 #[derive(Clone)]
 struct Viewing { now: DateTime<Utc>, viewer: String, rate: f64 }
 
-#[derive(Clone, Deserialize, FlussoRoot)]
+#[derive(Deserialize, FlussoRoot)]
 #[flusso(index = "contracts", context = Viewing)]
 struct Contract {
     id: String,

@@ -303,7 +303,7 @@ impl<T: Serialize> RuleField<T> {
     /// field yields outside of those is not counted.
     pub async fn counts<R>(&self, search: &Search<R>, client: &Client) -> Result<Vec<(T, u64)>>
     where
-        R: DeserializeOwned + Clone,
+        R: DeserializeOwned,
         T: DeserializeOwned,
     {
         let order = self.ordered().map_err(crate::Error::ReadTimeField)?;
