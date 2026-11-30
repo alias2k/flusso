@@ -1,6 +1,6 @@
 # Releasing
 
-`main` is the nightly; each minor lives on its own `release/X.Y` branch. A release is one press of the **Release a line** button on that branch and one approval by an owner of the alias2k organization. Nothing publishes on a merge.
+`main` is the nightly; each minor lives on its own `release/X.Y` branch. A release is one press of the **Release a line** button on that branch and one approval by an owner of the alias2k organization; a new minor is one press of **Cut a release line**. Nothing publishes on a merge, and nobody types a version, a tag or a changelog.
 
 ## The model
 
@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | `main` | the trunk, **nightly** | the `nightly` Docker image and binaries on a rolling GitHub pre-release; nothing on crates.io |
 | `release/X.Y` | one minor: a **release candidate** until tagged, then its maintenance line | the `X.Y-rc` Docker image and binaries on a rolling pre-release; nothing on crates.io |
-| a group tag on `release/X.Y` | **the release** | the group's crates on crates.io, then per-crate tags, the Docker image, the binaries, the manual and the editor schemas |
+| a press of **Release a line** on `release/X.Y` | **the release** | the pending groups' crates on crates.io, then group and per-crate tags, the Docker image, the binaries, the manual and the editor schemas |
 
 The branch fixes `major.minor`. Only the patch ever moves, and only on a release line. Fixes land on `main` first and reach a line through a cherry-pick pull request; a fix for code `main` no longer has goes to the line alone.
 
@@ -20,12 +20,12 @@ The branch fixes `major.minor`. Only the patch ever moves, and only on a release
    gh workflow run release-line.yml --ref release/0.19
    ```
 
-2. **Approve.** When the run reaches *publish to crates.io* it waits for an organization owner ("Review deployments"). Its summary lists every crate and version about to be published and the commit; approve when that's what you mean to release. One approval covers the whole press, every group.
+2. **Approve.** When the run reaches *publish to crates.io* it waits for an organization owner ("Review deployments"). By then every check passed and the crates were built for publishing with no secret in reach; the summary lists every crate and version about to be published and the commit. Approve when that's what you mean to release. One approval covers the whole press, every group.
 3. **Check the summary.** The run ends with what was released (each crate, with its crates.io page and GitHub release), the runs the tags started (binaries, Docker, the manual), and what is still to check: for a cli release, that the `Release` run's last job, *binaries uploaded*, ends green.
 
 A press with nothing to release says so and ends green, changing nothing. A press that stops says why in its first red step; fix that, then press again (below).
 
-To try it first, tick `dry-run`: the same run with nothing merged, tagged or uploaded and no approval asked. It checks the open bump pull request's head (else the line's tip), reports each refusal as a warning, and runs the exact `cargo publish` with `--dry-run`. Do one before a line's first release.
+To try it first, tick `dry-run`: the same run with nothing merged, tagged or uploaded, no approval asked and no secret used. It checks the open bump pull request (that it is the App's own and exactly what the bump script writes on the tip), checks its head (else the line's tip) with each refusal reported as a warning, and builds what would be published with `cargo publish --dry-run`. Its summary says what it could not try: the App's merge, the approval, the upload, the tags and the releases. Do one before a line's first release.
 
 ## The groups
 
@@ -57,78 +57,102 @@ Internal requirements in `[workspace.dependencies]` are **minor-precision** (`"0
 
 The binaries build in-tree from the `flusso-cli-v*` tag, with path dependencies, so they carry the line's libs as they stand. A libs fix reaches the Docker image and the installers only through a cli release: land a `fix(cli): adopt <crate> <version> (<reason>)` commit appending a line to `apps/cli/ADOPTIONS.md`. The file ships in the cli crate, so the commit moves the cli group.
 
-## Cutting a line
+## A new minor
 
-When `main` is ready to become `X.Y`:
+1. **Press Cut a release line.** Actions → **Cut a release line** → Run workflow on `main` (the dropdown's default), Run. Nothing is typed. Or `gh workflow run cut-line.yml --ref main`.
 
-1. Open the pull request that moves `main` to the next minor: every crate's `version`, the `[workspace.dependencies]` requirements, the derive's exact pin in `sdk/query/Cargo.toml` and `Cargo.lock`.
-2. Before merging it, create the line from `main`'s tip: `git push origin origin/main:refs/heads/release/X.Y`.
-3. Merge the pull request. `main` is now on the next minor, and the version rules hold on both.
+That is all. The run (`cut-line.yml`):
 
-The repository ruleset that protects `main` covers `release/**` too: changes arrive by pull request, and the required checks gate them.
+1. reads the minor from `main`'s manifests (say 0.20) and waits for `main`'s required checks on its tip;
+2. creates `release/0.20` at that tip, as the release App;
+3. writes `main`'s move to 0.21.0 on `main`'s tip (every publishable crate's version, the internal minor-precision requirements, the derive's exact pin, `Cargo.lock`: `release_groups.py next-minor`), as the App's own pull request from `release-cut/0.21`, a branch only the App may push;
+4. waits for that pull request's required checks, checks it is still the App's own and still exactly that move on `main`'s current tip, and merges it as the App.
+
+The line comes first, then `main`. Between the two, `main` holds the line's minor, so it fails the version rules and its pull requests are red; the nightly is still `0.20.0-nightly` and the line's first candidate `0.20.0-rc`. A run that stops in between leaves `release/0.20` created and `main` on 0.20; **pressing again finishes it** (it sees the line and only moves `main`). If `main` moves while the move's checks run, the press stops before merging a stale move; pressing again writes the move on the new tip.
+
+The new line's first bump pull request carries the `0.20.0` changelog sections for every group, with no version change: everything `main` gained since the previous line was cut, per crate, with its pull request links (below). The button merges it like any bump, and the GitHub release notes are those sections.
+
+Who may press it: anyone with write access can start the run, which is harmless to repeat. Cutting a minor is the owner's decision; agents never press it.
+
+> ℹ️ **Info** — the first line, `release/0.19`, is cut while `main` still holds 0.19.0, which is already on crates.io. The press works the same way: it cuts `release/0.19` at `main`'s tip and moves `main` to 0.20.0. Only the line's first bump differs: 0.19.0 is released, so it proposes 0.19.1 with the changes since 0.19.0, instead of the `X.Y.0` changelogs a fresh minor gets.
 
 ## The bump pull request
 
-On every push to `release/X.Y`, `release-pr.yml` runs `.github/scripts/release-bump.py` and opens or refreshes `release-bump/X.Y` into the line. A crate's previous release is its highest `<crate>-vX.Y.Z` tag reachable from the line, and a commit since then moves its group when it changes what the crate publishes or what the binaries ship:
+On every push to `release/X.Y`, `release-pr.yml` runs `.github/scripts/release-bump.py` and opens or refreshes `release-bump/X.Y` into the line, as the release App. **Changelogs are never written by hand**: this is where they come from. A crate's previous release is its highest `<crate>-vX.Y.Z` tag reachable from the line (for a line's `X.Y.0`, the point where the previous line was cut from `main`, whichever is later), and a commit since then moves its group when it changes what the crate publishes or what the binaries ship:
 
 - a file the crate's package holds (its directory, less nested crates, its `CHANGELOG.md` and what its manifest's `include`/`exclude` leaves out, as `cargo package --list` would). `tests/` and `benches/` ship in the package, so **a test-only cherry-pick publishes a patch** of its group; land test-only changes on a line only when the patch is worth it;
 - in the root `Cargo.toml`, a `[workspace.dependencies]` entry the crate inherits outside its dev-dependencies, or a `[workspace.package]` key it inherits; a `[profile.*]` change moves cli;
-- for cli only, what the binaries are built from: `rust-toolchain.toml`, `Dockerfile`, `.dockerignore`, `dist-workspace.toml`, `.cargo/`, and an external package in `Cargo.lock` that `flusso-cli` reaches through its normal or build dependencies. A dependency's security update on a line is therefore a cli patch, while a lock change only a test crate reaches (an unpublished crate's dev-dependency) moves nothing. The libraries publish without the lock: a user's own lock picks their dependencies' versions.
+- for cli only, what the binaries are built from: `rust-toolchain.toml`, `Dockerfile`, `.dockerignore`, `dist-workspace.toml`, `.cargo/`, and an external package in `Cargo.lock` that `flusso-cli` reaches through its normal or build dependencies. A dependency's security update on a line is therefore a cli patch, while a lock change only a test crate reaches (an unpublished crate's dev-dependency) moves nothing. A library's package carries a `Cargo.lock` too, but nothing that depends on it reads it: a user's own lock picks their dependencies' versions.
 
 The release workflows (`.github/workflows/*`) move nothing: they don't change what is built from a tag, and a fix to one reaches an existing release by running it by hand (below). Docs pages move nothing either: a docs-only fix on a line reaches the manual's root only when some group on that line releases (the root is rebuilt on each release tag).
 
-A changed group moves one patch (a manifest already past its release, as on a line's first release, keeps its version), and each crate's `CHANGELOG.md` gets a `## [X.Y.Z]` section in the Keep a Changelog form the files already use. Each entry links the pull request that merged it into the line; a backport cherry-picked with `-x` also names the original pull request on `main` (`([#540](…), backport of [#520](…))`), or the original commit when no pull request merged it. A number in a commit message that names no merged pull request links the issue. A breaking or `feat` commit is flagged in the pull request: a line takes fixes. Merging it publishes nothing.
+A changed group moves one patch (a manifest already past its release, as on a line's first release, keeps its version). A version is **taken** once any piece of it exists, its group tag or a crate tag anywhere or a crate on crates.io: a release that stopped half-way made it from one commit, so the bump moves past it, and the next version's sections list only the changes since that commit (the taken version's sections stay as they were; the pull request says so). Each crate's `CHANGELOG.md` gets a `## [X.Y.Z]` section in the Keep a Changelog form the files already use. Each entry links the pull request that merged it into the line; a backport cherry-picked with `-x` also names the original pull request on `main` (`([#540](…), backport of [#520](…))`), or the original commit when no pull request merged it. A number in a commit message that names no merged pull request links the issue. A breaking or `feat` commit is flagged in the pull request: a line takes fixes. Merging it publishes nothing.
 
-The bot rebuilds the branch from the line's tip on every push. The button merges it (as the release App, which the line's ruleset lets merge pull requests without a review, and push nothing directly) once its required checks passed, so it needs no approval of its own: the publish's approval is the gate, and the run's summary links the bump it merged.
+The App rebuilds the branch from the line's tip on every push, and only the App may push `release-bump/**`. The button merges the bump only when it is the App's own pull request from this repository (one a fork or anyone else opens on that branch name is named and left alone) and one commit on the line's current tip holding exactly what the bump script writes there, read again by the button; then it merges as the App, at the head it checked. It needs no approval of its own: the publish's approval is the gate, and the run's summary links the bump it merged. Never merge it by hand.
 
 > ℹ️ **Info** — release-plz can't do this job. It compares each crate with the newest version on crates.io, or with the highest git tag in `git_only` mode, whatever line that version came from, so on `release/0.18` it would diff against 0.19.0. It also has no patch-only mode: a breaking commit or a semver-check failure takes a 0.x crate to the next minor.
 
 ## Who can release
 
-Any owner of the alias2k organization. Two things stand between a commit and crates.io:
+Any owner of the alias2k organization. What stands between a commit and crates.io:
 
-- **The `release` environment's required reviewers, the organization's owners.** Every publish, a press of the button or a hand-pushed tag, waits in the Actions UI ("Review deployments") until one of them approves it; one approval is enough, and whoever pressed the button or pushed the tag may approve their own run. This is the gate: a run reads its workflow from the line or the tag, so a commit whose copy skips the checks still waits for the approval before it can read `CARGO_REGISTRY_TOKEN`, which only that job sees. Administrators can't bypass it.
-- **Tag rulesets** on the group tags (`libs-v*`, `cli-v*`, `query-v*`) and on the per-crate release tags (`flusso-*-v*`, less the `-nightly` and `-rc` pre-release tags): only the organization's owners, and the release App (which pushes the button's group tags and every per-crate tag), can create, move or delete them.
+- **The `release` environment's required reviewers, the organization's owners.** Every publish, a press of the button or a hand-pushed tag, waits in the Actions UI ("Review deployments") until one of them approves it; one approval is enough, and whoever pressed the button or pushed the tag may approve their own run. Administrators can't bypass it. This is the gate: a run reads its workflow from the line or the tag, so a commit whose copy skips the checks still waits for the approval before the one job that holds `CARGO_REGISTRY_TOKEN` starts. That job runs nothing from the repository but `cargo publish --no-verify` (packaging runs no build script; the build ran earlier, with no secret), with the credential provider pinned.
+- **The `release-app` environment** holds the release App's private key, and only lets runs on `main`, `release/*` and the group tags use it: the jobs that open and merge the bump, cut a line, and push tags. A workflow pushed to any other branch can't mint the App's token.
+- **Rulesets.** The tag rulesets keep the group tags (`libs-v*`, `cli-v*`, `query-v*`) and the per-crate release tags (`flusso-*-v*`, less the `-nightly` and `-rc` pre-release tags) to the organization's owners and the release App. The branch rulesets let nobody push directly to `main` or a line:
+
+  | Who | `main` | `release/**` | `release-bump/**`, `release-cut/**` |
+  | --- | --- | --- | --- |
+  | Organization owners | pull requests only | pull requests only | none |
+  | Repository admins | pull requests only | none | none |
+  | Release App | pull requests only | pull requests only | the only one who may create, push or delete |
+
+  "Pull requests only" (`bypass_mode: pull_request`) lets that actor merge a pull request past the review and the required checks (`gh pr merge --admin` is that), never push directly. For the App this is how the buttons merge their own pull requests, and it holds for **any** pull request into `main` or a line the App merges, which is why the buttons check the change and wait for the checks themselves.
+
+  **The cost:** an emergency push straight to `main` or a line is refused too, an owner's included. The way out is a pull request merged with `--admin`, or an owner editing the ruleset for the moment.
 
 The environment names its reviewers one by one (GitHub takes up to six users or teams, and the organization has no owners team), so **the list is kept by hand**: when the organization's owners change, change the `release` environment's reviewers and nothing else (the rulesets name the organization-owner role, not people). `gh api "orgs/alias2k/members?role=admin"` lists the owners; `RELEASING.md` has the call that sets the reviewers.
 
-A repository administrator who isn't an organization owner (today `hansbaas-a2k`) merges pull requests, cuts lines and runs workflows like anyone with write access, so they can press the button (and a dry run needs nothing more), but can neither approve a publish nor push a group or release tag. Being an administrator, they can still edit the repository's environments and rulesets, so the gate keeps out mistakes, not an administrator set on getting around it.
+A repository administrator who isn't an organization owner (today `hansbaas-a2k`) merges pull requests, runs workflows and presses either button like anyone with write access, but can't approve a publish, push a release tag, or push to `main` or a line. Being an administrator, they can edit the repository's environments and rulesets, though, and with that reach the App's key or loosen any rule: the gate keeps out mistakes and workflow code, not an administrator set on getting around it.
 
 What the gate does not cover: anyone approving a run without reading it approves whatever its workflow file does. Before approving, check that the run is the button on the line you mean (or the tag you pushed) and that its summary lists the crates and versions you mean to release.
+
+> ℹ️ **Info** — crates.io's trusted publishing (a short-lived token from GitHub's OIDC, no stored `CARGO_REGISTRY_TOKEN`) is the next step for this gate; it is a separate change.
 
 ## What the button does
 
 In order, stopping at the first thing that isn't right (`release-line.yml`; the publish itself is `publish-groups.yml`, which a hand-pushed tag runs too):
 
 1. **The line** is the branch the run was started on. Anything but a `release/X.Y` branch (`main`, a work branch, a tag) stops the run, saying what to pick. The run reads its workflow and scripts from that line: the tooling on a line is what releases that line, so **a fix to the release tooling is backported to each maintained line**, like any other fix.
-2. **The bump.** An open bump pull request (`release-bump/X.Y`) is merged once its required checks passed (waited for up to 120 minutes), and only at the head whose checks were read: a bump the bot refreshed meanwhile stops the run. Then the line's required checks on the merge commit are waited for the same way.
-3. **What is pending.** Each group (or the one named in `group`) whose manifest version isn't finished: a crate not on crates.io, without its crate tag, or without its GitHub release. Nothing pending: the run says so and ends green.
-4. **Every check, before any tag.** For each group, in dependency order, `verify` refuses unless:
+2. **The bump.** The open bump pull request is found by author and repository, never by branch name alone. Its required checks are waited for (up to 120 minutes); then it must be one commit on the line's tip holding exactly what the bump script writes there (the button writes it again and compares the trees). Only then does a job holding the App's key mint a token, read the line's tip once more, and merge that head. Then the line's required checks on the merge commit are waited for the same way.
+3. **What is pending.** Each group (or the one named in `group`) whose manifest version isn't finished: a crate not on crates.io or without its crate tag. Nothing pending: the run says so and ends green.
+4. **Every check, before anything.** For each group, in dependency order, `verify` refuses unless:
    - the commit is on `release/X.Y`;
    - the group's manifests there hold that version, and the version rules hold;
    - the group tag, when it exists already, is at the commit, and no crate of the group is already tagged, or on crates.io, at that version from another commit;
    - every required check of `release/X.Y` passed on the commit;
    - every crate of another group it depends on is on crates.io, not yanked, at the version the commit holds, or is released earlier in the same run;
    - no group it depends on holds a change, at that commit, that no release of it holds (the bump pull request's rule, above) unless the same run releases it: a cli release over a libs fix not released would ship binaries crates.io's libs don't match.
-   Then the summary lists every crate and version about to be published.
-5. **The approval**, then, in the `release` environment: the group tags at the commit, one push each, as the release App (each carries a trailer, `Released-by: release-line.yml`, so the `publish` run its push starts leaves it to the button); then one `cargo publish` for every crate not on crates.io yet, a dependency before its dependents (`flusso-kernel-derive` before `flusso-kernel`, the libs before cli and query, `flusso-query-derive` before `flusso-query`), cargo waiting for each to reach the index before its dependents.
-6. **The release tags**: each crate's `flusso-…-vX.Y.Z`, one push each as the release App, which start what a release starts: the Docker image and the binaries on `flusso-cli-v*`, the manual and the schemas on `flusso-{config,cli,query}-v*`. Each crate gets a GitHub release with its changelog section. Then the summary.
+5. **The rehearsal**: `cargo publish --dry-run` over the crates left to publish, built from their packages as crates.io would get them, in a job that holds no secret. The summary then lists every crate and version about to be published.
+6. **The approval**, then, in the `release` environment: one `cargo publish --no-verify` for every crate not on crates.io yet, a dependency before its dependents (`flusso-kernel-derive` before `flusso-kernel`, the libs before cli and query, `flusso-query-derive` before `flusso-query`), cargo waiting for each to reach the index before its dependents.
+7. **The tags**, as the release App: the group tags at the commit (each carries a trailer, `Released-by: release-line.yml`, so the `publish` run its push starts leaves it to the button), then each crate's `flusso-…-vX.Y.Z`, one push each, which start what a release starts: the Docker image and the binaries on `flusso-cli-v*`, the manual and the schemas on `flusso-{config,cli,query}-v*`. Each crate gets a GitHub release with its changelog section. Then the summary.
 
-Only the publish job sees `CARGO_REGISTRY_TOKEN`; the merge, the group tags and the release tags use the release App's token, in the steps that need it; everything else reads with the workflow's own read-only token.
+The registry token is in one job and the App's key in the jobs that merge and tag, each token minted right before it's used; everything else reads with the workflow's own read-only token.
 
 **Two presses** of one line run one after the other: the second finds what the first left, most often nothing. Don't push a group tag by hand while a press runs: a press refuses to start while a hand-pushed tag of its line is still publishing, but a tag pushed after it started runs beside it, and both then wait for an approval for the same crates (approve one; the other skips what is published or fails, and a re-run finishes).
 
 ## When the button stops
 
-Its first red step says why. Nothing it did before is lost, and nothing is done twice when it's pressed again:
+Its first red step says why, and a failure after the approval adds a summary of which crates are on crates.io, which tags exist, and which of these applies:
 
 - **CI not green yet** (the bump's or the line's, past 120 minutes) or **failed**: fix the line (a new commit), wait for its checks, press again.
-- **The bump couldn't be merged**: the bot refreshed it after its checks were read, or the release App can't merge into the line (`RELEASING.md`); press again.
-- **A check refused** (step 4): nothing was tagged or published. A dependency group not released yet is released by the same press unless `group` left it out; a refusal that needs a code change needs a new commit, and so a new patch.
+- **The bump was refused or couldn't be merged**: it isn't the App's own, it is stale (the line moved since it was written), or it holds anything the bump script doesn't write; the message says which. Start `release-pr.yml` to rebuild it (`gh workflow run release-pr.yml --ref release/X.Y`), then press again.
+- **A check refused**: nothing was tagged or published. A dependency group not released yet is released by the same press unless `group` left it out.
 - **Rejected or never approved**: nothing was tagged or published; press again to ask again.
-- **Failed partway** (a `cargo publish` error, a network failure; an `::error::` line names the command): press again. A published crate is skipped, a tag already at the commit is kept, the per-crate tags and releases already made are kept. A version is made of one commit: if the fix needs new code, that's the next patch, since a tag is never moved and a crate version on crates.io is permanent (it can be yanked, never replaced).
+- **Failed partway, line unchanged** (a `cargo publish` error, a network failure; an `::error::` line names the command): press again. A published crate is skipped, a tag already at the commit is kept, the per-crate tags and releases already made are kept.
+- **Failed partway, line moved since** (a fix landed meanwhile): a press refuses, since the half-made version belongs to the run's own commit. If nothing needs changing, **re-run the failed jobs of that run** (Actions → the run → "Re-run failed jobs"): they continue at its commit.
+- **Failed partway, and finishing needs new code**: that code is the next patch. Once it's on the line, the bump pull request proposes the next version (the half-made one is taken, and its changelog sections keep only what it held), and a press releases it. Crates the half-made version did publish stay on crates.io at that version.
 
-**A tag is the one step that can't be taken back**, and the button takes it only after the approval.
+A version is made of one commit, a tag is never moved, and a crate version on crates.io is permanent (it can be yanked, never replaced). **A tag is the one step that can't be taken back**, and the button takes it only after the approval.
 
 ## Pushing a group tag by hand
 
@@ -139,11 +163,11 @@ git fetch origin && git checkout origin/release/X.Y
 git tag libs-vX.Y.Z && git push origin libs-vX.Y.Z
 ```
 
-`publish.yml` runs `publish-groups.yml` for that group alone, with the same checks, the same approval and the same publish as the button; the tag just replaces steps 1 to 3. A group needs the groups it depends on released first (tag libs, wait for its publish, then cli and query). When a check refuses, fix the cause and re-run the failed job (Actions → the run → "Re-run failed jobs"); a tag the button pushed is finished by pressing the button again, not by re-running its `publish` run. A pre-release tag (`cli-vX.Y.Z-rc.N`) is no release.
+`publish.yml` runs `publish-groups.yml` for that group alone, with the same checks, rehearsal, approval and publish as the button; the tag just replaces steps 1 to 3. A group needs the groups it depends on released first (tag libs, wait for its publish, then cli and query). When a check refuses, fix the cause and re-run the failed job (Actions → the run → "Re-run failed jobs"); a tag the button pushed is finished by pressing the button again, not by re-running its `publish` run. A pre-release tag (`cli-vX.Y.Z-rc.N`) is no release.
 
 ## What a dry run proves
 
-A dry run packages every crate (what each `.crate` holds) and builds it from its package as crates.io would get it. The crates of one press are verified against each other's packages (cargo 1.90 publishes several packages in one command and resolves them from a local overlay), so `flusso-query` builds against the `=X.Y.Z` derive and cli against the line's libs when the press releases them too. It can't prove: a dependency on a group the press doesn't release resolves from crates.io as it is now; the upload itself (the token, the crate names' owners, crates.io's own checks, rate limits); the merge (the App's permission on the line); and the tags, GitHub releases, Docker image and binaries, which only the real press makes.
+A dry run is the rehearsal every real press makes too, without the rest: it packages every crate (what each `.crate` holds) and builds it from its package as crates.io would get it. The crates of one press are verified against each other's packages (cargo 1.90 publishes several packages in one command and resolves them from a local overlay), so `flusso-query` builds against the `=X.Y.Z` derive and cli against the line's libs when the press releases them too. It can't prove: a dependency on a group the press doesn't release resolves from crates.io as it is now; the upload itself (the token, the crate names' owners, crates.io's own checks, rate limits); the merge (the App's permission on the line); and the tags, GitHub releases, Docker image and binaries, which only the real press makes. Its checks run as warnings, so a dry run before the bump's checks finish still runs.
 
 ## After a cli release
 

@@ -3764,7 +3764,7 @@ Two CI guards in the `designer-frontend` job enforce this and will fail the buil
 | The query manual's Rust examples (compiled) + the guard that pages include them | `dev/query-manual/` (`flusso.toml` + schemas: the manual's example store; `tests/manual/<page>.rs`; `tests/manual/pages.rs`) |
 | The Postgres image tests and benches start (default tag, `FLUSSO_TEST_PG_TAG`, `Pinned` exceptions, `Container`) + its guard | `dev/test-postgres/` (`flusso-test-postgres`, `publish = false`, path-only dev-dependency), `.github/scripts/check-postgres-image.py` + `test_check_postgres_image.py`, `docs/src/contribute/testing.md` ("Which Postgres") |
 | Benchmarks: scenario harness, in-process + Docker benches, CI gate + history | `dev/bench/` (`flusso-bench`: `src/main.rs` phases, `scenario.rs` mixes, `scale.rs` presets, `startup.rs` time to `live`, `flusso.rs` child process, `scenarios/`), `libs/2-engine/benches/{engine,pipeline}.rs`, `libs/2-adapters/source-postgres/benches/{pgoutput,resolve,postgres,cases,review}.rs` + `tests/record_pgoutput.rs`, `libs/2-adapters/sink-opensearch/benches/{render,opensearch}.rs`, `.github/workflows/bench.yml`, `.github/scripts/bench-*.{py,sh}`, `.github/scripts/review-ab*.{sh,py}` (`just review-ab`, `review-digest`, `review-plans`; the two review modes' harness is `benches/review.rs`, over `cases.rs`'s roots), `docs/src/contribute/benchmarks.md`, ADR 0006 |
-| Releasing: groups, version rules, the "Release a line" button, publish on a group tag, the bump PR, nightly/candidates, "latest" | `release-groups.toml`, `.github/scripts/release_groups.py` (+ `release_history.py`, `check-release-trains.py`, `release-bump.py`), `.github/workflows/{release-line,publish-groups,publish,release-pr,prerelease,docker,docker-image,release}.yml`, `docs/src/contribute/releasing.md`, `RELEASING.md` (one-time setup) |
+| Releasing: groups, version rules, the "Release a line" and "Cut a release line" buttons, publish on a group tag, the bump PR, nightly/candidates, "latest" | `release-groups.toml`, `.github/scripts/release_groups.py` (+ `release_history.py`, `check-release-trains.py`, `release-bump.py`, `workflow_text.py` for the guard tests), `.github/workflows/{release-line,cut-line,publish-groups,publish,release-pr,prerelease,docker,docker-image,release}.yml`, `docs/src/contribute/releasing.md`, `RELEASING.md` (one-time setup) |
 | Registry image / containerized demo | `Dockerfile` (`runtime` target = config-less registry image; `demo` target = + baked dev lock), `docker-compose.demo.yml` (override adding the `flusso` service, built from the `demo` target), `.dockerignore`; user-facing shipping recipes in `docs/src/deploy/docker.md` |
 | Kubernetes deploy (Helm chart) | `deploy/helm/flusso/` — `Chart.yaml`, `values.yaml`, `templates/`, `README.md` |
 | Agent-facing docs (the Claude plugin + internal commands) | `plugin/` — `ARCHITECTURE.md` is the contract (one corpus/three consumers, who owns which meaning, the self-containment rule), `skills/*/SKILL.md` the knowledge corpus (`flusso-query` discloses `migration.md`/`options.md`/`maps.md`/`read-time.md`), `commands/` thin workflow entries, `agents/flusso-expert.md`, `hooks/`; `.claude/commands/{implement,new-issue}.md` the internal spine; `.claude/skills/coordinator/SKILL.md` how a round of issues is driven through agents (order of work, the two independent reviews, merge and issue rules). Guarded by `apps/cli/tests/agent_docs_paths.rs` |
@@ -3871,11 +3871,15 @@ Two CI guards in the `designer-frontend` job enforce this and will fail the buil
   **nothing publishes on a merge**. A release is a press of **Release a line** (`release-line.yml`,
   `workflow_dispatch`; the line is the branch picked under "Use workflow from", refused unless a
   `release/X.Y` branch, `check_line`, so a line's own tooling releases it and a tooling fix is
-  backported to each line; inputs `group`, `dry-run`; one run per line): it merges an open bump pull request as the release App (a pull-request-only bypass actor of
-  the `release/**` ruleset) at the head whose required checks it waited for (`wait_checks`,
-  `WAIT_MINUTES`), waits for the merge's checks, finds the groups whose manifest version isn't
-  finished (`pending`: a crate off crates.io, or missing its crate tag or GitHub release; nothing
-  pending ends green), and calls `publish-groups.yml`, which a hand-pushed group tag
+  backported to each line; inputs `group`, `dry-run`; one run per line): `find` picks the bump pull
+  request by number and author, never branch name (`bump_pull`/`own_pull`: the App's own, from this
+  repository; a fork's is named and ignored), waits for its checks (`wait_checks`, `WAIT_MINUTES`)
+  and requires it to be one commit on the line's tip whose tree is exactly what `release-bump.py`
+  writes there (`check_bump`, the commit's `Bump-Date:` trailer giving the date); `merge` (environment
+  `release-app`, the App's token minted right before use, the tip read again) merges that head as the
+  App (a pull-request-only bypass actor); `pending` waits for the merge's checks and finds the groups
+  whose manifest version isn't finished (`pending`: a crate off crates.io or missing its crate tag;
+  nothing pending ends green); then it calls `publish-groups.yml`, which a hand-pushed group tag
   `libs-vX.Y.Z` / `cli-vX.Y.Z` / `query-vX.Y.Z` also calls through `publish.yml` (one copy; guard
   `test_release_workflows.py`). There `verify` runs `check-tag` per group in dependency order
   (`group_order`) before any tag: the commit is on the line, the group's manifests hold that
@@ -3885,25 +3889,37 @@ Two CI guards in the `designer-frontend` job enforce this and will fail the buil
   branch's rules) passed on the commit, every crate of another group it depends on is on crates.io,
   not yanked, and no group it depends on has a change no release of it holds
   (`unreleased_dependencies`, the bump's rule), a group released earlier in the same press counting
-  as released (`releasing`); its summary lists every crate about to be published. Then the `publish`
-  job, the only one with `CARGO_REGISTRY_TOKEN`, in the `release` environment (**the organization's
-  owners as required reviewers**, one approval per press, kept by hand in `RELEASING.md`: the real
-  gate, since a run reads its workflow from the line or tag; plus tag rulesets), pushes the group tags
-  (button only, as the App, carrying `BUTTON_TRAILER`, so their `publish.yml` run skips:
-  `made_by_button`) and runs one `cargo publish -p … -p …` over every pending crate of the press
-  (cargo 1.90's multi-package publish), skipping versions already published (a re-press continues).
-  `dry-run` merges, tags and uploads nothing: `verify --report` on the bump's head (else the tip) and
-  the same command with `--dry-run`, no environment, no token. The `tag` job pushes the annotated
-  per-crate tags, made by the App's bot user, one per push with the release App
+  as released (`releasing`), and names the crates left (`publish-plan`, `unpublished`); `rehearse`
+  runs `cargo publish --dry-run` over them with no secret (always). Then the `publish` job, the only
+  one with `CARGO_REGISTRY_TOKEN`, in the `release` environment (**the organization's owners as
+  required reviewers**, one approval per press, kept by hand in `RELEASING.md`: the real gate, since
+  a run reads its workflow from the line or tag; plus rulesets), runs nothing from the repository but
+  `cargo publish --no-verify -p … -p …` (cargo 1.90's multi-package publish), the credential provider
+  pinned by env; no Python script publishes. `dry-run` merges, tags and uploads nothing: `verify
+  --report` on the bump's head (else the tip) and the rehearsal, no environment, no token. The `tag`
+  job (environment `release-app`) pushes the group tags (button only, carrying `BUTTON_TRAILER`, so
+  their `publish.yml` run skips: `made_by_button`), then the annotated per-crate tags, made by the App's bot user, one per push with the release App
   (`RELEASE_PLZ_APP_*`; a workflow-token push fires nothing, and GitHub fires nothing for >3 tags in
   one push), which start `docker.yml`/`release.yml`/`pages.yml`, plus a GitHub
-  release per crate (`flusso-cli`'s a draft `release.yml` publishes once its binaries are in). On every push to a line, `release-pr.yml` runs `release-bump.py` and opens
+  release per crate (`flusso-cli`'s a draft `release.yml` publishes once its binaries are in);
+  `aftermath` (`if: failure()`) says which crates and tags exist and how to finish: press again if the
+  line hasn't moved, re-run the run's failed jobs if it has, else the next patch. A version is
+  **taken** once its group tag, a crate tag anywhere or a crate on crates.io exists
+  (`release_groups.taken_at`): the bump moves past it and lists only the changes since the commit it
+  was made from. **Cut a release line** (`cut-line.yml`, on `main` only, `cut_plan`): creates
+  `release/X.Y` at `main`'s tip as the App, then `main`'s move to X.(Y+1).0 (`next_minor`) as the
+  App's own pull request from `release-cut/X.(Y+1)`, waits for its checks, requires it to be exactly
+  that move on `main`'s tip (`check_move`) and merges it as the App; a press with the line already
+  cut finishes the move. The App's key is an environment secret of `release-app` (refs `main`,
+  `release/*`, group tags); its slug is the variable `RELEASE_APP_SLUG`. On every push to a line, `release-pr.yml` runs `release-bump.py` and opens
   `release-bump/X.Y`: the next patch of each group a commit since its tag changed (`History.touches`:
   a file its package holds per `include`/`exclude`, so `apps/cli/ADOPTIONS.md` counts; an inherited
   non-dev `[workspace.dependencies]` entry or `[workspace.package]` key; for `flusso-cli` also
   `[profile.*]`, `rust-toolchain.toml`, `Dockerfile`, `.dockerignore`, `dist-workspace.toml`,
   `.cargo/`, and an external `Cargo.lock` package it reaches through normal/build dependencies,
   `release_history.reached_from`; workflows never), in `.github/scripts/release_history.py`;
+  for a line's `X.Y.0`, since the previous line's fork point (every group gets its section with no
+  version change; changelogs are never written by hand); its commit carries `Bump-Date:`;
   manifests, lock, exact pin, `CHANGELOG.md` sections in release-plz's Keep a Changelog form with each
   entry's PR link from its `Merge pull request #N`, a `-x` backport naming its original pull request
   on `main`, an unknown `#N` linking `/issues/` (idempotent, a section keeps its date); breaking and
@@ -3931,8 +3947,13 @@ Two CI guards in the `designer-frontend` job enforce this and will fail the buil
   attaches binaries to an existing release. A libs fix reaches the docker/dist binaries only via a
   cli release: land a `fix(cli): adopt …` commit appending to `apps/cli/ADOPTIONS.md` (the binaries
   build in-tree from the tag, so they carry the line's libs). Tests: `test_release_groups.py`,
-  `test_release_bump.py`, `test_check_release_trains.py`, `test_workflow_python.py` (CI's `scripts`
-  job; independent of the machine's git identity). `docker.yml` pushes in the `docker` environment
+  `test_release_bump.py`, `test_check_release_trains.py`, `test_workflow_python.py`,
+  `test_release_workflows.py` (CI's `scripts` job; independent of the machine's git identity; the
+  last two read workflows through `workflow_text.py`, a stdlib reader checked against PyYAML where
+  installed, and pin structure: `publish` needs `verify` and `rehearse`, `tag` needs `publish` with
+  no status function, report mode only for a dry run, every secret in any spelling confined to its
+  job and environment, no other non-dry-run `cargo publish`, no token minted before a wait, the
+  merges pinning the checked head as live code, nothing pushing to `main` or a line). `docker.yml` pushes in the `docker` environment
   (no reviewer) unless the repository variable `DOCKER_ENVIRONMENT` names another (`release`). The pre-0.16 names (`flusso-schema-core`, …) stay on
   crates.io at their last release; `scripts/tombstone-crates.sh` publishes a final pointer README
   under each (manual, needs a token; ADR 0004).
