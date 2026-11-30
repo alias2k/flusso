@@ -1,5 +1,5 @@
-//! The query manual's Rust examples, compiled, and the guard that keeps every
-//! page including them.
+//! The query manual's Rust examples, compiled and checked, and the guard that
+//! keeps every page including them.
 //!
 //! Each module holds the examples of one page, `docs/src/query/<page>.md`,
 //! each between `// ANCHOR: <name>` and `// ANCHOR_END: <name>`, flush left:
@@ -10,13 +10,28 @@
 //! ```
 //!
 //! The examples resolve against this crate's `flusso.toml`, the manual's
-//! example store. An example that talks to a cluster is a function nothing
-//! calls: it compiles and never sends. [`pages`] fails on a Rust block of a
-//! page that is not such an include, unless its allow-list names the block.
+//! example store. Where a page states what an example does, a test runs the
+//! example as written against [`stub`], a local stand-in for OpenSearch, and
+//! checks what it sent. [`pages`] fails on a Rust block of a page that is not
+//! such an include, unless its allow-list names the block.
 #![allow(unused_crate_dependencies)]
 // The examples are a consumer's code: its public types, and functions and
 // bindings the page shows but nothing here runs.
 #![allow(unreachable_pub, dead_code, unused_variables)]
+
+/// Renders each query statement of a block, as the block writes it.
+macro_rules! rendered {
+    ($($query:expr;)*) => {
+        vec![$(::flusso_query::AsQuery::to_value(&$query)),*]
+    };
+}
+
+/// The request body of each search statement of a block, as the block writes it.
+macro_rules! bodies {
+    ($($search:expr;)*) => {
+        vec![$($search.body()),*]
+    };
+}
 
 // The examples are laid out as the pages show them, flush left: rustfmt
 // would indent them.
@@ -51,6 +66,7 @@ mod sorting;
 #[rustfmt::skip]
 mod streaming;
 mod pages;
+mod stub;
 
 /// What an example's enclosing function returns, so its `?` compiles.
 type Fallible<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;

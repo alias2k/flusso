@@ -1,9 +1,9 @@
 //! `docs/src/query/enums-and-values.md`. Each example sits in its own module:
 //! two of them declare a `Tier`.
-#![allow(unused_must_use)]
 
 mod newtypes {
-use flusso_query::{Decimal, FlussoRoot, FlussoValue};
+use flusso_query::FlussoRoot;
+use serde_json::json;
 
 #[derive(serde::Deserialize, FlussoRoot)]
 #[flusso(index = "customers")]
@@ -12,6 +12,8 @@ struct Customer {
 }
 
 // ANCHOR: newtypes
+use flusso_query::{Decimal, FlussoValue};
+
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize, FlussoValue)]
 struct Money(Decimal);            // a decimal value
 
@@ -19,15 +21,25 @@ struct Money(Decimal);            // a decimal value
 struct Sku(String);               // a keyword and text value
 // ANCHOR_END: newtypes
 
-fn query() {
+fn query() -> Vec<serde_json::Value> {
+rendered! {
 // ANCHOR: newtype_query
 Customer::balance().gte(Money(Decimal::ONE));
 // ANCHOR_END: newtype_query
 }
 }
 
+/// A newtype queries as its inner value, with no cast.
+#[test]
+fn a_decimal_newtype_queries_as_its_decimal() {
+    let [range] = query().try_into().unwrap();
+    assert_eq!(range, json!({ "range": { "balance": { "gte": 1 } } }));
+}
+}
+
 mod tagged {
 use flusso_query::{FlussoRoot, FlussoValue};
+use serde_json::json;
 
 #[derive(serde::Deserialize, FlussoRoot)]
 #[flusso(index = "customers")]
@@ -42,15 +54,24 @@ struct Customer {
 enum Tier { Pro, Enterprise, Free }
 // ANCHOR_END: enum
 
-fn query() {
+fn query() -> Vec<serde_json::Value> {
+rendered! {
 // ANCHOR: enum_query
 Customer::tier().eq(Tier::Pro);   // term "pro"
 // ANCHOR_END: enum_query
 }
 }
 
+/// `// term "pro"`: matched against its serde string form.
+#[test]
+fn an_enum_variant_is_matched_by_its_serde_name() {
+    assert_eq!(query(), [json!({ "term": { "tier": "pro" } })]);
+}
+}
+
 mod arrays {
 use flusso_query::{FlussoRoot, FlussoValue};
+use serde_json::json;
 
 #[derive(serde::Serialize, serde::Deserialize, FlussoValue)]
 #[serde(rename_all = "lowercase")]
@@ -69,10 +90,17 @@ struct Order {
 struct Tags(Vec<Tag>);            // an array of `Tag`
 // ANCHOR_END: array
 
-fn query() {
+fn query() -> Vec<serde_json::Value> {
+rendered! {
 // ANCHOR: array_query
 Order::tags().any_of([Tag::Urgent]);   // operators take the element, never `Tags`
 // ANCHOR_END: array_query
+}
+}
+
+#[test]
+fn an_array_field_is_queried_by_its_element() {
+    assert_eq!(query(), [json!({ "terms": { "tags": ["urgent"] } })]);
 }
 }
 

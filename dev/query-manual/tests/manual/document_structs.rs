@@ -1,11 +1,10 @@
 //! `docs/src/query/document-structs.md`.
 
 mod structs {
-use flusso_query::Decimal;
 use flusso_query::chrono;
 
 // ANCHOR: structs
-use flusso_query::{FlussoFragment, FlussoRoot};
+use flusso_query::{Decimal, FlussoFragment, FlussoRoot};
 
 #[derive(Debug, Clone, serde::Deserialize, FlussoRoot)]
 #[flusso(index = "users")]

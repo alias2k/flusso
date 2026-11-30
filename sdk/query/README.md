@@ -9,7 +9,7 @@ flusso keeps OpenSearch in sync with Postgres from a declarative schema (the wri
 Exactly one type binds to an index: the **root**. It reads `flusso.toml`, resolves the index's mapping, and owns the whole handle tree. Everything below is a **fragment**: a shape with no location, validated wherever a root embeds it.
 
 ```rust
-use flusso_query::{Client, FlussoFragment, FlussoRoot};
+use flusso_query::{Client, FlussoFragment, FlussoRoot, Sortable};
 use flusso_user_query::Orders;                      // the generated scope for users.orders
 
 #[derive(Debug, serde::Deserialize, FlussoRoot)]

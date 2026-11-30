@@ -1,6 +1,6 @@
 //! `docs/src/query/binding.md`. Its blocks showing what the derive generates
 //! are on the guard's allow-list.
-use flusso_query::{Client, FlussoRoot};
+use flusso_query::{Client, Error, FlussoRoot};
 
 // ANCHOR: root
 #[derive(serde::Deserialize, FlussoRoot)]
@@ -22,4 +22,12 @@ let client = Client::connect("https://search.internal:9200")?
     .ca_file("/etc/flusso/opensearch-ca.pem")?;
 // ANCHOR_END: ca
     Ok(())
+}
+
+/// "a missing file … is an `Error::Ca` from the builder, not a failure at the
+/// first request" (no such file here).
+#[test]
+fn a_missing_ca_file_fails_the_builder() {
+    let error = private_ca().unwrap_err();
+    assert!(matches!(error.downcast_ref::<Error>(), Some(Error::Ca(_))), "{error}");
 }

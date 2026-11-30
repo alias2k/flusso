@@ -1,14 +1,14 @@
 //! `docs/src/query/maps.md`, and the plugin skill's map example
-//! (`plugin/skills/flusso-query/maps.md`, kept equal to the `plugin` anchor by
-//! `pages::the_plugin_map_example_is_the_tested_one`). The `Translation` and
+//! (`plugin/skills/flusso-query/maps.md`, kept equal to the `skill_copy` anchor
+//! by `pages::the_plugin_copies_are_the_tested_examples`). The `Translation` and
 //! `Product` examples read a `null` map value (issue #294).
-#![allow(unused_must_use)]
 use std::collections::{BTreeMap, HashMap};
 
 use flusso_query::{FieldSpec, FlussoFragment, FlussoMap, FlussoRoot, KindTag};
 
 mod handles {
 use flusso_query::FlussoRoot;
+use serde_json::json;
 
 #[derive(serde::Deserialize, FlussoRoot)]
 #[flusso(index = "products")]
@@ -16,7 +16,8 @@ struct Product {
     sku: String,
 }
 
-fn handles() {
+pub(super) fn handles() -> Vec<serde_json::Value> {
+rendered! {
 // ANCHOR: handles
 Product::name().key("it").matches("scarpe");           // one key: a Text leaf
 Product::name().matches("scarpe");                     // every key
@@ -25,34 +26,91 @@ Product::name().has_key("it");                         // presence of one key
 Product::name().exists();                              // any key
 // ANCHOR_END: handles
 }
+}
 
-fn one_key() {
+pub(super) fn one_key() -> Vec<serde_json::Value> {
+rendered! {
 // ANCHOR: one_key
 Product::name().key("en").matches("cafe");                         // finds "Café"
 Product::name().key("en").keyword_lowercase().wildcard("*excav*"); // part of a word
 Product::labels().key("color").eq("Dark Red");                     // exact term on a keyword
 // ANCHOR_END: one_key
 }
+}
 
-fn preferred() {
+pub(super) fn preferred() -> Vec<serde_json::Value> {
+rendered! {
 // ANCHOR: prefer
 Product::name().matches("scarpe").prefer("it", 3.0).prefer("en", 1.0);
 Product::name().match_phrase("scarpe rosse").prefer("it", 1.0).only_preferred();
 // ANCHOR_END: prefer
 }
+}
 
-fn views() {
+pub(super) fn views() -> Vec<serde_json::Value> {
+rendered! {
 // ANCHOR: views
 Product::name().keyword().eq("Red Shoes");          // TextMap → exact, any key
 Product::labels().keyword_lowercase().eq("sale");   // KeywordMap → case-insensitive, any key
 Product::labels().text().matches("sale");           // KeywordMap → analyzed, any key
 // ANCHOR_END: views
 }
+}
 
-fn contains() {
+pub(super) fn contains() -> Vec<serde_json::Value> {
+bodies! {
 // ANCHOR: contains
 Product::query().query(Product::name().contains("excav"));  // "Excavator", in any key
 // ANCHOR_END: contains
+}
+}
+
+/// What a map handle renders, per the page's own words beside each block.
+#[test]
+fn every_key_and_one_key_render_as_the_page_says() {
+    let [one_key, every_key, ranged, has_key, any_key] = handles().try_into().unwrap();
+    assert_eq!(one_key, json!({ "match": { "name.it": "scarpe" } }));
+    assert_eq!(every_key["multi_match"]["fields"], json!(["name.*"]));
+    assert_eq!(ranged["query_string"]["fields"], json!(["prices.*"]));
+    assert_eq!(ranged["query_string"]["query"], json!(r#"["10" TO "50"]"#));
+    assert_eq!(has_key, json!({ "exists": { "field": "name.it" } }));
+    assert_eq!(any_key["exists"]["field"], json!("name"));
+}
+
+#[test]
+fn a_key_is_a_plain_field_of_its_value_kind() {
+    let [accent_folded, part_of_a_word, exact] = one_key().try_into().unwrap();
+    assert_eq!(accent_folded, json!({ "match": { "name.en": "cafe" } }));
+    assert_eq!(part_of_a_word, json!({ "wildcard": { "name.en.keyword_lowercase": "*excav*" } }));
+    assert_eq!(exact, json!({ "term": { "labels.color": "Dark Red" } }));
+}
+
+/// "`prefer(key, weight)` weights one key (`name.it^3`)"; "`only_preferred()`
+/// drops the all-keys fallback".
+#[test]
+fn prefer_weights_a_key_and_only_preferred_drops_the_rest() {
+    let [ranked, only_italian] = preferred().try_into().unwrap();
+    let fields = &ranked["multi_match"]["fields"];
+    assert!(fields.as_array().unwrap().contains(&json!("name.it^3")), "{fields}");
+    assert!(fields.as_array().unwrap().contains(&json!("name.*")), "{fields}");
+    assert_eq!(only_italian["multi_match"]["fields"], json!(["name.it^1"]));
+}
+
+#[test]
+fn subfield_views_render_over_every_keys_subfield() {
+    let [exact, folded, analyzed] = views().try_into().unwrap();
+    assert_eq!(exact["query_string"]["fields"], json!(["name.*.keyword"]));
+    assert_eq!(folded["query_string"]["fields"], json!(["labels.*.keyword_lowercase"]));
+    assert_eq!(analyzed["multi_match"]["fields"], json!(["labels.*.text"]));
+}
+
+/// "a `query_string` of `*excav*` on `name.*.keyword_lowercase`".
+#[test]
+fn contains_is_a_query_string_over_every_keys_folded_subfield() {
+    let [body] = contains().try_into().unwrap();
+    let query = &body["query"]["bool"]["must"][0]["query_string"];
+    assert_eq!(query["query"], json!("*excav*"));
+    assert_eq!(query["fields"], json!(["name.*.keyword_lowercase"]));
 }
 }
 
@@ -82,7 +140,7 @@ const LEVEL: &[FieldSpec] = &[FieldSpec {
 
 const _: () = Localized::__flusso_check(LEVEL);
 
-// ANCHOR: plugin
+// ANCHOR: skill_copy
 #[derive(serde::Deserialize, FlussoRoot)]
 #[flusso(index = "products")]
 struct Product {
@@ -91,7 +149,7 @@ struct Product {
     codes: Option<HashMap<String, Option<String>>>,  // map<keyword> → KeywordMap (nullable)
     prices: Option<HashMap<String, Option<f64>>>,    // map<double>  → NumberMap
 }
-// ANCHOR_END: plugin
+// ANCHOR_END: skill_copy
 
 #[test]
 fn the_map_examples_read_a_null_value() {

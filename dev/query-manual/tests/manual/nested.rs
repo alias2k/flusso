@@ -1,5 +1,8 @@
 //! `docs/src/query/nested.md`.
-use flusso_query::{AsQuery, Client, FlussoFragment, FlussoRoot, Query, Sortable};
+use flusso_query::{Client, FlussoFragment, FlussoRoot};
+use serde_json::json;
+
+use crate::stub::{find, stub};
 
 #[derive(serde::Deserialize, FlussoRoot)]
 #[flusso(index = "users")]
@@ -13,6 +16,7 @@ struct Order {
 }
 
 // ANCHOR: scope
+use flusso_query::{AsQuery, Query};
 use flusso_user_query::Orders;
 
 fn big_delivered() -> Query<Orders> {
@@ -31,6 +35,8 @@ User::query().filter(q).send(&client).await?;
 
 async fn filter_of(client: Client) -> crate::Fallible {
 // ANCHOR: of
+use flusso_query::Sortable;
+
 let page = User::query()
     .filter(User::orders().any(Orders::status().eq("delivered")))     // by
     .filter_nested(                                                   // of
@@ -47,4 +53,30 @@ for hit in &page.hits {
 }
 // ANCHOR_END: of
     Ok(())
+}
+
+/// "`User::orders().any(child)` … returns a `Query<Root>`, a nested clause at
+/// the `orders` path."
+#[tokio::test]
+async fn a_lifted_child_query_is_a_nested_clause_at_the_orders_path() {
+    let (client, sent) = stub().await;
+    filter_by(client).await.unwrap();
+    let body = sent.only().json();
+    let nested = find(&body, "nested");
+    assert_eq!(nested.len(), 1, "{body}");
+    assert_eq!(nested[0]["path"], json!("orders"));
+    assert_eq!(find(nested[0], "orders.total"), [&json!({ "gt": 100 })]);
+}
+
+/// `filter_nested` asks for the matching orders through `inner_hits`, newest
+/// first, at most five.
+#[tokio::test]
+async fn filter_nested_asks_for_the_matching_children_through_inner_hits() {
+    let (client, sent) = stub().await;
+    filter_of(client).await.unwrap();
+    let body = sent.only().json();
+    let inner_hits = find(&body, "inner_hits");
+    assert_eq!(inner_hits.len(), 1, "{body}");
+    assert_eq!(inner_hits[0]["size"], json!(5));
+    assert_eq!(inner_hits[0]["sort"], json!([{ "orders.placedAt": { "order": "desc" } }]));
 }

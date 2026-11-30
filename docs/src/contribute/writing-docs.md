@@ -33,7 +33,9 @@ Every Rust block in `docs/src/query/` is compiled code. It lives in `dev/query-m
 \{{#include ../../../dev/query-manual/tests/manual/sorting.rs:builder}}
 ```
 
-The examples compile against that crate's own `flusso.toml`, the manual's example store; an example needing a field the store lacks adds it there. One that talks to a cluster sits in a function nothing calls. `cargo nextest run -p flusso-query-manual` compiles them all and fails on a Rust block that isn't such an include, unless the guard's `ALLOWED` list names it with its reason (generated code shown as signatures, the shape of a library type).
+The examples compile against that crate's own `flusso.toml`, the manual's example store; an example needing a field the store lacks adds it there. Each block carries the `use` lines a reader needs to paste it, unless the page states the import in prose right there. One that talks to a cluster sits in a function nothing calls. Where the page says what an example does ("this builds `created_at desc, id asc`"), a test runs that example as written against a local stand-in for OpenSearch and checks what it sent: a wrong example that still compiles fails too.
+
+`cargo nextest run -p flusso-query-manual` compiles them all, runs those checks, and fails on a Rust block that isn't such an include, unless the guard's `ALLOWED` list names it by the hash of its text with its reason (generated code shown as signatures, the shape of a library type). It finds code blocks as mdBook does: any fence, inside lists and quotes, `rust` or `rs` in any case, in any subfolder.
 
 ## Where the book is published
 

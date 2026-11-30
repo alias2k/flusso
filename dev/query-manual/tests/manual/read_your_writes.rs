@@ -1,7 +1,7 @@
 //! `docs/src/query/read-your-writes.md`.
 use diesel::pg::Pg;
 use diesel_async::AsyncConnection;
-use flusso_query::{Client, Error, FlussoRoot};
+use flusso_query::{Client, FlussoRoot};
 
 #[derive(serde::Deserialize, FlussoRoot)]
 #[flusso(index = "users")]
@@ -42,6 +42,14 @@ let position = position::diesel_async::current(&mut conn).await?;   // then the 
     Ok(())
 }
 
+/// The page's table names the sync driver's call too.
+fn sync_position<C>(conn: &mut C) -> crate::Fallible<String>
+where
+    C: diesel::Connection<Backend = Pg> + diesel::connection::LoadConnection,
+{
+    Ok(flusso_query::position::diesel::current(conn)?)
+}
+
 async fn fenced(client: Client, position: String, id: i32, team: String) -> crate::Fallible {
 // ANCHOR: fenced
 let fresh = client.after(&position);
@@ -70,6 +78,8 @@ fn respond_accepted() {}
 
 async fn timeout(client: Client, position: String, id: i32) -> crate::Fallible {
 // ANCHOR: timeout
+use flusso_query::Error;
+
 match User::get(&client.after(&position), id).await {
     Ok(user) => respond(user),
     Err(Error::FenceTimeout { .. }) => respond_accepted(),   // saved; the index will catch up

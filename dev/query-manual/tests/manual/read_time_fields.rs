@@ -1,10 +1,9 @@
 //! `docs/src/query/read-time-fields.md`.
-use flusso_query::chrono::{DateTime, Utc};
-use flusso_query::rules::Rules;
-use flusso_query::{Client, FlussoRoot, FlussoValue, Sortable};
-use serde::Deserialize;
+use flusso_query::{Client, FlussoRoot, FlussoValue};
 
-#[derive(Clone, Copy, PartialEq, PartialOrd, serde::Serialize, Deserialize, FlussoValue)]
+use crate::stub::stub;
+
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize, FlussoValue)]
 #[serde(rename_all = "lowercase")]
 #[flusso(keyword)]
 enum ContractState {
@@ -17,6 +16,9 @@ enum ContractState {
 }
 
 // ANCHOR: context
+use flusso_query::chrono::{DateTime, Utc};
+use serde::Deserialize;
+
 #[derive(Clone)]
 struct Viewing { now: DateTime<Utc>, viewer: String, rate: f64 }
 
@@ -40,6 +42,8 @@ let one = Contract::get(&cx, &client, "c1").await?;
 }
 
 // ANCHOR: rules
+use flusso_query::rules::Rules;
+
 fn visible_state(cx: &Viewing) -> Rules<ContractState> {
     let doc = Contract::doc();
     Rules::when(doc.signed_at().missing())
@@ -52,8 +56,10 @@ fn visible_state(cx: &Viewing) -> Rules<ContractState> {
 }
 // ANCHOR_END: rules
 
-async fn rule_field(cx: Viewing, client: Client) -> crate::Fallible {
+async fn rule_field(cx: Viewing, client: Client) -> crate::Fallible<Vec<(ContractState, u64)>> {
 // ANCHOR: rule_field
+use flusso_query::Sortable;
+
 let state = Contract::state(&cx);                    // the rule field, for this context
 
 Contract::query(&cx)
@@ -61,9 +67,9 @@ Contract::query(&cx)
     .sort(state.asc())
     .send(&client).await?;                           // every hit's `state` is decided too
 
-let tabs = state.counts(&Contract::query(&cx), &client).await?;   // [(Draft, 3), (Closed, 12), …]
+let tabs = state.counts(&Contract::query(&cx), &client).await?;   // [(Active, 12), (Suspended, 1), …]
 // ANCHOR_END: rule_field
-    Ok(())
+    Ok(tabs)
 }
 
 // ANCHOR: computed
@@ -74,3 +80,21 @@ fn days_left(term: &Term, cx: &Viewing) -> i64 {
     (term.ends_at - cx.now).num_days()
 }
 // ANCHOR_END: computed
+
+/// "Without it the order is the `variants:` of the stored `enum` field it
+/// replaces, followed by every other fixed value in the order the rules name
+/// them": counted in one `_msearch`, one search per value.
+#[tokio::test]
+async fn counts_come_in_the_stored_variants_then_the_values_the_rules_name() {
+    use ContractState::{Active, Closed, Draft, Expiring, Suspended, Terminated};
+
+    let (client, sent) = stub().await;
+    let cx = Viewing { now: DateTime::<Utc>::UNIX_EPOCH, viewer: "u1".to_owned(), rate: 1.0 };
+    let tabs = rule_field(cx, client).await.unwrap();
+    let order: Vec<ContractState> = tabs.into_iter().map(|(state, _)| state).collect();
+    assert_eq!(order, [Active, Suspended, Terminated, Draft, Closed, Expiring]);
+    let all = sent.all();
+    assert_eq!(all.len(), 2, "{all:?}");
+    assert!(all[1].line.contains("/_msearch"), "{all:?}");
+    assert_eq!(all[1].lines().len(), 2 * order.len());
+}
