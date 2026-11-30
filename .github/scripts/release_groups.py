@@ -304,9 +304,12 @@ def schema_order(tags: list[str]) -> list[str]:
 # ─── git ──────────────────────────────────────────────────────────────────────
 
 
-def git(root: pathlib.Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
-    """Run git in `root`; with `check`, a failure raises `CommandFailed` carrying git's own message."""
-    done = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True)
+def git(root: pathlib.Path, *args: str, check: bool = True, env: dict | None = None) -> subprocess.CompletedProcess:
+    """Run git in `root`, `env` laid over the environment; with `check`, a failure raises
+    `CommandFailed` carrying git's own message."""
+    done = subprocess.run(
+        ["git", "-C", str(root), *args], capture_output=True, text=True, env={**os.environ, **(env or {})}
+    )
     if check and done.returncode != 0:
         output = (done.stderr or done.stdout).strip()
         raise CommandFailed(f"`git {' '.join(args)}` failed ({done.returncode}): {output}")
@@ -702,7 +705,9 @@ def tag_and_release(
     another commit it stops the run; a release that exists is kept. Only the binary crate's
     release may become "latest", and only at the highest version.
     """
-    name_option, email_option = f"user.name={tagger[0]}", f"user.email={tagger[1]}"
+    # The tagger of an annotated tag is git's committer identity, whose environment variables win
+    # over any configuration, so they are what is set.
+    identity = {"GIT_COMMITTER_NAME": tagger[0], "GIT_COMMITTER_EMAIL": tagger[1]}
     workspace = crates(root)
     listed = git(root, "ls-remote", "--tags", remote).stdout
     remote_tags = tag_names(listed)
@@ -713,7 +718,7 @@ def tag_and_release(
                 raise Refused(f"`{tag}` exists on {remote} at another commit; it is never moved")
             print(f"{tag} exists at {sha[:12]}; kept")
         else:
-            git(root, "-c", name_option, "-c", email_option, "tag", "-f", "-a", tag, "-m", tag, sha)
+            git(root, "tag", "-f", "-a", tag, "-m", tag, sha, env=identity)
             git(root, "push", remote, f"refs/tags/{tag}")
             print(f"pushed {tag}")
         if subprocess.run(["gh", "release", "view", tag], capture_output=True, cwd=root).returncode == 0:
