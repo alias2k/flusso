@@ -2452,6 +2452,53 @@ fn sort_builder_umbrella_accepts_a_consumer_request_enum() {
     );
 }
 
+// Regression: #525.
+#[test]
+fn sort_builder_takes_every_direction_form_bare_or_optional() {
+    enum Dir {
+        Asc,
+        Desc,
+    }
+    impl From<Dir> for OrderBy {
+        fn from(dir: Dir) -> Self {
+            match dir {
+                Dir::Asc => OrderBy::asc(),
+                Dir::Desc => OrderBy::desc().missing_first(),
+            }
+        }
+    }
+
+    let sorts = SortBuilder::new()
+        .by(User::order_count(), Dir::Desc)
+        .by(User::email(), Some(Dir::Asc))
+        .by(User::full_name(), None::<Dir>)
+        .by(Order::status(), SortOrder::Asc)
+        .by(Order::placed_at(), Some(SortOrder::Desc))
+        .by(Package::weight(), OrderBy::desc().missing_last())
+        .by(Keyword::<Root>::at("city"), Some(OrderBy::asc()))
+        .build();
+
+    let rendered: Vec<_> = sorts.iter().map(Sort::to_value).collect();
+    assert_eq!(
+        rendered,
+        vec![
+            json!({ "orderCount": { "order": "desc", "missing": "_first" } }),
+            json!({ "email": { "order": "asc" } }),
+            json!({ "orders.status": {
+                "order": "asc", "mode": "min", "nested": { "path": "orders" }
+            } }),
+            json!({ "orders.placedAt": {
+                "order": "desc", "mode": "max", "nested": { "path": "orders" }
+            } }),
+            json!({ "orders.shipping.packages.weight": {
+                "order": "desc", "mode": "max", "missing": "_last",
+                "nested": { "path": "orders", "nested": { "path": "orders.shipping.packages" } }
+            } }),
+            json!({ "city": { "order": "asc" } }),
+        ]
+    );
+}
+
 #[test]
 fn sort_builder_score_if_and_dedup_and_fallback() {
     // score_if(false) adds nothing; a repeated key is deduped (first wins); the

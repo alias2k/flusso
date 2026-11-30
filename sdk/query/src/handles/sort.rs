@@ -778,20 +778,14 @@ impl From<SortOrder> for OrderBy {
 /// The optionality carrier for [`SortBuilder::by`]: an absent order skips the
 /// field. A local newtype because coherence forbids `impl From<…> for Option<_>`.
 ///
-/// `SortOrder`, `OrderBy`, and — via the umbrella impl — `Option<T: Into<OrderBy>>`
-/// all flow in, so a consumer's `Option<MyDir>` self-skips on `None` after one
-/// `impl From<MyDir> for OrderBy`.
+/// Anything `Into<OrderBy>` flows in, bare or in an `Option`: a [`SortOrder`],
+/// an [`OrderBy`], or a consumer's own direction enum after one
+/// `impl From<MyDir> for OrderBy`. A `None` skips the field.
 #[derive(Debug, Clone)]
 pub struct MaybeOrderBy(Option<OrderBy>);
 
-impl From<OrderBy> for MaybeOrderBy {
-    fn from(order: OrderBy) -> Self {
-        Self(Some(order))
-    }
-}
-
-impl From<SortOrder> for MaybeOrderBy {
-    fn from(order: SortOrder) -> Self {
+impl<T: Into<OrderBy>> From<T> for MaybeOrderBy {
+    fn from(order: T) -> Self {
         Self(Some(order.into()))
     }
 }
@@ -838,9 +832,10 @@ impl SortBuilder {
     }
 
     /// Sort by a field — or by a map key with fallback
-    /// (`Type::field().sort_key("it").or("en")`). `dir` accepts a [`SortOrder`],
-    /// an [`OrderBy`], or an `Option` of either (a `None` skips it), so a
-    /// request's `Option<dir>` flows straight in. Nesting-aware: a field (or map)
+    /// (`Type::field().sort_key("it").or("en")`). `dir` accepts anything
+    /// `Into<OrderBy>` (a [`SortOrder`], an [`OrderBy`], your own direction
+    /// enum), bare or in an `Option` (a `None` skips it), so a request's
+    /// `Option<dir>` flows straight in. Nesting-aware: a field (or map)
     /// inside `nested` arrays renders the right `nested` chain from its scope.
     ///
     /// Map-key sorts render a `_script` sort but dedup on the field path, so
