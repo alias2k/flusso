@@ -711,7 +711,16 @@ def has_tag(root: pathlib.Path, tag: str) -> bool:
 
 
 def has_release(tag: str) -> bool:
-    return subprocess.run(["gh", "release", "view", tag], capture_output=True).returncode == 0
+    """Whether the GitHub release `tag` exists (in `GITHUB_REPOSITORY` when set); any answer but
+    "not found" is an error, never a missing release."""
+    repo = os.environ.get("GITHUB_REPOSITORY")
+    shown = subprocess.run(["gh", "release", "view", tag, *(["--repo", repo] if repo else [])],
+                           capture_output=True, text=True)
+    if shown.returncode == 0:
+        return True
+    if "not found" in shown.stderr.lower():
+        return False
+    raise CommandFailed(f"`gh release view {tag}` failed: {shown.stderr.strip() or shown.returncode}")
 
 
 def pending(root: pathlib.Path, metadata: dict, only: str | None = None, published=None,

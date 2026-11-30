@@ -424,6 +424,30 @@ class Button(unittest.TestCase):
 
             self.assertEqual(rg.pending(repo.root, METADATA, published=lambda *_: True, released=lambda _: True), [])
 
+    def test_a_release_lookup_that_fails_is_an_error_not_a_missing_release(self) -> None:
+        with tempfile.TemporaryDirectory() as base:
+            bin_dir = pathlib.Path(base)
+            path = os.environ["PATH"]
+            repository = os.environ.get("GITHUB_REPOSITORY")
+            os.environ["PATH"] = f"{bin_dir}{os.pathsep}{path}"
+            try:
+                os.environ.pop("GITHUB_REPOSITORY", None)
+                write_script(bin_dir, "gh", 'echo "release not found" >&2; exit 1\n')
+                self.assertFalse(rg.has_release("flusso-cli-v0.19.1"))
+                write_script(bin_dir, "gh", 'echo "HTTP 401: Bad credentials" >&2; exit 1\n')
+                with self.assertRaisesRegex(rg.CommandFailed, "Bad credentials"):
+                    rg.has_release("flusso-cli-v0.19.1")
+                write_script(bin_dir, "gh", 'echo "$*" > "$(dirname "$0")/args"\n')
+                os.environ["GITHUB_REPOSITORY"] = "alias2k/flusso"
+                self.assertTrue(rg.has_release("flusso-cli-v0.19.1"))
+                self.assertEqual((bin_dir / "args").read_text().split(), ["release", "view", "flusso-cli-v0.19.1",
+                                                                          "--repo", "alias2k/flusso"])
+            finally:
+                os.environ["PATH"] = path
+                os.environ.pop("GITHUB_REPOSITORY", None)
+                if repository is not None:
+                    os.environ["GITHUB_REPOSITORY"] = repository
+
     def test_one_group_can_be_asked_for_alone(self) -> None:
         with Repo("0.19.1") as repo:
             found = rg.pending(repo.root, METADATA, "query", published=lambda *_: False, released=lambda _: False)
