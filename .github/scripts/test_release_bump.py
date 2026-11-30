@@ -97,6 +97,24 @@ class Line:
     def version(self, name: str) -> str:
         return rg.crates(self.root)[name].version
 
+    def set_root(self, tables: str, message: str = "chore: workspace") -> None:
+        """Write the root manifest's workspace tables after its `[workspace]` members, and commit."""
+        root = self.root / "Cargo.toml"
+        members = root.read_text().split("\n\n")[0]
+        root.write_text(members + "\n\n" + tables)
+        self.git("add", "-A")
+        self.git("commit", "-qm", message)
+
+    def inherit(self, manifest: str, table: str, dependency: str) -> None:
+        path = self.root / manifest
+        path.write_text(path.read_text() + f"\n[{table}]\n{dependency}.workspace = true\n")
+        self.git("commit", "-qam", f"chore: {manifest} inherits {dependency}")
+
+    def retag(self) -> None:
+        """Tag every crate's current version again at HEAD, as if it were released here."""
+        for name, _ in CRATES.values():
+            self.git("tag", "-f", "-a", f"{name}-v{self.version(name)}", "-m", "release")
+
     def changelog(self, path: str) -> str:
         return (self.root / path / "CHANGELOG.md").read_text()
 
@@ -293,6 +311,117 @@ class PullRequest(unittest.TestCase):
 
         self.assertEqual(run.returncode, 1)
         self.assertIn("::error::`main` is no release branch", run.stdout)
+
+
+class WhatCounts(unittest.TestCase):
+    """What a commit must change to move a group: what the crate publishes, or what the binaries ship."""
+
+    def bumped(self, line: Line) -> dict[str, str]:
+        return {item.group: str(item.version) for item in line.bump()}
+
+    def test_a_file_the_manifest_excludes_bumps_nothing(self) -> None:
+        with Line() as line:
+            manifest = line.root / "sdk/query/Cargo.toml"
+            manifest.write_text(manifest.read_text().replace('version = "0.19.0"\n', 'version = "0.19.0"\nexclude = ["tests/fixtures"]\n', 1))
+            line.git("commit", "-qam", "chore: exclude the fixtures")
+            line.git("tag", "-f", "-a", "flusso-query-v0.19.0", "-m", "release")
+            line.git("tag", "-f", "-a", "flusso-query-derive-v0.19.0", "-m", "release")
+            line.commit("sdk/query/tests/fixtures/tls/cert.pem", "test(query): a new certificate")
+
+            self.assertEqual(self.bumped(line), {})
+
+    def test_with_an_include_list_only_the_files_it_names_count(self) -> None:
+        with Line() as line:
+            manifest = line.root / "apps/cli/Cargo.toml"
+            manifest.write_text(manifest.read_text().replace('version = "0.19.0"\n', 'version = "0.19.0"\ninclude = ["src/**", "Cargo.toml"]\n', 1))
+            line.git("commit", "-qam", "chore: include")
+            for name in ("flusso-cli",):
+                line.git("tag", "-f", "-a", f"{name}-v0.19.0", "-m", "release")
+            line.commit("apps/cli/notes.md", "docs(cli): notes outside the package")
+            self.assertEqual(self.bumped(line), {})
+
+            line.commit("apps/cli/src/main.rs", "fix(cli): a flag")
+            self.assertEqual(self.bumped(line), {"cli": "0.19.1"})
+
+    def test_a_document_the_package_carries_counts(self) -> None:
+        with Line() as line:
+            line.commit("apps/cli/ADOPTIONS.md", "fix(cli): adopt flusso-kernel 0.19.1 (a fix)")
+
+            self.assertEqual(self.bumped(line), {"cli": "0.19.1"})
+
+    def test_a_workspace_dependency_reaches_exactly_the_crates_inheriting_it(self) -> None:
+        with Line() as line:
+            line.inherit("sdk/query-derive/Cargo.toml", "dependencies", "serde")
+            line.inherit("apps/cli/Cargo.toml", "dev-dependencies", "serde")
+            line.set_root('[workspace.dependencies]\nserde = "1.0.200"\n')
+            line.retag()
+            line.set_root('[workspace.dependencies]\nserde = "1.0.228"\n', "chore(deps): bump serde")
+
+            self.assertEqual(self.bumped(line), {"query": "0.19.1"})
+            self.assertIn("- *(deps)* bump serde", line.changelog("sdk/query-derive"))
+
+    def test_a_workspace_package_key_reaches_the_crates_inheriting_it(self) -> None:
+        with Line() as line:
+            manifest = line.root / "libs/kernel/Cargo.toml"
+            manifest.write_text(manifest.read_text().replace("[package]\n", "[package]\nrust-version.workspace = true\n", 1))
+            line.set_root('[workspace.package]\nrust-version = "1.85"\n')
+            line.retag()
+            line.set_root('[workspace.package]\nrust-version = "1.88"\n', "chore: raise the minimum Rust")
+
+            self.assertEqual(self.bumped(line), {"libs": "0.19.1"})
+
+    def test_a_release_profile_counts_for_the_binary(self) -> None:
+        with Line() as line:
+            line.set_root('[profile.release]\nlto = "thin"\n', "perf: thin LTO")
+
+            self.assertEqual(self.bumped(line), {"cli": "0.19.1"})
+
+    def test_an_external_package_in_the_lock_counts_for_the_binary_and_a_member_version_does_not(self) -> None:
+        with Line() as line:
+            lock = line.root / "Cargo.lock"
+            lock.write_text(lock.read_text() + '\n[[package]]\nname = "openssl"\nversion = "0.10.70"\n'
+                            'source = "registry+https://github.com/rust-lang/crates.io-index"\n')
+            line.git("commit", "-qam", "chore: lock")
+            line.retag()
+            lock.write_text(lock.read_text().replace('name = "flusso-kernel"\nversion = "0.19.0"', 'name = "flusso-kernel"\nversion = "0.19.9"'))
+            line.git("commit", "-qam", "chore: a member version only")
+            self.assertEqual(self.bumped(line), {})
+
+            lock.write_text(lock.read_text().replace('version = "0.10.70"', 'version = "0.10.72"'))
+            line.git("commit", "-qam", "fix(deps): openssl 0.10.72 for an advisory")
+            self.assertEqual(self.bumped(line), {"cli": "0.19.1"})
+            self.assertIn("openssl 0.10.72 for an advisory", line.changelog("apps/cli"))
+
+    def test_the_toolchain_counts_for_the_binary(self) -> None:
+        with Line() as line:
+            line.commit("rust-toolchain.toml", "chore: a newer toolchain")
+
+            self.assertEqual(self.bumped(line), {"cli": "0.19.1"})
+
+
+class PullRequestLinks(unittest.TestCase):
+    def test_an_entry_links_the_pull_request_that_merged_it(self) -> None:
+        with Line() as line:
+            line.git("switch", "-q", "-c", "fix/sort")
+            line.commit("sdk/query/lib.rs", "fix(query): a sort keeps its default")
+            line.git("switch", "-q", "release/0.19")
+            line.git("merge", "-q", "--no-ff", "fix/sort", "-m", "Merge pull request #520 from alias2k/fix/sort")
+            line.commit("sdk/query/lib.rs", "fix(query): pushed straight to the line")
+
+            line.bump()
+
+            text = line.changelog("sdk/query")
+            self.assertIn("- *(query)* a sort keeps its default ([#520](https://github.com/alias2k/flusso/pull/520))", text)
+            self.assertIn("- *(query)* pushed straight to the line\n", text)
+
+    def test_a_feat_commit_on_a_line_is_flagged(self) -> None:
+        with Line() as line:
+            line.commit("sdk/query/lib.rs", "feat(query): a new handle")
+
+            text = bump.body("release/0.19", line.bump(), REPO_URL)
+
+        self.assertIn("> [!NOTE]", text)
+        self.assertIn("query / flusso-query: a new handle", text)
 
 
 if __name__ == "__main__":

@@ -184,13 +184,18 @@ class Branches(unittest.TestCase):
     def test_main_on_the_newest_line_fails_asking_for_the_next_minor(self) -> None:
         with Workspace(ALIGNED) as workspace:
             [problem] = workspace.problems("main", [(0, 18), (0, 19)])
-        self.assertIn("`release/0.19` exists", problem)
+        self.assertIn("`release/0.19` is the newest line", problem)
         self.assertIn("bump `main` to 0.20.0", problem)
 
     def test_main_behind_the_newest_line_fails(self) -> None:
         with Workspace(ALIGNED) as workspace:
             [problem] = workspace.problems("main", [(0, 20)])
         self.assertIn("0.21.0", problem)
+
+    def test_main_two_minors_past_the_newest_line_fails(self) -> None:
+        with Workspace(ALIGNED) as workspace:
+            [problem] = workspace.problems("main", [(0, 17)])
+        self.assertIn("holds 0.18.*", problem)
 
     def test_main_on_another_major_fails(self) -> None:
         crates = {path: (name, "1.0.0", group) for path, (name, _, group) in ALIGNED.items()}

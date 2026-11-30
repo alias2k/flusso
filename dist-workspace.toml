@@ -25,7 +25,20 @@ create-release = false
 # the only dist-able package; dist's default trigger glob would fire the Release
 # workflow on every library tag too (building nothing, then failing the empty
 # upload). release.yml is edited by hand: the trigger narrowed to the stable
-# flusso-cli tag, a workflow_call for nightlies and candidates, `--latest` on
-# the host step. dist must skip its "release.yml is out of date" self-check,
-# which otherwise rejects those edits at `dist host`.
+# flusso-cli tag, a workflow_call for nightlies and candidates and a
+# workflow_dispatch to attach binaries to an existing release, setup-python for
+# the release scripts, `--latest` on the host step, and the `binaries uploaded`
+# job. dist must skip its "release.yml is out of date" self-check, which
+# otherwise rejects those edits at `dist host`; nothing in CI runs
+# `dist generate --check`, so re-apply the edits by hand after a `dist generate`.
 allow-dirty = ["ci"]
+
+# The runner each target builds on. dist 0.32 defaults aarch64-apple-darwin to
+# `macos-14`, which GitHub no longer offers: the leg was cancelled at start and
+# no release since 0.15.1 got its binaries (issue #532). The labels are GitHub's
+# standard runners as listed in actions/runner-images (`macos-15` is arm64,
+# `macos-15-intel` x64); dist reads this table when it plans, so release.yml
+# needs no change for it.
+[dist.github-custom-runners]
+aarch64-apple-darwin = "macos-15"
+x86_64-apple-darwin = "macos-15-intel"

@@ -10,6 +10,7 @@ name: docker
 #   X.Y      always: a tag is only ever pushed for the newest patch of its line
 #   latest   only when X.Y.Z is the highest stable flusso-cli version tagged, so a
 #            patch of an older line (0.18.2 after 0.19.0) leaves `latest` alone
+#   sha-<short>  always (a nightly or a candidate never pushes one)
 #
 # A manual run (`workflow_dispatch`, no tag) pushes `dev` + `sha-<short>`.
 
@@ -61,4 +62,5 @@ jobs:
       version: ${{ needs.prepare.outputs.version }}
       tags: ${{ needs.prepare.outputs.tags }}
       environment: release
+      sha-tag: true
     secrets: inherit

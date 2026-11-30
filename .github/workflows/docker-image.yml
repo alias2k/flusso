@@ -2,7 +2,7 @@ name: docker image
 
 # Builds the registry-ready `runtime` image from the Dockerfile at the caller's
 # commit and pushes it to GitHub Container Registry (ghcr.io) and Docker Hub
-# (docker.io) under the tags the caller names, plus `sha-<short>`. Called by
+# (docker.io) under the tags the caller names, plus `sha-<short>` when asked. Called by
 # docker.yml (a release) and prerelease.yml (a nightly or a candidate); the
 # callers decide the tags, this workflow only builds and pushes.
 #
@@ -28,6 +28,13 @@ on:
           no crates.io token.
         required: true
         type: string
+      sha-tag:
+        description: >-
+          Also push `sha-<short>`. A release does; a nightly or a candidate does
+          not, or one built from a release's commit would take that tag over.
+        required: false
+        type: boolean
+        default: true
 
 env:
   REGISTRY: ghcr.io
@@ -153,18 +160,19 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      # One `type=raw` per requested tag, plus the immutable `sha-<short>`.
+      # One `type=raw` per requested tag, plus `sha-<short>` when asked.
       - name: Tag list
         id: tags
         env:
           TAGS: ${{ inputs.tags }}
+          SHA_TAG: ${{ inputs.sha-tag }}
         run: |
           {
             echo 'list<<EOF'
             while IFS= read -r tag; do
-              [ -n "$tag" ] && echo "type=raw,value=$tag"
+              if [ -n "$tag" ]; then echo "type=raw,value=$tag"; fi
             done <<< "$TAGS"
-            echo 'type=sha,format=short'
+            if [ "$SHA_TAG" = true ]; then echo 'type=sha,format=short'; fi
             echo 'EOF'
           } >> "$GITHUB_OUTPUT"
 

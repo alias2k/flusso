@@ -5,13 +5,17 @@ name: publish
 # docs/src/contribute/releasing.md; the rules are .github/scripts/release_groups.py.
 #
 #   verify   Refuses the tag unless its commit is on `release/X.Y`, the group's
-#            manifests there hold exactly that version, the version rules hold,
-#            every required check of `release/X.Y` passed on that commit, and every
-#            crate of another group it depends on is on crates.io at that version.
+#            manifests there hold exactly that version, no crate of the group is
+#            already tagged or on crates.io at that version from another commit,
+#            the version rules hold, every required check of `release/X.Y`
+#            passed on that commit, and every crate of another group it depends
+#            on is on crates.io (not yanked) at that version.
 #   publish  The group's crates to crates.io, a dependency before its dependents,
 #            each version already there skipped, so a failed run can be re-run.
-#            In the `release` environment, which holds CARGO_REGISTRY_TOKEN and
-#            whose deployment rules must allow these tags.
+#            In the `release` environment, which holds CARGO_REGISTRY_TOKEN, whose
+#            deployment rules must allow these tags, and whose required reviewer
+#            approves every publish (this workflow file comes from the tagged
+#            commit, so `verify` alone gates nothing an edited copy skips).
 #   tag      The per-crate tags (`flusso-cli-v0.19.1`, …), one push each and
 #            authenticated as the release GitHub App, so they start what a release
 #            starts: docker.yml and release.yml on `flusso-cli-v*`, pages.yml on
@@ -29,10 +33,14 @@ on:
       - 'cli-v[0-9]+.[0-9]+.[0-9]+'
       - 'query-v[0-9]+.[0-9]+.[0-9]+'
 
-# One release at a time, never cancelled: a cancelled publish would leave a group
-# half on crates.io (a re-run finishes it).
+# One run per tag, never cancelled: GitHub keeps one pending run per group and
+# cancels an older pending one, so a shared group would drop a tag pushed while
+# two others wait. Tags of different groups run at once; a group whose
+# dependency group is not on crates.io yet is refused by `verify` and re-run
+# once it is. A cancelled publish leaves a group half on crates.io; a re-run of
+# the same tag finishes it.
 concurrency:
-  group: publish
+  group: publish-${{ github.ref }}
   cancel-in-progress: false
 
 permissions: {}
@@ -100,8 +108,9 @@ jobs:
     name: tag the crates and create the releases
     needs: [verify, publish]
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
+    # Everything here pushes and writes with the App's token; the workflow
+    # token needs nothing.
+    permissions: {}
     steps:
       # The release App (repository variable RELEASE_PLZ_APP_CLIENT_ID, secret
       # RELEASE_PLZ_APP_PRIVATE_KEY; the App needs contents: write). Its pushes
@@ -117,14 +126,17 @@ jobs:
         with:
           token: ${{ steps.app-token.outputs.token }}
 
+      # The tags are annotated and made by the App's bot user, which pushes them.
       - name: Push the per-crate tags and create the releases
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP: ${{ steps.app-token.outputs.app-slug }}
           GROUP: ${{ needs.verify.outputs.group }}
           VERSION: ${{ needs.verify.outputs.version }}
         run: |
           set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          bot="${APP}[bot]"
+          id=$(gh api "users/${bot}" --jq .id)
           python3 .github/scripts/release_groups.py tag-and-release \
-            --group "$GROUP" --version "$VERSION" --sha "$GITHUB_SHA"
+            --group "$GROUP" --version "$VERSION" --sha "$GITHUB_SHA" \
+            --tagger-name "$bot" --tagger-email "${id}+${bot}@users.noreply.github.com"

@@ -7,12 +7,14 @@ publish order runs over `fixtures/release/metadata.json`, the workspace's real `
 --no-deps` output cut to the fields read. `cargo`, `gh` and the crates.io index are stood in for by
 scripts on the PATH and a `file://` index.
 """
+import io
 import json
 import os
 import pathlib
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 
@@ -89,6 +91,7 @@ def check_run(name: str, conclusion: str | None, run_id: int, status: str = "com
     return {"id": run_id, "name": name, "status": status, "conclusion": conclusion, "app": {"id": app}}
 
 
+TAGGER = ("flusso release", "release@example.invalid")
 PASSED = [check_run("clippy + tests", "success", 1), check_run("manual (build + links)", "skipped", 2)]
 
 
@@ -242,10 +245,15 @@ class Checks(unittest.TestCase):
 class CheckTag(unittest.TestCase):
     """`check_tag` over a repository whose `origin/release/0.19` is its `main`."""
 
-    def check(self, repo: Repo, tag: str, sha: str | None = None, rules=RULES, runs=PASSED, published=None) -> tuple:
+    def check(self, repo: Repo, tag: str, sha: str | None = None, rules=RULES, runs=PASSED,
+              available=None, published=None, commit_of=None) -> tuple:
         run(repo.root, "git", "update-ref", "refs/remotes/origin/release/0.19", "HEAD")
-        return rg.check_tag(repo.root, tag, sha or repo.head(), rules, runs, METADATA,
-                            published=published or (lambda name, version: True))
+        return rg.check_tag(
+            repo.root, tag, sha or repo.head(), rules, runs, METADATA,
+            published=published or (lambda name, version: False),
+            available=available or (lambda name, version: True),
+            commit_of=commit_of or (lambda name, version: None),
+        )
 
     def test_a_tag_on_its_line_with_its_version_and_passing_checks_releases(self) -> None:
         with Repo("0.19.1") as repo:
@@ -256,7 +264,7 @@ class CheckTag(unittest.TestCase):
             run(repo.root, "git", "update-ref", "refs/remotes/origin/release/0.19", "HEAD")
             with self.assertRaisesRegex(rg.Refused, "no `release/0.18` branch"):
                 rg.check_tag(repo.root, "query-v0.18.1", repo.head(), RULES, PASSED, METADATA,
-                             published=lambda *_: True)
+                             published=lambda *_: False, available=lambda *_: True)
 
     def test_a_commit_off_the_line_is_refused(self) -> None:
         with Repo("0.19.1") as repo:
@@ -264,7 +272,7 @@ class CheckTag(unittest.TestCase):
             run(repo.root, "git", "commit", "-q", "--allow-empty", "-m", "on main only")
             with self.assertRaisesRegex(rg.Refused, "not on `release/0.19`"):
                 rg.check_tag(repo.root, "query-v0.19.1", repo.head(), RULES, PASSED, METADATA,
-                             published=lambda *_: True)
+                             published=lambda *_: False, available=lambda *_: True)
 
     def test_a_version_the_manifests_do_not_hold_is_refused(self) -> None:
         with Repo("0.19.1") as repo:
@@ -289,7 +297,77 @@ class CheckTag(unittest.TestCase):
     def test_a_dependency_of_another_group_not_on_crates_io_is_refused(self) -> None:
         with Repo("0.19.1", {"flusso-kernel": "0.19.2", "flusso-config": "0.19.2"}) as repo:
             with self.assertRaisesRegex(rg.Refused, "flusso-config 0.19.2 \\(`libs-v0.19.2`\\)"):
-                self.check(repo, "query-v0.19.1", published=lambda name, version: name != "flusso-config")
+                self.check(repo, "query-v0.19.1", available=lambda name, version: name != "flusso-config")
+
+    def test_a_dependency_published_then_yanked_is_missing(self) -> None:
+        with Repo("0.19.1") as repo:
+            os.environ["RELEASE_INDEX_URL"] = self.index_with_yanked(repo.root.parent)
+            try:
+                self.assertFalse(rg.is_available("flusso-config", "0.19.1"))
+                self.assertTrue(rg.is_published("flusso-config", "0.19.1"))
+                self.assertTrue(rg.is_available("flusso-config", "0.19.0"))
+            finally:
+                del os.environ["RELEASE_INDEX_URL"]
+
+    def index_with_yanked(self, base: pathlib.Path) -> str:
+        index = pathlib.Path(tempfile.mkdtemp(dir=base))
+        path = index / rg.index_path("flusso-config")
+        path.parent.mkdir(parents=True)
+        path.write_text('{"vers":"0.19.0","yanked":false}\n{"vers":"0.19.1","yanked":true}\n')
+        return index.as_uri()
+
+    def test_a_crate_published_from_another_commit_is_refused(self) -> None:
+        with Repo("0.19.1") as repo:
+            with self.assertRaisesRegex(rg.Refused, "flusso-query 0.19.1 is on crates.io from 0123456789ab.*never moved"):
+                self.check(repo, "query-v0.19.1", published=lambda name, version: name == "flusso-query",
+                           commit_of=lambda name, version: "0123456789abcdef")
+
+    def test_a_crate_published_with_no_commit_recorded_is_refused(self) -> None:
+        with Repo("0.19.1") as repo:
+            with self.assertRaisesRegex(rg.Refused, "from an unknown commit"):
+                self.check(repo, "query-v0.19.1", published=lambda *_: True)
+
+    def test_a_partial_publish_from_the_same_commit_passes_on_a_re_run(self) -> None:
+        with Repo("0.19.1") as repo:
+            head = repo.head()
+            found = self.check(repo, "query-v0.19.1", published=lambda name, version: name == "flusso-query-derive",
+                               commit_of=lambda name, version: head)
+
+        self.assertEqual(found, ("query", V("0.19.1")))
+
+    def test_a_crate_tag_at_another_commit_is_refused(self) -> None:
+        with Repo("0.19.1") as repo:
+            run(repo.root, "git", "tag", "flusso-query-v0.19.1")
+            run(repo.root, "git", "commit", "-q", "--allow-empty", "-m", "a fix after the first try")
+            with self.assertRaisesRegex(rg.Refused, "`flusso-query-v0.19.1` is at"):
+                self.check(repo, "query-v0.19.1")
+
+
+class Registry(unittest.TestCase):
+    """The registry reads, over a `file://` copy of the index and of the download host."""
+
+    def test_the_commit_a_crate_was_packaged_from_is_read_from_its_vcs_info(self) -> None:
+        with tempfile.TemporaryDirectory() as base:
+            crate = pathlib.Path(base) / "flusso-query" / "flusso-query-0.19.1.crate"
+            crate.parent.mkdir()
+            write_crate(crate, "flusso-query-0.19.1/.cargo_vcs_info.json", b'{"git": {"sha1": "abc123"}}')
+            missing = pathlib.Path(base) / "flusso-cli" / "flusso-cli-0.19.1.crate"
+            missing.parent.mkdir()
+            write_crate(missing, "flusso-cli-0.19.1/Cargo.toml", b"")
+            os.environ["RELEASE_DOWNLOAD_URL"] = pathlib.Path(base).as_uri()
+            try:
+                self.assertEqual(rg.published_commit("flusso-query", "0.19.1"), "abc123")
+                self.assertIsNone(rg.published_commit("flusso-cli", "0.19.1"))
+                self.assertIsNone(rg.published_commit("flusso-query", "0.19.9"))
+            finally:
+                del os.environ["RELEASE_DOWNLOAD_URL"]
+
+
+def write_crate(path: pathlib.Path, member: str, content: bytes) -> None:
+    with tarfile.open(path, "w:gz") as archive:
+        info = tarfile.TarInfo(member)
+        info.size = len(content)
+        archive.addfile(info, io.BytesIO(content))
 
 
 class Publishing(unittest.TestCase):
@@ -378,7 +456,7 @@ printf '%s\\n' "$*" >> "{self.log}"
 
     def test_each_crate_is_tagged_at_the_commit_and_gets_a_release(self) -> None:
         with self.repo("0.19.1") as repo:
-            rg.tag_and_release(repo.root, "query", "0.19.1", repo.head())
+            rg.tag_and_release(repo.root, "query", "0.19.1", repo.head(), TAGGER)
 
         self.assertEqual(sorted(self.remote_tags()), ["flusso-query-derive-v0.19.1", "flusso-query-v0.19.1"])
         calls = self.log.read_text().splitlines()
@@ -387,9 +465,9 @@ printf '%s\\n' "$*" >> "{self.log}"
 
     def test_the_cli_release_is_latest_only_at_the_highest_version(self) -> None:
         with self.repo("0.19.1") as repo:
-            rg.tag_and_release(repo.root, "cli", "0.19.1", repo.head())
+            rg.tag_and_release(repo.root, "cli", "0.19.1", repo.head(), TAGGER)
         with self.repo("0.18.2") as older:
-            rg.tag_and_release(older.root, "cli", "0.18.2", older.head())
+            rg.tag_and_release(older.root, "cli", "0.18.2", older.head(), TAGGER)
 
         calls = self.log.read_text().splitlines()
         self.assertIn("release create flusso-cli-v0.19.1", calls[0])
@@ -399,19 +477,33 @@ printf '%s\\n' "$*" >> "{self.log}"
 
     def test_a_rerun_keeps_what_exists(self) -> None:
         with self.repo("0.19.1") as repo:
-            rg.tag_and_release(repo.root, "cli", "0.19.1", repo.head())
+            rg.tag_and_release(repo.root, "cli", "0.19.1", repo.head(), TAGGER)
             self.existing.write_text("flusso-cli-v0.19.1\n")
-            rg.tag_and_release(repo.root, "cli", "0.19.1", repo.head())
+            rg.tag_and_release(repo.root, "cli", "0.19.1", repo.head(), TAGGER)
 
         self.assertEqual(self.log.read_text().count("release create flusso-cli-v0.19.1"), 1)
         self.assertEqual(self.log.read_text().count("release create"), 1)
 
     def test_a_tag_at_another_commit_stops_the_run(self) -> None:
         with self.repo("0.19.1") as repo:
-            rg.tag_and_release(repo.root, "cli", "0.19.1", repo.head())
+            rg.tag_and_release(repo.root, "cli", "0.19.1", repo.head(), TAGGER)
             run(repo.root, "git", "commit", "-q", "--allow-empty", "-m", "later")
             with self.assertRaisesRegex(rg.Refused, "at another commit"):
-                rg.tag_and_release(repo.root, "cli", "0.19.1", repo.head())
+                rg.tag_and_release(repo.root, "cli", "0.19.1", repo.head(), TAGGER)
+
+    def test_the_tags_are_made_by_the_tagger_given(self) -> None:
+        with self.repo("0.19.1") as repo:
+            rg.tag_and_release(repo.root, "query", "0.19.1", repo.head(), TAGGER)
+            tagger = run(repo.root, "git", "for-each-ref", "--format=%(taggername) %(taggeremail)",
+                         "refs/tags/flusso-query-v0.19.1")
+
+        self.assertEqual(tagger.strip(), "flusso release <release@example.invalid>")
+
+    def test_a_failed_push_says_what_git_said(self) -> None:
+        with self.repo("0.19.1") as repo:
+            run(repo.root, "git", "remote", "set-url", "origin", str(pathlib.Path(self.tmp.name) / "nowhere.git"))
+            with self.assertRaisesRegex(rg.CommandFailed, "git ls-remote --tags origin.*nowhere.git"):
+                rg.tag_and_release(repo.root, "query", "0.19.1", repo.head(), TAGGER)
 
     def test_the_notes_are_the_versions_changelog_section(self) -> None:
         with self.repo("0.19.1") as repo:
@@ -442,29 +534,43 @@ class SetVersion(unittest.TestCase):
 
 
 class Prerelease(unittest.TestCase):
+    NONE = staticmethod(lambda tag: None)
+
     def test_main_builds_a_nightly_of_its_cli_version(self) -> None:
         with Repo("0.20.0") as repo:
-            found = rg.prerelease(repo.root, "refs/heads/main", repo.head(), ["flusso-cli-v0.19.0-nightly"])
+            found = rg.prerelease(repo.root, "refs/heads/main", repo.head(), ["flusso-cli-v0.19.0-nightly"],
+                                  release_of=self.NONE)
 
         self.assertEqual((found.channel, str(found.version), found.tag), ("nightly", "0.20.0-nightly", "flusso-cli-v0.20.0-nightly"))
+        self.assertEqual(found.draft, "flusso-cli-v0.20.0-nightly-next")
         self.assertEqual(found.docker_tags, ["nightly"])
         self.assertTrue(found.build)
         self.assertEqual(found.stale, ["flusso-cli-v0.19.0-nightly"])
 
-    def test_a_nightly_of_the_same_commit_is_not_built_again_unless_forced(self) -> None:
+    def test_a_nightly_published_with_assets_from_this_commit_is_not_built_again_unless_forced(self) -> None:
+        built = {"isDraft": False, "assets": [{"name": "flusso-cli-x86_64-unknown-linux-gnu.tar.xz"}]}
         with Repo("0.20.0") as repo:
             run(repo.root, "git", "tag", "flusso-cli-v0.20.0-nightly")
             tags = ["flusso-cli-v0.20.0-nightly"]
 
-            self.assertFalse(rg.prerelease(repo.root, "refs/heads/main", repo.head(), tags).build)
-            self.assertTrue(rg.prerelease(repo.root, "refs/heads/main", repo.head(), tags, force=True).build)
+            self.assertFalse(rg.prerelease(repo.root, "refs/heads/main", repo.head(), tags, release_of=lambda tag: built).build)
+            self.assertTrue(rg.prerelease(repo.root, "refs/heads/main", repo.head(), tags, True, lambda tag: built).build)
             run(repo.root, "git", "commit", "-q", "--allow-empty", "-m", "moved")
-            self.assertTrue(rg.prerelease(repo.root, "refs/heads/main", repo.head(), tags).build)
+            self.assertTrue(rg.prerelease(repo.root, "refs/heads/main", repo.head(), tags, release_of=lambda tag: built).build)
+
+    def test_a_nightly_without_assets_or_still_a_draft_is_built_again(self) -> None:
+        with Repo("0.20.0") as repo:
+            run(repo.root, "git", "tag", "flusso-cli-v0.20.0-nightly")
+            for release in ({"isDraft": False, "assets": []}, {"isDraft": True, "assets": [{"name": "x"}]}, None):
+                with self.subTest(release=release):
+                    found = rg.prerelease(repo.root, "refs/heads/main", repo.head(), ["flusso-cli-v0.20.0-nightly"],
+                                          release_of=lambda tag, release=release: release)
+                    self.assertTrue(found.build)
 
     def test_a_line_builds_the_next_patch_once_its_version_is_released(self) -> None:
         with Repo("0.19.0") as repo:
             tags = ["flusso-cli-v0.19.0", "flusso-cli-v0.19.1-rc", "flusso-cli-v0.18.3-rc"]
-            found = rg.prerelease(repo.root, "refs/heads/release/0.19", repo.head(), tags)
+            found = rg.prerelease(repo.root, "refs/heads/release/0.19", repo.head(), tags, release_of=self.NONE)
 
         self.assertEqual((str(found.version), found.tag), ("0.19.1-rc", "flusso-cli-v0.19.1-rc"))
         self.assertEqual(found.docker_tags, ["0.19-rc"])
@@ -474,7 +580,7 @@ class Prerelease(unittest.TestCase):
     def test_a_bumped_line_builds_its_untagged_version(self) -> None:
         with Repo("0.19.2") as repo:
             found = rg.prerelease(repo.root, "refs/heads/release/0.19", repo.head(),
-                                  ["flusso-cli-v0.19.1", "flusso-cli-v0.19.1-rc"])
+                                  ["flusso-cli-v0.19.1", "flusso-cli-v0.19.1-rc"], release_of=self.NONE)
 
         self.assertEqual(str(found.version), "0.19.2-rc")
         self.assertEqual(found.stale, ["flusso-cli-v0.19.1-rc"])
@@ -482,12 +588,12 @@ class Prerelease(unittest.TestCase):
     def test_a_line_holding_another_minor_is_refused(self) -> None:
         with Repo("0.20.0") as repo:
             with self.assertRaisesRegex(rg.Refused, "not a 0.19.x version"):
-                rg.prerelease(repo.root, "refs/heads/release/0.19", repo.head(), [])
+                rg.prerelease(repo.root, "refs/heads/release/0.19", repo.head(), [], release_of=self.NONE)
 
     def test_another_branch_builds_nothing(self) -> None:
         with Repo("0.20.0") as repo:
             with self.assertRaisesRegex(rg.Refused, "builds no pre-release"):
-                rg.prerelease(repo.root, "refs/heads/feat/x", repo.head(), [])
+                rg.prerelease(repo.root, "refs/heads/feat/x", repo.head(), [], release_of=self.NONE)
 
 
 if __name__ == "__main__":

@@ -4,7 +4,8 @@
     release_groups.py check-tag --tag <tag> --sha <sha> --rules <file> --check-runs <file>
                                 --metadata <file> [--root <repo>] [--line-ref <ref>] [--output <file>]
     release_groups.py publish --group <group> --metadata <file> [--root <repo>] [--dry-run]
-    release_groups.py tag-and-release --group <group> --version <version> --sha <sha> [--root <repo>]
+    release_groups.py tag-and-release --group <group> --version <version> --sha <sha>
+                                      --tagger-name <name> --tagger-email <email> [--root <repo>]
     release_groups.py latest --prefix <tag prefix> --version <version>      (tag names on stdin)
     release_groups.py manual-tags                                           (tag names on stdin)
     release_groups.py schema-tags                                           (tag names on stdin)
@@ -16,7 +17,8 @@ How a release happens is owned by `docs/src/contribute/releasing.md`. This modul
 - **The groups** are read from `release-groups.toml`; a group's crates share one version.
 - **A release is a group tag**, `<group>-v<X.Y.Z>`, on a commit of `release/X.Y` whose group
   manifests hold that version and whose required checks passed (`check-tag`). A pre-release tag
-  (`-rc.N`) is no release.
+  (`-rc.N`) is no release. A version is made of one commit: a crate already on crates.io, or
+  already tagged, from another commit refuses the tag (a fix needing new code is the next patch).
 - **Publish order** is the dependency graph of `cargo metadata` (every kind of dependency that
   carries a version requirement, since `cargo publish` keeps those), ties broken by the order in
   `release-groups.toml` (`publish_order`). A crate version already in the registry is skipped, so
@@ -26,7 +28,12 @@ How a release happens is owned by `docs/src/contribute/releasing.md`. This modul
   highest `major.minor`, newest tag inside it), the editor schemas' `latest` and `v<minor>`
   aliases (`schema_order`).
 - **Nightly and candidates** (`prerelease`): `main` builds `<cli version>-nightly`, a
-  `release/X.Y` builds the next cli patch of its line as `-rc`. Neither touches crates.io.
+  `release/X.Y` builds the next cli patch of its line as `-rc`. Neither touches crates.io. A
+  nightly counts as built only when its published pre-release, at this commit, has assets.
+
+Needs Python 3.11 or later (`tomllib`); an older one stops at once with a message saying so.
+`test_workflow_python.py` fails when a workflow job runs a script that needs it on a runner
+without it.
 
 The other release scripts import this module: `check-release-trains.py` (the version rules on
 every CI run) and `release-bump.py` (the bump pull request).
@@ -39,9 +46,19 @@ import pathlib
 import re
 import subprocess
 import sys
-import tomllib
-import urllib.error
-import urllib.request
+
+MINIMUM_PYTHON = (3, 11)
+if sys.version_info < MINIMUM_PYTHON:
+    sys.exit(
+        f"{pathlib.Path(sys.argv[0]).name} needs Python {MINIMUM_PYTHON[0]}.{MINIMUM_PYTHON[1]} or later "
+        f"(tomllib); this is {sys.version.split()[0]}. In a workflow, run actions/setup-python first."
+    )
+
+import io  # noqa: E402
+import tarfile  # noqa: E402
+import tomllib  # noqa: E402
+import urllib.error  # noqa: E402
+import urllib.request  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 GROUPS_FILE = "release-groups.toml"
@@ -54,8 +71,10 @@ MANUAL_TAG_PREFIXES = ("flusso-config-v", "flusso-cli-v", "flusso-query-v")
 SCHEMA_TAG_PREFIXES = ("flusso-schema-index-yaml-v", "flusso-config-v")
 # A check run that ended in one of these satisfies a required check, as it does for a merge.
 PASSING_CONCLUSIONS = {"success", "neutral", "skipped"}
-# The sparse crates.io index; `RELEASE_INDEX_URL` points the tests at a local copy.
+# The sparse crates.io index and its download host; `RELEASE_INDEX_URL` and `RELEASE_DOWNLOAD_URL`
+# point the tests at local copies.
 CRATES_INDEX = "https://index.crates.io"
+CRATES_DOWNLOAD = "https://static.crates.io/crates"
 NIGHTLY = "nightly"
 CANDIDATE = "rc"
 
@@ -64,6 +83,10 @@ _VERSION = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z
 
 class Refused(Exception):
     """A rule this release breaks; the message says which and what to do."""
+
+
+class CommandFailed(Exception):
+    """A command the release ran failed; the message carries its own output."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -282,7 +305,12 @@ def schema_order(tags: list[str]) -> list[str]:
 
 
 def git(root: pathlib.Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, check=check)
+    """Run git in `root`; with `check`, a failure raises `CommandFailed` carrying git's own message."""
+    done = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True)
+    if check and done.returncode != 0:
+        output = (done.stderr or done.stdout).strip()
+        raise CommandFailed(f"`git {' '.join(args)}` failed ({done.returncode}): {output}")
+    return done
 
 
 def is_ancestor(root: pathlib.Path, commit: str, ref: str) -> bool:
@@ -313,7 +341,7 @@ def problems(
     Always: a group's crates share a version, the groups share `major.minor`, and every
     publishable crate is in a group. On `release/X.Y` every publishable crate is `X.Y.*`. On the
     default branch, with release lines `lines`, every publishable crate is on the newest line's
-    major with a greater minor.
+    major at the next minor.
     """
     workspace = crates(root)
     trains = groups(root)
@@ -361,12 +389,12 @@ def problems(
     elif branch == default_branch and lines:
         newest = max(lines)
         off = [f"{name} {workspace[name].version}" for name, version in sorted(publishable.items())
-               if version is None or version.major != newest[0] or version.minor <= newest[1]]
+               if version is None or version.line != (newest[0], newest[1] + 1)]
         if off:
             found.append(
-                f"`release/{line_text(newest)}` exists, so `{default_branch}` is past {line_text(newest)}, but: "
-                f"{', '.join(off)}; bump `{default_branch}` to {newest[0]}.{newest[1] + 1}.0 "
-                "(a major release changes this rule first)"
+                f"`release/{line_text(newest)}` is the newest line, so `{default_branch}` holds "
+                f"{newest[0]}.{newest[1] + 1}.*, but: {', '.join(off)}; bump `{default_branch}` to "
+                f"{newest[0]}.{newest[1] + 1}.0 (a major release changes this rule first)"
             )
     return found
 
@@ -429,12 +457,13 @@ def failed_checks(required: list[tuple[str, int | None]], runs: list[dict]) -> l
 
 
 def unpublished_dependencies(
-    metadata: dict, workspace: dict[str, Crate], trains: dict[str, list[str]], group: str, published
+    metadata: dict, workspace: dict[str, Crate], trains: dict[str, list[str]], group: str, available
 ) -> list[str]:
     """The crates of other groups this group depends on whose version here is not in the registry.
 
     The published crate resolves such a dependency from the registry, so publishing against a
-    version that is only in this tree would ship code nobody tested together.
+    version that is only in this tree would ship code nobody tested together. A yanked version
+    counts as missing: no new build resolves to it.
     """
     members = set(trains[group])
     found = []
@@ -449,9 +478,29 @@ def unpublished_dependencies(
             if not crate.publishes:
                 continue
             entry = f"{name} {crate.version} (`{group_of(trains, name)}-v{crate.version}`)"
-            if entry not in found and not published(name, crate.version):
+            if entry not in found and not available(name, crate.version):
                 found.append(entry)
     return sorted(found)
+
+
+def made_elsewhere(root: pathlib.Path, names: list[str], version: Version, sha: str, published, commit_of) -> list[str]:
+    """Each crate of the group whose `version` already exists from another commit than `sha`.
+
+    A version is made of one commit. A crate tag elsewhere, or a crate on crates.io whose
+    `.cargo_vcs_info.json` names another commit (or none), means part of this version came from
+    elsewhere; re-running the same tag passes, since a partial publish from `sha` names `sha`.
+    """
+    found = []
+    for name in names:
+        tag = crate_tag(name, version)
+        at = git(root, "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}", check=False).stdout.strip()
+        if at and at != sha:
+            found.append(f"`{tag}` is at {at[:12]}")
+        if published(name, str(version)):
+            made_from = commit_of(name, str(version))
+            if made_from != sha:
+                found.append(f"{name} {version} is on crates.io from {made_from[:12] if made_from else 'an unknown commit'}")
+    return found
 
 
 def check_tag(
@@ -463,8 +512,17 @@ def check_tag(
     metadata: dict,
     line_ref: str | None = None,
     published=None,
+    available=None,
+    commit_of=None,
 ) -> tuple[str, Version]:
-    """The group and version `tag` releases, once every refusal rule passed; else `Refused`."""
+    """The group and version `tag` releases, once every refusal rule passed; else `Refused`.
+
+    `published`, `available` and `commit_of` ask the registry (`is_published`, `is_available`,
+    `published_commit`); the tests pass their own.
+    """
+    published = published or is_published
+    available = available or is_available
+    commit_of = commit_of or published_commit
     trains = groups(root)
     group, version = parse_group_tag(tag, trains)
     branch = f"release/{line_text(version.line)}"
@@ -482,6 +540,14 @@ def check_tag(
             "merge the bump pull request first, then tag its merge"
         )
 
+    elsewhere = made_elsewhere(root, trains[group], version, sha, published, commit_of)
+    if elsewhere:
+        raise Refused(
+            f"{version} of the {group} group already exists from another commit than {sha[:12]}: "
+            f"{'; '.join(elsewhere)}. A version is never made of two commits and a group tag is never "
+            f"moved: release the change as the next patch"
+        )
+
     broken = problems(root, branch=branch)
     if broken:
         raise Refused("the version rules fail at this commit: " + "; ".join(broken))
@@ -496,11 +562,11 @@ def check_tag(
     if failed:
         raise Refused(f"the required checks have not passed on {sha[:12]}: " + "; ".join(failed))
 
-    missing = unpublished_dependencies(metadata, workspace, trains, group, published or is_published)
+    missing = unpublished_dependencies(metadata, workspace, trains, group, available)
     if missing:
         raise Refused(
-            f"the {group} group depends on versions that are not on crates.io: {', '.join(missing)}; "
-            "release those groups first"
+            f"the {group} group depends on versions that are not on crates.io (or yanked): "
+            f"{', '.join(missing)}; release those groups first, then re-run this tag's workflow"
         )
     return group, version
 
@@ -543,21 +609,54 @@ def index_path(name: str) -> str:
     return f"{name[:2]}/{name[2:4]}/{name}"
 
 
-def is_published(name: str, version: str) -> bool:
-    """Whether the registry's index lists `name` at `version`."""
-    url = f"{os.environ.get('RELEASE_INDEX_URL', CRATES_INDEX)}/{index_path(name)}"
+def fetch(url: str) -> bytes | None:
+    """The body at `url`, or `None` when there is nothing there (a 404, a missing local file)."""
     try:
         with urllib.request.urlopen(url, timeout=30) as response:
-            body = response.read().decode()
+            return response.read()
     except urllib.error.HTTPError as error:
         if error.code == 404:
-            return False
+            return None
         raise
     except urllib.error.URLError as error:
         if isinstance(error.reason, FileNotFoundError):
-            return False
+            return None
         raise
-    return any(json.loads(line).get("vers") == version for line in body.splitlines() if line.strip())
+
+
+def index_versions(name: str) -> dict[str, bool]:
+    """Every version the registry's index lists for `name`, mapped to whether it is yanked."""
+    body = fetch(f"{os.environ.get('RELEASE_INDEX_URL', CRATES_INDEX)}/{index_path(name)}")
+    if body is None:
+        return {}
+    entries = (json.loads(line) for line in body.decode().splitlines() if line.strip())
+    return {entry["vers"]: bool(entry.get("yanked")) for entry in entries}
+
+
+def is_published(name: str, version: str) -> bool:
+    """Whether `name` `version` was ever published: yanked or not, it can't be published again."""
+    return version in index_versions(name)
+
+
+def is_available(name: str, version: str) -> bool:
+    """Whether `name` `version` is published and not yanked."""
+    return index_versions(name).get(version) is False
+
+
+def published_commit(name: str, version: str) -> str | None:
+    """The commit the registry's `name` `version` was packaged from (`.cargo_vcs_info.json`), if it says."""
+    base = os.environ.get("RELEASE_DOWNLOAD_URL", CRATES_DOWNLOAD)
+    body = fetch(f"{base}/{name}/{name}-{version}.crate")
+    if body is None:
+        return None
+    with tarfile.open(fileobj=io.BytesIO(body), mode="r:gz") as archive:
+        try:
+            member = archive.extractfile(f"{name}-{version}/.cargo_vcs_info.json")
+        except KeyError:
+            return None
+        if member is None:
+            return None
+        return json.loads(member.read()).get("git", {}).get("sha1")
 
 
 def publish(root: pathlib.Path, group: str, metadata: dict, dry_run: bool, published=None) -> list[str]:
@@ -593,13 +692,17 @@ def changelog_section(root: pathlib.Path, crate: Crate, version: str) -> str:
     return "\n".join(lines[start + 1:end]).strip() + "\n"
 
 
-def tag_and_release(root: pathlib.Path, group: str, version: str, sha: str, remote: str = "origin") -> None:
-    """Push each crate's `<crate>-v<version>` tag, then create its GitHub release.
+def tag_and_release(
+    root: pathlib.Path, group: str, version: str, sha: str, tagger: tuple[str, str], remote: str = "origin"
+) -> None:
+    """Push each crate's annotated `<crate>-v<version>` tag, then create its GitHub release.
 
-    One push per tag: GitHub starts no workflow for a push of more than three tags. A tag already on
-    the remote at `sha` is kept, at another commit it stops the run; a release that exists is kept.
-    Only the binary crate's release may become "latest", and only at the highest version.
+    `tagger` is the (name, email) the tags are made by. One push per tag: GitHub starts no
+    workflow for a push of more than three tags. A tag already on the remote at `sha` is kept, at
+    another commit it stops the run; a release that exists is kept. Only the binary crate's
+    release may become "latest", and only at the highest version.
     """
+    name_option, email_option = f"user.name={tagger[0]}", f"user.email={tagger[1]}"
     workspace = crates(root)
     listed = git(root, "ls-remote", "--tags", remote).stdout
     remote_tags = tag_names(listed)
@@ -610,7 +713,7 @@ def tag_and_release(root: pathlib.Path, group: str, version: str, sha: str, remo
                 raise Refused(f"`{tag}` exists on {remote} at another commit; it is never moved")
             print(f"{tag} exists at {sha[:12]}; kept")
         else:
-            git(root, "tag", "-f", "-a", tag, "-m", tag, sha)
+            git(root, "-c", name_option, "-c", email_option, "tag", "-f", "-a", tag, "-m", tag, sha)
             git(root, "push", remote, f"refs/tags/{tag}")
             print(f"pushed {tag}")
         if subprocess.run(["gh", "release", "view", tag], capture_output=True, cwd=root).returncode == 0:
@@ -680,21 +783,47 @@ def set_version(root: pathlib.Path, crate_name: str, new: str) -> list[pathlib.P
 
 @dataclasses.dataclass(frozen=True)
 class Prerelease:
+    """A nightly or candidate build: its version and tag, the draft it builds into, and whether it runs."""
+
     channel: str
     version: Version
     tag: str
+    draft: str
     docker_tags: list[str]
     build: bool
     stale: list[str]
 
 
-def prerelease(root: pathlib.Path, ref: str, sha: str, tags: list[str], force: bool = False) -> Prerelease:
+def gh_release(tag: str) -> dict | None:
+    """The GitHub release `tag` as `gh release view --json` gives it, or `None` when there is none."""
+    done = subprocess.run(
+        ["gh", "release", "view", tag, "--json", "isDraft,assets,tagName"], capture_output=True, text=True
+    )
+    return json.loads(done.stdout) if done.returncode == 0 else None
+
+
+def is_built(root: pathlib.Path, tag: str, sha: str, release: dict | None) -> bool:
+    """Whether `tag`'s pre-release is published, made from `sha`, and carries its assets.
+
+    A build that failed leaves no published release (the draft is published only once every
+    build passed), so it is built again next time.
+    """
+    if not release or release.get("isDraft") or not release.get("assets"):
+        return False
+    at = git(root, "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}", check=False).stdout.strip()
+    return at == sha
+
+
+def prerelease(
+    root: pathlib.Path, ref: str, sha: str, tags: list[str], force: bool = False, release_of=gh_release
+) -> Prerelease:
     """What a nightly (`main`) or a candidate (`release/X.Y`) build is called, and whether it runs.
 
-    A nightly is `<cli version>-nightly` and builds only when `main` moved since the last one. A
-    candidate is the next cli patch of its line (`X.Y.Z-rc`, where `Z` is the manifest's patch, or
-    one past it once that version is tagged) and builds on every push. `stale` lists the earlier
-    releases of the same channel, which a rolling pre-release replaces.
+    A nightly is `<cli version>-nightly` and builds unless its pre-release is already built from
+    this commit (`is_built`). A candidate is the next cli patch of its line (`X.Y.Z-rc`, where `Z`
+    is the manifest's patch, or one past it once that version is tagged) and builds on every push.
+    Each builds into the draft `<tag>-next`, published under `<tag>` once complete; `stale` lists
+    the earlier pre-releases of the same channel, which the new one replaces then.
     """
     branch = ref.removeprefix("refs/heads/")
     cli = Version.parse(crates(root)[BINARY_CRATE].version)
@@ -702,9 +831,9 @@ def prerelease(root: pathlib.Path, ref: str, sha: str, tags: list[str], force: b
     if branch == DEFAULT_BRANCH:
         version = Version(cli.major, cli.minor, cli.patch, NIGHTLY)
         tag = crate_tag(BINARY_CRATE, version)
-        at = git(root, "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}", check=False).stdout.strip()
         stale = [name for name, found in tagged_versions(tags, prefix) if found.pre == NIGHTLY and name != tag]
-        return Prerelease(NIGHTLY, version, tag, [NIGHTLY], force or at != sha, stale)
+        build = force or not is_built(root, tag, sha, release_of(tag))
+        return Prerelease(NIGHTLY, version, tag, f"{tag}-next", [NIGHTLY], build, stale)
     line = LINE_BRANCH.match(branch)
     if line is None:
         raise Refused(f"`{branch}` builds no pre-release; only `{DEFAULT_BRANCH}` and `release/X.Y` do")
@@ -718,7 +847,7 @@ def prerelease(root: pathlib.Path, ref: str, sha: str, tags: list[str], force: b
         name for name, found in tagged_versions(tags, prefix)
         if found.pre == CANDIDATE and found.line == wanted and name != tag
     ]
-    return Prerelease(CANDIDATE, version, tag, [f"{line_text(wanted)}-{CANDIDATE}"], True, stale)
+    return Prerelease(CANDIDATE, version, tag, f"{tag}-next", [f"{line_text(wanted)}-{CANDIDATE}"], True, stale)
 
 
 # ─── the command line ─────────────────────────────────────────────────────────
@@ -761,6 +890,8 @@ def main(argv: list[str]) -> int:
     release.add_argument("--version", required=True)
     release.add_argument("--sha", required=True)
     release.add_argument("--remote", default="origin")
+    release.add_argument("--tagger-name", required=True)
+    release.add_argument("--tagger-email", required=True)
 
     latest = commands.add_parser("latest")
     latest.add_argument("--prefix", required=True)
@@ -797,7 +928,9 @@ def main(argv: list[str]) -> int:
         elif args.command == "publish":
             publish(args.root.resolve(), args.group, json.loads(pathlib.Path(args.metadata).read_text()), args.dry_run)
         elif args.command == "tag-and-release":
-            tag_and_release(args.root.resolve(), args.group, args.version, args.sha, args.remote)
+            tag_and_release(
+                args.root.resolve(), args.group, args.version, args.sha, (args.tagger_name, args.tagger_email), args.remote
+            )
         elif args.command == "latest":
             version = Version.parse(args.version)
             if version is None:
@@ -814,6 +947,7 @@ def main(argv: list[str]) -> int:
                 "channel": found.channel,
                 "version": str(found.version),
                 "tag": found.tag,
+                "draft": found.draft,
                 "docker_tags": "\n".join(found.docker_tags),
                 "build": "true" if found.build else "false",
                 "stale": " ".join(found.stale),
@@ -821,7 +955,7 @@ def main(argv: list[str]) -> int:
         elif args.command == "set-version":
             for path in set_version(args.root.resolve(), args.crate, args.version):
                 print(f"wrote {path}")
-    except Refused as refusal:
+    except (Refused, CommandFailed) as refusal:
         print(f"::error::{refusal}")
         return 1
     return 0
