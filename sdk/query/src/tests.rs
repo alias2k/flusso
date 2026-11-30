@@ -2664,6 +2664,46 @@ fn sorts_plural_matches_repeated_sort() {
 
 // ───────────────────────────── page cursors ─────────────────────────────
 
+/// Every handle clones and prints whatever its kind and subfield markers, and a
+/// combined search over a union that is neither `Clone` nor shared clones too
+/// (issue #530).
+#[test]
+fn handles_and_searches_clone_whatever_their_markers() {
+    use crate::rules::{Optional, RuleBool, RuleDate, RuleKeyword, RuleNumber};
+    use crate::{Bool, Enum, kind};
+
+    fn cloned<T: Clone + std::fmt::Debug>(value: &T) -> String {
+        format!("{:?}", value.clone())
+    }
+
+    cloned(&Keyword::<Root>::at("k"));
+    cloned(&Keyword::<Root, NoSubfields>::leaf("k"));
+    cloned(&Text::<Root>::at("t"));
+    cloned(&Text::<Root, NoSubfields>::leaf("t"));
+    cloned(&Enum::<Root>::at("e"));
+    cloned(&Bool::<Root>::at("b"));
+    cloned(&Date::<Root>::at("d"));
+    cloned(&Number::<kind::Byte>::at("n"));
+    cloned(&Number::<kind::Short>::at("n"));
+    cloned(&Number::<kind::Integer>::at("n"));
+    cloned(&Number::<kind::Long>::at("n"));
+    cloned(&Number::<kind::Float>::at("n"));
+    cloned(&Number::<kind::Double>::at("n"));
+    cloned(&Number::<kind::Decimal>::at("n"));
+    cloned(&TextMap::<Root>::at("m"));
+    cloned(&KeywordMap::<Root>::at("m"));
+    cloned(&NumberMap::<kind::Long>::at("m"));
+    cloned(&DateMap::<Root>::at("m"));
+    cloned(&RuleKeyword::<Optional>::at("k").assume_present());
+    cloned(&RuleBool::<Optional>::at("b").assume_present());
+    cloned(&RuleNumber::<kind::Long, Optional>::at("n").assume_present());
+    cloned(&RuleDate::<Optional>::at("d"));
+
+    let search = StoreItem::query().size(5);
+    assert!(cloned(&search).contains("users_xxxxxx"));
+    assert!(cloned(&search.clone().cursor(None)).contains("users_xxxxxx"));
+}
+
 mod cursor {
     use std::time::Duration;
 
