@@ -286,7 +286,8 @@ class PullRequest(unittest.TestCase):
             text = bump.body("release/0.19", bumps, REPO_URL)
 
             self.assertEqual(bump.title(bumps), "chore(release): cli 0.19.1, query 0.19.1")
-            self.assertIn("git tag query-v0.19.1 && git push origin query-v0.19.1", text)
+            self.assertIn("gh workflow run release-line.yml --ref release/0.19", text)
+            self.assertIn("releases `cli-v0.19.1`, `query-v0.19.1` behind one approval", text)
             self.assertIn("> [!WARNING]", text)
             self.assertIn("query / flusso-query: a breaking fix", text)
 

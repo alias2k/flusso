@@ -5,8 +5,8 @@
                     [--body <file>] [--output <$GITHUB_OUTPUT>]
 
 Run by `.github/workflows/release-pr.yml` on every push to a release branch; the workflow commits
-what this writes and opens (or refreshes) the bump pull request. Nothing is published here: a
-release is the group tag pushed after that pull request is merged (`release_groups.py`).
+what this writes and opens (or refreshes) the bump pull request. Nothing is published here: the
+"Release a line" button (`release-line.yml`) merges that pull request and releases its groups.
 
 For each group of `release-groups.toml`:
 
@@ -258,7 +258,7 @@ def title(bumps: list[GroupBump]) -> str:
 def body(branch: str, bumps: list[GroupBump], repo_url: str) -> str:
     """The bump pull request's description: what each group becomes, and the tags to push after merging."""
     lines = [f"The next release of each group that changed on `{branch}`.", ""]
-    lines += ["| Group | From | To | Tag after merging |", "| --- | --- | --- | --- |"]
+    lines += ["| Group | From | To | Group tag |", "| --- | --- | --- | --- |"]
     for bump in bumps:
         lines.append(f"| {bump.group} | {bump.previous or '—'} | {bump.version} | `{bump.group}-v{bump.version}` |")
     breaking = [(bump.group, name, item) for bump in bumps for name, item in bump.breaking]
@@ -271,14 +271,18 @@ def body(branch: str, bumps: list[GroupBump], repo_url: str) -> str:
         lines += [f"> - {group} / {name}: {item.description} ({item.sha[:12]})" for group, name, item in features]
     lines += [
         "",
-        "Merging this publishes nothing. After the merge, push each group's tag on the merge commit,",
-        "a group another depends on first (libs, then cli and query):",
+        "Merging this publishes nothing. Don't merge it by hand: the **Release a line** button merges it",
+        f"once its checks passed, then releases {', '.join(f'`{bump.group}-v{bump.version}`' for bump in bumps)} "
+        "behind one approval. Actions → Release a line → Run workflow, pick",
+        f"`{branch}` under \"Use workflow from\", Run; or:",
         "",
         "```sh",
-        "git fetch origin && git checkout origin/" + branch,
+        f"gh workflow run release-line.yml --ref {branch}",
+        "```",
+        "",
+        "The process: docs/src/contribute/releasing.md.",
+        "",
     ]
-    lines += [f"git tag {bump.group}-v{bump.version} && git push origin {bump.group}-v{bump.version}" for bump in bumps]
-    lines += ["```", "", "The process: docs/src/contribute/releasing.md.", ""]
     for bump in bumps:
         lines += [f"<details><summary>{bump.group} {bump.version}</summary>", ""]
         for crate in bump.crates:

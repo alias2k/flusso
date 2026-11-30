@@ -7,9 +7,10 @@ name: release-pr
 # `release-bump/X.Y` and opens or refreshes the pull request into the line. When
 # nothing is left to release, an open bump pull request is closed.
 #
-# Merging it publishes nothing: a release is the group tag pushed afterwards
-# (publish.yml). The branch is rebuilt from the line's tip on every run, so a
-# commit pushed to it by hand is overwritten.
+# Merging it publishes nothing: the "Release a line" button (release-line.yml)
+# merges it once its checks passed and releases its groups. The branch is
+# rebuilt from the line's tip on every run, so a commit pushed to it by hand is
+# overwritten.
 #
 # Authenticated as the release GitHub App (repository variable
 # RELEASE_PLZ_APP_CLIENT_ID, secret RELEASE_PLZ_APP_PRIVATE_KEY; contents and
