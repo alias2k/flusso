@@ -24,7 +24,7 @@ Cargo's own rules decide "compatible": a 0.x minor (`0.8` to `0.9`) is breaking 
 
 Left out on purpose:
 
-- **flusso's own crates** — they're path dependencies, and their minor-precision requirements keep the release trains decoupled (see [Releasing](releasing.md#why-the-trains-stay-decoupled)). Dependabot skips path dependencies; an `ignore` on `flusso-*` keeps it that way.
+- **flusso's own crates** — they're path dependencies, and their minor-precision requirements keep the release groups decoupled (see [Releasing](releasing.md#why-the-groups-stay-decoupled)). Dependabot skips path dependencies; an `ignore` on `flusso-*` keeps it that way.
 - **`rust-toolchain.toml`** — pinned because the trybuild UI tests compare exact compiler diagnostics. Bump it by hand and re-bless.
 - **ESLint 10** (`eslint`, `@eslint/js`) — `eslint-plugin-react` and `eslint-plugin-jsx-a11y` don't support it yet. Drop the `ignore` once they do.
 - **The fuzz crate** — its own workspace with no committed lock, so every fuzz run already resolves the newest compatible versions.
@@ -43,7 +43,7 @@ Left out on purpose:
 
 - **GitHub Actions** — read the release notes when an action jumps a major version.
 
-> ℹ️ **Info** — a merged bump doesn't publish anything. release-plz releases only when its release PR is merged. It does notice the change, though: a breaking update changes the dependency requirements of every crate that uses it, and a lock-only update changes what `flusso-cli` ships. Either way the affected trains show up in the next release PR.
+> ℹ️ **Info** — a merged bump doesn't publish anything: only a group tag on a release line does. A bump lands on `main` and reaches a line only when it's cherry-picked there; a breaking update changes the dependency requirements of every crate that uses it, which a release line takes only as a patch.
 
 ## When the advisory check goes red
 
@@ -59,5 +59,5 @@ cargo-deny resolves features, so a crate that sits in `Cargo.lock` only through 
 
 ## Where this shows up
 
-- [Releasing](releasing.md) — the trains and why internal requirements stay minor-precision.
+- [Releasing](releasing.md) — the groups and why internal requirements stay minor-precision.
 - [Testing](testing.md#ci-order) — the rest of CI.

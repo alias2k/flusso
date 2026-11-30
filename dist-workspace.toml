@@ -15,15 +15,17 @@ targets = ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-apple-da
 install-path = "CARGO_HOME"
 # Whether to install an updater program
 install-updater = false
-# release-plz owns the GitHub Release (it drives versioning, changelogs, and the
-# crates.io publish). dist only uploads its artifacts onto that existing release;
-# it must not try to create it, or it conflicts with release-plz on the same tag.
+# publish.yml creates the GitHub Release when it pushes the flusso-cli tag
+# (prerelease.yml for a nightly or a candidate). dist only uploads its artifacts
+# onto that existing release; it must not try to create it, or both would claim
+# the same tag.
 create-release = false
-# Don't manage/verify the CI workflow. release-plz pushes a per-crate tag for
-# every crate in the train being released (release-plz.toml), but flusso-cli is
-# the only dist-able package; dist's
-# default trigger glob would fire the Release workflow on every library tag too
-# (building nothing, then failing the empty upload). We hand-narrow the trigger in
-# release.yml to the flusso-cli tag, so dist must skip its "release.yml is out of
-# date" self-check — that check otherwise rejects the edit at `dist host`.
+# Don't manage/verify the CI workflow. publish.yml pushes a per-crate tag for
+# every crate of the group it releases (release-groups.toml), but flusso-cli is
+# the only dist-able package; dist's default trigger glob would fire the Release
+# workflow on every library tag too (building nothing, then failing the empty
+# upload). release.yml is edited by hand: the trigger narrowed to the stable
+# flusso-cli tag, a workflow_call for nightlies and candidates, `--latest` on
+# the host step. dist must skip its "release.yml is out of date" self-check,
+# which otherwise rejects those edits at `dist host`.
 allow-dirty = ["ci"]

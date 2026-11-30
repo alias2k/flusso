@@ -18,10 +18,10 @@ For each group of `release-groups.toml`:
   release, or a bump not yet tagged); a manifest at the previous release moves one patch when any
   crate of the group changed; otherwise the group is left alone. Only the patch ever moves: a
   version off the branch's line is refused, and a breaking commit is flagged in the body.
-- **The changelog**: a `## [version]` section per crate, written where release-plz wrote its own
-  (under `## [Unreleased]`), grouped by commit type in its Keep a Changelog form, so the existing
-  files keep one format. A section that exists is rewritten in place, keeping its date, so running
-  again after the merge changes nothing.
+- **The changelog**: a `## [version]` section per crate, written under `## [Unreleased]` and
+  grouped by commit type in the Keep a Changelog form the files already use (release-plz's
+  default). A section that exists is rewritten in place, keeping its date, so running again after
+  the merge changes nothing.
 
 Writes `changed=true|false`, `title` and `groups` to `--output`, and the pull request body to `--body`.
 """
