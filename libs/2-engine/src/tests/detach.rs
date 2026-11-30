@@ -1671,6 +1671,19 @@ async fn staging_classifies_every_record_and_marker_pair() {
             false,
         ),
         (
+            "rebuilding, an unseeded marker on the generation reads see (a live-only demotion \
+             killed after its put-back, #515): detached again, never backfilled in place",
+            Detachment::recorded(
+                DetachRecord::Rebuilding { live_only: false },
+                serving(false),
+                version(),
+            ),
+            false,
+            true,
+            true,
+            false,
+        ),
+        (
             "unreadable, marker on a newer unseeded generation: a rebuild, as before (O30)",
             Detachment::recorded(unreadable(), newer(false), version()),
             true,

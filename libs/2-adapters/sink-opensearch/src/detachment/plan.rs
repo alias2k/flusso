@@ -12,8 +12,8 @@
 //! Stamps are not part of a plan: the writer of each document adds the
 //! caller's, so no whole write can go out without one.
 //!
-//! Four rules hold for every plan (the review of the closing round, A and E;
-//! of round 13, F; of #498, round 2, B1):
+//! Five rules hold for every plan (the review of the closing round, A and E;
+//! of round 13, F; of #498, round 2, B1; issue #515):
 //!
 //! - **A gap is dropped only by the seed of a generation created after it**
 //!   (the review of round 14, B-1): a marker on serving keeps its gaps; a
@@ -24,6 +24,17 @@
 //!   only the rows that exist and a row deleted in a gap keeps its document
 //!   there. So a gap on the generation reads see is cleared by a rebuild into
 //!   a new generation ([`reindex_moves`]), never by a backfill in place.
+//! - **A backfill never goes in place into a generation reads saw while the
+//!   lane dropped changes** (issue #515): the rule above, for a detach on a
+//!   sink that can rebuild, whose rebuild goes into a generation created
+//!   after the drop. So a record names where reads stand: a rebuild and a
+//!   demotion write its `serving` from the generation the alias serves
+//!   ([`begin_rebuild`], [`demote`]), never a copy of the field read, since
+//!   a seed killed past its alias move dropped the generation it named. And
+//!   a marker the record doesn't place is judged against the alias
+//!   ([`may_be_on_serving_beside_a_record`]): on the generation reads see it
+//!   is on serving, never a rebuild's own, so a rebuilding record beside it
+//!   is detached again.
 //! - **No plan deletes the generation the hash alias serves**, whatever the
 //!   record says it served: a seed since may have moved the alias.
 //! - **The marker's `uuid` always names the generation in its
@@ -178,24 +189,48 @@ pub struct Reading {
     detachment: Detachment,
     /// The marker to write back, conditionally on the marker read.
     pub put_back: Option<Value>,
-    asks: Option<u64>,
+    asks: Option<Ask>,
+}
+
+/// Why a read needs the generation the alias serves, and the generation the
+/// marker it left names.
+#[derive(Debug, Clone, Copy)]
+enum Ask {
+    /// The marker may be a rebuild nothing recorded
+    /// ([`may_be_unrecorded_rebuild`]).
+    Unrecorded(u64),
+    /// The marker is off the generation the record names
+    /// ([`may_be_on_serving_beside_a_record`]).
+    BesideRecord(u64),
 }
 
 impl Reading {
-    /// The generation the marker left names, when it may be a rebuild
-    /// nothing recorded ([`may_be_unrecorded_rebuild`]): only then is the
-    /// generation the alias serves needed.
+    /// The generation the marker left names, when the read needs the
+    /// generation the alias serves: a rebuild nothing recorded
+    /// ([`may_be_unrecorded_rebuild`]), or a marker a record doesn't place
+    /// ([`may_be_on_serving_beside_a_record`]). Otherwise the read costs no
+    /// alias request.
     pub fn asks_serving(&self) -> Option<u64> {
-        self.asks
+        self.asks.map(|ask| match ask {
+            Ask::Unrecorded(generation) | Ask::BesideRecord(generation) => generation,
+        })
     }
 
     /// What the read reports, given the generation the alias serves (`None`
     /// when it was not asked, or serves nothing).
     pub fn serving(mut self, serving: Option<u64>) -> Detachment {
-        self.detachment.unrecorded_rebuild = self
-            .asks
-            .zip(serving)
-            .is_some_and(|(marker, serving)| marker != serving);
+        match self.asks {
+            Some(Ask::Unrecorded(marker)) => {
+                self.detachment.unrecorded_rebuild =
+                    serving.is_some_and(|serving| serving != marker);
+            }
+            // On the generation reads see: a rebuild's own generation never
+            // is one, whatever the record says it served (#515).
+            Some(Ask::BesideRecord(marker)) if serving == Some(marker) => {
+                self.detachment.marker = Some(MarkerAt::Serving { seeded: false });
+            }
+            _ => {}
+        }
         self.detachment
     }
 }
@@ -223,9 +258,15 @@ pub fn reading(marker: Option<&Value>, record: Option<&Value>, version: Option<&
         Err(why) => detachment.unreadable_marker = Some(why),
     }
     let left = doc.as_ref().or(marker);
-    let asks = may_be_unrecorded_rebuild(left, record)
-        .then(|| left.and_then(|marker| marker.get("active_generation").and_then(Value::as_u64)))
-        .flatten();
+    let generation =
+        left.and_then(|marker| marker.get("active_generation").and_then(Value::as_u64));
+    let asks = if may_be_unrecorded_rebuild(left, record) {
+        generation.map(Ask::Unrecorded)
+    } else if may_be_on_serving_beside_a_record(left, record) {
+        generation.map(Ask::BesideRecord)
+    } else {
+        None
+    };
     Reading {
         detachment,
         put_back: doc,
@@ -306,7 +347,7 @@ pub fn detach(kept: &Kept<'_>, detach: &Detach) -> Result<Plan, String> {
 /// the alias serves) deleted, the marker moved past every generation left
 /// (`detaching_from` kept, or made from the marker with its gaps), and the
 /// record `rebuilding`, not live only, with one more attempt, which is
-/// answered.
+/// answered, naming the generation the alias serves.
 pub fn begin_rebuild(kept: &Kept<'_>) -> Result<(Plan, u64), String> {
     let Some(record) = kept.live_record() else {
         return Err("it has no detach record to rebuild from".to_owned());
@@ -318,6 +359,7 @@ pub fn begin_rebuild(kept: &Kept<'_>) -> Result<(Plan, u64), String> {
     let attempts = record.get("attempts").and_then(Value::as_u64).unwrap_or(0) + 1;
     let mut body = record.clone();
     if let Some(fields) = body.as_object_mut() {
+        name_serving(fields, kept);
         fields.insert("state".to_owned(), Value::from("rebuilding"));
         // A rebuild is begun only where the sink can rebuild: whatever the
         // detach said, the record is no longer live only (E).
@@ -339,7 +381,8 @@ pub fn begin_rebuild(kept: &Kept<'_>) -> Result<(Plan, u64), String> {
 /// record's `serving` (and the one the alias serves) deleted, the marker
 /// moved past every generation, or, `live_only`, back on the generation the
 /// alias serves as `detaching_from` says it was, its gaps with it; the record
-/// `detached`. `None` with no record: nothing to demote.
+/// `detached`, naming the generation the alias serves. `None` with no
+/// record: nothing to demote.
 pub fn demote(kept: &Kept<'_>, live_only: bool) -> Option<Plan> {
     let record = kept.live_record()?;
     let recorded = record.get("serving").and_then(Value::as_u64);
@@ -358,6 +401,7 @@ pub fn demote(kept: &Kept<'_>, live_only: bool) -> Option<Plan> {
     }
     let mut body = record.clone();
     if let Some(fields) = body.as_object_mut() {
+        name_serving(fields, kept);
         fields.insert("state".to_owned(), Value::from("detached"));
         if live_only {
             fields.insert("live_only".to_owned(), Value::from(true));
@@ -368,6 +412,16 @@ pub fn demote(kept: &Kept<'_>, live_only: bool) -> Option<Plan> {
         steps,
         best_effort: Vec::new(),
     })
+}
+
+/// The record's `serving` set to the generation the alias serves, when it
+/// was read: a seed may have moved the alias since the record was written,
+/// dropping the generation it named (#515). With no alias read, the record
+/// keeps what it said.
+fn name_serving(fields: &mut serde_json::Map<String, Value>, kept: &Kept<'_>) {
+    if let Some(serving) = kept.serving {
+        fields.insert("serving".to_owned(), Value::from(serving));
+    }
 }
 
 /// A record's tombstone, written over it on the version read.
@@ -461,6 +515,31 @@ pub fn may_be_unrecorded_rebuild(marker: Option<&Value>, record: Option<&Value>)
         .and_then(Value::as_u64)
         .is_some_and(|generation| generation > 1);
     record.is_none_or(is_tombstone) && !seeded && !is_moved(marker) && past_the_first
+}
+
+/// Whether the documents read may be a marker on the generation reads see
+/// that the record places elsewhere, before the alias is asked (issue
+/// #515): a record, and an unseeded marker no detach moved, off the
+/// generation the record names. A record's `serving` is where reads stood
+/// when it was written; a seed killed past its alias move moves them, and a
+/// live-only demotion killed after its put-back leaves such a marker on the
+/// generation they moved to. Judged against the record alone, that marker
+/// reads as a rebuild's own generation, which a backfill seeds in place.
+/// A seeded marker (a finished rebuild, by the marker alone), a moved one
+/// (still a rebuild's, wherever its number stands) and one on the record's
+/// generation cost no read of the alias.
+pub fn may_be_on_serving_beside_a_record(marker: Option<&Value>, record: Option<&Value>) -> bool {
+    let (Some(marker), Some(record)) = (marker, record.filter(|record| !is_tombstone(record)))
+    else {
+        return false;
+    };
+    let seeded = marker
+        .get("seeded")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let generation = marker.get("active_generation").and_then(Value::as_u64);
+    let named = record.get("serving").and_then(Value::as_u64);
+    !seeded && !is_moved(marker) && generation.is_some() && generation != named
 }
 
 /// The partial update of the marker's gaps (an earlier single `gap` nulled).
@@ -1030,6 +1109,114 @@ mod tests {
             "a marker on the first generation names no rebuild"
         );
         assert!(!rebuild(&first, None, Some(2)));
+    }
+
+    /// Where the read of `marker` beside `record` says the marker stands,
+    /// the alias serving `serving` when the read asks for it.
+    fn standing(marker: &Value, record: &Value, serving: Option<u64>) -> Option<MarkerAt> {
+        let read = reading(Some(marker), Some(record), Some("7:1"));
+        let asked = read.asks_serving().and(serving);
+        read.serving(asked).marker
+    }
+
+    /// Issue #515: a record's `serving` is only where reads stood when it was
+    /// first written. An unseeded marker no detach moved, off that
+    /// generation, is judged against the generation the alias serves: on it,
+    /// the marker is on serving (a rebuild's own generation is never one
+    /// reads see), so the rebuilding record beside it is detached again, not
+    /// backfilled in place.
+    #[test]
+    fn a_marker_on_the_generation_the_alias_serves_beside_a_record_naming_another_is_on_serving() {
+        let put_back = json!({ "active_generation": 2, "seeded": false });
+        let rebuilding = record("rebuilding", false, 1);
+        let detached = record("detached", false, 1);
+        for record in [&rebuilding, &detached] {
+            assert_eq!(
+                standing(&put_back, record, Some(2)),
+                Some(MarkerAt::Serving { seeded: false }),
+                "{record}"
+            );
+            assert_eq!(
+                standing(&put_back, record, Some(1)),
+                Some(MarkerAt::Newer { seeded: false }),
+                "a rebuild's own generation, reads still on the record's: {record}"
+            );
+            assert_eq!(
+                standing(&put_back, record, None),
+                Some(MarkerAt::Newer { seeded: false }),
+                "nothing serves: {record}"
+            );
+        }
+        assert_eq!(
+            reading(Some(&put_back), Some(&rebuilding), None).asks_serving(),
+            Some(2)
+        );
+        // No alias read where the record already places the marker.
+        let on_the_record = record("rebuilding", false, 2);
+        assert_eq!(
+            reading(Some(&put_back), Some(&on_the_record), None).asks_serving(),
+            None
+        );
+        let seeded = json!({ "active_generation": 2, "seeded": true });
+        assert_eq!(
+            reading(Some(&seeded), Some(&rebuilding), None).asks_serving(),
+            None,
+            "seeded: a finished rebuild, by the marker alone"
+        );
+        // A rebuild's marker, moved by its detach, keeps reading as moved
+        // wherever the alias stands: the first start after its seed was
+        // killed past the alias move resumes the complete rebuild in place.
+        let killed_seed = json!({
+            "active_generation": 2, "seeded": false,
+            "detaching_from": { "generation": 1, "seeded": true, "uuid": "u1" },
+        });
+        assert_eq!(
+            reading(Some(&killed_seed), Some(&rebuilding), None).asks_serving(),
+            None
+        );
+        assert_eq!(
+            standing(&killed_seed, &rebuilding, Some(2)),
+            Some(MarkerAt::Newer { seeded: false })
+        );
+    }
+
+    /// Issue #515: a rebuild and a demotion write the record's `serving` from
+    /// the generation the alias serves, never a copy of the field read: a
+    /// seed killed past its alias move dropped the generation it named.
+    #[test]
+    fn a_rebuild_or_a_demotion_records_the_generation_the_alias_serves() {
+        let killed_seed = json!({
+            "active_generation": 2, "seeded": false, "uuid": "u2",
+            "detaching_from": { "generation": 1, "seeded": true, "uuid": "u1" },
+        });
+        let rebuilding = record("rebuilding", false, 1);
+        let detached = record("detached", false, 1);
+        let records_of = |plan: &Plan| -> Vec<Value> {
+            plan.steps
+                .iter()
+                .filter_map(|step| match step {
+                    Step::Record(doc) => Some(doc["serving"].clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let read = kept(&killed_seed, Some(&rebuilding), 2, &[2]);
+        for live_only in [false, true] {
+            let plan = demote(&read, live_only).unwrap();
+            assert_eq!(records_of(&plan), [json!(2)], "live only {live_only}");
+            assert!(
+                !plan.steps.contains(&Step::Delete(2)),
+                "live only {live_only}"
+            );
+        }
+        let (plan, _) = begin_rebuild(&kept(&killed_seed, Some(&detached), 2, &[2])).unwrap();
+        assert_eq!(records_of(&plan), [json!(2)]);
+        // The alias unknown: the record keeps what it said.
+        let unknown = Kept {
+            serving: None,
+            ..kept(&killed_seed, Some(&rebuilding), 2, &[2])
+        };
+        assert_eq!(records_of(&demote(&unknown, false).unwrap()), [json!(1)]);
     }
 
     /// The review of #498, round 2, B1: what a read reports describes the

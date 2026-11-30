@@ -2173,12 +2173,29 @@ is the one concrete piece.
   `Store::killing_one` a reattach's single writes), the call then never returns, and the next
   process starts as it was, with `--skip-backfill` or with `backfill` flipped (pinned:
   `a_detach_killed_mid_rebuild_*`, `a_process_killed_inside_any_operation_*`, which kills a detach
-  on both sinks, so during a rebuild). A record left naming the generation a killed seed dropped
-  beside a rebuild's marker is a dead end reported, not fixed: a demotion keeps the record naming
-  it, and the reattach refusal says the way out, `backfill = true` and a restart, which rebuilds it
-  (`a_seed_killed_after_its_alias_moved_*`, `the_dead_end_of_*`; skipped by the liveness checks as
-  #492's, but for a finished rebuild's leftover record beside a marker seeded on what reads see,
-  which must recover). **The world's sends land, then register** (the review of #498, round 3, F2;
+  on both sinks, so during a rebuild). **A record names the generation reads see** (#515): a seed
+  killed past its alias move drops the generation its record names, so a rebuild and a demotion
+  write the record's `serving` from the alias they read (`plan.rs`'s `name_serving`), never a copy of
+  the field; and a read judges an unseeded marker no detach moved, off its record's generation,
+  against the alias (`plan::may_be_on_serving_beside_a_record`, one more alias request in that state
+  only): on the generation the alias serves it is `MarkerAt::Serving`, so a `rebuilding` record beside
+  it is detached again (`DetachAgain`), never backfilled in place, since a backfill writes only rows
+  that exist and that generation kept the documents of rows deleted while the lane was detached (the
+  plan's rule "a backfill never goes in place into a generation reads saw while the lane dropped
+  changes", the gap rule's twin). A moved marker keeps reading as moved, so the first start after
+  such a kill resumes the complete rebuild in place. That kill is no longer a dead end: a
+  `backfill = false` lane is reattached, a `backfill = true` one rebuilt (pinned:
+  `a_rebuild_is_never_backfilled_into_the_generation_reads_saw_while_it_dropped_changes`,
+  `a_rebuild_over_a_killed_seed_and_a_killed_demotion_vouches_for_no_deleted_row`,
+  `a_seed_killed_after_its_alias_moved_beside_a_rebuild_record_is_reattached`,
+  `a_seed_killed_after_its_alias_moved_is_rebuilt_once_backfill_is_on_again`, the plan's
+  `a_marker_on_the_generation_the_alias_serves_beside_a_record_naming_another_is_on_serving` and
+  `a_rebuild_or_a_demotion_records_the_generation_the_alias_serves`, `meta::memory`'s
+  `a_seed_killed_past_its_alias_move_still_reads_as_its_rebuild`, the adapter's request test
+  `a_marker_off_its_records_generation_is_judged_by_the_alias`, and the `detach_rebuild` e2e
+  `a_rebuild_over_a_killed_seed_and_a_killed_demotion_never_seeds_what_reads_see`); the liveness
+  checks skip only a record a hand deletion stranded (`stranded_by_a_hand_deletion`, #492's shapes).
+  **The world's sends land, then register** (the review of #498, round 3, F2;
   the world on `main` had this too): `World::send` runs each lane send unconstrained by tokio's
   per-poll budget and requires it to land (a world step sends a whole replay in one poll), an item is
   registered in `Progress` only once its lane took it, as `ingest/commit.rs`'s `publish` does, and the

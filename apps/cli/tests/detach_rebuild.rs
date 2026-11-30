@@ -257,3 +257,187 @@ async fn a_rebuild_killed_mid_walk_resumes_from_its_checkpoint_at_the_next_start
     assert_eq!(live::generations(&os_url, &alias).await, vec![building]);
     flusso.stop();
 }
+
+/// Issue #515, live: a rebuild's seed dies past its alias move, a start
+/// with `--skip-backfill` demotes the rebuild and drops a delete, a reindex
+/// begins another rebuild, and a start with `backfill = false` dies inside
+/// its live-only demotion after it put the marker back on the generation
+/// reads see. That generation still holds the deleted row's document. The
+/// next start, with `backfill` on, must not seed it in place: the lane is
+/// detached, nothing past the drop is vouched for, and a `reindex` rebuilds
+/// it into a new generation that equals the table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires docker"]
+async fn a_rebuild_over_a_killed_seed_and_a_killed_demotion_never_seeds_what_reads_see() {
+    let (_pg, pg_url) = live::postgres(&[]).await;
+    let (_os, os_url) = common::start_opensearch().await;
+    let proxy = OsProxy::start(&os_url).await;
+    let pool = live::pool(&pg_url).await;
+    live::insert(&pool, 1..=50, "before").await;
+    let project = Project::new("killed_seed", &pg_url, &proxy.url, "");
+
+    // One: seeded on 1, detached, rebuilt into 2; the seed's marker write
+    // (seeded, with no `detaching_from`: the rebuild's own marker carries
+    // one) never answers, after its alias move dropped 1, and the process
+    // dies.
+    let mut flusso = Flusso::start(&project, &[]).await;
+    flusso.until_seeded().await;
+    let alias = live::hash_alias(&os_url).await;
+    let record_id = format!("detach:{alias}");
+    live::detach_while_running(&mut flusso, &proxy, &os_url, &pool, 1000).await;
+    let seeded_marker = format!("/flusso_meta/_doc/{alias}");
+    proxy.rule(move |seen| {
+        if seen.method == "PUT"
+            && seen.path.split('?').next() == Some(seeded_marker.as_str())
+            && seen.body.contains("\"seeded\":true")
+            && !seen.body.contains("detaching_from")
+        {
+            Act::Hang
+        } else {
+            Act::Pass
+        }
+    });
+    let (ok, out, err) = flusso.admin(&["reindex", "t"]);
+    assert!(ok, "reindex: {out} {err}");
+    let rebuilt = format!("{alias}_2");
+    live::eventually("the seed moved the alias", Duration::from_secs(90), || {
+        let os_url = os_url.clone();
+        let alias = alias.clone();
+        let rebuilt = rebuilt.clone();
+        async move { live::generations(&os_url, &alias).await == vec![rebuilt] }
+    })
+    .await;
+    flusso.kill();
+    proxy.cut();
+    proxy.heal();
+    let record = live::meta_doc(&os_url, &record_id).await.unwrap();
+    assert_eq!(record["state"], "rebuilding", "{record}");
+    assert_eq!(
+        record["serving"], 1,
+        "the generation the seed dropped: {record}"
+    );
+
+    // Two, under `--skip-backfill`: the rebuild is demoted, naming what
+    // reads see; a delete is dropped while the lane is detached; a reindex
+    // begins another rebuild, whose writes never land.
+    let mut flusso = Flusso::start(&project, &["--skip-backfill"]).await;
+    flusso.until_lane("detached").await;
+    // The demotion waits for the slot: decided by the read once it is held.
+    live::eventually("the rebuild is demoted", Duration::from_secs(60), || {
+        let os_url = os_url.clone();
+        let record_id = record_id.clone();
+        async move {
+            live::meta_doc(&os_url, &record_id)
+                .await
+                .is_some_and(|record| record["state"] == "detached")
+        }
+    })
+    .await;
+    let record = live::meta_doc(&os_url, &record_id).await.unwrap();
+    assert_eq!(record["state"], "detached", "{record}");
+    assert_eq!(record["serving"], 2, "what reads see: {record}");
+    let deleted = live::commit(&pool, "DELETE FROM t WHERE id = 1").await;
+    live::eventually(
+        "the slot confirms past the delete",
+        Duration::from_secs(30),
+        || {
+            let pool = pool.clone();
+            let deleted = deleted.clone();
+            async move {
+                live::confirmed_flush(&pool, "s_killed_seed").await >= live::lsn_value(&deleted)
+            }
+        },
+    )
+    .await;
+    let next = format!("{alias}_3");
+    let held = next.clone();
+    proxy.rule(move |seen| {
+        if seen.bulk_to(&held) {
+            Act::Hang
+        } else {
+            Act::Pass
+        }
+    });
+    let (ok, out, err) = flusso.admin(&["reindex", "t"]);
+    assert!(ok, "reindex: {out} {err}");
+    live::eventually("the rebuild began", Duration::from_secs(60), || {
+        let os_url = os_url.clone();
+        let record_id = record_id.clone();
+        async move {
+            live::meta_doc(&os_url, &record_id)
+                .await
+                .is_some_and(|record| record["state"] == "rebuilding")
+        }
+    })
+    .await;
+    flusso.kill();
+    proxy.cut();
+    proxy.heal();
+
+    // Three, with `backfill = false`: the live-only demotion puts the
+    // marker back on 2 and dies before its record.
+    project.write("killed_seed", &pg_url, &proxy.url, "backfill = false");
+    let record_path = format!("/flusso_meta/_doc/{record_id}");
+    proxy.rule(move |seen| {
+        if seen.method == "PUT" && seen.path.split('?').next() == Some(record_path.as_str()) {
+            Act::Hang
+        } else {
+            Act::Pass
+        }
+    });
+    let mut flusso = Flusso::spawn(&project, &[]);
+    live::eventually(
+        "the marker is put back on 2",
+        Duration::from_secs(90),
+        || {
+            let os_url = os_url.clone();
+            let alias = alias.clone();
+            async move {
+                live::meta_doc(&os_url, &alias)
+                    .await
+                    .is_some_and(|marker| marker["active_generation"] == 2)
+            }
+        },
+    )
+    .await;
+    flusso.kill();
+    proxy.cut();
+    proxy.heal();
+    let record = live::meta_doc(&os_url, &record_id).await.unwrap();
+    assert_eq!(record["state"], "rebuilding", "{record}");
+    let marker = live::meta_doc(&os_url, &alias).await.unwrap();
+    assert_eq!(marker["seeded"], false, "{marker}");
+    assert_eq!(
+        live::documents(&os_url, &alias).await.get(&1).cloned(),
+        Some(Some("before".to_owned())),
+        "reads still see the deleted row"
+    );
+
+    // Four, with `backfill` on: detached again, never seeded in place.
+    project.write("killed_seed", &pg_url, &proxy.url, "");
+    let mut flusso = Flusso::start(&project, &[]).await;
+    flusso.until_lane("detached").await;
+    let (code, body) = flusso.wait(&deleted, "applied").await;
+    assert_ne!(code, 200, "the drop is never vouched for: {body}");
+    assert_eq!(
+        live::generations(&os_url, &alias).await,
+        vec![rebuilt],
+        "nothing was seeded"
+    );
+    let (ok, out, err) = flusso.admin(&["reindex", "t"]);
+    assert!(ok, "reindex: {out} {err}");
+    flusso.until_seeded().await;
+    flusso.until_lane("open").await;
+    let (code, body) = flusso.wait(&deleted, "searchable").await;
+    assert_eq!(code, 200, "{body}");
+    live::assert_index_equals_table(&os_url, &alias, &pool).await;
+    assert!(
+        live::record_gone(&os_url, &alias).await,
+        "the record is gone"
+    );
+    assert_eq!(
+        live::generations(&os_url, &alias).await,
+        vec![format!("{alias}_3")]
+    );
+    flusso.stop();
+}
