@@ -640,6 +640,9 @@ def check_tag(
         )
 
     elsewhere = made_elsewhere(root, trains[group], version, sha, published, commit_of)
+    at = git(root, "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}", check=False).stdout.strip()
+    if at and at != sha:
+        elsewhere.insert(0, f"`{tag}` is at {at[:12]}")
     if elsewhere:
         raise Refused(
             f"{version} of the {group} group already exists from another commit than {sha[:12]}: "

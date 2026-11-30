@@ -380,6 +380,14 @@ class CheckTag(unittest.TestCase):
 
         self.assertEqual(found, ("query", V("0.19.1")))
 
+    def test_the_group_tag_at_another_commit_is_refused(self) -> None:
+        with Repo("0.19.1") as repo:
+            run(repo.root, "git", "tag", "-a", "query-v0.19.1", "-m", "earlier")
+            run(repo.root, "git", "commit", "-q", "--allow-empty", "-m", "later")
+
+            with self.assertRaisesRegex(rg.Refused, "`query-v0.19.1` is at [0-9a-f]{12}"):
+                self.check(repo, "query-v0.19.1")
+
     def test_a_crate_tag_at_another_commit_is_refused(self) -> None:
         with Repo("0.19.1") as repo:
             run(repo.root, "git", "tag", "flusso-query-v0.19.1")

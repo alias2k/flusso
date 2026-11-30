@@ -106,7 +106,7 @@ In order, stopping at the first thing that isn't right (`release-line.yml`; the 
 4. **Every check, before any tag.** For each group, in dependency order, `verify` refuses unless:
    - the commit is on `release/X.Y`;
    - the group's manifests there hold that version, and the version rules hold;
-   - no crate of the group is already tagged, or on crates.io, at that version from another commit;
+   - the group tag, when it exists already, is at the commit, and no crate of the group is already tagged, or on crates.io, at that version from another commit;
    - every required check of `release/X.Y` passed on the commit;
    - every crate of another group it depends on is on crates.io, not yanked, at the version the commit holds, or is released earlier in the same run;
    - no group it depends on holds a change, at that commit, that no release of it holds (the bump pull request's rule, above) unless the same run releases it: a cli release over a libs fix not released would ship binaries crates.io's libs don't match.
