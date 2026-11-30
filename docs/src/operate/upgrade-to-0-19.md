@@ -45,6 +45,7 @@
 
 - **New lane-health API, `EngineError::DocumentsRejected` removed, order per index for an ordered sink, `DaemonOptions::max_restart_backoff` replaced by `[backoff]`, `Sink::ensure_index` returns `Ensured`, backfill items carry a `Ticket`, `pinned_by` answers an `engine::Pin`, `Observer::on_changes_settled` removed, `engine::Budget` shared per index, lane items keyed by a `stream::ItemKey`, `max_pending_documents`, the per-index ingest state in `Status`, `Observer::on_reader_wait`, per-index restart (`IngestEngine::with_backoff`, `Observer::on_index_failed` and `on_index_restarted`), the `sink::Records` trait, and detach and attach in the engine and the daemon**; for checks, new `DiagnosticKind`s, `TimestampFormat` removed, `Catalog::tracks_nullability`, the date-format functions in `kernel`: [For code embedding the crates](#for-code-embedding-the-crates).
 - **A `Vec` at a single-valued field** now fails to compile with the schema fix first: declare the field `array: true` when its column holds an array: [Arrays](../query/document-structs.md#arrays).
+- **A `SortBuilder` tiebreak always sorts last** (breaking for its order): one called before `by`, `score` or `raw` used to sort first. `or_default` now applies beside a tiebreak, which used to cancel it: [SortBuilder](../query/sorting.md#sortbuilder).
 
 ## Staging reads the meta documents with one request
 

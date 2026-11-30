@@ -38,14 +38,20 @@ let sorts = SortBuilder::new()
     .by(User::created_at(), params.order)        // Option<dir> skips itself
     .near(User::location(), params.center)       // optional geo distance
     .score_if(params.q.is_some())
-    .tiebreak(User::id().asc())
+    .tiebreak(User::id())
     .or_default(User::created_at().desc())
     .build();
 
 User::query().sorts(sorts).send(&client).await?;
 ```
 
-`by` takes anything `Sortable` plus an `Into<MaybeOrderBy>`: a bare direction, an `OrderBy` with `missing` handling, or an `Option` of either. `raw(..)` accepts a hand-built sort.
+With no sort in the request, this builds `created_at desc, id asc`.
+
+- **`by`** takes anything `Sortable` plus an `Into<MaybeOrderBy>`: a bare direction, an `OrderBy` with `missing` handling, or an `Option` of either. `None` adds nothing.
+- **`raw(..)`** appends a hand-built `Sort` as is. It counts as a sort and is never deduped.
+- **`or_default(sort)`** applies only when `by`, `near`, `score` and `raw` added nothing. Tiebreaks don't count.
+- **`tiebreak(handle)`** takes a handle, not a `Sort`, and always sorts ascending. Tiebreaks come **last**, in the order given, wherever they sit in the chain.
+- **Dedup:** a field sorted twice keeps its first sort. A tiebreak on a field already sorted (by `by`, `near`, `score`, the applied default, or an earlier tiebreak) is dropped, so the request's direction wins.
 
 ## Related
 
