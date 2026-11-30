@@ -124,7 +124,7 @@ RUST_READS = (
         "every Rust block of the query manual includes an example the crate compiles, and the plugin's map"
         " example is the compiled one",
         "flusso-query-manual",
-        ("docs/src/query/*.md", "plugin/skills/flusso-query/maps.md"),
+        ("docs/src/query/**", "plugin/skills/flusso-query/maps.md"),
         "all()",
     ),
     RustRead(

@@ -15,12 +15,16 @@ workspace = true
 # Everything lives in [dev-dependencies]: the crate has no lib code, only the
 # test binary holding the examples.
 [dev-dependencies]
-flusso-query = { path = "../../sdk/query", features = ["derive", "chrono", "decimal", "uuid", "diesel-async"] }
+flusso-query = { path = "../../sdk/query", features = ["derive", "chrono", "decimal", "uuid", "diesel", "diesel-async"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 futures.workspace = true
 axum = { workspace = true }
-# The read-your-writes example's connection type: the versions `flusso-query`'s
-# `diesel-async` feature builds on.
+# A local stand-in for OpenSearch that records what an example sends.
+tokio = { workspace = true, features = ["rt", "macros", "net", "io-util"] }
+# The guard reads the pages' code blocks as mdBook does (mdBook 0.5 parses with 0.13).
+pulldown-cmark = { version = "0.13", default-features = false }
+# The read-your-writes examples' connection types: the versions `flusso-query`'s
+# `diesel` and `diesel-async` features build on.
 diesel = { version = "2.3", default-features = false, features = ["postgres_backend"] }
 diesel-async = { version = "0.9", default-features = false }

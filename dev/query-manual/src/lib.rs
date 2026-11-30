@@ -4,7 +4,7 @@
 //! `tests/manual/<page>.rs`, which compiles against this crate's own
 //! `flusso.toml`: the manual's example store. The test binary also guards the
 //! pages: a Rust block that is not such an include fails it, unless the
-//! allow-list in `tests/manual/main.rs` names it with its reason.
+//! allow-list in `tests/manual/pages.rs` names it with its reason.
 //!
 //! ```text
 //! cargo nextest run -p flusso-query-manual
