@@ -46,14 +46,7 @@ With no sort in the request, this builds `created_at desc, id asc`.
 A request type with its own direction enum converts it once, and then `by(handle, dir)` and `by(handle, Some(dir))` both work:
 
 ```rust
-impl From<Direction> for OrderBy {
-    fn from(direction: Direction) -> Self {
-        match direction {
-            Direction::Asc => OrderBy::asc().missing_last(),
-            Direction::Desc => OrderBy::desc().missing_first(),
-        }
-    }
-}
+{{#include ../../../dev/query-manual/tests/manual/sorting.rs:direction}}
 ```
 
 ## Related
