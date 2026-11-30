@@ -1,0 +1,211 @@
+[workspace]
+members = [
+  "libs/0-kernel",
+  "libs/0-kernel/derive",
+  "libs/1-ports/source",
+  "libs/1-ports/stream",
+  "libs/1-ports/sink",
+  "libs/1-config",
+  "libs/2-adapters/source-postgres",
+  "libs/2-adapters/stream-channel",
+  "libs/2-adapters/sink-opensearch",
+  "libs/2-adapters/sink-stdout",
+  "libs/2-engine",
+  "libs/2-script",
+  "libs/3-daemon",
+  "sdk/*",
+  "apps/*",
+  "dev/search-api",
+  "dev/query-e2e",
+  "dev/bench",
+  "dev/test-postgres",
+]
+default-members = ["apps/cli"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/alias2k/flusso"
+homepage = "https://github.com/alias2k/flusso"
+authors = ["Alias2k"]
+description = "Keep OpenSearch in sync with Postgres from declarative config."
+keywords = ["postgres", "opensearch", "cdc", "search", "replication"]
+categories = ["database", "command-line-utilities"]
+readme = "README.md"
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
+opt-level = "z"
+codegen-units = 1
+panic = "abort"
+
+[profile.dev]
+split-debuginfo = "unpacked"
+incremental = true
+debug = 2
+
+[profile.dev.package."*"]
+opt-level = 1
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"
+
+[workspace.lints.rust]
+# Turn ALL warnings from rustc into errors.
+warnings = "deny"
+
+# Forbid unsafe code unless explicitly allowed at the module/fn level.
+unsafe_code = "deny"
+
+# Enforce that all public types implement Debug.
+# This is invaluable for your Jaeger tracing setup.
+missing_debug_implementations = "deny"
+
+# Enforce standard Rust naming conventions.
+non_snake_case = "deny"
+non_camel_case_types = "deny"
+non_upper_case_globals = "deny"
+# Find code that can never be reached.
+unreachable_patterns = "deny"
+unreachable_pub = "deny"
+# Find unused variables, imports, etc.
+unused_variables = "deny"
+unused_imports = "deny"
+unused_mut = "deny"
+# Find unused imports
+unused_crate_dependencies = "warn"
+
+[workspace.lints.clippy]
+# Instead, we'll deny the 'recommended' set and add specific high-impact lints.
+perf = { level = "deny", priority = -1 }
+style = { level = "deny", priority = -1 }
+
+# Forbid .unwrap() and force proper Result handling.
+unwrap_used = "deny"
+# Forbid .expect() as well. Panics are not enterprise-grade error handling.
+expect_used = "deny"
+
+# Force devs to use your 'tracing' stack instead of println!.
+print_stdout = "deny"
+print_stderr = "deny"
+
+# Prevent indexing operations that could panic.
+indexing_slicing = "deny"
+
+# Prefer `is_empty()` over `len() == 0`.
+len_zero = "deny"
+# Enforce writing `match` statements in a clearer way.
+match_bool = "deny"
+iter_next_slice = "allow"
+
+[workspace.dependencies]
+serde = { version = "1.0.*", features = ["derive"] }
+serde_yaml = { version = "0.9.*" }
+thiserror = { version = "2.0.*" }
+sha2 = { version = "0.11" }
+etcetera = { version = "0.11" }
+libc = { version = "0.2" }
+rustix = { version = "1" }
+anyhow = { version = "1.0.*", features = ["backtrace"] }
+toml = { version = "1.2.*", features = ["preserve_order"] }
+toml_edit = { version = "0.25.*" }
+nutype = { version = "0.8.*", features = ["serde", "regex"] }
+regex = { version = "1.13.*" }
+bon = { version = "3.*" }
+rust_decimal = { version = "1.*", features = ["serde-with-str"] }
+pgwire-replication = { version = "0.5", features = ["md5"] }
+async-trait = { version = "0.1.*" }
+futures = { version = "0.3.*" }
+futures-core = { version = "0.3.*" }
+tracing = { version = "0.1.*" }
+tokio = { version = "1.*", default-features = false }
+clap = { version = "4.*", features = ["derive", "env"] }
+tracing-subscriber = { version = "0.3.*", features = ["env-filter", "json"] }
+url = { version = "2.*" }
+sqlx = { version = "0.9.*", default-features = false, features = [
+  "runtime-tokio",
+  "tls-rustls",
+  "postgres",
+  "rust_decimal",
+  "chrono",
+  "uuid",
+  "json",
+] }
+chrono = { version = "0.4.*", default-features = false, features = ["std", "serde"] }
+jiff = { version = "0.2.43", default-features = false, features = ["std", "tzdb-bundle-always"] }
+uuid = { version = "1.*", features = ["serde"] }
+serde_json = { version = "1.*" }
+# Adapter option schemas (`#[derive(AdapterConfig)]` → editor schema, Reference
+# tables, designer forms). The kernel owns the `Secret` schema; adapters derive.
+# `preserve_order` keeps struct declaration order in the generated schemas, so
+# the editor schema and the Reference tables read the way the config type does.
+schemars = { version = "1.2.*", features = ["preserve_order"] }
+# One reqwest for our clients and the OTLP exporter. `rustls` is rustls with the
+# aws-lc-rs provider. reqwest and sqlx (ring) each pass their provider
+# explicitly. pgwire-replication installs ring as the process default on its
+# first TLS connection, before it builds its own config; a reqwest client built
+# after that uses ring, one built before it aws-lc-rs. Nothing builds a rustls
+# config while no provider is named or installed, which is what would panic.
+# reqwest 0.13 verifies against the OS trust store by default: our clients pin
+# the Mozilla bundle from `webpki-root-certs` instead (see `tls_roots`).
+reqwest = { version = "0.13.*", default-features = false }
+# Tests only: installing a process-default crypto provider, as
+# pgwire-replication does, to pin that our clients work under it.
+rustls = { version = "0.23.*", default-features = false }
+webpki-root-certs = { version = "1.*" }
+testcontainers-modules = { version = "0.15.*" }
+criterion = { version = "0.8.*", features = ["async_tokio"] }
+# Exhaustive interleavings of a lock-free handshake, under its memory model
+# (the engine's `together`); a dev-dependency only.
+loom = "0.7"
+proptest = { version = "1.*" }
+axum = { version = "0.8.*" }
+# The sender of a stop signal (`siginfo`), which tokio's signals don't expose.
+signal-hook = { version = "0.3.18", default-features = false, features = ["extended-siginfo"] }
+base64 = "0.23"
+# Embeds the schema designer's built SPA (`apps/design/dist/`) into the binary.
+# `debug-embed` embeds in debug builds too, so the served assets don't depend on
+# the working directory and tests are reproducible.
+rust-embed = { version = "8.*", features = ["debug-embed"] }
+mime_guess = "2.*"
+# Opens the designer URL in the user's browser on `flusso design` (best-effort).
+open = "5.*"
+# OpenTelemetry stack, shared by the CLI (traces) and the daemon (metrics).
+# Per-crate feature sets differ and are added at the use site; Cargo unifies
+# them. Keep these versions in lockstep — the otel crates release together.
+opentelemetry = { version = "0.33.*" }
+opentelemetry_sdk = { version = "0.33.*" }
+opentelemetry-otlp = { version = "0.33.*" }
+opentelemetry-prometheus = { version = "0.33.*" }
+tracing-opentelemetry = { version = "0.34.*" }
+prometheus = { version = "0.14.*" }
+# Script fields. `sync`: one engine shared across tasks; `decimal`: a `decimal`
+# field round-trips exactly; `no_time`/`no_module`: no clock, no imports, so a
+# script is a pure function of the document. Rhai's default features (`std` +
+# `ahash/runtime-rng`) stay on: without `runtime-rng`, `ahash` bakes a random
+# seed into every compile and no two builds have the same bytes (issue #355).
+rhai = { version = "1.27", features = ["sync", "decimal", "no_time", "no_module"] }
+
+kernel = { path = "libs/0-kernel", version = "0.18", package = "flusso-kernel" }
+kernel-derive = { path = "libs/0-kernel/derive", version = "0.18", package = "flusso-kernel-derive" }
+source = { path = "libs/1-ports/source", version = "0.18", package = "flusso-source" }
+stream = { path = "libs/1-ports/stream", version = "0.18", package = "flusso-stream" }
+sink = { path = "libs/1-ports/sink", version = "0.18", package = "flusso-sink" }
+config = { path = "libs/1-config", version = "0.18", package = "flusso-config" }
+
+source-postgres = { path = "libs/2-adapters/source-postgres", version = "0.18", package = "flusso-source-postgres" }
+stream-channel = { path = "libs/2-adapters/stream-channel", version = "0.18", package = "flusso-stream-channel" }
+sink-opensearch = { path = "libs/2-adapters/sink-opensearch", version = "0.18", package = "flusso-sink-opensearch" }
+sink-stdout = { path = "libs/2-adapters/sink-stdout", version = "0.18", package = "flusso-sink-stdout" }
+
+engine = { path = "libs/2-engine", version = "0.18", package = "flusso-engine" }
+script = { path = "libs/2-script", version = "0.18", package = "flusso-script" }
+daemon = { path = "libs/3-daemon", version = "0.18", package = "flusso-daemon" }
+design = { path = "apps/design", version = "0.18", package = "flusso-design" }
+# Unpublished test tooling: path-only (no `version`), so it may only be a
+# dev-dependency of a published crate, which `cargo publish` strips.
+test-postgres = { path = "dev/test-postgres", package = "flusso-test-postgres" }

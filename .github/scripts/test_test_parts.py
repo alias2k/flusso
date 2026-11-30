@@ -87,11 +87,26 @@ class Filters(unittest.TestCase):
         with self.assertRaises(ValueError):
             parts.group_filter(NEXTEST_TOML, "boundary")
 
-    def test_the_read_side_scope_is_anded_to_every_part(self) -> None:
-        for entry in parts.matrix(PARTS, NEXTEST_TOML, read_side_only=True):
-            self.assertTrue(entry["filter"].startswith(f"({parts.READ_SIDE_SCOPE}) & ("), entry)
-        for entry in parts.matrix(PARTS, NEXTEST_TOML, read_side_only=False):
-            self.assertNotIn(parts.READ_SIDE_SCOPE, entry["filter"])
+    def test_the_affected_packages_are_anded_to_every_part(self) -> None:
+        for entry in parts.matrix(PARTS, NEXTEST_TOML, packages=["a", "b"]):
+            self.assertTrue(entry["filter"].startswith("(package(a) | package(b)) & ("), entry)
+        for entry in parts.matrix(PARTS, NEXTEST_TOML, packages=None):
+            self.assertNotIn("package(a) |", entry["filter"])
+
+    def test_a_part_holding_no_affected_package_is_left_out(self) -> None:
+        mixed = PARTS + (parts.Part("other", "other", ("c::os_three",), group="opensearch"),)
+        kept = [entry["id"] for entry in parts.matrix(mixed, NEXTEST_TOML, packages=["c"])]
+        self.assertIn("other", kept)
+        self.assertNotIn("other", [entry["id"] for entry in parts.matrix(mixed, NEXTEST_TOML, packages=["a"])])
+        self.assertEqual(parts.matrix(mixed, NEXTEST_TOML, packages=[]), [])
+
+    def test_the_real_parts_keep_only_what_a_query_change_reaches(self) -> None:
+        nextest = parts.NEXTEST_TOML.read_text()
+        query = ["flusso-query", "flusso-query-derive", "flusso-query-e2e", "flusso-cli", "flusso-dev-search-api"]
+        kept = {entry["id"] for entry in parts.matrix(parts.PARTS, nextest, packages=query)}
+        self.assertEqual(kept, {"opensearch-1", "opensearch-3", "opensearch-detach", "boundary", "rest"})
+        stdout = {entry["id"] for entry in parts.matrix(parts.PARTS, nextest, packages=["flusso-sink-stdout"])}
+        self.assertEqual(stdout, {"rest"})
 
 
 class Problems(unittest.TestCase):
@@ -142,9 +157,9 @@ class Listed(unittest.TestCase):
 
 
 class Verdict(unittest.TestCase):
-    def needs(self, plan="success", docs_only="false", build="success", lint="success", tests="success") -> dict:
+    def needs(self, plan="success", run="true", build="success", lint="success", tests="success") -> dict:
         return {
-            "plan": {"result": plan, "outputs": {"docs_only": docs_only}},
+            "plan": {"result": plan, "outputs": {"run": run}},
             "build": {"result": build, "outputs": {}},
             "lint": {"result": lint, "outputs": {}},
             "tests": {"result": tests, "outputs": {}},
@@ -168,17 +183,25 @@ class Verdict(unittest.TestCase):
             ["the plan job's result is `failure`"],
         )
 
-    def test_a_docs_only_run_may_skip_lint_and_tests_but_not_build(self) -> None:
-        skipped = self.needs(docs_only="true", lint="skipped", tests="skipped")
+    def test_a_run_with_no_crate_affected_may_skip_lint_and_tests_but_not_build(self) -> None:
+        skipped = self.needs(run="false", lint="skipped", tests="skipped")
         self.assertEqual(parts.verdict(skipped, None, {}), [])
         self.assertEqual(
             parts.verdict({**skipped, "build": {"result": "skipped"}}, None, {}),
             ["the `build` job's result is `skipped`"],
         )
         self.assertEqual(
-            parts.verdict(self.needs(docs_only="true", tests="failure"), None, {}),
+            parts.verdict(self.needs(run="false", tests="failure"), None, {}),
             ["the `tests` job's result is `failure`"],
         )
+
+    def test_a_run_of_test_selections_alone_may_skip_lint_and_doctests_but_not_the_tests(self) -> None:
+        needs = self.needs(lint="skipped")
+        needs["plan"]["outputs"]["crates"] = "false"
+        needs["doctests"] = {"result": "skipped"}
+        self.assertEqual(parts.verdict(needs, self.EXPECTED, self.JUNIT), [])
+        needs["tests"] = {"result": "skipped"}
+        self.assertEqual(parts.verdict(needs, self.EXPECTED, self.JUNIT)[0], "the `tests` job's result is `skipped`")
 
     def test_fewer_tests_reported_than_listed_is_red(self) -> None:
         found = parts.verdict(self.needs(), self.EXPECTED + 1, self.JUNIT)
@@ -198,7 +221,7 @@ class VerdictCli(unittest.TestCase):
     # Two tests in each part's report.
     LISTED = 2 * len(parts.PARTS)
     NEEDS = {
-        "plan": {"result": "success", "outputs": {"docs_only": "false"}},
+        "plan": {"result": "success", "outputs": {"run": "true"}},
         "build": {"result": "success", "outputs": {"count": str(LISTED)}},
         "lint": {"result": "success", "outputs": {}},
         "doctests": {"result": "success", "outputs": {}},
@@ -276,7 +299,7 @@ class Cli(unittest.TestCase):
     def answers(self, drop: str | None = None) -> dict[str, str]:
         whole: dict[str, list[str]] = {"x": ["unit"]}
         answers = {}
-        for entry in parts.matrix(parts.PARTS, parts.NEXTEST_TOML.read_text(), read_side_only=False):
+        for entry in parts.matrix(parts.PARTS, parts.NEXTEST_TOML.read_text(), packages=None):
             part = next(p for p in parts.PARTS if p.id == entry["id"])
             tests = {b: ["t"] for b in part.binaries if b != drop} if part.binaries else {"x": ["unit"]}
             for binary in part.binaries:

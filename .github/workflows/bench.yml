@@ -57,16 +57,17 @@ jobs:
         with:
           fetch-depth: 0
 
-      # A docs-only pull request benches nothing (issue #402): no bench reads
-      # documentation. The job still reports, and its summary says so.
-      - name: Docs-only?
+      # Runs only when a crate with an in-process bench is affected, or a bench
+      # script changed (change_class.py; issues #402, #518). The job still
+      # reports, and its summary says why.
+      - name: Changed?
         id: change
         uses: ./.github/actions/change-class
         with:
           job: bench
 
       - name: Install Rust
-        if: steps.change.outputs.docs_only != 'true'
+        if: steps.change.outputs.run != 'false'
         uses: dtolnay/rust-toolchain@stable
 
       # Caches ./target (the PR's) only; the base's target dir is seeded from
@@ -75,7 +76,7 @@ jobs:
       # CARGO_TARGET_DIR) and saves nothing: a save per pull request filled the
       # repository's 10 GB cache quota (issue #444).
       - name: Cache build artifacts
-        if: steps.change.outputs.docs_only != 'true'
+        if: steps.change.outputs.run != 'false'
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: bench
@@ -90,7 +91,7 @@ jobs:
       # run-time inputs are identical on both sides is not run at all: it
       # cannot differ in speed, and the gate gives it no verdict.
       - name: Build the base's benches
-        if: steps.change.outputs.docs_only != 'true'
+        if: steps.change.outputs.run != 'false'
         run: |
           set -euo pipefail
           git worktree add --detach "$RUNNER_TEMP/base" ${{ github.event.pull_request.base.sha }}
@@ -109,11 +110,11 @@ jobs:
           fi
 
       - name: Build the PR's benches
-        if: steps.change.outputs.docs_only != 'true'
+        if: steps.change.outputs.run != 'false'
         run: BENCH_BUILD_ONLY=1 .github/scripts/bench-in-process.sh pr
 
       - name: Bench the base (baseline `base`)
-        if: steps.change.outputs.docs_only != 'true' && env.BENCH_BASE_EMPTY != '1'
+        if: steps.change.outputs.run != 'false' && env.BENCH_BASE_EMPTY != '1'
         run: |
           set -euo pipefail
           pr_identity="$CARGO_TARGET_DIR/bench-executables/pr.identity.tsv"
@@ -122,18 +123,40 @@ jobs:
             "$GITHUB_WORKSPACE/.github/scripts/bench-in-process.sh" base
 
       - name: Bench the PR (baseline `pr`)
-        if: steps.change.outputs.docs_only != 'true'
+        if: steps.change.outputs.run != 'false'
         run: |
           BENCH_SKIP_SAME_AS="$BASE_TARGET_DIR/bench-executables/base.identity.tsv" \
             .github/scripts/bench-in-process.sh pr
 
       - name: Compare (fail past 10% slower, confirmed by a re-run)
-        if: steps.change.outputs.docs_only != 'true'
+        if: steps.change.outputs.run != 'false'
         run: .github/scripts/bench-gate.sh "$RUNNER_TEMP/base" "$BASE_TARGET_DIR" 10
+
+  # Whether the pushed change reaches what the scenarios run (the CLI and
+  # every crate under it, or the bench harness), by the same rule as every
+  # other job (change_class.py), against the push's previous tip. A change
+  # that doesn't adds no history point.
+  scenarios-plan:
+    name: "scenarios: plan"
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.change.outputs.run }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+
+      - name: Changed?
+        id: change
+        uses: ./.github/actions/change-class
+        with:
+          job: scenarios
 
   scenarios:
     name: scenarios + components (history)
-    if: github.event_name != 'pull_request'
+    needs: scenarios-plan
+    if: github.event_name != 'pull_request' && needs.scenarios-plan.outputs.run != 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:

@@ -15,6 +15,11 @@
 #             is re-exported behind the `derive` feature and exact-pinned
 #             (`=x.y.z`), serde/serde_derive-style.
 #
+# The trains share `major.minor`; only patches diverge. When this PR takes a
+# train to a new minor, a commit on main bumps every train's manifests to it
+# (release-plz keeps a version already above crates.io).
+# .github/scripts/check-release-trains.py fails CI until they agree.
+#
 # Trains stay decoupled because the internal version reqs in
 # [workspace.dependencies] are MINOR-precision ("0.15", not "0.15.1").
 # release-plz rewrites a dependent's req only when the new version no longer

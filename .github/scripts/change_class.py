@@ -1,106 +1,258 @@
 #!/usr/bin/env python3
-"""Which checks a pull request must run: the whole suite, or what documentation can break.
+"""Which CI jobs a change must run: each job runs only when the part of the repo it checks changed.
 
     change_class.py --event <github.event_name> --job <job> [--changes <file> | --unknown]
                     --base-ref <PR base branch> --default-branch <repository default branch>
-                    [--root <repo>] [--output <$GITHUB_OUTPUT>] [--summary <$GITHUB_STEP_SUMMARY>]
+                    [--root <repo>] [--base-rev <rev>] [--output <$GITHUB_OUTPUT>]
+                    [--summary <$GITHUB_STEP_SUMMARY>]
 
-The one home of the docs-only rule (issue #402). In each gated job `.github/actions/change-class`
-runs the base's `.github/scripts/change-class.sh`, which runs the **base's** copy of this file
-(`HEAD^1`) over `git diff --name-status -z -M HEAD^1 HEAD` of the pull request's merge commit: the
-whole PR as it would merge, not the last push. A PR never judges itself by its own rules; a base
-without these files, or a copy that fails, means a full run. `docs_only` is written last, so a
-write cut short never leaves `true` behind without the outputs it needs.
+The one home of the rule (issues #402, #518). Every gated job runs `.github/actions/change-class`
+as its first step, which runs the **base's** `.github/scripts/change-class.sh`, which runs the
+base's copy of this file over the whole change, never its last commit alone: a pull request's
+merge commit against its first parent (`HEAD^1..HEAD`), or a push to the default branch against
+the push's previous tip (`github.event.before..HEAD`, which can span several commits). A change
+never judges itself by its own rules. A job is skipped only on an explicit `run=false`: a base without
+these files, a copy that fails, any other event or an unreadable diff runs everything.
 
-- **docs-only**: a `pull_request` into the default branch whose every changed path (both sides of
-  a rename) is documentation (`is_docs`). The job then runs only `DOC_TESTS` whose files changed,
-  and clippy, doctests and doc links of each crate whose `README.md` changed and is compiled into
-  it (`#![doc = include_str!("../README.md")]`).
-- **full**: anything else: every other event, a PR on another base (its head carries that branch's
-  commits, which a docs-only run would vouch for unbuilt), anything under `.github/`, and an
-  unknown or unreadable diff.
+**Placing a changed file** (`place`), first match wins:
 
-Outputs (`$GITHUB_OUTPUT`): `docs_only`, `cargo` (a toolchain is needed), `nextest_packages`
-(`-p a -p b`), `nextest_filter` (a nextest filterset, empty when no test reads the change),
-`doc_packages` (space-separated). The job summary says what was skipped, so a skip is never read as
-a pass of the full suite.
+1. `EVERYTHING`: what steers every build or run (the toolchain pin, `.cargo/`, `.config/`,
+   `.gitattributes`, the workflows and actions, the `.github/scripts` files a Rust job calls,
+   found from the workflows by `ci_scripts`), the root `Cargo.toml` and `Cargo.lock` beyond the
+   workspace members' versions;
+2. a `Cargo.toml` or `Cargo.lock` in which only members' versions moved (`versions_only`): no
+   crate; the lock check runs;
+3. a workspace crate: the longest member directory holding the file (its README included: it is
+   compiled in as doctests), except a `CHANGELOG.md`, which release-plz writes and nothing reads;
+4. `RUST_READS`: a file outside the crates a crate's tests or build read, which affects that crate
+   (`test_change_class.py` finds such reads in Rust string literals and in config files naming
+   `../` paths; anything else, as the query derive's walk up to `flusso.toml`, is listed by hand);
+5. `NOTHING_RUST`: files no crate reads, by decision; the job rules below may still take them;
+6. anything else is **unplaced** and affects everything (`test_change_class.py` fails on a tracked
+   file this leaves unplaced).
+
+A file `RUST_READS` lists with a `filter` (only tests read it) runs those tests, not its crate's
+dependents. A removal or rename away also runs `agent_docs_paths`, which checks every path the
+agent docs name exists.
+
+**Affected crates** (`Workspace.affected`): the crates placed, and every member depending on one
+of them, transitively, through normal, dev and build dependencies (`path`, or `workspace = true`
+resolved through `[workspace.dependencies]`).
+
+**Jobs** (`JOBS`): `test` (build, lint, doctests and the test parts; `packages` names the affected
+crates, which `test-parts.py` scopes the parts to) runs on any affected crate or selected test;
+`other-platforms` on `flusso-cli`; `fuzz` on `flusso-source-postgres` (its `fuzz/` tree is in that
+crate's directory), both through non-dev dependencies only; `bench` on a crate with an in-process bench or a bench script; `scenarios` on
+`flusso-cli` or `flusso-bench`, or a script of that job; `designer`, `manual`, `scripts` and
+`alerts` on their path rules (`PATH_JOBS`) or a script of their job. `lock_check` (`cargo metadata
+--locked`) is set whenever a `Cargo.toml` or `Cargo.lock` changed. The `Release` workflow's
+`plan` job keeps its own `paths:` filter (gating dist's generated job by step would leave the
+outputs its downstream conditions read empty).
+
+Outputs (`$GITHUB_OUTPUT`), for `test`: `packages` (the affected crates, `none` for none), `tests`
+(the filterset of tests outside them that read a changed file), `archive` (`-p` for each package
+either names), `crates` (whether any crate is affected: lint and doctests), `lock_check`; for every
+job `run`, written last, so a write cut short never leaves `false` without the rest. None is written
+when everything runs: a missing output means everything. The job summary lists every changed
+file's place, the affected crates, and each job run or skipped with its reason.
 """
 import argparse
+import copy
 import pathlib
 import re
+import subprocess
 import sys
+import tomllib
 from dataclasses import dataclass, field
+from typing import Callable
 
-# Paths no build, test or bench reads, except the docs job (mdBook, lychee, check-manual-links.sh,
-# which always runs) and the tests in DOC_TESTS. Globs: `*` stays in one path segment, `**` crosses.
-DOCS = (
-    "docs/**",
-    "*.md",
-    "plugin/**.md",
-    ".claude/commands/**.md",
-    ".claude/skills/**.md",
-    "apps/cli/ADOPTIONS.md",
+# Globs: `*` stays in one path segment, `**` crosses.
+EVERYTHING = (
+    "rust-toolchain.toml",
+    ".cargo/**",
+    ".config/**",
+    ".gitattributes",
+    ".github/workflows/**",
+    ".github/actions/**",
 )
 
-# A README.md or CHANGELOG.md anywhere is documentation, unless it sits where tests, benches or
-# sources may read it as data.
-DOC_NAMES = ("README.md", "CHANGELOG.md")
-DATA_DIRS = {"tests", "fixtures", "benches", "examples", "src", "fuzz", "scenarios", "frontend", "dist"}
+MANIFESTS = ("Cargo.toml", "Cargo.lock")
+SCRIPTS = ".github/scripts/"
 
 
 @dataclass(frozen=True)
-class DocTest:
-    """A test that reads documentation: run when a path in `reads` changes."""
+class RustRead:
+    """Files a crate's tests or build read from outside its own directory.
+
+    `filter` set: only tests read them, and a change runs those tests (`package(..) & filter`).
+    `filter` None: the build reads them, and a change affects the crate and its dependents."""
 
     what: str
     package: str
-    filter: str
     reads: tuple[str, ...]
-    on_removal: bool = False  # also run when any path is removed or renamed away
+    filter: str | None
 
 
-DOC_TESTS = (
-    DocTest(
-        "every repo path the agent docs name exists",
-        "flusso-cli",
-        "binary(agent_docs_paths)",
-        ("plugin/**", ".claude/commands/**", ".claude/skills/**"),
-        on_removal=True,
-    ),
-    DocTest(
+AGENT_DOCS = RustRead(
+    "every repo path the agent docs name exists",
+    "flusso-cli",
+    ("plugin/**", ".claude/commands/**", ".claude/skills/**"),
+    "binary(agent_docs_paths)",
+)
+
+RUST_READS = (
+    AGENT_DOCS,
+    RustRead(
         "the generated Reference tables are current",
         "flusso-cli",
-        "test(committed_adapter_docs_are_current)",
         ("docs/src/reference/generated/**",),
+        "kind(bin) & test(committed_adapter_docs_are_current)",
     ),
-    DocTest(
+    RustRead(
         "the upgrade page's script replacements run",
         "flusso-script",
-        "binary(dates) & test(every_replacement_on_the_upgrade_page_runs)",
         ("docs/src/operate/upgrade-to-0-18.md",),
+        "binary(dates) & test(every_replacement_on_the_upgrade_page_runs)",
     ),
-    DocTest(
+    RustRead(
         "the derive's trusted rules and map example are in the manual",
         "flusso-query-derive",
+        ("docs/src/query/document-structs.md", "docs/src/query/maps.md", "plugin/skills/flusso-query/maps.md"),
         "binary(boundary) & (test(=every_trusted_rule_is_in_the_manual)"
         " | test(=the_docs_map_examples_are_the_tested_ones))",
-        (
-            "docs/src/query/document-structs.md",
-            "docs/src/query/maps.md",
-            "plugin/skills/flusso-query/maps.md",
-        ),
+    ),
+    RustRead(
+        "the live stream is opened only through `rereads::open` (a walk of every Rust source)",
+        "flusso-engine",
+        ("libs/**.rs", "apps/**.rs", "sdk/**.rs", "dev/**.rs"),
+        "kind(lib) & test(the_live_stream_is_opened_only_through_rereads_open)",
+    ),
+    RustRead(
+        "the designer's tests round-trip the dev schemas and the script recipes",
+        "flusso-design",
+        ("dev/flusso.toml", "dev/*.schema.yml", "libs/2-script/tests/recipes/recipes.schema.yml"),
+        "all()",
+    ),
+    RustRead(
+        "the search API's derive resolves the dev config at compile time",
+        "flusso-dev-search-api",
+        ("dev/flusso.toml", "dev/*.schema.yml"),
+        None,
+    ),
+    RustRead(
+        "the bench scenarios build the dev store's schema in, and the `reference` scenario's flusso.toml"
+        " loads the dev schemas (listed by hand: a config file, not a Rust literal)",
+        "flusso-bench",
+        ("dev/postgres/init/01_schema.sql", "dev/*.schema.yml"),
+        None,
+    ),
+    RustRead(
+        "the repository's own lock holds no carriage return",
+        "flusso-config",
+        ("flusso.lock",),
+        "binary(line_endings) & test(=an_lf_lock_keeps_every_index_name)",
     ),
 )
 
-# What each gated job leaves out on a docs-only change, for its summary.
+# Files no crate's build or tests read, by decision. The job rules may still take them.
+NOTHING_RUST = (
+    "docs/**",  # the manual job checks it; what a test reads is in RUST_READS
+    "*.md",  # root markdown
+    ".claude/**",  # beyond RUST_READS: settings
+    ".claude-plugin/**",
+    "plugin/**",  # all in RUST_READS today
+    ".github/scripts/**",  # beyond the scripts CI runs: their tests, fixtures, by-hand tools
+    ".github/ISSUE_TEMPLATE/**",
+    ".github/PULL_REQUEST_TEMPLATE.md",
+    ".github/CODEOWNERS",
+    ".github/dependabot.yml",
+    ".githooks/**",
+    ".gitignore",
+    ".dockerignore",
+    ".taplo.toml",
+    "LICENSE",
+    "deny.toml",  # audit.yml has its own paths
+    "dist-workspace.toml",  # release.yml's plan has its own paths
+    "release-plz.toml",  # read by the trains guard, which runs in every build job
+    "Dockerfile",  # no pull-request job builds it
+    "docker-compose.yml",
+    "docker-compose.demo.yml",
+    "justfile",  # no CI job calls it
+    "scripts/**",  # by-hand release tools
+    "deploy/**",  # the alerts job's
+    "libs/README.md",  # the crate map, a landing page no crate includes
+    "dev/README.md",
+    "dev/grafana/**",
+    "dev/prometheus/**",  # the alerts job's
+    "dev/changes.sql",  # `just` recipes and the compose stack's init, no crate reads them
+    "dev/load.sql",
+    "dev/postgres/init/**",  # beyond RUST_READS
+)
+
+# Jobs a path starts on its own, beyond the crates it affects.
+PATH_JOBS = {
+    # The SPA job builds from the frontend (npm files included) and compares the committed dist.
+    "designer": ("apps/design/frontend/**", "apps/design/dist/**"),
+    # What the manual job's link check greps for deep links into the manual.
+    "manual": ("docs/**", "**.md", "**.rs", "**.toml", "**.yml", "**.yaml"),
+    "scripts": (
+        ".github/**",
+        "**.rs",  # the Postgres-image guard and the Rust-reads guard scan every source
+        "**Cargo.toml",
+        "**Cargo.lock",
+        "release-plz.toml",
+        ".config/**",
+        "rust-toolchain.toml",
+        "deploy/**",
+        "dev/prometheus/**",
+    ),
+    # What the alerts job's check mounts: the chart and the dev Prometheus config.
+    "alerts": ("deploy/helm/flusso/**", "dev/prometheus/**"),
+}
+
+# Jobs that run on an affected crate. A job that builds no tests follows normal and build
+# dependencies only (`Plan.built`): a crate reached through a dev-dependency alone changes nothing
+# it compiles.
+CRATE_JOBS = {
+    "other-platforms": ("flusso-cli",),  # `cargo check -p flusso-cli`
+    "fuzz": ("flusso-source-postgres",),  # the fuzz crate builds on it
+    "bench": ("flusso-engine", "flusso-source-postgres", "flusso-sink-opensearch", "flusso-script"),
+    "scenarios": ("flusso-cli", "flusso-bench"),  # the release binary and the harness
+}
+BUILDS_NO_TESTS = ("other-platforms", "fuzz", "scenarios")
+
+# The workflow jobs that name `.github/scripts` files, and what a change to one runs. A Rust job
+# (or one not listed) runs everything.
+WORKFLOW_JOBS = {
+    ("ci.yml", "fuzz"): "fuzz",
+    ("ci.yml", "other-platforms"): "other-platforms",
+    ("ci.yml", "designer-frontend"): "designer",
+    ("ci.yml", "docs"): "manual",
+    ("ci.yml", "scripts"): "scripts",
+    ("ci.yml", "alerts"): "alerts",
+    ("bench.yml", "in-process"): "bench",
+    ("bench.yml", "scenarios"): "scenarios",
+}
+# Workflows left alone by the rule: their scripts run only the `scripts` job.
+UNGATED_WORKFLOWS = ("pages.yml", "postgres-matrix.yml", "release-plz.yml", "docker.yml", "release.yml", "audit.yml")
+
+# What each gated job leaves out when it is skipped, for its summary.
 SKIPPED = {
     "test": "fmt, clippy, `cargo check --all-targets`, the server-only check, the hash-seed guard,"
-    " the full nextest run (unit, integration, Postgres/OpenSearch e2e), workspace doctests and doc links",
+    " the nextest run (unit, integration, Postgres/OpenSearch e2e), workspace doctests and doc links",
     "fuzz": "the 60 s pgoutput fuzz run",
     "designer": "npm ci, format, lint, i18n, frontend tests, the SPA build and its drift check",
     "bench": "the in-process A/B against the base",
     "other-platforms": "the CLI check on this platform",
+    "manual": "the book build, its link check and the repo's deep links into it",
+    "scripts": "the CI scripts' unit tests",
+    "alerts": "promtool over the alert rules, helm lint and the chart's rendered rules",
+    "scenarios": "the scenarios, the component benches and their history point",
 }
+JOBS = tuple(SKIPPED)
+
+BLANK = "<member version>"
+DEPENDENCY_TABLES = ("dependencies", "dev-dependencies", "build-dependencies")
 
 
 @dataclass(frozen=True)
@@ -110,28 +262,43 @@ class Change:
     old: str | None = None  # the source of a rename or copy
 
 
+@dataclass(frozen=True)
+class Place:
+    """Where a changed path lands, and why."""
+
+    why: str
+    everything: bool = False
+    crates: frozenset[str] = frozenset()  # affected, with their dependents
+    tests: frozenset[tuple[str, str]] = frozenset()  # (package, filter): tests that read it
+    lock_check: bool = False
+    unplaced: bool = False
+
+
 @dataclass
 class Plan:
-    docs_only: bool
+    everything: bool
     reason: str
-    tests: list[DocTest] = field(default_factory=list)
-    doc_packages: list[str] = field(default_factory=list)
+    places: list[tuple[str, Place]] = field(default_factory=list)
+    affected: set[str] = field(default_factory=set)
+    built: set[str] = field(default_factory=set)  # affected through normal and build dependencies only
+    tests: set[tuple[str, str]] = field(default_factory=set)
+    runs: dict[str, tuple[bool, str]] = field(default_factory=dict)
+    lock_check: bool = False
+
+    def run(self, job: str) -> bool:
+        return self.everything or self.runs.get(job, (True, ""))[0]
+
+    def why(self, job: str) -> str:
+        return self.reason if self.everything else self.runs.get(job, (True, "no plan"))[1]
 
     @property
-    def nextest_packages(self) -> list[str]:
-        return sorted({t.package for t in self.tests})
-
-    @property
-    def nextest_filter(self) -> str:
-        return " | ".join(f"(package({t.package}) & {t.filter})" for t in self.tests)
-
-    @property
-    def cargo(self) -> bool:
-        return not self.docs_only or bool(self.tests or self.doc_packages)
+    def test_filter(self) -> str:
+        """The nextest filterset of the tests run beyond the affected crates' own."""
+        return " | ".join(f"(package({p}) & {f})" for p, f in sorted(self.tests))
 
 
-def full(reason: str) -> Plan:
-    return Plan(docs_only=False, reason=reason)
+def everything(reason: str) -> Plan:
+    return Plan(everything=True, reason=reason)
 
 
 def matches(path: str, pattern: str) -> bool:
@@ -151,13 +318,395 @@ def matches(path: str, pattern: str) -> bool:
     return re.fullmatch(regex, path) is not None
 
 
-def is_docs(path: str) -> bool:
-    if path.startswith(".github/"):
-        return False  # a change to CI runs CI, templates and READMEs included
-    if any(matches(path, p) for p in DOCS):
-        return True
-    parts = path.split("/")
-    return parts[-1] in DOC_NAMES and not DATA_DIRS.intersection(parts[:-1])
+def any_match(path: str, patterns: tuple[str, ...]) -> bool:
+    return any(matches(path, pattern) for pattern in patterns)
+
+
+def is_manifest(path: str) -> bool:
+    return pathlib.PurePosixPath(path).name in MANIFESTS
+
+
+# ── the workspace ────────────────────────────────────────────────────────────────────────────────
+
+
+class Workspace:
+    """The members (name → directory) and who depends on whom, read from the manifests."""
+
+    def __init__(self, root: pathlib.Path) -> None:
+        manifest = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
+        workspace = manifest.get("workspace", {})
+        excluded = {(root / path).resolve() for path in workspace.get("exclude", [])}
+        self.members: dict[str, str] = {}
+        manifests: dict[str, dict] = {}
+        for pattern in workspace.get("members", []):
+            for directory in sorted(root.glob(pattern)):
+                path = directory / "Cargo.toml"
+                if directory.resolve() in excluded or not path.is_file():
+                    continue
+                doc = tomllib.loads(path.read_text(encoding="utf-8"))
+                name = doc.get("package", {}).get("name")
+                if isinstance(name, str):
+                    self.members[name] = directory.relative_to(root).as_posix()
+                    manifests[name] = doc
+        by_dir = {directory: name for name, directory in self.members.items()}
+        shared = workspace.get("dependencies", {})
+        self.dependents: dict[str, set[str]] = {name: set() for name in self.members}
+        self.build_dependents: dict[str, set[str]] = {name: set() for name in self.members}
+        for name, doc in manifests.items():
+            for key, value, dev in dependencies(doc):
+                base = pathlib.PurePosixPath(self.members[name])
+                if isinstance(value, dict) and value.get("workspace") is True:
+                    value, base = shared.get(key, {}), pathlib.PurePosixPath(".")
+                if not isinstance(value, dict) or "path" not in value:
+                    continue
+                target = normalize(base / value["path"])
+                if target in by_dir:
+                    self.dependents[by_dir[target]].add(name)
+                    if not dev:
+                        self.build_dependents[by_dir[target]].add(name)
+
+    def crate_of(self, path: str) -> str | None:
+        best = None
+        for name, directory in self.members.items():
+            if path.startswith(directory + "/") and (best is None or len(directory) > len(self.members[best])):
+                best = name
+        return best
+
+    def affected(self, seeds: set[str], dev: bool = True) -> set[str]:
+        """`seeds` and every member depending on one, transitively (dev-dependencies too, unless
+        `dev` is false)."""
+        edges = self.dependents if dev else self.build_dependents
+        found = set(seeds)
+        queue = list(seeds)
+        while queue:
+            for dependent in edges.get(queue.pop(), ()):
+                if dependent not in found:
+                    found.add(dependent)
+                    queue.append(dependent)
+        return found
+
+
+def normalize(path: pathlib.PurePosixPath) -> str:
+    parts: list[str] = []
+    for part in path.parts:
+        if part == "..":
+            if parts:
+                parts.pop()
+        elif part != ".":
+            parts.append(part)
+    return "/".join(parts)
+
+
+def dependencies(doc: dict) -> list[tuple[str, object, bool]]:
+    """Every dependency entry of a manifest, normal, dev and build, per target too: (key, value,
+    whether it is a dev-dependency)."""
+    tables = [(doc.get(name), name == "dev-dependencies") for name in DEPENDENCY_TABLES]
+    targets = doc.get("target")
+    if isinstance(targets, dict):
+        for target in targets.values():
+            if isinstance(target, dict):
+                tables += [(target.get(name), name == "dev-dependencies") for name in DEPENDENCY_TABLES]
+    return [(key, value, dev) for table, dev in tables if isinstance(table, dict) for key, value in table.items()]
+
+
+# ── versions-only manifests ──────────────────────────────────────────────────────────────────────
+
+
+def blank_dependency(key: str, value: object, members: set[str]) -> object:
+    name = value.get("package", key) if isinstance(value, dict) else key
+    if name not in members:
+        return value
+    if isinstance(value, str):
+        return BLANK
+    if isinstance(value, dict) and "version" in value:
+        return {**value, "version": BLANK}
+    return value
+
+
+def blank_manifest(doc: dict, members: set[str]) -> dict:
+    """A `Cargo.toml` with its own version blanked if it is a member, and every version
+    requirement that names a member."""
+    doc = copy.deepcopy(doc)
+    package = doc.get("package")
+    if isinstance(package, dict) and package.get("name") in members and isinstance(package.get("version"), str):
+        package["version"] = BLANK
+    tables = [doc.get(name) for name in DEPENDENCY_TABLES]
+    workspace = doc.get("workspace")
+    if isinstance(workspace, dict):
+        tables.append(workspace.get("dependencies"))
+    targets = doc.get("target")
+    if isinstance(targets, dict):
+        for target in targets.values():
+            if isinstance(target, dict):
+                tables += [target.get(name) for name in DEPENDENCY_TABLES]
+    for table in tables:
+        if isinstance(table, dict):
+            for key, value in table.items():
+                table[key] = blank_dependency(key, value, members)
+    return doc
+
+
+def blank_lock(doc: dict, members: set[str]) -> dict:
+    """A `Cargo.lock` with the versions of the members' own entries blanked, and the version in
+    every dependency string naming a member."""
+    doc = copy.deepcopy(doc)
+    for package in doc.get("package", []):
+        if not isinstance(package, dict):
+            continue
+        if package.get("name") in members and "source" not in package:
+            package["version"] = BLANK
+        dependencies = package.get("dependencies")
+        if isinstance(dependencies, list):
+            package["dependencies"] = [
+                dep.split(" ", 1)[0] if isinstance(dep, str) and dep.split(" ", 1)[0] in members else dep
+                for dep in dependencies
+            ]
+    return doc
+
+
+def versions_only(path: str, base: bytes | None, head: bytes | None, members: set[str]) -> bool:
+    """Whether a manifest or lock differs between `base` and `head` in members' versions alone."""
+    if base is None or head is None or not members:
+        return False
+    try:
+        before = tomllib.loads(base.decode("utf-8"))
+        after = tomllib.loads(head.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return False
+    blank = blank_lock if path.endswith("Cargo.lock") else blank_manifest
+    return blank(before, members) == blank(after, members)
+
+
+# ── the scripts CI runs ──────────────────────────────────────────────────────────────────────────
+
+
+def workflow_jobs(text: str) -> dict[str, str]:
+    """A workflow's jobs, each key with the text of its block (two-space job keys under `jobs:`)."""
+    jobs: dict[str, list[str]] = {}
+    current = None
+    inside = False
+    for line in text.splitlines():
+        if re.match(r"^jobs:\s*$", line):
+            inside = True
+            continue
+        if inside and re.match(r"^\S", line):
+            inside = False
+            current = None
+        if not inside:
+            continue
+        key = re.match(r"^  ([A-Za-z0-9_-]+):\s*$", line)
+        if key:
+            current = key.group(1)
+            jobs[current] = []
+        elif current is not None:
+            jobs[current].append(line)
+    return {key: "\n".join(lines) for key, lines in jobs.items()}
+
+
+def code_text(name: str, text: str) -> str:
+    """A script or workflow without its whole-line comments and Python docstrings: a name
+    mentioned in prose is not a call."""
+    if name.endswith(".py"):
+        text = re.sub(r'(?s)"""(.*?)"""', "", text)
+    return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+
+
+def ci_scripts(root: pathlib.Path) -> dict[str, set[str]]:
+    """Each `.github/scripts` entry (first segment under it) CI runs, mapped to the jobs a change to
+    it runs (`"*"` for everything). A workflow job or an action runs a script it names by path
+    (`.github/scripts/<name>`); a script runs another it names by file name (or a directory with a
+    trailing `/`), or a Python module it imports. Comments and docstrings name nothing."""
+    scripts_dir = root / SCRIPTS
+    if not scripts_dir.is_dir():
+        return {}
+    entries = {entry.name: entry for entry in scripts_dir.iterdir() if entry.name != "__pycache__"}
+
+    def by_path(text: str) -> set[str]:
+        return {name for name in entries if re.search(rf"\.github/scripts/{re.escape(name)}\b", text)}
+
+    def by_script(text: str) -> set[str]:
+        found = set()
+        for name, entry in entries.items():
+            spelled = re.escape(name) + ("/" if entry.is_dir() else r"\b")
+            stem = name[:-3] if name.endswith(".py") else None
+            imported = stem and re.search(rf"(?m)^\s*(?:import|from)\s+{re.escape(stem)}\b", text)
+            if re.search(rf"(?<![\w.-]){spelled}", text) or imported:
+                found.add(name)
+        return found
+
+    def text_of(path: pathlib.Path) -> str:
+        if path.is_dir():
+            return "\n".join(text_of(p) for p in sorted(path.rglob("*")) if p.is_file())
+        return code_text(path.name, path.read_text(encoding="utf-8", errors="replace"))
+
+    named: dict[str, set[str]] = {}
+
+    def add(found: set[str], job: str) -> None:
+        for name in found:
+            named.setdefault(name, set()).add(job)
+
+    actions = root / ".github/actions"
+    if actions.is_dir():
+        add(by_path(text_of(actions)), "*")
+    workflows = root / ".github/workflows"
+    if workflows.is_dir():
+        for workflow in sorted(workflows.iterdir()):
+            if not workflow.is_file():
+                continue
+            for job, block in workflow_jobs(text_of(workflow)).items():
+                key = (workflow.name, job)
+                if key in WORKFLOW_JOBS:
+                    add(by_path(block), WORKFLOW_JOBS[key])
+                elif workflow.name in UNGATED_WORKFLOWS:
+                    add(by_path(block), "scripts")
+                else:
+                    add(by_path(block), "*")
+    queue = list(named)
+    while queue:
+        name = queue.pop()
+        if entries[name].is_dir():
+            continue
+        for called in by_script(text_of(entries[name])) - {name}:
+            before = set(named.get(called, set()))
+            named.setdefault(called, set()).update(named[name])
+            if named[called] != before:
+                queue.append(called)
+    return named
+
+
+# ── placing a change ─────────────────────────────────────────────────────────────────────────────
+
+
+class Placer:
+    def __init__(self, root: pathlib.Path, base_text: Callable[[str], bytes | None] | None) -> None:
+        self.root = root
+        self.base_text = base_text
+        self.scripts = ci_scripts(root)
+        self.workspace = Workspace(root)
+
+    def script_jobs(self, path: str) -> set[str]:
+        if not path.startswith(SCRIPTS):
+            return set()
+        return self.scripts.get(path[len(SCRIPTS):].split("/", 1)[0], set())
+
+    def place(self, path: str, modified: bool) -> Place:
+        reads = [read for read in RUST_READS if any_match(path, read.reads)]
+        built = frozenset(read.package for read in reads if read.filter is None)
+        tested = frozenset((read.package, read.filter) for read in reads if read.filter is not None)
+        readers = ", ".join(f"`{read.package}`" for read in reads)
+        if any_match(path, EVERYTHING):
+            return Place("steers every build or run", everything=True)
+        if "*" in self.script_jobs(path):
+            return Place("a script a Rust job runs", everything=True)
+        crate = self.workspace.crate_of(path)
+        if is_manifest(path) and (path in MANIFESTS or crate is not None):
+            members = set(self.workspace.members)
+            head = (self.root / path).read_bytes() if (self.root / path).is_file() else None
+            base = self.base_text(path) if self.base_text else None
+            if modified and versions_only(path, base, head, members):
+                return Place("only workspace members' versions moved", lock_check=True)
+            if path in MANIFESTS:
+                return Place("the workspace's manifest or lock", everything=True, lock_check=True)
+        if pathlib.PurePosixPath(path).name == "CHANGELOG.md":
+            return Place("a changelog release-plz writes; no build or test reads one")
+        if crate is not None:
+            why = f"in `{crate}`" + (f", read by {readers}" if readers else "")
+            return Place(why, crates=frozenset({crate}) | built, tests=tested, lock_check=is_manifest(path))
+        if reads:
+            return Place(f"read by {readers}", crates=built, tests=tested)
+        if self.script_jobs(path):
+            return Place("a script CI runs")
+        if any_match(path, NOTHING_RUST):
+            return Place("no crate reads it")
+        return Place("unplaced", everything=True, unplaced=True)
+
+
+def classify(
+    event: str,
+    changes: list[Change] | None,
+    root: pathlib.Path,
+    base_ref: str | None,
+    default_branch: str | None,
+    base_text: Callable[[str], bytes | None] | None = None,
+) -> Plan:
+    if event not in ("pull_request", "push"):
+        return everything(f"a `{event}` run checks everything")
+    if not base_ref or not default_branch:
+        return everything("the base branch or the default branch is unknown")
+    if base_ref != default_branch:
+        return everything(f"the base is `{base_ref}`, not the default branch `{default_branch}`")
+    if changes is None:
+        return everything("the change set could not be read")
+    if not changes:
+        return everything("the diff is empty")
+    try:
+        placer = Placer(root, base_text)
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, KeyError) as error:
+        return everything(f"the workspace could not be read ({error})")
+
+    plan = Plan(everything=False, reason="")
+    seeds: set[str] = set()
+    paths: list[str] = []
+    for change in changes:
+        sides = [(change.path, change.status == "M")]
+        if change.old is not None:
+            sides.append((change.old, False))
+        for path, modified in sides:
+            place = placer.place(path, modified)
+            plan.places.append((path, place))
+            paths.append(path)
+            seeds |= place.crates
+            plan.tests |= place.tests
+            plan.lock_check = plan.lock_check or place.lock_check
+            if place.everything and not plan.everything:
+                plan.everything = True
+                plan.reason = f"`{path}`: {place.why}"
+    if plan.everything:
+        plan.affected = plan.built = set(placer.workspace.members)
+        plan.tests = set()
+        return plan
+    removed = any(change.status in ("D", "R") for change in changes)
+    if removed:
+        plan.tests.add((AGENT_DOCS.package, AGENT_DOCS.filter or "all()"))
+    plan.affected = placer.workspace.affected(seeds)
+    plan.built = placer.workspace.affected(seeds, dev=False)
+    plan.tests = {(p, f) for p, f in plan.tests if p not in plan.affected}
+    added = any(change.status != "M" for change in changes)
+
+    for job in JOBS:
+        verdict = None
+        if job == "test" and (plan.affected or plan.tests):
+            ran = [f"{len(plan.affected)} crate(s) affected"] if plan.affected else []
+            ran += [f"{len(plan.tests)} test selection(s) read what changed"] if plan.tests else []
+            verdict = (True, ", ".join(ran))
+        elif job in CRATE_JOBS:
+            reached = plan.built if job in BUILDS_NO_TESTS else plan.affected
+            hit = sorted(reached.intersection(CRATE_JOBS[job]))
+            if hit:
+                verdict = (True, "affects " + ", ".join(f"`{c}`" for c in hit))
+        if verdict is None and job in PATH_JOBS:
+            hit = next((p for p in paths if any_match(p, PATH_JOBS[job])), None)
+            if hit is not None:
+                verdict = (True, f"`{hit}` changed")
+            elif (job == "manual" and removed) or (job == "scripts" and added):
+                verdict = (True, "a file was added, removed or renamed")
+        if verdict is None:
+            hit = next((p for p in paths if job in placer.script_jobs(p)), None)
+            if hit is not None:
+                verdict = (True, f"`{hit}`, a script of this job, changed")
+        plan.runs[job] = verdict or (False, "nothing it checks changed")
+    return plan
+
+
+# ── output ───────────────────────────────────────────────────────────────────────────────────────
+
+
+def git_base_text(root: pathlib.Path, rev: str) -> Callable[[str], bytes | None]:
+    def read(path: str) -> bytes | None:
+        shown = subprocess.run(["git", "-C", str(root), "show", f"{rev}:{path}"], capture_output=True)
+        return shown.stdout if shown.returncode == 0 else None
+
+    return read
 
 
 def parse_name_status(raw: bytes) -> list[Change]:
@@ -185,87 +734,41 @@ def parse_name_status(raw: bytes) -> list[Change]:
     return changes
 
 
-def compiled_readme(root: pathlib.Path, path: str) -> str | None:
-    """The package a README.md is compiled into (its crate's `include_str!("../README.md")`), else None."""
-    if pathlib.PurePosixPath(path).name != "README.md":
-        return None
-    crate = (root / path).parent
-    lib = crate / "src" / "lib.rs"
-    manifest = crate / "Cargo.toml"
-    if not lib.is_file() or not manifest.is_file():
-        return None
-    if 'include_str!("../README.md")' not in lib.read_text(encoding="utf-8"):
-        return None
-    package = re.search(r'(?m)^\[package\][^\[]*?^name\s*=\s*"([^"]+)"', manifest.read_text(encoding="utf-8"))
-    if package is None:
-        raise ValueError(f"{manifest}: no package name")
-    return package.group(1)
-
-
-def classify(
-    event: str,
-    changes: list[Change] | None,
-    root: pathlib.Path,
-    base_ref: str | None,
-    default_branch: str | None,
-) -> Plan:
-    if event != "pull_request":
-        return full(f"a `{event}` run checks everything")
-    if not base_ref or not default_branch:
-        return full("the pull request's base or the default branch is unknown")
-    if base_ref != default_branch:
-        return full(f"the pull request's base is `{base_ref}`, not the default branch `{default_branch}`")
-    if changes is None:
-        return full("the change set could not be read")
-    if not changes:
-        return full("the diff is empty")
-    present: list[str] = []  # paths the merge result holds
-    gone: list[str] = []  # paths it no longer holds: deleted, or renamed away
-    for change in changes:
-        (gone if change.status == "D" else present).append(change.path)
-        if change.old is not None:
-            (gone if change.status == "R" else present).append(change.old)
-    paths = present + gone
-    for path in paths:
-        if not is_docs(path):
-            return full(f"`{path}` is not documentation")
-    for path in gone:
-        if pathlib.PurePosixPath(path).name == "README.md" and (root / path).parent.joinpath("Cargo.toml").is_file():
-            return full(f"`{path}`, a crate's README, is removed")
-
-    doc_packages = {package for path in present if (package := compiled_readme(root, path))}
-    removed = bool(gone)
-
-    tests = [
-        t
-        for t in DOC_TESTS
-        if (t.on_removal and removed) or any(matches(p, r) for p in paths for r in t.reads)
-    ]
-    return Plan(True, "every changed file is documentation", tests, sorted(doc_packages))
-
-
-def outputs(plan: Plan) -> str:
-    # `docs_only` last: a write cut short anywhere never leaves `true` without what it needs.
-    lines = {
-        "cargo": str(plan.cargo).lower(),
-        "nextest_packages": " ".join(f"-p {p}" for p in plan.nextest_packages),
-        "nextest_filter": plan.nextest_filter,
-        "doc_packages": " ".join(plan.doc_packages),
-        "docs_only": str(plan.docs_only).lower(),
-    }
-    return "".join(f"{k}={v}\n" for k, v in lines.items())
+def outputs(plan: Plan, job: str) -> str:
+    lines = []
+    if job == "test" and not plan.everything:
+        built = sorted(plan.affected | {package for package, _ in plan.tests})
+        lines.append(f"packages={' '.join(sorted(plan.affected)) or 'none'}")
+        lines.append(f"tests={plan.test_filter}")
+        lines.append(f"archive={' '.join(f'-p {p}' for p in built)}")
+        lines.append(f"crates={str(bool(plan.affected)).lower()}")
+    if job == "test":
+        lines.append(f"lock_check={str(plan.everything or plan.lock_check).lower()}")
+    # `run` last: a write cut short never leaves `false` behind without the rest.
+    lines.append(f"run={str(plan.run(job)).lower()}")
+    return "".join(line + "\n" for line in lines)
 
 
 def summary(plan: Plan, job: str) -> str:
-    if not plan.docs_only:
-        return f"**Full suite**: {plan.reason}.\n"
-    ran = [f"`{t.what}` ({t.package})" for t in plan.tests if job == "test"]
-    if job == "test":
-        ran += [f"clippy, doctests and doc links of `{p}` (its README changed)" for p in plan.doc_packages]
-    text = f"**docs-only: skipped** {SKIPPED[job]}.\n"
-    if job == "test":
-        text += "\nRan: " + ("; ".join(ran) if ran else "nothing here (no test reads these files)") + ".\n"
-    text += "\nThe manual job builds and link-checks the book on every run.\n"
+    if plan.everything:
+        text = f"**Everything runs**: {plan.reason}.\n"
+    elif plan.run(job):
+        text = f"**Runs**: {plan.why(job)}.\n"
+    else:
+        text = f"**Skipped** ({plan.why(job)}): {SKIPPED[job]}.\n"
+    if job != "test" or not plan.places:
+        return text
+    text += "\n| Changed file | Placed |\n| --- | --- |\n"
+    for path, place in plan.places:
+        text += f"| `{path}` | {place.why}{' **(unplaced)**' if place.unplaced else ''} |\n"
+    crates = ", ".join(f"`{c}`" for c in sorted(plan.affected)) or "none"
+    text += f"\nAffected crates: {crates}.\n"
+    if plan.tests:
+        text += f"\nTests that read what changed: `{plan.test_filter}`.\n"
+    lock = "runs" if plan.everything or plan.lock_check else "skipped (no manifest changed)"
+    text += f"\nLock check (`cargo metadata --locked`): {lock}.\n"
+    text += "\n| Job | | Why |\n| --- | --- | --- |\n"
+    text += "".join(f"| {j} | {'runs' if plan.run(j) else 'skipped'} | {plan.why(j)} |\n" for j in JOBS)
     return text
 
 
@@ -276,9 +779,10 @@ def main(argv: list[str]) -> int:
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--changes", type=pathlib.Path, help="git diff --name-status -z -M output")
     source.add_argument("--unknown", action="store_true", help="the diff could not be taken")
-    parser.add_argument("--base-ref", help="the pull request's base branch")
+    parser.add_argument("--base-ref", help="the base branch (a pull request's, or the pushed branch)")
     parser.add_argument("--default-branch", help="the repository's default branch")
     parser.add_argument("--root", type=pathlib.Path, default=pathlib.Path("."))
+    parser.add_argument("--base-rev", default="HEAD^1", help="the revision a manifest is compared with")
     parser.add_argument("--output", type=pathlib.Path)
     parser.add_argument("--summary", type=pathlib.Path)
     args = parser.parse_args(argv)
@@ -289,9 +793,11 @@ def main(argv: list[str]) -> int:
             changes = parse_name_status(args.changes.read_bytes())
         except (OSError, ValueError, UnicodeDecodeError) as error:
             print(f"::warning::cannot read the change set ({error}); running everything", file=sys.stderr)
-    plan = classify(args.event, changes, args.root, args.base_ref, args.default_branch)
+    plan = classify(
+        args.event, changes, args.root, args.base_ref, args.default_branch, git_base_text(args.root, args.base_rev)
+    )
 
-    text = outputs(plan)
+    text = outputs(plan, args.job)
     if args.output:
         with args.output.open("a", encoding="utf-8") as out:
             out.write(text)
@@ -300,7 +806,7 @@ def main(argv: list[str]) -> int:
     if args.summary:
         with args.summary.open("a", encoding="utf-8") as out:
             out.write(summary(plan, args.job))
-    print(f"{'docs-only' if plan.docs_only else 'full'}: {plan.reason}", file=sys.stderr)
+    print(f"{args.job}: {'runs' if plan.run(args.job) else 'skipped'}: {plan.why(args.job)}", file=sys.stderr)
     return 0
 
 

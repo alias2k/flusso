@@ -1,13 +1,14 @@
 name: Change class
 description: >-
-  Whether this run is a docs-only pull request (issue #402), and what such a run
-  must still check. It runs the base's `.github/scripts/change-class.sh`, which
-  runs the base's `.github/scripts/change_class.py` over the whole PR as it
-  would merge: the checkout's merge commit against its first parent, so the
-  checkout needs `fetch-depth: 2`. Only a PR into the default branch whose
-  merge commit's second parent is the PR's head can be docs-only; any other
-  event, base, or a script that is missing or fails is a full run. Writes what
-  was skipped to the job summary.
+  Whether this job runs for this change (issues #402, #518): each job runs only
+  when the part of the repository it checks changed. It runs the base's
+  `.github/scripts/change-class.sh`, which runs the base's
+  `.github/scripts/change_class.py` (the one home of the rule) over the whole
+  change: a pull request's merge commit against its first parent (the checkout
+  needs `fetch-depth: 2`), or a push to the default branch against the push's
+  previous tip. Any other event, base, or a script that is missing or fails
+  runs everything. Writes the plan, and why this job runs or not, to the job
+  summary.
 
 inputs:
   job:
@@ -15,26 +16,29 @@ inputs:
     required: true
 
 outputs:
-  docs_only:
-    description: '`true` when every changed file is documentation.'
-    value: ${{ steps.decide.outputs.docs_only }}
-  cargo:
-    description: '`true` when the job still needs a Rust toolchain.'
-    value: ${{ steps.decide.outputs.cargo }}
-  nextest_packages:
-    description: '`-p <package>` for each package a docs-reading test lives in.'
-    value: ${{ steps.decide.outputs.nextest_packages }}
-  nextest_filter:
-    description: The nextest filterset of the tests that read the changed docs; empty for none.
-    value: ${{ steps.decide.outputs.nextest_filter }}
-  doc_packages:
-    description: Packages whose compiled README changed (doctests + doc links).
-    value: ${{ steps.decide.outputs.doc_packages }}
+  run:
+    description: >-
+      `false` when nothing this job checks changed. Anything else, empty
+      included, means run: a job skips only on an explicit `false`.
+    value: ${{ steps.decide.outputs.run }}
+  packages:
+    description: >-
+      (job `test`) The affected crates, space-separated; absent when every
+      crate is.
+    value: ${{ steps.decide.outputs.packages }}
+  tests:
+    description: >-
+      (job `test`) A nextest filterset of tests outside the affected crates
+      that read what changed; empty for none.
+    value: ${{ steps.decide.outputs.tests }}
+  lock_check:
+    description: (job `test`) `true` when a Cargo.toml or Cargo.lock changed.
+    value: ${{ steps.decide.outputs.lock_check }}
 
 runs:
   using: composite
   steps:
-    - name: Decide what this change must run
+    - name: Decide whether this job runs
       id: decide
       shell: bash
       env:
@@ -43,22 +47,39 @@ runs:
         BASE_REF: ${{ github.event.pull_request.base.ref }}
         DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-      # The base's change-class.sh decides (and runs the base's change_class.py), never this PR's
-      # copy. Only what can't reach it is decided here, and it means running everything. A
-      # docs_only written after the verdict wins, so a failing script can't leave `true` behind.
+        REF: ${{ github.ref }}
+        BEFORE: ${{ github.event.before }}
+      # The base's change-class.sh decides (and runs the base's change_class.py), never this
+      # change's copy. Only what can't reach it is decided here, and it means running everything.
+      # A `run` written after the verdict wins, so a failing script can't leave `false` behind.
       run: |
         full() {
-          printf 'cargo=true\ndocs_only=false\n' >>"$GITHUB_OUTPUT"
-          printf '**Full suite**: %s.\n' "$1" >>"$GITHUB_STEP_SUMMARY"
+          printf 'run=true\n' >>"$GITHUB_OUTPUT"
+          printf '**Everything runs**: %s.\n' "$1" >>"$GITHUB_STEP_SUMMARY"
           echo "full: $1" >&2
         }
         script=$(mktemp "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/change-class.XXXXXX")
         # The script writes to a file of its own, copied over only when it succeeds: a script
         # that fails after an unterminated `key<<` can't swallow the full-run verdict.
         verdict=$(mktemp "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/change-class.XXXXXX")
-        if [ "${EVENT:-}" != pull_request ]; then
+        case "${EVENT:-}" in
+          pull_request) base='HEAD^1' ;;
+          push) base="${BEFORE:-}" ;;
+          *) base= ;;
+        esac
+        if [ "${EVENT:-}" = push ] && [ -n "$base" ] && ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+          git fetch --quiet --no-tags --deepen=200 origin 2>/dev/null || true
+        fi
+        # This block is the change's own copy: it decides whether the base's rule is asked at all.
+        # A change to it, or to the two scripts it runs, runs everything without asking.
+        chain='.github/actions/change-class .github/scripts/change-class.sh .github/scripts/change_class.py'
+        if [ -z "$base" ]; then
           full "a \`${EVENT:-unknown}\` run checks everything"
-        elif ! git show 'HEAD^1:.github/scripts/change-class.sh' >"$script" 2>/dev/null; then
+        elif ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+          full "the base \`$base\` is not in the history fetched (a force push, a new branch, or deeper than the fetch)"
+        elif ! git diff --quiet "$base" HEAD -- $chain; then
+          full "the change touches the rule's own chain (\`.github/actions/change-class\`, \`change-class.sh\`, \`change_class.py\`)"
+        elif ! git show "$base:.github/scripts/change-class.sh" >"$script" 2>/dev/null; then
           full "the base has no \`.github/scripts/change-class.sh\`"
         elif ! GITHUB_OUTPUT="$verdict" bash "$script"; then
           echo "::warning::the base's change-class.sh failed; running everything"

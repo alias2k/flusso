@@ -392,7 +392,7 @@ Postgres wrote: a mapped number field is an item-level rejection `on_error` deci
   time (a new `opensearch`-group binary must be named in one, or `check` fails naming it), `boundary` alone,
   `rest` the complement (unit, `docker` group, the trybuild `ui` harnesses, `consumer_lints`); the group caps
   in `.config/nextest.toml` still hold per runner. `verdict` (named `clippy + tests`, `if: always()`) is green
-  only when every job succeeded (a docs-only run may skip `lint`/`tests`) and the parts' JUnit artifacts
+  only when every job succeeded (a run with no crate affected may skip `lint`/`doctests`/`tests`) and the parts' JUnit artifacts
   (`nextest-junit-<part>`, uploaded with `overwrite`, so after "Re-run failed jobs" it reads each part's latest
   attempt; the archive is kept 7 days) sum to the build's listed count. Rust caches are saved from `main` only
   (`build`: `test`, `lint`: `lint`, `bench`'s `scenarios` + `in-process`: `bench`, fuzz, other-platforms,
@@ -402,28 +402,34 @@ Postgres wrote: a mapped number field is an item-level rejection `on_error` deci
   `target/tests/flusso-boundary/cache` (its content-addressed results). Match these before assuming green. A `CLI on <os> (check)` job runs `cargo check -p
   flusso-cli --locked` on `windows-latest` and `macos-latest`, the release targets beside Linux
   (`dist-workspace.toml`): a cross check from Linux can't build `ring`, and code that compiles only on
-  Unix (`#[cfg(unix)]` the signal and `/proc` items) would otherwise fail only at a release tag. One scope note: on PRs confined to the query
-  release train (`sdk/query`, `sdk/query-derive`, `dev/query-e2e`) every part is ANDed with a
-  filterset (`test-parts.py`'s `READ_SIDE_SCOPE`) that skips the Postgres/OpenSearch container suites those paths can't break (the
-  query train's own `combined_search`, `cursor_paging`, `map_keys`, `tls`, `array_columns` + `read_time` live e2e still run); pushes to main always run everything.
-  A second scope note (issue #402): a PR **into the default branch** whose every changed file (both
-  sides of a rename; the whole PR as it would merge, `HEAD^1..HEAD` of the merge commit) is
-  documentation is **docs-only** (nothing under `.github/` is): `ci.yml`'s `plan` (for `clippy + tests`), `fuzz`,
-  `designer-frontend`, `other-platforms` and `bench.yml`'s `in-process` run
-  `.github/actions/change-class` (fetch-depth 2; `.github/scripts/change-class.sh`) first and skip
-  their heavy steps, so each still reports green under its name with a "docs-only: skipped …"
-  summary; `clippy + tests`' `build` job runs only the `DOC_TESTS` whose files changed and clippy + doctests + doc links of a
-  crate whose compiled README changed (clippy's doc lints read it), and `lint`/`tests` are skipped; `docs`
-  and `scripts` run in full. The action runs the **base's** `change-class.sh`, which runs the base's
-  `change_class.py` (`git show HEAD^1:…`), never the PR's copies; everything runs when either is
-  missing or fails, when the classifier's output doesn't end with `docs_only` (written last), or when
-  the merge commit's `HEAD^2` isn't the event's `pull_request.head.sha`. Only the action's bootstrap
-  and the workflows are the PR's own. The rule, its patterns and `DOC_TESTS` live in
-  `change_class.py` (manual: `docs/src/contribute/testing.md`); `test_change_class.py` tokenizes every
-  Rust source's string literals and fails on one naming documentation that no `DOC_TESTS` entry covers
-  or `NOT_READS` explains (it sees literals only: a path with no such literal is not seen), so a new
-  `include_str!` of a page needs an entry. Any other event or base, or a diff that can't be taken,
-  runs everything.
+  Unix (`#[cfg(unix)]` the signal and `/proc` items) would otherwise fail only at a release tag. **Each job runs only when the part of the repo it
+  checks changed** (issues #402, #518). `.github/scripts/change_class.py` is the one home of the table:
+  it places every changed file (everything / a versions-only manifest / a crate by the longest member
+  directory / `RUST_READS` / `NOTHING_RUST` / unplaced = everything), takes the affected crates as the
+  placed ones plus every dependent (normal, dev, build), and decides each job (`JOBS`: crate rules
+  `CRATE_JOBS`, path rules `PATH_JOBS`, a script of the job). Every gated job runs
+  `.github/actions/change-class` first (the **base's** `change-class.sh` and `change_class.py`, never
+  the change's own) and gates its steps on `run != 'false'`, so each reports green with why in its
+  summary; a job skips only on an explicit `false`. The change is the whole change: a PR's merge
+  commit against `HEAD^1` (its `HEAD^2` must be the PR head), a push to `main` against
+  `github.event.before` (an ancestor, deepened if needed; else everything). Runs on `main` are never
+  cancelled (`cancel-in-progress` only for pull requests), but a run that fails or is cancelled by hand
+  still leaves its range unchecked: the next push's range starts at the previous tip whatever its run
+  did. The base's-copy guarantee doesn't cover the action's bootstrap (`action.yml`'s `run:` block)
+  or the workflows, which are the change's own; the bootstrap runs everything when the change touches
+  it or the two scripts. `plan` passes the affected
+  crates (`packages`) and the tests reading a changed file (`tests`) to `test-parts.py matrix|check
+  --packages … --tests …`, which scopes every part and drops a part holding none of them; `build`
+  archives only `archive`'s packages; `lint`/`doctests` need an affected crate (`crates`); jobs that
+  build no tests (`other-platforms`, `fuzz`, `scenarios`) follow non-dev dependencies only; a crate's
+  `CHANGELOG.md` affects nothing; `build`
+  always runs `check-release-trains.py` and, when a `Cargo.toml`/`Cargo.lock` changed,
+  `cargo metadata --locked`. `test_change_class.py` fails on an unplaced tracked file and on a Rust
+  string literal naming a tracked file outside its crate that `RUST_READS` doesn't cover nor
+  `NOT_READS` explain, and on a config file in a crate quoting a `../` path the rule doesn't reach
+  (anything else, as the derive's `flusso.toml` discovery, is listed by hand). Exception:
+  `release.yml`'s PR `plan` keeps a `paths:` filter. Manual: `docs/src/contribute/testing.md`
+  ("Which jobs run").
   A `docs` job builds the mdBook (`mdbook build docs`), link-checks it (`lychee --offline
   --include-fragments --root-dir docs/book 'docs/book/**/*.html'`), and runs
   `.github/scripts/check-manual-links.sh`. An `alerts` job (not a required check) runs
@@ -3836,7 +3842,17 @@ Two CI guards in the `designer-frontend` job enforce this and will fail the buil
   internal `[workspace.dependencies]` reqs are **minor-precision** (`"0.15"`) — that precision is
   load-bearing: release-plz rewrites a dependent's req only when the new version stops matching,
   so a libs *patch* releases nothing but libs, while a libs 0.x *minor* (breaking) legitimately
-  cascades a bump into the dependent trains. Never tighten those reqs to patch precision. A libs
+  cascades a bump into the dependent trains. Never tighten those reqs to patch precision. **The
+  trains share `major.minor`; patches stay independent.** When the release PR takes any train to
+  a new minor and leaves another on a patch, a commit on `main` bumps *every* train's manifests
+  (and the `[workspace.dependencies]` reqs, the derive's `=x.y.z` pin, `Cargo.lock`) to that
+  minor's `.0`: release-plz keeps a manifest version already above the published one and only
+  writes its changelog (`updater.rs`: "local version > registry version. Only changelog will be
+  updated"), then regenerates the PR. Every train, not only the lagging one, so `main` never
+  holds two minors. Guard: `.github/scripts/check-release-trains.py` (`clippy + tests`' build job, every run; groups
+  read from `release-plz.toml`): a train whose members differ, trains differing in
+  `major.minor`, or a publishable crate in no group fails, so the release PR fails until that
+  commit lands. A libs
   fix reaches the docker/dist binaries only via a cli-train release: land a `fix(cli): adopt …`
   commit appending to `apps/cli/ADOPTIONS.md` (the binaries build in-tree from the tag, so they
   always carry main-tip libs). **Publish order within a train is still bottom-up** (a dep must be

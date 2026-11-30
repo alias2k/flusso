@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """The parts `clippy + tests` runs the test suite in, and the guards that none is lost (issue #444).
 
-    test-parts.py matrix [--read-side-only]
-    test-parts.py check [--read-side-only] [--nextest-toml <file>] [--summary <file>] [--output <file>]
+    test-parts.py matrix [--packages <names> [--tests <filterset>]]
+    test-parts.py check [--packages <names> [--tests <filterset>]] [--nextest-toml <file>] [--summary <file>]
+                        [--output <file>]
                         -- <nextest list arguments>
     test-parts.py verdict --needs <json> --expected <count> --junit <dir> [--summary <file>]
 
@@ -10,12 +11,16 @@ One home for the split. `ci.yml` builds the test binaries once (`cargo nextest a
 each part below in its own job from that archive; the job `clippy + tests` reports the verdict.
 
 - `matrix` prints the parts as `parts=<json>` for `$GITHUB_OUTPUT`: id, name and the nextest
-  filterset each runs, under the read-side scope when `--read-side-only`.
+  filterset each runs. With `--packages` (the affected crates `change_class.py` names, space-separated,
+  `none` for none) and `--tests` (its filterset of tests that read what changed), every filter keeps
+  only those tests, and a part naming no binary of those packages is left out.
 - `check` lists the whole run and every part with `$CARGO nextest list` (default `cargo`) and
   fails unless each test the single job would run is in exactly one part. Prints `count=<n>`.
 - `verdict` is the required check: green only when every job succeeded and the parts' JUnit
-  reports hold exactly `--expected` tests. `--needs` is the aggregate job's `toJSON(needs)`; a
-  docs-only run (the plan job's `docs_only` output) may skip the lint and test jobs, nothing else.
+  reports hold exactly `--expected` tests. `--needs` is the aggregate job's `toJSON(needs)`. A run
+  with nothing to test (the plan's `run` is `false`) may skip the lint, doctests and test jobs; one
+  that only runs tests reading a changed file (`crates` is `false`) may skip lint and doctests;
+  nothing else.
 
 **Adding a test binary.** A binary in no test group runs in `rest` with nothing to do. A binary in
 the `opensearch` test group (`.config/nextest.toml`) must also be named in one `opensearch-*`
@@ -29,6 +34,7 @@ import argparse
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tomllib
@@ -121,15 +127,6 @@ PARTS = (
     Part("rest", "unit, integration, Postgres e2e, ui", rest=True),
 )
 
-# PRs confined to the query release train (sdk/query, sdk/query-derive, dev/query-e2e) skip the
-# Postgres/OpenSearch e2e suites those paths can't break: every tests/ binary of these three
-# crates is container e2e, so excluding them by kind is exact.
-READ_SIDE_SCOPE = (
-    "all() - (kind(test) & (package(flusso-source-postgres) + package(flusso-engine)"
-    " + package(flusso-sink-opensearch)))"
-)
-
-
 def by_name(binaries: tuple[str, ...]) -> str:
     return " | ".join(f"binary_id(={b})" for b in binaries)
 
@@ -155,20 +152,69 @@ def part_filter(part: Part, parts: tuple[Part, ...], nextest_toml: str) -> str:
     return f"not ({' | '.join(taken)})"
 
 
-def scoped(filter: str, read_side_only: bool) -> str:
-    return f"({READ_SIDE_SCOPE}) & ({filter})" if read_side_only else filter
+def package_scope(packages: list[str], tests: str = "") -> str:
+    """The tests of `packages`, and those `tests` (a filterset) selects beyond them."""
+    terms = [f"package({p})" for p in sorted(packages)] + ([f"({tests})"] if tests else [])
+    return " | ".join(terms) or "none()"
 
 
-def matrix(parts: tuple[Part, ...], nextest_toml: str, read_side_only: bool) -> list[dict]:
+def scoped(filter: str, packages: list[str] | None, tests: str = "") -> str:
+    return filter if packages is None else f"({package_scope(packages, tests)}) & ({filter})"
+
+
+def selections(tests: str) -> list[tuple[str, set[str], bool]]:
+    """The `(package(P) & …)` terms of a `--tests` union: each package, the binaries the term names
+    with `binary(…)` (none named: any binary of the package), and whether it takes only unit tests
+    (`kind(lib)`/`kind(bin)`, which no named part holds)."""
+    terms, depth, start = [], 0, 0
+    for i, char in enumerate(tests):
+        depth += {"(": 1, ")": -1}.get(char, 0)
+        if depth == 0 and tests.startswith(" | ", i):
+            terms.append(tests[start:i])
+            start = i + 3
+    terms.append(tests[start:])
+    found = []
+    for term in filter(None, (t.strip() for t in terms)):
+        package = re.search(r"package\(([\w-]+)\)", term)
+        if package is None:
+            raise ValueError(f"a --tests term names no package: {term}")
+        unit = re.search(r"\bkind\((lib|bin)\)", term) is not None
+        found.append((package.group(1), set(re.findall(r"\bbinary\(([\w-]+)\)", term)), unit))
+    return found
+
+
+def runs(part: Part, packages: list[str] | None, tests: str = "") -> bool:
+    """Whether a part may hold a test of the scope (every part does when every package is in it)."""
+    if packages is None:
+        return True
+    chosen = selections(tests)
+    if part.rest:
+        return bool(packages or chosen)
+    for binary in part.binaries:
+        package, name = binary.split("::", 1)
+        if package in packages or any(p == package and not unit and (not b or name in b) for p, b, unit in chosen):
+            return True
+    return False
+
+
+def matrix(parts: tuple[Part, ...], nextest_toml: str, packages: list[str] | None, tests: str = "") -> list[dict]:
     return [
         {
             "id": p.id,
             "name": p.name,
-            "filter": scoped(part_filter(p, parts, nextest_toml), read_side_only),
+            "filter": scoped(part_filter(p, parts, nextest_toml), packages, tests),
             "cargo": p.cargo,
         }
         for p in parts
+        if runs(p, packages, tests)
     ]
+
+
+def affected(packages: str | None) -> list[str] | None:
+    """`--packages` as a list; None (every package) when it was not given; `none` is no package."""
+    if packages is None:
+        return None
+    return [] if packages.strip() == "none" else packages.split()
 
 
 def listed(raw: str) -> set[str]:
@@ -239,17 +285,18 @@ def nextest_list(args: list[str], filter: str | None) -> set[str]:
 def check(args: argparse.Namespace) -> int:
     nextest_toml = pathlib.Path(args.nextest_toml).read_text(encoding="utf-8")
     try:
-        whole = nextest_list(args.nextest, READ_SIDE_SCOPE if args.read_side_only else None)
+        packages = affected(args.packages)
+        whole = nextest_list(args.nextest, None if packages is None else package_scope(packages, args.tests))
         each = {
             entry["id"]: nextest_list(args.nextest, entry["filter"])
-            for entry in matrix(PARTS, nextest_toml, args.read_side_only)
+            for entry in matrix(PARTS, nextest_toml, packages, args.tests)
         }
     except RuntimeError as error:
         print(f"::error::{error}", file=sys.stderr)
         return 2
-    found = problems(whole, each, PARTS, args.read_side_only)
+    found = problems(whole, each, PARTS, packages is not None)
     table = ["| Part | Tests |", "| --- | ---: |"]
-    table += [f"| {p.name} (`{p.id}`) | {len(each[p.id])} |" for p in PARTS]
+    table += [f"| {p.name} (`{p.id}`) | {len(each[p.id]) if p.id in each else 'not run'} |" for p in PARTS]
     table += [f"| **whole run** | **{len(whole)}** |"]
     report = "\n".join(table) + "\n"
     print(report)
@@ -278,15 +325,17 @@ def verdict(needs: dict, expected: int | None, junit: dict[str, int]) -> list[st
     plan = needs.get("plan", {})
     if plan.get("result") != "success":
         return [f"the plan job's result is `{plan.get('result', 'missing')}`"]
-    docs_only = plan.get("outputs", {}).get("docs_only") == "true"
+    outputs = plan.get("outputs", {})
+    nothing = outputs.get("run") == "false"
+    may_skip = {"lint", "doctests", "tests"} if nothing else {"lint", "doctests"} if outputs.get("crates") == "false" else set()
     found = []
     for job, result in sorted((name, need.get("result")) for name, need in needs.items() if name != "plan"):
-        if result == "success" or (docs_only and job != "build" and result == "skipped"):
+        if result == "success" or (job in may_skip and result == "skipped"):
             continue
         found.append(f"the `{job}` job's result is `{result}`")
-    if docs_only or found:
+    if nothing or found:
         return found
-    # A part with no test under the read-side scope may write no report; a part that ran tests
+    # A part with no test of the affected packages may write no report; a part that ran tests
     # and wrote none shows in the sum.
     ran = sum(junit.values())
     if expected is None:
@@ -316,8 +365,8 @@ def verdict_main(args: argparse.Namespace) -> int:
         lines += ["", "| Part | Tests run |", "| --- | ---: |"]
         lines += [f"| `{p}` | {n} |" for p, n in junit.items()]
         lines += [f"| **total** | **{sum(junit.values())}** (listed: {expected}) |"]
-    if needs.get("plan", {}).get("outputs", {}).get("docs_only") == "true":
-        lines += ["", "Docs-only change: the plan job's summary says what was skipped and what ran."]
+    if needs.get("plan", {}).get("outputs", {}).get("run") == "false":
+        lines += ["", "No crate is affected: the plan job's summary says what was skipped and what ran."]
     text = "\n".join(lines) + "\n"
     text += "".join(f"\n- **red:** {line}" for line in found)
     print(text)
@@ -334,11 +383,13 @@ def main(argv: list[str]) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
 
     m = commands.add_parser("matrix")
-    m.add_argument("--read-side-only", action="store_true")
+    m.add_argument("--packages", help="the affected packages, space-separated (`none` for none); all when absent")
+    m.add_argument("--tests", default="", help="a filterset of further tests to run, with --packages")
     m.add_argument("--nextest-toml", default=str(NEXTEST_TOML))
 
     c = commands.add_parser("check")
-    c.add_argument("--read-side-only", action="store_true")
+    c.add_argument("--packages", help="the affected packages, space-separated (`none` for none); all when absent")
+    c.add_argument("--tests", default="", help="a filterset of further tests to run, with --packages")
     c.add_argument("--nextest-toml", default=str(NEXTEST_TOML))
     c.add_argument("--summary")
     c.add_argument("--output")
@@ -353,7 +404,7 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     if args.command == "matrix":
         nextest_toml = pathlib.Path(args.nextest_toml).read_text(encoding="utf-8")
-        print("parts=" + json.dumps(matrix(PARTS, nextest_toml, args.read_side_only)))
+        print("parts=" + json.dumps(matrix(PARTS, nextest_toml, affected(args.packages), args.tests)))
         return 0
     if args.command == "check":
         return check(args)
