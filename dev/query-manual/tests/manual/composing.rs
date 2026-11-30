@@ -11,10 +11,10 @@ struct User {
     id: i32,
 }
 
-use flusso_user_query::Orders;
-
 async fn two_styles(client: Client) -> crate::Fallible {
 // ANCHOR: styles
+use flusso_user_query::Orders;
+
 // Combinator style.
 let q = User::email().eq("ada@example.com")
     .and(User::order_count().gte(5))
@@ -75,32 +75,55 @@ let next = busy_users().from(20).send(&client).await?;
     Ok(())
 }
 
-/// The clause style puts each clause in the bool slot the page's table names.
+/// Both styles: the combinator ANDs its three clauses, the nested one ANDing
+/// its own two; the clause style puts each clause in the bool slot the page's
+/// table names.
 #[tokio::test]
 async fn each_clause_lands_in_its_bool_slot() {
     let (client, sent) = stub().await;
     two_styles(client).await.unwrap();
     let all = sent.all();
     assert_eq!(all.len(), 2);
-    let clauses = &all[1].json()["query"]["bool"];
-    for slot in ["must", "filter", "must_not", "should"] {
-        assert_eq!(clauses[slot].as_array().map(Vec::len), Some(1), "{slot}: {clauses}");
-    }
-    assert_eq!(clauses["must_not"][0], json!({ "prefix": { "email": "test-" } }));
+    assert_eq!(
+        all[0].json()["query"],
+        json!({ "bool": { "must": [{ "bool": { "must": [
+            { "term": { "email": "ada@example.com" } },
+            { "range": { "orderCount": { "gte": 5 } } },
+            { "nested": { "path": "orders", "query": { "bool": { "must": [
+                { "term": { "orders.status": "delivered" } },
+                { "range": { "orders.total": { "gt": 0 } } },
+            ] } } } },
+        ] } }] } })
+    );
+    assert_eq!(
+        all[1].json()["query"],
+        json!({ "bool": {
+            "must": [{ "match": { "fullName": "ada" } }],
+            "filter": [{ "range": { "orderCount": { "gte": 5 } } }],
+            "must_not": [{ "prefix": { "email": "test-" } }],
+            "should": [{ "nested": { "path": "orders", "query": { "term": { "orders.status": "delivered" } } } }],
+        } })
+    );
 }
 
-/// "`None` contributes nothing."
+/// "`None` contributes nothing"; a value filters exactly, a count from below.
 #[tokio::test]
 async fn an_absent_optional_filter_adds_nothing_to_the_query() {
     let (client, sent) = stub().await;
     let none = Params { email: None, min_orders: None };
-    optional_filters(client.clone(), none).await.unwrap();
+    optional_filters(client, none).await.unwrap();
     assert_eq!(sent.only().json(), User::query().body());
 
     let (client, sent) = stub().await;
     let both = Params { email: Some("ada@example.com".to_owned()), min_orders: Some(5) };
     optional_filters(client, both).await.unwrap();
-    assert_eq!(sent.only().json()["query"]["bool"]["filter"].as_array().map(Vec::len), Some(2));
+    assert_eq!(
+        sent.only().json()["query"],
+        json!({ "bool": { "filter": [
+            { "term": { "email": "ada@example.com" } },
+            { "range": { "orderCount": { "gte": 5 } } },
+        ] } })
+    );
 }
 
 /// Each option lands on its own query, and `min_should_match` makes the
@@ -109,16 +132,16 @@ async fn an_absent_optional_filter_adds_nothing_to_the_query() {
 async fn each_option_lands_on_its_own_query() {
     let (client, sent) = stub().await;
     options(client).await.unwrap();
-    let clauses = &sent.only().json()["query"]["bool"];
-    assert_eq!(clauses["minimum_should_match"], json!(1));
-    assert_eq!(clauses["should"][0], json!({ "match": { "fullName": { "query": "acme", "boost": 2.0 } } }));
     assert_eq!(
-        clauses["should"][1],
-        json!({ "wildcard": { "fullName.keyword": { "value": "*acme*", "case_insensitive": true } } })
-    );
-    assert_eq!(
-        clauses["should"][2],
-        json!({ "match": { "fullName": { "query": "acme", "fuzziness": "AUTO" } } })
+        sent.only().json()["query"],
+        json!({ "bool": {
+            "should": [
+                { "match": { "fullName": { "query": "acme", "boost": 2.0 } } },
+                { "wildcard": { "fullName.keyword": { "value": "*acme*", "case_insensitive": true } } },
+                { "match": { "fullName": { "query": "acme", "fuzziness": "AUTO" } } },
+            ],
+            "minimum_should_match": 1,
+        } })
     );
 }
 
@@ -129,8 +152,10 @@ async fn a_search_built_in_a_helper_runs_twice() {
     values(client).await.unwrap();
     let all = sent.all();
     assert_eq!(all.len(), 2);
+    let busy = json!({ "bool": { "filter": [{ "range": { "orderCount": { "gte": 5 } } }] } });
     let (first, second) = (all[0].json(), all[1].json());
-    assert_eq!(first["query"], second["query"]);
+    assert_eq!(first["query"], busy);
+    assert_eq!(second["query"], busy);
     assert_eq!(first.get("from"), None);
     assert_eq!(second["from"], json!(20));
 }

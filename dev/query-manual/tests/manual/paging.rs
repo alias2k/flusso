@@ -42,6 +42,7 @@ async fn a_cursor_walk_makes_its_sort_total_with_the_id_and_ends_on_the_last_pag
     let (client, sent) = stub().await;
     walk(client).await.unwrap();
     let body = sent.only().json();
+    assert_eq!(body["query"], json!({ "bool": { "filter": [{ "term": { "active": true } }] } }));
     assert_eq!(
         body["sort"],
         json!([{ "createdAt": { "order": "desc" } }, { "_id": { "order": "asc" } }])

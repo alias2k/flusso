@@ -123,6 +123,7 @@ async fn an_unsorted_walk_pages_by_relevance_then_id() {
     let (client, sent) = stub().await;
     terminals(client).await.unwrap();
     let body = sent.only().json();
+    assert_eq!(body["query"], json!({ "bool": { "filter": [{ "term": { "status": "delivered" } }] } }));
     assert_eq!(body["size"], json!(500));
     assert_eq!(
         body["sort"],
@@ -148,6 +149,7 @@ async fn the_last_page_marks_the_job_done() {
     let (client, sent) = stub().await;
     batch_job(client).await.unwrap();
     assert!(MARKED_DONE.load(Ordering::SeqCst));
+    assert_eq!(sent.only().json()["size"], json!(1000));
     assert_eq!(
         sent.only().json()["sort"],
         json!([{ "createdAt": { "order": "asc" } }, { "_id": { "order": "asc" } }])

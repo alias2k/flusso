@@ -32,11 +32,16 @@ impl Sent {
     }
 }
 
-/// Every request the stub answered, in order.
+/// Every request the stub answered, in order, and the stub's address.
 #[derive(Clone, Default)]
-pub(crate) struct Recorded(Arc<Mutex<Vec<Sent>>>);
+pub(crate) struct Recorded(Arc<Mutex<Vec<Sent>>>, String);
 
 impl Recorded {
+    /// The stub's base URL, `http://127.0.0.1:<port>`.
+    pub(crate) fn base(&self) -> String {
+        self.1.clone()
+    }
+
     pub(crate) fn all(&self) -> Vec<Sent> {
         self.0.lock().unwrap().clone()
     }
@@ -53,7 +58,7 @@ impl Recorded {
 pub(crate) async fn stub() -> (Client, Recorded) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let recorded = Recorded::default();
+    let recorded = Recorded(Arc::default(), base.clone());
     let seen = recorded.clone();
     tokio::spawn(async move {
         while let Ok((socket, _)) = listener.accept().await {

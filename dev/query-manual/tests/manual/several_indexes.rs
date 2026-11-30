@@ -63,8 +63,10 @@ async fn several_searches_go_in_one_msearch_each_with_its_own_size() {
     assert_eq!(lines.len(), 4);
     assert!(lines[0]["index"].as_str().unwrap().starts_with("users_"));
     assert_eq!(lines[1]["size"], json!(10));
+    assert_eq!(lines[1]["query"], json!({ "bool": { "must": [{ "match": { "fullName": "ada" } }] } }));
     assert!(lines[2]["index"].as_str().unwrap().starts_with("orders_"));
     assert_eq!(lines[3]["size"], json!(5));
+    assert_eq!(lines[3]["query"], json!({ "bool": { "filter": [{ "term": { "status": "open" } }] } }));
 }
 
 /// One query over both indexes, ranked as one list.
@@ -78,5 +80,5 @@ async fn a_blended_search_queries_every_index_of_the_union_at_once() {
     assert_eq!(body["size"], json!(20));
     let multi_match = find(&body, "multi_match");
     assert_eq!(multi_match.len(), 1, "{body}");
-    assert_eq!(multi_match[0]["fields"], json!(["fullName", "customerName"]));
+    assert_eq!(multi_match[0], &json!({ "query": "ada", "fields": ["fullName", "customerName"] }));
 }

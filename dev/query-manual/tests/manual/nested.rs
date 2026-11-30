@@ -61,11 +61,16 @@ for hit in &page.hits {
 async fn a_lifted_child_query_is_a_nested_clause_at_the_orders_path() {
     let (client, sent) = stub().await;
     filter_by(client).await.unwrap();
-    let body = sent.only().json();
-    let nested = find(&body, "nested");
-    assert_eq!(nested.len(), 1, "{body}");
-    assert_eq!(nested[0]["path"], json!("orders"));
-    assert_eq!(find(nested[0], "orders.total"), [&json!({ "gt": 100 })]);
+    assert_eq!(
+        sent.only().json()["query"],
+        json!({ "bool": { "filter": [{ "bool": { "must": [
+            { "term": { "email": "ada@example.com" } },
+            { "nested": { "path": "orders", "query": { "bool": { "must": [
+                { "term": { "orders.status": "delivered" } },
+                { "range": { "orders.total": { "gt": 100 } } },
+            ] } } } },
+        ] } }] } })
+    );
 }
 
 /// `filter_nested` asks for the matching orders through `inner_hits`, newest
@@ -75,8 +80,12 @@ async fn filter_nested_asks_for_the_matching_children_through_inner_hits() {
     let (client, sent) = stub().await;
     filter_of(client).await.unwrap();
     let body = sent.only().json();
-    let inner_hits = find(&body, "inner_hits");
-    assert_eq!(inner_hits.len(), 1, "{body}");
-    assert_eq!(inner_hits[0]["size"], json!(5));
-    assert_eq!(inner_hits[0]["sort"], json!([{ "orders.placedAt": { "order": "desc" } }]));
+    let delivered = json!({ "term": { "orders.status": "delivered" } });
+    let nested = find(&body, "nested");
+    assert_eq!(nested.len(), 2, "{body}");
+    assert_eq!(nested[0], &json!({ "path": "orders", "query": delivered }));
+    assert_eq!(nested[1]["path"], json!("orders"));
+    assert_eq!(nested[1]["query"], delivered);
+    assert_eq!(nested[1]["inner_hits"]["size"], json!(5));
+    assert_eq!(nested[1]["inner_hits"]["sort"], json!([{ "orders.placedAt": { "order": "desc" } }]));
 }
