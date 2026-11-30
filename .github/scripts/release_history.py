@@ -39,7 +39,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import release_groups as rg  # noqa: E402  (first: it stops an older Python before tomllib)
 import tomllib  # noqa: E402
 
-BUMP_COMMIT = re.compile(r"^chore(?:\(release\)|: release v)")
+BUMP_COMMIT = re.compile(r"^chore(?:\(release\)|: release v|: main is [0-9])")
 MERGED_PR = re.compile(r"^Merge pull request #([0-9]+) ")
 CHERRY_PICKED = re.compile(r"(?m)^\(cherry picked from commit ([0-9a-f]{7,40})\)\s*$")
 # What the binaries and the image are built from, beside the crate: a change moves `flusso-cli`.

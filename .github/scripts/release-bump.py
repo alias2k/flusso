@@ -11,16 +11,20 @@ what this writes and opens (or refreshes) the bump pull request. Nothing is publ
 For each group of `release-groups.toml`:
 
 - **The previous release** of a crate is its highest `<crate>-v<X.Y.Z>` tag reachable from HEAD.
-- **Its changes** are the commits since that tag that touch the crate: what it publishes or, for
+- **Its changes** are the commits since that tag (or since the previous line's fork point, for a
+  line's `X.Y.0`: what `main` gained after the last cut) that touch the crate: what it publishes or, for
   `flusso-cli`, what the binaries and the image ship. The rule is `release_history.py`'s (shared
-  with `release_groups.py check-tag`); merges and the bump commits (`chore(release): …`) don't count.
+  with `release_groups.py check-tag`); merges, the bump commits (`chore(release): …`) and a cut's move of `main` (`chore: main is X.Y`) don't count.
 - **Its entries** link the pull request that merged each commit (`Merge pull request #N`), as the
   existing changelogs do, and a cherry-pick also the pull request that merged its original on
   `main` (`backport of #N`). A `(#N)` a subject carries links the issue unless it is one of those.
 - **The version**: a manifest already past the previous release keeps its version (a line's first
   release, or a bump not yet tagged); a manifest at the previous release moves one patch when any
-  crate of the group changed; otherwise the group is left alone. Only the patch ever moves: a
-  version off the branch's line is refused, and a breaking or `feat` commit is flagged in the body.
+  crate of the group changed; otherwise the group is left alone. A version is **taken** once any
+  piece of it exists (its group tag or a crate tag anywhere, or a crate on crates.io): a run that
+  stopped half-way made it from one commit, so changes after that commit go to the next patch, and
+  its section lists only those (`release_groups.taken_at`). Only the patch ever moves: a version off
+  the branch's line is refused, and a breaking or `feat` commit is flagged in the body.
 - **The changelog**: a `## [version]` section per crate, written under `## [Unreleased]` and
   grouped by commit type in the Keep a Changelog form the files already use (release-plz's
   default). A section that exists is rewritten in place, keeping its date, so running again after
@@ -42,7 +46,7 @@ import release_history as rh  # noqa: E402
 
 DEFAULT_REPO = "https://github.com/alias2k/flusso"
 CONVENTIONAL = re.compile(r"^(?P<type>[A-Za-z]+)(?:\((?P<scope>[^)]*)\))?(?P<bang>!)?: (?P<description>.+)$")
-BUMP_COMMIT = re.compile(r"^chore(?:\(release\)|: release v)")
+BUMP_COMMIT = re.compile(r"^chore(?:\(release\)|: release v|: main is [0-9])")
 BREAKING_FOOTER = re.compile(r"(?m)^BREAKING[ -]CHANGE: ")
 PR_NUMBER = re.compile(r"\(#([0-9]+)\)")
 # Commit types to Keep a Changelog headings, as release-plz's default parsers map them; anything
@@ -103,6 +107,7 @@ class GroupBump:
     previous: rg.Version | None
     version: rg.Version
     crates: list[CrateBump]
+    taken: list[tuple[rg.Version, str]] = dataclasses.field(default_factory=list)
 
     @property
     def breaking(self) -> list[tuple[str, Entry]]:
@@ -205,14 +210,43 @@ def write_section(path: pathlib.Path, version: rg.Version, body: str) -> None:
     path.write_text("\n".join(merged).rstrip("\n") + "\n")
 
 
-def plan(root: pathlib.Path, branch: str) -> list[GroupBump]:
-    """The groups to release from this branch, with their versions and changes; refuses a broken branch."""
+def repo_url() -> str:
+    server, repository = os.environ.get("GITHUB_SERVER_URL"), os.environ.get("GITHUB_REPOSITORY")
+    return f"{server}/{repository}" if server and repository else DEFAULT_REPO
+
+
+def fork_point(root: pathlib.Path, wanted: tuple[int, int]) -> str | None:
+    """Where the newest line before `wanted` left `main`: the merge base of HEAD and
+    `origin/release/X.Y`, the highest line below this one. `None` with no such line."""
+    listed = rg.git(root, "for-each-ref", "--format=%(refname)", "refs/remotes/origin/release/").stdout
+    lines = [line for line in rg.release_lines(" ".join(ref.removeprefix("refs/remotes/origin/") for ref in listed.split()))
+             if line < wanted]
+    if not lines:
+        return None
+    ref = f"refs/remotes/origin/release/{rg.line_text(max(lines))}"
+    found = rg.git(root, "merge-base", "HEAD", ref, check=False).stdout.strip()
+    return found or None
+
+
+def later(root: pathlib.Path, first: str | None, second: str | None) -> str | None:
+    """The later of two commits on one history (the descendant), or whichever is given."""
+    if not first or not second:
+        return first or second
+    return second if rg.is_ancestor(root, first, second) else first
+
+
+def plan(root: pathlib.Path, branch: str, published=None, commit_of=None) -> list[GroupBump]:
+    """The groups to release from this branch, with their versions and changes; refuses a broken branch.
+
+    `published` and `commit_of` ask crates.io (`release_groups.is_published`, `published_commit`)
+    whether a version is taken; the tests pass their own."""
     line = rg.LINE_BRANCH.match(branch)
     if line is None:
         raise rg.Refused(f"`{branch}` is no release branch; a bump runs on `release/X.Y`")
     wanted = (int(line["major"]), int(line["minor"]))
     workspace = rg.crates(root)
     history = rh.History(root)
+    cut = fork_point(root, wanted)
     bumps = []
     for group, names in rg.groups(root).items():
         versions = {workspace[name].version for name in names}
@@ -222,9 +256,12 @@ def plan(root: pathlib.Path, branch: str) -> list[GroupBump]:
         if current is None or current.line != wanted:
             raise rg.Refused(f"the {group} group is at {current} on `{branch}`; only the patch moves on a release line")
         members = []
+        starts = {}
         for name in names:
             previous = rh.previous_release(root, name)
-            since = rg.crate_tag(name, previous) if previous else None
+            tagged = rg.git(root, "rev-parse", f"{rg.crate_tag(name, previous)}^{{commit}}").stdout.strip() if previous else None
+            since = later(root, tagged, cut) if current.patch == 0 else tagged
+            starts[name] = since
             members.append(CrateBump(name, previous, changes(history, name, since)))
         known = [member.previous for member in members if member.previous is not None]
         previous = max(known, key=rg.Version.key) if known else None
@@ -236,7 +273,17 @@ def plan(root: pathlib.Path, branch: str) -> list[GroupBump]:
             version = current.next_patch()
         else:
             continue
-        bumps.append(GroupBump(group, previous, version, members))
+        taken = []
+        while (made := rg.taken_at(root, group, version, names, published, commit_of)) is not None:
+            taken.append((version, made))
+            if made:
+                members = [CrateBump(member.name, member.previous,
+                                     changes(history, member.name, later(root, starts[member.name], made)))
+                           for member in members]
+            version = version.next_patch()
+        if taken and not any(member.entries for member in members):
+            continue
+        bumps.append(GroupBump(group, previous, version, members, taken))
     return bumps
 
 
@@ -265,6 +312,12 @@ def body(branch: str, bumps: list[GroupBump], repo_url: str) -> str:
     if breaking:
         lines += ["", "> [!WARNING]", "> A breaking commit is on a release line, where only the patch moves:"]
         lines += [f"> - {group} / {name}: {item.description} ({item.sha[:12]})" for group, name, item in breaking]
+    for bump in bumps:
+        for version, made in bump.taken:
+            lines += ["", "> [!IMPORTANT]",
+                      f"> {bump.group} {version} is taken: a release of it started from "
+                      f"{made[:12] if made else 'an unknown commit'} and did not finish. This bump moves to "
+                      f"{bump.version}, whose sections list only the changes since; {version}'s stay as written."]
     features = [(bump.group, name, item) for bump in bumps for name, item in bump.features]
     if features:
         lines += ["", "> [!NOTE]", "> A `feat` commit is on a release line, which takes fixes; check it belongs in a patch:"]
@@ -303,17 +356,16 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     root = args.root.resolve()
     branch = args.branch or rg.git(root, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
-    server, repository = os.environ.get("GITHUB_SERVER_URL"), os.environ.get("GITHUB_REPOSITORY")
-    repo_url = args.repo_url or (f"{server}/{repository}" if server and repository else DEFAULT_REPO)
+    url = args.repo_url or repo_url()
     try:
         bumps = plan(root, branch)
     except rg.Refused as refusal:
         print(f"::error::{refusal}")
         return 1
-    apply(root, bumps, args.date, repo_url)
+    apply(root, bumps, args.date, url)
     changed = bool(rg.git(root, "status", "--porcelain").stdout.strip())
     if args.body:
-        pathlib.Path(args.body).write_text(body(branch, bumps, repo_url))
+        pathlib.Path(args.body).write_text(body(branch, bumps, url))
     rg.write_outputs(args.output, {
         "changed": "true" if changed else "false",
         "title": title(bumps) if bumps else "",

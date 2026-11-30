@@ -12,7 +12,15 @@
                                 --note <text> [--root <repo>]
     release_groups.py made-by-button --tag <tag> [--root <repo>]
     release_groups.py report --tag <tag>... --repo <owner/name> [--root <repo>]
-    release_groups.py publish --group <group>... --metadata <file> [--root <repo>] [--dry-run]
+    release_groups.py bump-pull --prs <file> --repo <owner/name> --line <release/X.Y> --app <slug>
+    release_groups.py check-bump --line <release/X.Y> --head <sha> --tip <sha> [--root <repo>]
+    release_groups.py publish-plan --group <group>... --metadata <file> [--root <repo>] [--output <file>]
+    release_groups.py aftermath --tag <tag>... --sha <sha> --tip <sha> [--root <repo>]
+    release_groups.py cut-plan --ref <ref> --default-branch <name> --release-lines <listing> [--root <repo>]
+    release_groups.py next-minor --version <X.Y.0> [--root <repo>]
+    release_groups.py own-pull --prs <file> --repo <owner/name> --head <branch> --base <branch> --app <slug>
+    release_groups.py check-move --head <sha> --tip <sha> --version <X.Y.0> [--root <repo>]
+    release_groups.py checks-passed --rules <file> --check-runs <file> --sha <sha>
     release_groups.py tag-and-release --group <group> --version <version> --sha <sha>
                                       --tagger-name <name> --tagger-email <email> [--root <repo>]
     release_groups.py latest --prefix <tag prefix> --version <version>      (tag names on stdin)
@@ -28,10 +36,15 @@ How a release happens is owned by `docs/src/contribute/releasing.md`. This modul
   manifests hold that version and whose required checks passed (`check-tag`). A pre-release tag
   (`-rc.N`) is no release. A version is made of one commit: a crate already on crates.io, or
   already tagged, from another commit refuses the tag (a fix needing new code is the next patch).
-- **The button** ("Release a line", `release-line.yml`) releases every group a line has pending
-  (`pending`: a crate of its manifest version not on crates.io, or a crate tag missing) in one
-  run, through the same `check-tag` and `publish` a hand-pushed tag runs; the group tags it pushes
-  carry `BUTTON_TRAILER`, so `publish.yml` leaves them to it (`made_by_button`).
+- **The button** ("Release a line", `release-line.yml`) merges the line's bump pull request only
+  when it is the release App's own, from this repository (`bump_pull`), one commit on the line's
+  tip holding exactly what the bump script writes there (`check_bump`); then releases every group
+  the line has pending (`pending`: a crate of its manifest version not on crates.io, or a crate
+  tag missing) through the same `check-tag` and publish plan a hand-pushed tag runs; the group
+  tags it pushes carry `BUTTON_TRAILER`, so `publish.yml` leaves them to it (`made_by_button`).
+  Nothing here publishes: the workflow runs `cargo publish` itself (`publish_plan` names the crates).
+- **Cutting a line** ("Cut a release line", `cut-line.yml`): `cut_plan` reads the minor from
+  `main`'s manifests, `next_minor` moves `main` to the next one.
 - **Publish order** is the dependency graph of `cargo metadata` (every kind of dependency that
   carries a version requirement, since `cargo publish` keeps those), ties broken by the order in
   `release-groups.toml` (`publish_order`). A crate version already in the registry is skipped, so
@@ -59,6 +72,7 @@ import pathlib
 import re
 import subprocess
 import sys
+import tempfile
 import time
 
 MINIMUM_PYTHON = (3, 11)
@@ -481,6 +495,17 @@ def failed_checks(required: list[tuple[str, int | None]], runs: list[dict]) -> l
     return [text for _, text in check_state(required, runs)]
 
 
+def require_checks(rules: list[dict], runs: list[dict], sha: str, branch: str) -> None:
+    """`Refused` unless every required check of `branch` passed on `sha`; nothing waits."""
+    required = required_checks(rules)
+    if not required:
+        raise Refused(f"`{branch}` has no required status checks; nothing would say {sha[:12]} is green")
+    state = check_state(required, runs)
+    if state:
+        raise Refused(f"the required checks of `{branch}` have not all passed on {sha[:12]}: "
+                      f"{'; '.join(text for _, text in state)}. Run it again once they pass")
+
+
 def wait_checks(read_rules, read_runs, sha: str, minutes: float, sleep=time.sleep, clock=time.monotonic,
                 interval: float = 30) -> None:
     """Wait until every required check passed on `sha`; `Refused` once one failed or time is up.
@@ -646,8 +671,11 @@ def check_tag(
     if elsewhere:
         raise Refused(
             f"{version} of the {group} group already exists from another commit than {sha[:12]}: "
-            f"{'; '.join(elsewhere)}. A version is never made of two commits and a group tag is never "
-            f"moved: release the change as the next patch"
+            f"{'; '.join(elsewhere)}. A version is made of one commit and a tag is never moved. To finish "
+            f"that release as it is, re-run the failed jobs of the run that started it (it continues at "
+            f"its own commit). If finishing it needs new code, that code is the next patch: once it is on "
+            f"the line the bump pull request proposes the next version ({version} is taken), and a press "
+            f"of the button releases it"
         )
 
     broken = problems(root, branch=branch)
@@ -713,28 +741,15 @@ def has_tag(root: pathlib.Path, tag: str) -> bool:
     return git(root, "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}", check=False).returncode == 0
 
 
-def has_release(tag: str) -> bool:
-    """Whether the GitHub release `tag` exists (in `GITHUB_REPOSITORY` when set); any answer but
-    "not found" is an error, never a missing release."""
-    repo = os.environ.get("GITHUB_REPOSITORY")
-    shown = subprocess.run(["gh", "release", "view", tag, *(["--repo", repo] if repo else [])],
-                           capture_output=True, text=True)
-    if shown.returncode == 0:
-        return True
-    if "not found" in shown.stderr.lower():
-        return False
-    raise CommandFailed(f"`gh release view {tag}` failed: {shown.stderr.strip() or shown.returncode}")
-
-
-def pending(root: pathlib.Path, metadata: dict, only: str | None = None, published=None,
-            released=None) -> list[tuple[str, Version]]:
+def pending(root: pathlib.Path, metadata: dict, only: str | None = None, published=None) -> list[tuple[str, Version]]:
     """The groups the tree's manifests hold a release of that isn't finished, in dependency order.
 
-    Finished: every crate on crates.io at the manifest version, with its crate tag and its GitHub
-    release. A group tag alone is no release (releases before the button made none).
+    Finished: every crate on crates.io at the manifest version, with its crate tag. A group tag
+    alone is no release (releases before the button made none), and a GitHub release is not
+    looked at: the cli's stays a draft until its binaries are in, which a read-only token can't
+    see, and a missing one is made by re-running the run's `tag` job.
     """
     published = published or is_published
-    released = released or has_release
     trains = groups(root)
     workspace = crates(root)
     if only is not None and only not in trains:
@@ -747,11 +762,193 @@ def pending(root: pathlib.Path, metadata: dict, only: str | None = None, publish
         unfinished = [
             name for name in trains[group]
             if not published(name, version) or not has_tag(root, crate_tag(name, version))
-            or not released(crate_tag(name, version))
         ]
         if unfinished:
             found.append((group, Version.parse(version)))
     return found
+
+
+def taken_at(root: pathlib.Path, group: str, version: Version, names: list[str], published=None,
+             commit_of=None) -> str | None:
+    """Where `version` of `group` was made, once any piece of it exists: the commit of its group
+    tag or of a crate tag (anywhere, reachable or not), else the commit a crate on crates.io at
+    that version was packaged from (`""` when it names none). `None` while the version is free."""
+    published = published or is_published
+    commit_of = commit_of or published_commit
+    for tag in [f"{group}-v{version}"] + [crate_tag(name, version) for name in names]:
+        at = git(root, "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}", check=False).stdout.strip()
+        if at:
+            return at
+    for name in names:
+        if published(name, str(version)):
+            return commit_of(name, str(version)) or ""
+    return None
+
+
+def bump_pull(prs: list[dict], repository: str, line: str, app: str) -> dict | None:
+    """The bump pull request the button may merge: `own_pull` on `release-bump/X.Y` into `line`."""
+    return own_pull(prs, repository, f"release-bump/{line.removeprefix('release/')}", line, app)
+
+
+def own_pull(prs: list[dict], repository: str, head: str, base: str, app: str) -> dict | None:
+    """The release App's own pull request from `head` into `base`, from `gh pr list --json` output:
+    from this repository's own branch, opened by the App.
+
+    A pull request on that branch name from a fork, from another repository, or opened by anyone
+    else is never it: each is named in a warning and left alone. Two of the App's own is a refusal.
+    """
+    if not app:
+        raise Refused("the repository variable RELEASE_APP_SLUG (the release App's slug) is not set (RELEASING.md)")
+    line = base
+    owner, _, name = repository.partition("/")
+    logins = {f"app/{app}".lower(), f"{app}[bot]".lower()}
+    ours = []
+    for pr in prs:
+        if pr.get("headRefName") != head or pr.get("baseRefName", line) != line:
+            continue
+        author = ((pr.get("author") or {}).get("login") or "").lower()
+        if pr.get("isCrossRepository") is not False:
+            why = "from a fork (or not said to be from this repository)"
+        elif ((pr.get("headRepositoryOwner") or {}).get("login") or "").lower() != owner.lower() \
+                or ((pr.get("headRepository") or {}).get("name") or "").lower() != name.lower():
+            why = "from another repository"
+        elif author not in logins:
+            why = f"opened by {author or 'an unknown author'}, not the release App"
+        else:
+            ours.append(pr)
+            continue
+        print(f"::warning::pull request #{pr.get('number')} ({pr.get('url')}) is on `{head}` but is "
+              f"{why}; the button never merges it")
+    if len(ours) > 1:
+        raise Refused(f"{len(ours)} open pull requests of the release App from `{head}` into `{line}` "
+                      f"({', '.join('#' + str(pr.get('number')) for pr in ours)}); close all but one, then press again")
+    return ours[0] if ours else None
+
+
+def _release_bump():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("release_bump", pathlib.Path(__file__).resolve().parent / "release-bump.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+BUMP_DATE = re.compile(r"(?m)^Bump-Date: (\d{4}-\d{2}-\d{2})\s*$")
+
+
+def check_bump(root: pathlib.Path, line: str, head: str, tip: str, published=None, commit_of=None) -> None:
+    """`Refused` unless the bump pull request's `head` is one commit on the line's `tip` whose tree
+    is exactly what `release-bump.py` writes on `tip` (with the date the commit's `Bump-Date:`
+    trailer names): no other change can ride in it, and a bump made before the line moved is stale."""
+    parents = git(root, "rev-list", "--parents", "-n", "1", head).stdout.split()[1:]
+    if parents != [tip]:
+        raise Refused(
+            f"the bump pull request's head {head[:12]} is not one commit on the line's tip {tip[:12]} "
+            f"(its parents: {', '.join(p[:12] for p in parents) or 'none'}). release-pr.yml rebuilds it on every push "
+            f"to the line: wait for that run, or start it (`gh workflow run release-pr.yml --ref {line}`), then press again"
+        )
+    message = git(root, "log", "-1", "--format=%B", head).stdout
+    date = BUMP_DATE.search(message)
+    if not date:
+        raise Refused(f"the bump commit {head[:12]} carries no `Bump-Date:` trailer; it was not written by release-pr.yml")
+    bump = _release_bump()
+    with tempfile.TemporaryDirectory() as base:
+        tree_dir = pathlib.Path(base) / "tip"
+        git(root, "worktree", "add", "--quiet", "--detach", str(tree_dir), tip)
+        try:
+            bumps = bump.plan(tree_dir, line, published=published, commit_of=commit_of)
+            bump.apply(tree_dir, bumps, date.group(1), bump.repo_url())
+            git(tree_dir, "add", "-A")
+            written = git(tree_dir, "write-tree").stdout.strip()
+        finally:
+            git(root, "worktree", "remove", "--force", str(tree_dir), check=False)
+    expected = git(root, "rev-parse", f"{head}^{{tree}}").stdout.strip()
+    if written != expected:
+        changed = git(root, "diff", "--stat", written, expected, check=False).stdout.strip()
+        raise Refused(
+            f"the bump pull request's head {head[:12]} holds something else than the bump script writes on "
+            f"{tip[:12]} (tree {expected[:12]}, expected {written[:12]}):\n{changed}\nOnly the release App's own "
+            f"bump is merged; start release-pr.yml to rebuild it (`gh workflow run release-pr.yml --ref {line}`)"
+        )
+    print(f"the bump {head[:12]} is exactly what release-bump.py writes on {tip[:12]}")
+
+
+def cut_plan(root: pathlib.Path, ref: str, default_branch: str, lines_listing: str) -> tuple[str, Version, bool]:
+    """The line `main` is ready to become, the version `main` moves to after (`release/X.Y` from the
+    manifests' `X.Y`, and `X.(Y+1).0`), and whether the line is still to be created: a line that
+    exists while `main` still holds its minor is a cut that stopped before `main` moved, which a
+    press finishes. Refused off the default branch or on manifests that disagree."""
+    if ref != default_branch:
+        raise Refused(f"a line is cut from `{default_branch}`; this run is on `{ref}`. Run it again with "
+                      f"`{default_branch}` picked under \"Use workflow from\"")
+    broken = problems(root)
+    if broken:
+        raise Refused("the version rules fail on this commit: " + "; ".join(broken))
+    workspace = crates(root)
+    minors = {Version.parse(workspace[name].version).line for names in groups(root).values() for name in names}
+    if len(minors) != 1:
+        raise Refused(f"the groups are on several minors: {sorted(minors)}")
+    major, minor = minors.pop()
+    line = f"release/{major}.{minor}"
+    return line, Version(major, minor + 1, 0), (major, minor) not in release_lines(lines_listing)
+
+
+MOVE_TITLE = "chore: main is {minor}"
+
+
+def check_move(root: pathlib.Path, head: str, tip: str, version: Version) -> None:
+    """`Refused` unless the move pull request's `head` is one commit on `main`'s `tip` whose tree is
+    exactly `next_minor(version)` applied to `tip`: nothing else rides in it, and a move made
+    before `main` moved again is stale."""
+    parents = git(root, "rev-list", "--parents", "-n", "1", head).stdout.split()[1:]
+    if parents != [tip]:
+        raise Refused(
+            f"the move pull request's head {head[:12]} is not one commit on main's tip {tip[:12]} "
+            f"(its parents: {', '.join(p[:12] for p in parents) or 'none'}): main moved while the checks ran. "
+            f"Press the button again: it writes the move on the new tip and merges that"
+        )
+    with tempfile.TemporaryDirectory() as base:
+        tree_dir = pathlib.Path(base) / "tip"
+        git(root, "worktree", "add", "--quiet", "--detach", str(tree_dir), tip)
+        try:
+            next_minor(tree_dir, version)
+            git(tree_dir, "add", "-A")
+            written = git(tree_dir, "write-tree").stdout.strip()
+        finally:
+            git(root, "worktree", "remove", "--force", str(tree_dir), check=False)
+    expected = git(root, "rev-parse", f"{head}^{{tree}}").stdout.strip()
+    if written != expected:
+        changed = git(root, "diff", "--stat", written, expected, check=False).stdout.strip()
+        raise Refused(f"the move pull request's head {head[:12]} holds something else than moving {tip[:12]} to "
+                      f"{version}:\n{changed}\nOnly the release App's own move is merged; press the button again")
+    print(f"the move {head[:12]} is exactly {tip[:12]} moved to {version}")
+
+
+def next_minor(root: pathlib.Path, version: Version) -> list[pathlib.Path]:
+    """Move every publishable crate to `version` (`X.Y.0`): manifests, `Cargo.lock`, the exact pins,
+    and the internal minor-precision requirements in the root `Cargo.toml`."""
+    if version.patch != 0 or version.pre:
+        raise Refused(f"{version} is not a minor's first version")
+    changed: list[pathlib.Path] = []
+    for names in groups(root).values():
+        for name in names:
+            for path in set_version(root, name, str(version)):
+                if path not in changed:
+                    changed.append(path)
+    manifest = root / "Cargo.toml"
+    text = manifest.read_text()
+    new_req = f"{version.major}.{version.minor}"
+    updated = re.sub(
+        r'(?m)^([A-Za-z0-9_-]+\s*=\s*\{[^}\n]*\bpackage\s*=\s*"flusso-[^"]*"[^}\n]*?\bversion\s*=\s*")[0-9]+\.[0-9]+(")',
+        rf"\g<1>{new_req}\g<2>", text)
+    updated = re.sub(
+        r'(?m)^([A-Za-z0-9_-]+\s*=\s*\{[^}\n]*?\bversion\s*=\s*")[0-9]+\.[0-9]+("[^}\n]*\bpackage\s*=\s*"flusso-)',
+        rf"\g<1>{new_req}\g<2>", updated)
+    if updated != text:
+        manifest.write_text(updated)
+        if manifest not in changed:
+            changed.append(manifest)
+    return changed
 
 
 def push_group_tag(root: pathlib.Path, tag: str, sha: str, tagger: tuple[str, str], note: str,
@@ -787,6 +984,48 @@ def summary(root: pathlib.Path, tags: list[str], sha: str, published=None) -> st
         for name in trains[group]:
             state = "published already" if published(name, str(version)) else "**to publish**"
             lines.append(f"| {group} | {name} | {version} | {state} |")
+    return "\n".join(lines) + "\n"
+
+
+def aftermath(root: pathlib.Path, tags: list[str], sha: str, tip: str, remote_tags: str, published=None,
+              commit_of=None) -> str:
+    """What a failed run left, as Markdown, and how to finish: each crate on crates.io or not (and
+    from which commit), each crate and group tag, and the recovery for this case."""
+    published = published or is_published
+    commit_of = commit_of or published_commit
+    trains = groups(root)
+    at = tag_commits(remote_tags)
+    lines = ["| Crate | Version | crates.io | Crate tag |", "| --- | --- | --- | --- |"]
+    anything = False
+    group_rows = []
+    for tag in tags:
+        group, version = parse_group_tag(tag, trains)
+        if tag in at:
+            anything = True
+        group_rows.append(f"- group tag `{tag}`: {'pushed' if tag in at else 'not pushed'}")
+        for name in trains[group]:
+            if published(name, str(version)):
+                anything = True
+                made = commit_of(name, str(version)) or "an unknown commit"
+                on_registry = f"published (from {made[:12]})"
+            else:
+                on_registry = "not published"
+            crate = crate_tag(name, version)
+            if crate in at:
+                anything = True
+            lines.append(f"| {name} | {version} | {on_registry} | {'pushed' if crate in at else 'not pushed'} |")
+    lines += [""] + group_rows + [""]
+    if not anything:
+        lines.append("**Nothing was released.** Fix what the failed job says, then press the button again.")
+    elif sha == tip:
+        lines.append(f"**Press the button again**: the line is still at `{sha[:12]}`, so the next press continues "
+                     "here (a published crate is skipped, a tag already here is kept).")
+    else:
+        lines.append(f"**The line moved** since this run's commit `{sha[:12]}` (now `{tip[:12]}`), so a press would "
+                     "refuse the half-made version. To finish it as it is, **re-run this run's failed jobs** (Actions → "
+                     "this run → Re-run failed jobs): they continue at its own commit. If finishing it needs new code, "
+                     "that is the next patch: once the code is on the line, the bump pull request proposes the next "
+                     "version (this one is taken), and a press releases it.")
     return "\n".join(lines) + "\n"
 
 
@@ -933,47 +1172,22 @@ def published_commit(name: str, version: str) -> str | None:
         return json.loads(member.read()).get("git", {}).get("sha1")
 
 
-def publish_command(names: list[str], dry_run: bool) -> list[str]:
-    """One `cargo publish` for every crate given: cargo (1.90 on) orders them, waits for each to
-    reach the index before its dependents, and in a dry run verifies a dependent against the
-    others' local packages. No `--locked`, as release-plz published before it."""
-    command = ["cargo", "publish"]
-    if dry_run:
-        command.append("--dry-run")
-    for name in names:
-        command += ["-p", name]
-    return command
-
-
-def publish(root: pathlib.Path, group: str | list[str], metadata: dict, dry_run: bool, published=None) -> list[str]:
-    """Publish every crate of `group` (one or several) not yet in the registry, with one
-    `cargo publish`; returns the command.
-
-    A crate already on crates.io at its version is left out, so a run that failed partway is re-run
-    as it is. `dry_run` runs the same command with `--dry-run`: packaged and verified, nothing sent,
-    each crate verified against the others' packages (so a group's dependents against the line's
-    libs when the run releases both).
-    """
+def unpublished(root: pathlib.Path, group: str | list[str], metadata: dict, published=None) -> list[str]:
+    """The crates of `group` (one or several) not on crates.io at their manifest version, a
+    dependency before its dependents: what a release still has to publish, in the order
+    `cargo publish -p … -p …` takes them."""
     published = published or is_published
     workspace = crates(root)
     trains = groups(root)
     names = [name for each in ([group] if isinstance(group, str) else group) for name in trains[each]]
-    group = " + ".join([group] if isinstance(group, str) else group)
-    pending = []
+    left = []
     for name in publish_order(metadata, names):
         version = workspace[name].version
         if published(name, version):
             print(f"{name} {version} is on crates.io already; skipped")
         else:
-            pending.append(name)
-    if not pending:
-        note = "::warning::nothing to rehearse: " if dry_run else ""
-        print(f"{note}every crate of the {group} group is on crates.io already at the version its manifest holds")
-        return []
-    command = publish_command(pending, dry_run)
-    print("running:", " ".join(command), flush=True)
-    subprocess.run(command, cwd=root, check=True)
-    return command
+            left.append(name)
+    return left
 
 
 def changelog_section(root: pathlib.Path, crate: Crate, version: str) -> str:
@@ -1227,10 +1441,51 @@ def main(argv: list[str]) -> int:
     button = commands.add_parser("made-by-button")
     button.add_argument("--tag", required=True)
 
-    publish_cmd = commands.add_parser("publish")
+    publish_cmd = commands.add_parser("publish-plan")
     publish_cmd.add_argument("--group", action="append", required=True)
     publish_cmd.add_argument("--metadata", required=True)
-    publish_cmd.add_argument("--dry-run", action="store_true")
+
+    pulls = commands.add_parser("bump-pull")
+    pulls.add_argument("--prs", required=True, help="`gh pr list --json …` output")
+    pulls.add_argument("--repo", required=True)
+    pulls.add_argument("--line", required=True)
+    pulls.add_argument("--app", default="")
+
+    checked = commands.add_parser("check-bump")
+    checked.add_argument("--line", required=True)
+    checked.add_argument("--head", required=True)
+    checked.add_argument("--tip", required=True)
+
+    after = commands.add_parser("aftermath")
+    after.add_argument("--tag", action="append", required=True)
+    after.add_argument("--sha", required=True)
+    after.add_argument("--tip", required=True)
+
+    moved = commands.add_parser("check-move")
+    moved.add_argument("--head", required=True)
+    moved.add_argument("--tip", required=True)
+    moved.add_argument("--version", required=True)
+
+    owned = commands.add_parser("own-pull")
+    owned.add_argument("--prs", required=True, help="`gh pr list --json …` output")
+    owned.add_argument("--repo", required=True)
+    owned.add_argument("--head", required=True)
+    owned.add_argument("--base", required=True)
+    owned.add_argument("--app", default="")
+
+    cut = commands.add_parser("cut-plan")
+    cut.add_argument("--ref", required=True)
+    cut.add_argument("--default-branch", required=True)
+    cut.add_argument("--release-lines", default="")
+
+    minor = commands.add_parser("next-minor")
+    minor.add_argument("--version", required=True)
+
+    passed = commands.add_parser("checks-passed")
+    passed.add_argument("--rules", required=True)
+    passed.add_argument("--check-runs", required=True)
+    passed.add_argument("--sha", required=True)
+    passed.add_argument("--branch", required=True)
 
     release = commands.add_parser("tag-and-release")
     release.add_argument("--group", required=True)
@@ -1259,9 +1514,10 @@ def main(argv: list[str]) -> int:
     setter.add_argument("crate")
     setter.add_argument("version")
 
-    for sub in (check, publish_cmd, release, pre, setter, pend, summ, group_tag, button, reported):
+    for sub in (check, publish_cmd, release, pre, setter, pend, summ, group_tag, button, reported, checked, after,
+                cut, minor, moved):
         sub.add_argument("--root", type=pathlib.Path, default=ROOT)
-    for sub in (check, pre, pend):
+    for sub in (check, pre, pend, publish_cmd, pulls, cut, owned):
         sub.add_argument("--output", help="append the results here ($GITHUB_OUTPUT)")
     args = parser.parse_args(argv)
 
@@ -1309,8 +1565,52 @@ def main(argv: list[str]) -> int:
             print(report(args.root.resolve(), args.tag, args.repo), end="")
         elif args.command == "made-by-button":
             print("true" if made_by_button(args.root.resolve(), args.tag) else "false")
-        elif args.command == "publish":
-            publish(args.root.resolve(), args.group, json.loads(pathlib.Path(args.metadata).read_text()), args.dry_run)
+        elif args.command == "publish-plan":
+            left = unpublished(args.root.resolve(), args.group, json.loads(pathlib.Path(args.metadata).read_text()))
+            print("to publish: " + (" ".join(left) if left else "nothing"))
+            write_outputs(args.output, {"crates": " ".join(left)})
+        elif args.command == "bump-pull":
+            found = bump_pull(json.loads(pathlib.Path(args.prs).read_text() or "[]"), args.repo, args.line, args.app)
+            print(f"the bump: #{found['number']} at {found['headRefOid'][:12]}" if found else "no bump pull request")
+            write_outputs(args.output, {
+                "number": str(found["number"]) if found else "",
+                "head": found["headRefOid"] if found else "",
+                "url": found.get("url", "") if found else "",
+            })
+        elif args.command == "own-pull":
+            found = own_pull(json.loads(pathlib.Path(args.prs).read_text() or "[]"), args.repo, args.head, args.base, args.app)
+            print(f"the pull request: #{found['number']} at {found['headRefOid'][:12]}" if found else "no pull request")
+            write_outputs(args.output, {
+                "number": str(found["number"]) if found else "",
+                "head": found["headRefOid"] if found else "",
+                "url": found.get("url", "") if found else "",
+            })
+        elif args.command == "check-move":
+            version = Version.parse(args.version)
+            if version is None:
+                raise Refused(f"`{args.version}` is no version")
+            check_move(args.root.resolve(), args.head, args.tip, version)
+        elif args.command == "check-bump":
+            check_bump(args.root.resolve(), args.line, args.head, args.tip)
+        elif args.command == "aftermath":
+            root = args.root.resolve()
+            print(aftermath(root, args.tag, args.sha, args.tip, git(root, "ls-remote", "--tags", "origin").stdout), end="")
+        elif args.command == "cut-plan":
+            line, nxt, create = cut_plan(args.root.resolve(), args.ref, args.default_branch, args.release_lines)
+            print(f"{'cut' if create else 'finish cutting'} {line}; main moves to {nxt}")
+            write_outputs(args.output, {"line": line, "next": str(nxt), "create": "true" if create else "false",
+                                        "branch": f"release-cut/{nxt.major}.{nxt.minor}",
+                                        "title": MOVE_TITLE.format(minor=f"{nxt.major}.{nxt.minor}")})
+        elif args.command == "next-minor":
+            version = Version.parse(args.version)
+            if version is None:
+                raise Refused(f"`{args.version}` is no version")
+            for path in next_minor(args.root.resolve(), version):
+                print(f"wrote {path}")
+        elif args.command == "checks-passed":
+            require_checks(json.loads(pathlib.Path(args.rules).read_text() or "[]"),
+                           read_check_runs(pathlib.Path(args.check_runs).read_text()), args.sha, args.branch)
+            print(f"every required check of {args.branch} passed on {args.sha[:12]}")
         elif args.command == "tag-and-release":
             tag_and_release(
                 args.root.resolve(), args.group, args.version, args.sha, (args.tagger_name, args.tagger_email), args.remote

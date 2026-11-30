@@ -1,0 +1,312 @@
+name: Cut a release line
+
+# The second button (docs/src/contribute/releasing.md, "A new minor"): Actions →
+# "Cut a release line" → Run workflow on `main`, Run. Nothing is typed, and
+# nothing is left to do after it.
+#
+#   gh workflow run cut-line.yml --ref main
+#
+#   plan    The run is on the default branch, the manifests share one minor X.Y
+#           (`cut_plan`; the version rules). When `release/X.Y` doesn't exist
+#           yet, `main`'s required checks on its tip are waited for.
+#   cut     As the release App (environment `release-app`): `release/X.Y` at
+#           that tip. Skipped when the line exists: a cut that stopped before
+#           `main` moved, which this press finishes.
+#   open    `main`'s move to X.(Y+1).0 (`next-minor`: every publishable crate's
+#           version, the internal minor-precision requirements, the derive's
+#           exact pin, Cargo.lock), written on `main`'s tip and pushed by the App
+#           to `release-cut/X.(Y+1)` (a branch only the App may push), as the
+#           App's own pull request into `main`, opened or refreshed.
+#   wait    Its required checks, waited for (WAIT_MINUTES), then the pull
+#           request must still be the App's own, from this repository, and one
+#           commit on `main`'s current tip holding exactly that move
+#           (`check_move`). If `main` moved meanwhile the press stops: a second
+#           press writes the move on the new tip.
+#   merge   As the App, a token minted right before: `main`'s tip read again
+#           must still be the move's parent, and GitHub merges only that head.
+#
+# Order: the line first, then `main`. A failure between them leaves the line
+# created and `main` on its minor (its version rules red until the move merges);
+# pressing again finishes the move. The App's bypass on `main` is for pull
+# requests only: it can merge a pull request without a review or the required
+# checks, so this workflow waits for the checks and checks the change itself.
+# `dry-run` checks and reports, and creates nothing.
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: Check and report only; creates no branch and no pull request.
+        required: false
+        type: boolean
+        default: false
+
+run-name: ${{ inputs.dry-run && 'Rehearse cutting' || 'Cut' }} a release line from ${{ github.ref_name }}
+
+concurrency:
+  group: cut-line
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  WAIT_MINUTES: 120
+
+jobs:
+  plan:
+    name: check main and plan the cut
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    permissions:
+      contents: read
+      checks: read
+    outputs:
+      line: ${{ steps.plan.outputs.line }}
+      next: ${{ steps.plan.outputs.next }}
+      create: ${{ steps.plan.outputs.create }}
+      branch: ${{ steps.plan.outputs.branch }}
+      title: ${{ steps.plan.outputs.title }}
+      tip: ${{ steps.plan.outputs.tip }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Plan the cut
+        id: plan
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          lines=$(git ls-remote --heads origin 'refs/heads/release/*' | awk '{print $2}')
+          python3 .github/scripts/release_groups.py cut-plan --ref "$GITHUB_REF_NAME" \
+            --default-branch "$DEFAULT_BRANCH" --release-lines "$lines" --output "$GITHUB_OUTPUT"
+          echo "tip=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Wait for main's checks on its tip
+        if: steps.plan.outputs.create == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 .github/scripts/release_groups.py wait-checks --repo "$GITHUB_REPOSITORY" \
+            --branch "$GITHUB_REF_NAME" --sha "$GITHUB_SHA" --minutes "$WAIT_MINUTES"
+
+      - name: Summary
+        env:
+          LINE: ${{ steps.plan.outputs.line }}
+          NEXT: ${{ steps.plan.outputs.next }}
+          CREATE: ${{ steps.plan.outputs.create }}
+          DRY_RUN: ${{ inputs.dry-run }}
+        run: |
+          {
+            if [ "$DRY_RUN" = true ]; then echo "### A cut would"; else echo "### The cut"; fi
+            echo
+            if [ "$CREATE" = true ]; then
+              echo "- create \`$LINE\` at \`${GITHUB_SHA:0:12}\` (main's tip)"
+            else
+              echo "- leave \`$LINE\`, which exists: a cut that stopped before main moved"
+            fi
+            echo "- move \`main\` to $NEXT through the App's pull request, merged once its checks passed"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  cut:
+    name: create the line
+    needs: plan
+    if: ${{ !inputs.dry-run && needs.plan.outputs.create == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release-app
+    permissions: {}
+    steps:
+      - name: Generate GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.RELEASE_PLZ_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_PLZ_APP_PRIVATE_KEY }}
+
+      - name: Create the line
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          LINE: ${{ needs.plan.outputs.line }}
+          TIP: ${{ needs.plan.outputs.tip }}
+        run: |
+          set -euo pipefail
+          if ! gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/heads/$LINE" -f sha="$TIP" \
+              > /dev/null 2> "$RUNNER_TEMP/ref.err"; then
+            echo "::error::creating $LINE failed: $(tr '\n' ' ' < "$RUNNER_TEMP/ref.err") (a 422 'Reference already exists': someone cut it meanwhile, press again to finish; a 403: the release App may not create release/* branches, RELEASING.md)"
+            exit 1
+          fi
+          echo "created $LINE at $TIP" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  open:
+    name: open main's move
+    needs: [plan, cut]
+    if: ${{ !cancelled() && !inputs.dry-run && needs.plan.result == 'success' && (needs.cut.result == 'success' || needs.cut.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release-app
+    permissions: {}
+    outputs:
+      tip: ${{ steps.write.outputs.tip }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Write the move on main's tip
+        id: write
+        env:
+          NEXT: ${{ needs.plan.outputs.next }}
+          TITLE: ${{ needs.plan.outputs.title }}
+        run: |
+          set -euo pipefail
+          echo "tip=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          python3 .github/scripts/release_groups.py next-minor --version "$NEXT"
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -qam "$TITLE"
+
+      - name: Generate GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.RELEASE_PLZ_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_PLZ_APP_PRIVATE_KEY }}
+
+      - name: Push it and open or refresh the pull request
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP: ${{ steps.app-token.outputs.app-slug }}
+          BRANCH: ${{ needs.plan.outputs.branch }}
+          TITLE: ${{ needs.plan.outputs.title }}
+          LINE: ${{ needs.plan.outputs.line }}
+          NEXT: ${{ needs.plan.outputs.next }}
+          BASE: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git -c "http.https://github.com/.extraheader=$header" push --force origin "HEAD:refs/heads/$BRANCH"
+          gh pr list --repo "$GITHUB_REPOSITORY" --base "$BASE" --state open --limit 100 \
+            --json number,headRefName,headRefOid,headRepository,headRepositoryOwner,isCrossRepository,author,baseRefName,url \
+            > "$RUNNER_TEMP/prs.json"
+          python3 .github/scripts/release_groups.py own-pull --prs "$RUNNER_TEMP/prs.json" --repo "$GITHUB_REPOSITORY" \
+            --head "$BRANCH" --base "$BASE" --app "$APP" --output "$RUNNER_TEMP/found"
+          open=$(sed -n 's/^number=//p' "$RUNNER_TEMP/found")
+          body="\`$LINE\` is cut. This moves \`$BASE\` to $NEXT (every publishable crate, the internal requirements, the derive's pin, Cargo.lock), so the version rules hold again. The \"Cut a release line\" run merges it once its checks passed; nobody needs to."
+          if [ -z "$open" ]; then
+            gh pr create --repo "$GITHUB_REPOSITORY" --base "$BASE" --head "$BRANCH" --title "$TITLE" \
+              --label "area: ci-release" --body "$body"
+          fi
+
+  wait:
+    name: wait for the move's checks and check it
+    needs: [plan, open]
+    if: ${{ !cancelled() && needs.open.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    permissions:
+      contents: read
+      checks: read
+      pull-requests: read
+    outputs:
+      number: ${{ steps.pull.outputs.number }}
+      head: ${{ steps.pull.outputs.head }}
+      tip: ${{ needs.open.outputs.tip }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Read by number and author, never by branch name alone.
+      - name: Find the move
+        id: pull
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP: ${{ vars.RELEASE_APP_SLUG }}
+          BRANCH: ${{ needs.plan.outputs.branch }}
+          BASE: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          gh pr list --repo "$GITHUB_REPOSITORY" --base "$BASE" --state open --limit 100 \
+            --json number,headRefName,headRefOid,headRepository,headRepositoryOwner,isCrossRepository,author,baseRefName,url \
+            > "$RUNNER_TEMP/prs.json"
+          python3 .github/scripts/release_groups.py own-pull --prs "$RUNNER_TEMP/prs.json" --repo "$GITHUB_REPOSITORY" \
+            --head "$BRANCH" --base "$BASE" --app "$APP" --output "$GITHUB_OUTPUT"
+          if ! grep -q '^number=.' "$GITHUB_OUTPUT"; then
+            echo "::error::the release App's pull request from $BRANCH into $BASE is not open; press the button again"
+            exit 1
+          fi
+
+      - name: Wait for its checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.event.repository.default_branch }}
+          HEAD: ${{ steps.pull.outputs.head }}
+        run: |
+          python3 .github/scripts/release_groups.py wait-checks --repo "$GITHUB_REPOSITORY" \
+            --branch "$BASE" --sha "$HEAD" --minutes "$WAIT_MINUTES"
+
+      - name: It is main's tip moved, and nothing else
+        env:
+          HEAD: ${{ steps.pull.outputs.head }}
+          NEXT: ${{ needs.plan.outputs.next }}
+          BASE: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          git fetch --force origin "+refs/heads/$BASE:refs/remotes/origin/$BASE" "$HEAD"
+          python3 .github/scripts/release_groups.py check-move --head "$HEAD" --tip "$(git rev-parse "origin/$BASE")" --version "$NEXT"
+
+  merge:
+    name: merge main's move
+    needs: [plan, wait]
+    if: ${{ !cancelled() && needs.wait.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release-app
+    permissions: {}
+    steps:
+      # Minted right before its one use: the wait before this job can outlast it.
+      - name: Generate GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.RELEASE_PLZ_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_PLZ_APP_PRIVATE_KEY }}
+
+      - name: Merge it
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          NUMBER: ${{ needs.wait.outputs.number }}
+          HEAD: ${{ needs.wait.outputs.head }}
+          TIP: ${{ needs.wait.outputs.tip }}
+          BASE: ${{ github.event.repository.default_branch }}
+          LINE: ${{ needs.plan.outputs.line }}
+        run: |
+          set -euo pipefail
+          now=$(gh api "repos/$GITHUB_REPOSITORY/branches/$BASE" --jq .commit.sha)
+          if [ "$now" != "$TIP" ]; then
+            echo "::error::$BASE moved from ${TIP:0:12} to ${now:0:12} after its move was checked; press the button again: it writes the move on the new tip"
+            exit 1
+          fi
+          if ! merged=$(gh api -X PUT "repos/$GITHUB_REPOSITORY/pulls/$NUMBER/merge" \
+              -f merge_method=merge -f sha="$HEAD" --jq .sha 2> "$RUNNER_TEMP/merge.err"); then
+            said=$(tr '\n' ' ' < "$RUNNER_TEMP/merge.err")
+            case "$said" in
+              *"HTTP 409"*) why="the pull request's head is no longer ${HEAD:0:12}: press the button again" ;;
+              *"HTTP 401"*|*"HTTP 403"*) why="the release App's token was refused: check the App's installation and its contents and pull-requests permissions" ;;
+              *"HTTP 405"*) why="GitHub won't merge it: check that main's ruleset lets the release App bypass for pull requests (RELEASING.md)" ;;
+              *) why="see GitHub's answer" ;;
+            esac
+            echo "::error::merging #$NUMBER failed: $why. GitHub said: $said. $LINE exists; pressing again finishes the move"
+            exit 1
+          fi
+          {
+            echo "### Cut"
+            echo
+            echo "- \`$LINE\` exists"
+            echo "- merged #$NUMBER: \`$BASE\` moved to the next minor ($merged)"
+          } >> "$GITHUB_STEP_SUMMARY"

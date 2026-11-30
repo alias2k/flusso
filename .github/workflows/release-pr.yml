@@ -8,14 +8,18 @@ name: release-pr
 # nothing is left to release, an open bump pull request is closed.
 #
 # Merging it publishes nothing: the "Release a line" button (release-line.yml)
-# merges it once its checks passed and releases its groups. The branch is
-# rebuilt from the line's tip on every run, so a commit pushed to it by hand is
-# overwritten.
+# merges it once its checks passed, and only when it is exactly what this
+# script writes on the line's tip (the commit carries a `Bump-Date:` trailer so
+# the button can write it again). The branch is rebuilt from the line's tip on
+# every run, so a commit pushed to it by hand is overwritten; a ruleset keeps
+# `release-bump/**` to the release App.
 #
 # Authenticated as the release GitHub App (repository variable
-# RELEASE_PLZ_APP_CLIENT_ID, secret RELEASE_PLZ_APP_PRIVATE_KEY; contents and
-# pull-requests: write): a push or a pull request made with the workflow token
-# starts no CI, and the pull request needs the required checks.
+# RELEASE_PLZ_APP_CLIENT_ID, its private key in the `release-app` environment;
+# contents and pull-requests: write): a push or a pull request made with the
+# workflow token starts no CI, and the pull request needs the required checks.
+# The open pull request is found by number and author, never by branch name
+# alone: a fork can open one on `release-bump/X.Y` (release_groups.py `bump_pull`).
 
 on:
   push:
@@ -33,6 +37,7 @@ jobs:
     name: bump pull request
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/heads/release/')
+    environment: release-app
     steps:
       - name: Generate GitHub App token
         id: app-token
@@ -42,7 +47,7 @@ jobs:
           private-key: ${{ secrets.RELEASE_PLZ_APP_PRIVATE_KEY }}
 
       # Tags and history: each crate's last release is its highest tag reachable
-      # from the line's tip.
+      # from the line's tip; the previous line's fork point is a remote branch.
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
@@ -51,18 +56,28 @@ jobs:
       - name: Write the next patches
         id: bump
         run: |
-          python3 .github/scripts/release-bump.py --branch "$GITHUB_REF_NAME" \
+          set -euo pipefail
+          date=$(date -u +%F)
+          echo "date=$date" >> "$GITHUB_OUTPUT"
+          python3 .github/scripts/release-bump.py --branch "$GITHUB_REF_NAME" --date "$date" \
             --body "$RUNNER_TEMP/body.md" --output "$GITHUB_OUTPUT"
 
       - name: Open or refresh the pull request
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP: ${{ steps.app-token.outputs.app-slug }}
           CHANGED: ${{ steps.bump.outputs.changed }}
           TITLE: ${{ steps.bump.outputs.title }}
+          DATE: ${{ steps.bump.outputs.date }}
         run: |
           set -euo pipefail
           head="release-bump/${GITHUB_REF_NAME#release/}"
-          open=$(gh pr list --head "$head" --base "$GITHUB_REF_NAME" --state open --json number --jq '.[0].number // empty')
+          gh pr list --repo "$GITHUB_REPOSITORY" --base "$GITHUB_REF_NAME" --state open --limit 100 \
+            --json number,headRefName,headRefOid,headRepository,headRepositoryOwner,isCrossRepository,author,baseRefName,url \
+            > "$RUNNER_TEMP/prs.json"
+          python3 .github/scripts/release_groups.py bump-pull --prs "$RUNNER_TEMP/prs.json" \
+            --repo "$GITHUB_REPOSITORY" --line "$GITHUB_REF_NAME" --app "$APP" --output "$RUNNER_TEMP/found"
+          open=$(sed -n 's/^number=//p' "$RUNNER_TEMP/found")
           if [ "$CHANGED" != true ]; then
             if [ -n "$open" ]; then
               gh pr close "$open" --delete-branch --comment "Nothing is left to release on \`$GITHUB_REF_NAME\`."
@@ -74,7 +89,7 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git switch -c "$head"
           git add -A
-          git commit -m "$TITLE"
+          git commit -m "$TITLE" -m "Bump-Date: $DATE"
           git push --force origin "HEAD:refs/heads/$head"
           if [ -n "$open" ]; then
             gh pr edit "$open" --title "$TITLE" --body-file "$RUNNER_TEMP/body.md"

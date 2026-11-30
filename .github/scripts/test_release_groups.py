@@ -414,55 +414,35 @@ class Button(unittest.TestCase):
         with Repo() as repo:
             self.assertEqual(rg.group_order(METADATA, rg.crates(repo.root), rg.groups(repo.root)), ["libs", "cli", "query"])
 
-    def test_a_group_is_pending_until_published_tagged_and_released(self) -> None:
+    def test_a_group_is_pending_until_published_and_tagged(self) -> None:
         with Repo("0.19.1") as repo:
-            released(repo, "flusso-kernel", "flusso-config")
-            run(repo.root, "git", "tag", "-a", "flusso-query-v0.19.1", "-m", "release")
+            released(repo, "flusso-kernel", "flusso-config", "flusso-query")
             on_registry = {"flusso-kernel", "flusso-config", "flusso-query", "flusso-query-derive"}
 
-            found = rg.pending(repo.root, METADATA, published=lambda name, _: name in on_registry,
-                               released=lambda tag: not tag.startswith("flusso-query-derive"))
+            found = rg.pending(repo.root, METADATA, published=lambda name, _: name in on_registry)
 
             self.assertEqual([(group, str(version)) for group, version in found], [("cli", "0.19.1"), ("query", "0.19.1")])
+
+    def test_a_missing_or_draft_github_release_is_not_looked_at(self) -> None:
+        with Repo("0.19.1") as repo:
+            released(repo, *[name for name, _ in CRATES.values()])
+
+            self.assertEqual(rg.pending(repo.root, METADATA, published=lambda *_: True), [])
 
     def test_a_finished_release_without_a_group_tag_is_not_pending(self) -> None:
         with Repo("0.19.0") as repo:
             for name, _ in CRATES.values():
                 run(repo.root, "git", "tag", "-a", f"{name}-v0.19.0", "-m", "release-plz")
 
-            self.assertEqual(rg.pending(repo.root, METADATA, published=lambda *_: True, released=lambda _: True), [])
-
-    def test_a_release_lookup_that_fails_is_an_error_not_a_missing_release(self) -> None:
-        with tempfile.TemporaryDirectory() as base:
-            bin_dir = pathlib.Path(base)
-            path = os.environ["PATH"]
-            repository = os.environ.get("GITHUB_REPOSITORY")
-            os.environ["PATH"] = f"{bin_dir}{os.pathsep}{path}"
-            try:
-                os.environ.pop("GITHUB_REPOSITORY", None)
-                write_script(bin_dir, "gh", 'echo "release not found" >&2; exit 1\n')
-                self.assertFalse(rg.has_release("flusso-cli-v0.19.1"))
-                write_script(bin_dir, "gh", 'echo "HTTP 401: Bad credentials" >&2; exit 1\n')
-                with self.assertRaisesRegex(rg.CommandFailed, "Bad credentials"):
-                    rg.has_release("flusso-cli-v0.19.1")
-                write_script(bin_dir, "gh", 'echo "$*" > "$(dirname "$0")/args"\n')
-                os.environ["GITHUB_REPOSITORY"] = "alias2k/flusso"
-                self.assertTrue(rg.has_release("flusso-cli-v0.19.1"))
-                self.assertEqual((bin_dir / "args").read_text().split(), ["release", "view", "flusso-cli-v0.19.1",
-                                                                          "--repo", "alias2k/flusso"])
-            finally:
-                os.environ["PATH"] = path
-                os.environ.pop("GITHUB_REPOSITORY", None)
-                if repository is not None:
-                    os.environ["GITHUB_REPOSITORY"] = repository
+            self.assertEqual(rg.pending(repo.root, METADATA, published=lambda *_: True), [])
 
     def test_one_group_can_be_asked_for_alone(self) -> None:
         with Repo("0.19.1") as repo:
-            found = rg.pending(repo.root, METADATA, "query", published=lambda *_: False, released=lambda _: False)
+            found = rg.pending(repo.root, METADATA, "query", published=lambda *_: False)
 
             self.assertEqual([group for group, _ in found], ["query"])
             with self.assertRaisesRegex(rg.Refused, "there is no `docs` group"):
-                rg.pending(repo.root, METADATA, "docs", published=lambda *_: False, released=lambda _: False)
+                rg.pending(repo.root, METADATA, "docs", published=lambda *_: False)
 
     def test_a_group_released_by_the_same_run_counts_as_released(self) -> None:
         with Repo("0.19.1") as repo:
@@ -612,6 +592,163 @@ class GroupTagsOfTheButton(unittest.TestCase):
             self.assertFalse(rg.made_by_button(repo.root, "libs-v9.9.9"))
 
 
+def pull(number: int, **change) -> dict:
+    found = {"number": number, "headRefName": "release-bump/0.19", "baseRefName": "release/0.19",
+             "headRefOid": f"{number:040x}", "isCrossRepository": False,
+             "headRepository": {"name": "flusso"}, "headRepositoryOwner": {"login": "alias2k"},
+             "author": {"login": "app/flusso-release", "is_bot": True}, "url": f"https://x/pull/{number}"}
+    found.update(change)
+    return found
+
+
+class BumpPull(unittest.TestCase):
+    def pick(self, *prs: dict):
+        return rg.bump_pull(list(prs), "alias2k/flusso", "release/0.19", "flusso-release")
+
+    def test_the_apps_own_pull_request_from_this_repository_is_the_bump(self) -> None:
+        self.assertEqual(self.pick(pull(7))["number"], 7)
+        self.assertEqual(self.pick(pull(7, author={"login": "flusso-release[bot]"}))["number"], 7)
+
+    def test_a_forks_pull_request_on_the_bumps_branch_name_is_never_picked(self) -> None:
+        fork = pull(9, isCrossRepository=True, headRepositoryOwner={"login": "mallory"},
+                    author={"login": "app/flusso-release"})
+
+        self.assertIsNone(self.pick(fork))
+        self.assertEqual(self.pick(fork, pull(7))["number"], 7)
+
+    def test_a_same_repository_pull_request_by_another_author_is_never_picked(self) -> None:
+        self.assertIsNone(self.pick(pull(8, author={"login": "someone"})))
+        self.assertIsNone(self.pick(pull(8, author={"login": "app/other-app"})))
+
+    def test_a_pull_request_from_another_repository_is_never_picked(self) -> None:
+        self.assertIsNone(self.pick(pull(8, headRepository={"name": "flusso-copy"})))
+        self.assertIsNone(self.pick(pull(8, isCrossRepository=None)))
+
+    def test_the_cut_moves_pull_request_is_chosen_the_same_way(self) -> None:
+        move = pull(5, headRefName="release-cut/0.21", baseRefName="main")
+        fork = dict(move, number=6, isCrossRepository=True)
+
+        found = rg.own_pull([fork, move], "alias2k/flusso", "release-cut/0.21", "main", "flusso-release")
+
+        self.assertEqual(found["number"], 5)
+
+    def test_two_of_the_apps_own_are_refused(self) -> None:
+        with self.assertRaisesRegex(rg.Refused, "2 open pull requests of the release App .*#7, #8"):
+            self.pick(pull(7), pull(8))
+
+    def test_other_branches_and_bases_are_not_bumps(self) -> None:
+        self.assertIsNone(self.pick(pull(7, headRefName="fix/sort"), pull(8, baseRefName="release/0.18")))
+
+    def test_without_the_apps_slug_nothing_is_picked(self) -> None:
+        with self.assertRaisesRegex(rg.Refused, "RELEASE_APP_SLUG"):
+            rg.bump_pull([pull(7)], "alias2k/flusso", "release/0.19", "")
+
+
+class Aftermath(unittest.TestCase):
+    def say(self, repo: "Repo", sha: str, tip: str, remote: str = "", published=lambda *_: False) -> str:
+        return rg.aftermath(repo.root, ["query-v0.19.1"], sha, tip, remote, published=published,
+                            commit_of=lambda *_: sha)
+
+    def test_nothing_released_says_press_again_after_the_fix(self) -> None:
+        with Repo("0.19.1") as repo:
+            text = self.say(repo, repo.head(), repo.head())
+
+        self.assertIn("| flusso-query | 0.19.1 | not published | not pushed |", text)
+        self.assertIn("**Nothing was released.**", text)
+
+    def test_a_half_release_on_an_unmoved_line_says_press_again(self) -> None:
+        with Repo("0.19.1") as repo:
+            sha = repo.head()
+            text = self.say(repo, sha, sha, f"{sha}\trefs/tags/query-v0.19.1\n",
+                            published=lambda name, _: name == "flusso-query-derive")
+
+        self.assertIn(f"| flusso-query-derive | 0.19.1 | published (from {sha[:12]}) | not pushed |", text)
+        self.assertIn("- group tag `query-v0.19.1`: pushed", text)
+        self.assertIn("**Press the button again**", text)
+
+    def test_a_half_release_on_a_moved_line_says_re_run_or_next_patch(self) -> None:
+        with Repo("0.19.1") as repo:
+            sha = repo.head()
+            text = self.say(repo, sha, "f" * 40, published=lambda *_: True)
+
+        self.assertIn("**The line moved**", text)
+        self.assertIn("re-run this run's failed jobs", text)
+        self.assertIn("next patch", text)
+
+
+class Cut(unittest.TestCase):
+    def test_main_is_cut_at_its_minor_and_moves_to_the_next(self) -> None:
+        with Repo("0.20.0") as repo:
+            line, nxt, create = rg.cut_plan(repo.root, "main", "main", "refs/heads/release/0.19")
+
+        self.assertEqual((line, str(nxt), create), ("release/0.20", "0.21.0", True))
+
+    def test_only_the_default_branch_is_cut(self) -> None:
+        with Repo("0.20.0") as repo, self.assertRaisesRegex(rg.Refused, "cut from `main`; this run is on `release/0.20`"):
+            rg.cut_plan(repo.root, "release/0.20", "main", "")
+
+    def test_a_line_that_exists_while_main_holds_its_minor_is_a_cut_to_finish(self) -> None:
+        with Repo("0.20.0") as repo:
+            line, nxt, create = rg.cut_plan(repo.root, "main", "main", "abc\trefs/heads/release/0.20")
+
+        self.assertEqual((line, str(nxt), create), ("release/0.20", "0.21.0", False))
+
+    def test_the_move_must_be_main_moved_and_nothing_else_on_mains_tip(self) -> None:
+        with Repo("0.20.0") as repo:
+            tip = repo.head()
+            run(repo.root, "git", "switch", "-q", "-c", "release-cut/0.21")
+            rg.next_minor(repo.root, V("0.21.0"))
+            run(repo.root, "git", "commit", "-qam", "chore: main is 0.21")
+            head = repo.head()
+            rg.check_move(repo.root, head, tip, V("0.21.0"))
+
+            (repo.root / "sdk/query/build.rs").write_text("fn main() {}\n")
+            run(repo.root, "git", "add", "-A")
+            run(repo.root, "git", "commit", "-q", "--amend", "--no-edit")
+            with self.assertRaisesRegex(rg.Refused, "(?s)holds something else than moving.*build.rs"):
+                rg.check_move(repo.root, repo.head(), tip, V("0.21.0"))
+
+            run(repo.root, "git", "switch", "-q", "main")
+            run(repo.root, "git", "commit", "-q", "--allow-empty", "-m", "main moved")
+            with self.assertRaisesRegex(rg.Refused, "main moved while the checks ran. Press the button again"):
+                rg.check_move(repo.root, head, repo.head(), V("0.21.0"))
+
+    def test_groups_on_several_minors_are_refused(self) -> None:
+        with Repo("0.20.0", versions={"flusso-cli": "0.21.0"}) as repo, self.assertRaisesRegex(rg.Refused, "version rules"):
+            rg.cut_plan(repo.root, "main", "main", "")
+
+    def test_main_moves_every_crate_the_pin_the_lock_and_the_requirements(self) -> None:
+        with Repo("0.20.0") as repo:
+            root = repo.root / "Cargo.toml"
+            root.write_text(root.read_text() + '\n[workspace.dependencies]\n'
+                            'kernel = { path = "libs/kernel", version = "0.20", package = "flusso-kernel" }\n'
+                            'query = { version = "0.20", path = "sdk/query", package = "flusso-query" }\n'
+                            'serde = { version = "1.0" }\n')
+            rg.next_minor(repo.root, V("0.21.0"))
+
+            self.assertEqual({crate.version for crate in rg.crates(repo.root).values()}, {"0.21.0"})
+            text = root.read_text()
+            self.assertIn('kernel = { path = "libs/kernel", version = "0.21", package = "flusso-kernel" }', text)
+            self.assertIn('query = { version = "0.21", path = "sdk/query", package = "flusso-query" }', text)
+            self.assertIn('serde = { version = "1.0" }', text)
+            self.assertIn('version = "=0.21.0"', (repo.root / "sdk/query/Cargo.toml").read_text())
+            self.assertNotIn('"0.20.0"', (repo.root / "Cargo.lock").read_text())
+            self.assertEqual(rg.problems(repo.root, branch="main", lines=[(0, 20)]), [])
+
+    def test_only_a_minors_first_version_is_a_move(self) -> None:
+        with Repo("0.20.0") as repo, self.assertRaisesRegex(rg.Refused, "not a minor's first version"):
+            rg.next_minor(repo.root, V("0.21.1"))
+
+
+class RequireChecks(unittest.TestCase):
+    def test_every_required_check_must_have_passed_now(self) -> None:
+        rg.require_checks(RULES, PASSED, "a" * 40, "main")
+        with self.assertRaisesRegex(rg.Refused, "have not all passed on aaaaaaaaaaaa: `manual \\(build \\+ links\\)` has not run"):
+            rg.require_checks(RULES, PASSED[:1], "a" * 40, "main")
+        with self.assertRaisesRegex(rg.Refused, "no required status checks"):
+            rg.require_checks([], PASSED, "a" * 40, "main")
+
+
 class Binaries(unittest.TestCase):
     PLAN = {"ci": {"github": {"artifacts_matrix": {"include": [
         {"targets": ["aarch64-apple-darwin"]}, {"targets": ["x86_64-unknown-linux-gnu"]},
@@ -647,12 +784,12 @@ class Errors(unittest.TestCase):
             metadata = pathlib.Path(base) / "metadata.json"
             metadata.write_text(json.dumps(METADATA))
             env = {**os.environ, "RELEASE_INDEX_URL": "http://127.0.0.1:9"}
-            result = subprocess.run([sys.executable, str(HERE / "release_groups.py"), "publish", "--group", "query",
-                                     "--metadata", str(metadata), "--root", str(repo.root), "--dry-run"],
+            result = subprocess.run([sys.executable, str(HERE / "release_groups.py"), "publish-plan", "--group", "query",
+                                     "--metadata", str(metadata), "--root", str(repo.root)],
                                     capture_output=True, text=True, env=env)
 
         self.assertEqual(result.returncode, 1)
-        self.assertIn("::error::publish failed:", result.stdout)
+        self.assertIn("::error::publish-plan failed:", result.stdout)
         self.assertNotIn("Traceback", result.stderr)
 
 
@@ -724,32 +861,29 @@ class Publishing(unittest.TestCase):
         self.assertFalse(rg.is_published("flusso-query-derive", "0.19.2"))
         self.assertFalse(rg.is_published("flusso-query", "0.19.1"))
 
-    def test_a_published_crate_is_skipped_and_the_rest_publish_in_order(self) -> None:
+    def test_a_published_crate_is_left_out_and_the_rest_come_in_dependency_order(self) -> None:
         with Repo("0.19.1") as repo:
-            ran = rg.publish(repo.root, "query", METADATA, dry_run=False)
-
-        self.assertEqual(ran, ["cargo", "publish", "-p", "flusso-query"])
-        self.assertEqual(self.log.read_text(), "cargo publish -p flusso-query\n")
-
-    def test_a_dry_run_runs_one_cargo_publish_dry_run_for_the_whole_group(self) -> None:
+            self.assertEqual(rg.unpublished(repo.root, "query", METADATA), ["flusso-query"])
         with Repo("0.19.2") as repo:
-            ran = rg.publish(repo.root, "query", METADATA, dry_run=True)
+            self.assertEqual(rg.unpublished(repo.root, "query", METADATA), ["flusso-query-derive", "flusso-query"])
 
-        self.assertEqual(ran, ["cargo", "publish", "--dry-run", "-p", "flusso-query-derive", "-p", "flusso-query"])
-        self.assertEqual(self.log.read_text(), "cargo publish --dry-run -p flusso-query-derive -p flusso-query\n")
-
-    def test_several_groups_publish_in_one_command_in_dependency_order(self) -> None:
+    def test_several_groups_come_in_one_list_in_dependency_order(self) -> None:
         with Repo("0.19.1") as repo:
-            ran = rg.publish(repo.root, ["libs", "query"], METADATA, dry_run=True, published=lambda *_: False)
+            found = rg.unpublished(repo.root, ["libs", "query"], METADATA, published=lambda *_: False)
 
-        self.assertEqual(ran, ["cargo", "publish", "--dry-run", "-p", "flusso-kernel", "-p", "flusso-config",
-                               "-p", "flusso-query-derive", "-p", "flusso-query"])
+        self.assertEqual(found, ["flusso-kernel", "flusso-config", "flusso-query-derive", "flusso-query"])
 
-    def test_a_group_wholly_published_runs_nothing(self) -> None:
-        with Repo("0.19.1") as repo:
-            ran = rg.publish(repo.root, "query", METADATA, dry_run=False, published=lambda *_: True)
+    def test_the_plan_names_the_crates_for_the_workflow_and_runs_nothing(self) -> None:
+        with Repo("0.19.1") as repo, tempfile.TemporaryDirectory() as base:
+            metadata = pathlib.Path(base) / "metadata.json"
+            metadata.write_text(json.dumps(METADATA))
+            out = pathlib.Path(base) / "out"
+            result = subprocess.run([sys.executable, str(HERE / "release_groups.py"), "publish-plan", "--group", "query",
+                                     "--metadata", str(metadata), "--root", str(repo.root), "--output", str(out)],
+                                    capture_output=True, text=True, env={**os.environ, **self.env})
 
-        self.assertEqual(ran, [])
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(out.read_text(), "crates=flusso-query\n")
         self.assertFalse(self.log.exists())
 
 

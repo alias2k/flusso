@@ -14,7 +14,7 @@ by label) or an `actions/setup-python` step at 3.11 or later **earlier in the sa
 setup-python at an older version replaces the image's). dist's jobs run on `ubuntu-22.04`
 (Python 3.10) and on a matrix of runners, which is why `release.yml` needs the setup step.
 
-The workflows are read as text, job by job (`change_class.workflow_jobs`), then step by step: a
+The workflows are read as text, job by job (`workflow_text.workflow_jobs`), then step by step: a
 label written as an expression (a matrix) is never taken as modern. Not covered: a script reached
 through a remote action or a reusable workflow's caller, which the called file's own steps cover.
 """
@@ -26,7 +26,7 @@ import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-import change_class  # noqa: E402
+import workflow_text  # noqa: E402
 
 REPO = HERE.parents[1]
 # Runner labels whose image carries Python 3.11 or later (actions/runner-images: Ubuntu 24.04
@@ -39,7 +39,7 @@ def scripts_needing_python(scripts: pathlib.Path) -> set[str]:
     """`release_groups.py` and every script that runs it, transitively, by import or by name."""
     needing = {"release_groups.py"}
     texts = {
-        path.name: change_class.code_text(path.name, path.read_text(encoding="utf-8", errors="replace"))
+        path.name: workflow_text.code_text(path.name, path.read_text(encoding="utf-8", errors="replace"))
         for path in scripts.iterdir() if path.is_file()
     }
     grown = True
@@ -115,7 +115,7 @@ def unready(step_list: list[str], ready: bool, needing: set[str], actions: pathl
         if action and action.group(1) not in seen:
             path = actions / action.group(1) / "action.yml"
             if path.is_file():
-                inner, ready_after = unready(steps(change_class.code_text(path.name, path.read_text())), ready,
+                inner, ready_after = unready(steps(workflow_text.code_text(path.name, path.read_text())), ready,
                                              needing, actions, seen | {action.group(1)})
                 for _, scripts in inner:
                     used |= scripts
@@ -129,8 +129,8 @@ def problems(root: pathlib.Path) -> list[str]:
     needing = scripts_needing_python(root / ".github/scripts")
     found = []
     for workflow in sorted((root / ".github/workflows").glob("*.yml")):
-        text = change_class.code_text(workflow.name, workflow.read_text(encoding="utf-8"))
-        for name, job in change_class.workflow_jobs(text).items():
+        text = workflow_text.code_text(workflow.name, workflow.read_text(encoding="utf-8"))
+        for name, job in workflow_text.workflow_jobs(text).items():
             late, _ = unready(steps(job), runner(job) in MODERN_RUNNERS, needing, root / ".github/actions")
             for index, used in late:
                 found.append(f"{workflow.name} job {name!r} step {index + 1} runs {', '.join(sorted(used))} on "

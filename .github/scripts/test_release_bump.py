@@ -22,6 +22,12 @@ spec.loader.exec_module(bump)
 rg = bump.rg
 
 REPO_URL = "https://github.com/alias2k/flusso"
+RULES = [{"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "clippy + tests"}]}}]
+PASSED = [{"id": 1, "name": "clippy + tests", "status": "completed", "conclusion": "success"}]
+# No test reads the real crates.io: the index and the download host are empty local folders.
+EMPTY = tempfile.mkdtemp()
+os.environ["RELEASE_INDEX_URL"] = pathlib.Path(EMPTY).as_uri()
+os.environ["RELEASE_DOWNLOAD_URL"] = pathlib.Path(EMPTY).as_uri()
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 CRATES = {
     "libs/kernel": ("flusso-kernel", "libs"),
@@ -90,9 +96,19 @@ class Line:
         self.git("add", "-A")
         self.git("commit", "-qm", message)
 
-    def bump(self, date: str = "2026-12-01") -> list:
-        bumps = bump.plan(self.root, self.branch)
+    def bump(self, date: str = "2026-12-01", published=None, commit_of=None) -> list:
+        bumps = bump.plan(self.root, self.branch, published=published, commit_of=commit_of)
         bump.apply(self.root, bumps, date, REPO_URL)
+        return bumps
+
+    def head(self) -> str:
+        return self.git("rev-parse", "HEAD").strip()
+
+    def merge_bump(self, date: str = "2026-12-01", **known) -> list:
+        """Write the bump on this branch and commit it as release-pr.yml does (with its trailer)."""
+        bumps = self.bump(date, **known)
+        self.git("add", "-A")
+        self.git("commit", "-qm", bump.title(bumps), "-m", f"Bump-Date: {date}")
         return bumps
 
     def version(self, name: str) -> str:
@@ -449,6 +465,197 @@ class WhatCounts(unittest.TestCase):
             line.commit("rust-toolchain.toml", "chore: a newer toolchain")
 
             self.assertEqual(self.bumped(line), {"cli": "0.19.1"})
+
+
+class TakenVersions(unittest.TestCase):
+    """A release that stopped half-way made its version from one commit; later changes are the next patch."""
+
+    def test_a_group_tag_whose_publish_failed_moves_the_next_bump_to_the_next_patch(self) -> None:
+        with Line() as line:
+            line.commit("sdk/query/lib.rs", "fix(query): the first fix")
+            line.merge_bump()
+            made = line.head()
+            line.git("tag", "-a", "query-v0.19.1", "-m", "button", made)
+            line.commit("sdk/query/lib.rs", "fix(query): the code the publish needed")
+
+            [found] = line.bump()
+
+            self.assertEqual((found.group, str(found.version)), ("query", "0.19.2"))
+            self.assertEqual(found.taken, [(rg.Version.parse("0.19.1"), made)])
+            text = line.changelog("sdk/query")
+            v2 = text[text.index("## [0.19.2]"):text.index("## [0.19.1]")]
+            v1 = text[text.index("## [0.19.1]"):text.index("## [0.19.0]")]
+            self.assertIn("the code the publish needed", v2)
+            self.assertNotIn("the first fix", v2)
+            self.assertIn("the first fix", v1)
+            self.assertNotIn("the code the publish needed", v1)
+            self.assertIn("query 0.19.1 is taken", bump.body(line.branch, [found], REPO_URL))
+
+    def test_the_stuck_line_releases_again_through_the_next_patch(self) -> None:
+        with Line() as line:
+            line.commit("sdk/query/lib.rs", "fix(query): the first fix")
+            line.merge_bump()
+            line.git("tag", "-a", "query-v0.19.1", "-m", "button", line.head())
+            line.commit("sdk/query/lib.rs", "fix(query): the code the publish needed")
+            line.git("update-ref", "refs/remotes/origin/release/0.19", "HEAD")
+            metadata = {"packages": []}
+
+            with self.assertRaisesRegex(rg.Refused, "re-run the failed jobs of the run that started it.*next patch"):
+                rg.check_tag(line.root, "query-v0.19.1", line.head(), RULES, PASSED, metadata,
+                             published=lambda *_: False, available=lambda *_: True, commit_of=lambda *_: None)
+            line.merge_bump()
+            line.git("update-ref", "refs/remotes/origin/release/0.19", "HEAD")
+
+            self.assertEqual(rg.check_tag(line.root, "query-v0.19.2", line.head(), RULES, PASSED, metadata,
+                                          published=lambda *_: False, available=lambda *_: True,
+                                          commit_of=lambda *_: None), ("query", rg.Version.parse("0.19.2")))
+            on_registry = lambda _, version: version == "0.19.0"  # noqa: E731
+            self.assertEqual([(g, str(v)) for g, v in rg.pending(line.root, metadata, published=on_registry)],
+                             [("query", "0.19.2")])
+
+    def test_a_crate_on_crates_io_takes_the_version_from_the_commit_it_names(self) -> None:
+        with Line() as line:
+            line.commit("sdk/query/lib.rs", "fix(query): the first fix")
+            line.merge_bump()
+            made = line.head()
+            line.commit("sdk/query/lib.rs", "fix(query): a second fix")
+
+            [found] = line.bump(published=lambda name, version: (name, version) == ("flusso-query-derive", "0.19.1"),
+                                commit_of=lambda *_: made)
+
+            self.assertEqual(str(found.version), "0.19.2")
+            self.assertEqual(found.taken, [(rg.Version.parse("0.19.1"), made)])
+
+    def test_a_taken_version_with_nothing_new_since_is_left_for_the_press_to_finish(self) -> None:
+        with Line() as line:
+            line.commit("sdk/query/lib.rs", "fix(query): a fix")
+            line.merge_bump()
+            line.git("tag", "-a", "query-v0.19.1", "-m", "button", line.head())
+            line.commit("docs/page.md", "docs: nothing a package holds")
+
+            self.assertEqual(line.bump(), [])
+
+    def test_a_fix_pushed_after_the_bump_merged_and_before_any_tag_joins_the_version(self) -> None:
+        with Line() as line:
+            line.commit("sdk/query/lib.rs", "fix(query): the first fix")
+            line.merge_bump()
+            line.commit("sdk/query/lib.rs", "fix(query): pushed before the press")
+
+            [found] = line.bump()
+
+            self.assertEqual(str(found.version), "0.19.1")
+            v1 = line.changelog("sdk/query").split("## [0.19.0]")[0]
+            self.assertIn("the first fix", v1)
+            self.assertIn("pushed before the press", v1)
+
+
+class FirstVersionOfALine(unittest.TestCase):
+    """A freshly cut line holds X.Y.0, published nowhere: its bump writes the changelogs and moves no version."""
+
+    def cut(self) -> Line:
+        line = Line(branch="main")
+        line.commit("sdk/query/lib.rs", "fix(query): on the previous line already")
+        line.git("update-ref", "refs/remotes/origin/release/0.19", "HEAD")
+        rg.next_minor(line.root, rg.Version.parse("0.20.0"))
+        line.git("commit", "-qam", "chore: main is 0.20")
+        line.commit("sdk/query/lib.rs", "feat(query): a new handle")
+        line.commit("libs/kernel/lib.rs", "fix(kernel): after the cut")
+        line.git("switch", "-q", "-c", "release/0.20")
+        line.branch = "release/0.20"
+        return line
+
+    def test_every_group_gets_its_x_y_0_section_and_no_version_moves(self) -> None:
+        with self.cut() as line:
+            bumps = line.bump()
+
+            self.assertEqual({b.group: str(b.version) for b in bumps}, {"libs": "0.20.0", "cli": "0.20.0", "query": "0.20.0"})
+            self.assertEqual(line.version("flusso-query"), "0.20.0")
+            changed = line.git("status", "--porcelain").split()
+            self.assertTrue(all(path.endswith("CHANGELOG.md") or path == "M" for path in changed), changed)
+            query = line.changelog("sdk/query")
+            self.assertIn("## [0.20.0]", query)
+            self.assertIn("a new handle", query)
+            self.assertNotIn("on the previous line already", query)
+            self.assertNotIn("main is 0.20", query)
+            self.assertIn("after the cut", line.changelog("libs/kernel"))
+            self.assertIn("released with the cli group; no change of its own", line.changelog("apps/cli"))
+
+    def test_the_release_notes_are_that_section(self) -> None:
+        with self.cut() as line:
+            line.merge_bump()
+
+            notes = rg.changelog_section(line.root, rg.crates(line.root)["flusso-query"], "0.20.0")
+
+            self.assertIn("a new handle", notes)
+
+
+class CheckBump(unittest.TestCase):
+    """The button merges a bump only when it is exactly what the bump script writes on the line's tip."""
+
+    def pr(self, line: Line, date: str = "2026-12-01") -> tuple[str, str]:
+        tip = line.head()
+        line.git("switch", "-q", "-c", "release-bump/0.19")
+        line.merge_bump(date, published=lambda *_: False)
+        head = line.head()
+        line.git("switch", "-q", "release/0.19")
+        return head, tip
+
+    def check(self, line: Line, head: str, tip: str) -> None:
+        rg.check_bump(line.root, "release/0.19", head, tip, published=lambda *_: False, commit_of=lambda *_: None)
+
+    def test_the_apps_bump_on_the_tip_passes(self) -> None:
+        with Line() as line:
+            line.commit("sdk/query/lib.rs", "fix(query): a fix")
+            head, tip = self.pr(line, "2026-11-28")
+
+            self.check(line, head, tip)
+
+    def test_a_bump_carrying_anything_more_is_refused(self) -> None:
+        with Line() as line:
+            line.commit("sdk/query/lib.rs", "fix(query): a fix")
+            head, tip = self.pr(line)
+            line.git("switch", "-q", "release-bump/0.19")
+            (line.root / "sdk/query/build.rs").write_text("fn main() { /* reads CARGO_REGISTRY_TOKEN */ }\n")
+            line.git("add", "-A")
+            line.git("commit", "-q", "--amend", "--no-edit")
+            tampered = line.head()
+            line.git("switch", "-q", "release/0.19")
+
+            with self.assertRaisesRegex(rg.Refused, "(?s)holds something else than the bump script writes.*build.rs"):
+                self.check(line, tampered, tip)
+
+    def test_a_second_commit_on_the_bump_is_refused(self) -> None:
+        with Line() as line:
+            line.commit("sdk/query/lib.rs", "fix(query): a fix")
+            head, tip = self.pr(line)
+            line.git("switch", "-q", "release-bump/0.19")
+            line.commit("sdk/query/build.rs", "chore: one more")
+            two = line.head()
+            line.git("switch", "-q", "release/0.19")
+
+            with self.assertRaisesRegex(rg.Refused, "is not one commit on the line's tip"):
+                self.check(line, two, tip)
+
+    def test_a_bump_made_before_the_line_moved_is_refused(self) -> None:
+        with Line() as line:
+            line.commit("sdk/query/lib.rs", "fix(query): a fix")
+            head, _ = self.pr(line)
+            line.commit("sdk/query/lib.rs", "fix(query): pushed since")
+
+            with self.assertRaisesRegex(rg.Refused, "is not one commit on the line's tip.*release-pr.yml rebuilds it"):
+                self.check(line, head, line.head())
+
+    def test_a_bump_without_its_trailer_is_refused(self) -> None:
+        with Line() as line:
+            line.commit("sdk/query/lib.rs", "fix(query): a fix")
+            tip = line.head()
+            line.git("switch", "-q", "-c", "release-bump/0.19")
+            line.bump()
+            line.git("commit", "-qam", "chore(release): query 0.19.1")
+            head = line.head()
+
+            with self.assertRaisesRegex(rg.Refused, "carries no `Bump-Date:` trailer"):
+                self.check(line, head, tip)
 
 
 class PullRequestLinks(unittest.TestCase):
