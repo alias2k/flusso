@@ -34,15 +34,7 @@ Every generated scope carries its path from the root as const data, and a sort r
 A request usually has an optional sort field, a direction, and a fallback. `SortBuilder` collapses that into one list, deduping by field:
 
 ```rust
-let sorts = SortBuilder::new()
-    .by(User::created_at(), params.order)        // Option<dir> skips itself
-    .near(User::location(), params.center)       // optional geo distance
-    .score_if(params.q.is_some())
-    .tiebreak(User::id())
-    .or_default(User::created_at().desc())
-    .build();
-
-User::query().sorts(sorts).send(&client).await?;
+{{#include ../../../sdk/query-derive/tests/ui_pass/docs_sort_examples.rs:builder}}
 ```
 
 With no sort in the request, this builds `created_at desc, id asc`.

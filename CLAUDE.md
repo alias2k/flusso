@@ -3422,7 +3422,8 @@ it (`*` = every field); outcomes are recorded in `tests/boundary.outcomes` (re-r
 `FLUSSO_BLESS=1`), and each rule's phrase must appear in the manual. The outcome is only `refused`,
 not which check refused, so three refusals that another check backs up are pinned by their `ui`
 `.stderr` files instead (see the test's module doc). The manual's map example is included by anchor
-from `tests/ui_pass/docs_map_examples.rs`, and the plugin's is checked equal to it.
+from `tests/ui_pass/docs_map_examples.rs`, and the plugin's is checked equal to it; its `SortBuilder`
+example likewise from `tests/ui_pass/docs_sort_examples.rs` (`the_docs_sort_example_is_the_tested_one`).
 
 **The output passes a strict consumer's lints (issue #431).** Code spanned on the user's tokens
 is linted as the user's code. The one allowance is `#[allow(clippy::assertions_on_constants)]` on a
