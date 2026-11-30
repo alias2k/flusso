@@ -1,0 +1,20 @@
+# The manual's `orders` index, searched on its own and blended with `users`.
+version: 1
+table: orders
+primary_key: id
+
+fields:
+  - integer: id
+    required: false
+  - enum: status
+    required: true
+    variants: [open, paid, shipped, delivered, cancelled]
+  - text: customerName
+    column: customer_name
+    required: false
+  - decimal: total
+    required: true
+  - enum: tags
+    variants: [urgent, fragile]
+    array: true
+    required: false

@@ -7,44 +7,7 @@ Write the root and fragment structs for an index, know what the derive checks ab
 A root binds to an index by name and projects the fields it wants. Everything nested is a fragment.
 
 ```rust
-use flusso_query::{FlussoFragment, FlussoRoot};
-
-#[derive(Debug, Clone, serde::Deserialize, FlussoRoot)]
-#[flusso(index = "users")]
-pub struct User {
-    pub id: i32,                                // primary key → never null
-    pub email: String,                          // keyword, required
-    #[serde(rename = "fullName")]
-    pub full_name: Option<String>,              // text, not required → nullable
-    pub account: Account,                       // object → always present
-    pub orders: Vec<Order>,                     // has_many → nested, never null
-    #[serde(rename = "orderCount")]
-    pub order_count: i64,                       // count → long, never null
-    #[serde(rename = "lifetimeValue")]
-    pub lifetime_value: Option<f64>,            // sum → nullable
-}
-
-#[derive(Debug, Clone, serde::Deserialize, FlussoFragment)]
-pub struct Account {
-    pub tier: String,
-    pub country: Option<String>,
-    #[serde(rename = "createdAt")]
-    pub created_at: time::OffsetDateTime,
-}
-
-#[derive(Debug, Clone, serde::Deserialize, FlussoFragment)]
-pub struct Order {
-    pub status: String,
-    pub total: Decimal,
-    pub items: Vec<Item>,                       // a deeper has_many
-}
-
-#[derive(Debug, Clone, serde::Deserialize, FlussoFragment)]
-pub struct Item {
-    #[serde(rename = "productId")]
-    pub product_id: i32,
-    pub quantity: i32,
-}
+{{#include ../../../dev/query-manual/tests/manual/document_structs.rs:structs}}
 ```
 
 A struct is a **projection**: it may omit schema fields (here `addresses`, `profile`, `avgOrderValue`). Only the fields it declares are checked.
@@ -79,13 +42,7 @@ Fragments are checked **where embedded**. The root bakes the resolved level into
 A field with [`indexed: false`](../reference/joins.md#indexed) (a join or a `json` blob) is in `_source` but not in the index, so the derive generates **no handle** for it: `User::price_history()` doesn't exist, and a query on it is a compile error rather than an empty result. The struct field still deserializes and is checked like any other: a stored `has_many` is a `Vec<Fragment>`, a stored `json` a `serde_json::Value`.
 
 ```rust
-#[derive(serde::Deserialize, FlussoRoot)]
-#[flusso(index = "products")]
-pub struct Product {
-    pub name: String,
-    #[serde(rename = "priceHistory")]
-    pub price_history: Vec<PriceChange>,   // indexed: false → read, never queried
-}
+{{#include ../../../dev/query-manual/tests/manual/document_structs.rs:stored}}
 ```
 
 ## Escape hatches
@@ -197,13 +154,7 @@ Wherever `String` is a value (`text`, `keyword`, `uuid`, an `enum`, `date`/`time
 A field declared [`array: true`](../reference/field-types.md#array) is a `Vec` of the element type, in `Option` unless it's `required`. The handle is the element's, so operators take one element and match a document when any element matches.
 
 ```rust
-#[derive(serde::Deserialize, FlussoRoot)]
-#[flusso(index = "orders")]
-pub struct Order {
-    pub tags: Option<Vec<Tag>>,    // enum: tags, array: true
-}
-
-Order::tags().any_of([Tag::Urgent]);
+{{#include ../../../dev/query-manual/tests/manual/document_structs.rs:arrays}}
 ```
 
 A [`FlussoValue` newtype over a `Vec`](enums-and-values.md#arrays) goes where that `Vec` would: `tags: Option<Tags>` with `struct Tags(Vec<Tag>)`, the shape an ORM decoding a `jsonb` column usually wants. A plain type (`Tag`, `String`) at an array field is a compile error, and so is a `Vec` or an array newtype at a field that isn't one. That error leads with the schema fix, since the element type alone would compile and then fail on every document holding a list:

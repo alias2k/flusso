@@ -44,12 +44,7 @@ Paging by offset or by cursor has [its own page](paging.md).
 `raw` takes OpenSearch query DSL verbatim and still deserializes into the typed struct:
 
 ```rust
-let page: SearchResponse<User> = User::query()
-    .raw(serde_json::json!({
-        "knn": { "embedding": { "vector": [/* … */], "k": 10 } }
-    }))
-    .send(&client)
-    .await?;
+{{#include ../../../dev/query-manual/tests/manual/results_and_escape_hatch.rs:raw}}
 ```
 
 It's the valve for the few types with no flusso field (`knn`, `geo_shape`, span and parent/child queries, percolators). `function_score`, `script`, `constant_score`, `query_string`, `search_after`, and the rest are in the typed surface; see [Composing queries and options](composing.md).

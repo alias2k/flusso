@@ -18,9 +18,7 @@ Sort on any sortable handle with `.asc()`/`.desc()`, tune the resulting `Sort`, 
 ## Tuning a Sort
 
 ```rust
-User::query()
-    .sort(User::created_at().desc().missing_first())
-    .sort(User::full_name().asc())
+{{#include ../../../dev/query-manual/tests/manual/sorting.rs:tuning}}
 ```
 
 On a `Sort`: `.missing_first()`, `.missing_last()`, `.missing(v)`, `.mode(SortMode::..)`, `.unmapped_type(..)`, `.numeric_type(..)`, `.format(..)`, `.nested(path)`, `.nested_filtered(path, q)`. Also `Sort::score()` and `Sort::script(ScriptSortType, source, order)`. `Search`, `MultiSearch`, and `NestedProjection` take plural `.sorts(..)` too.
@@ -34,7 +32,7 @@ Every generated scope carries its path from the root as const data, and a sort r
 A request usually has an optional sort field, a direction, and a fallback. `SortBuilder` collapses that into one list, deduping by field:
 
 ```rust
-{{#include ../../../sdk/query-derive/tests/ui_pass/docs_sort_examples.rs:builder}}
+{{#include ../../../dev/query-manual/tests/manual/sorting.rs:builder}}
 ```
 
 With no sort in the request, this builds `created_at desc, id asc`.

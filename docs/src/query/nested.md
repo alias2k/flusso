@@ -7,11 +7,7 @@ A `has_many` or `many_to_many` is a nested array with its own scope. Filter *by*
 The root generates one namespace per container level into `flusso_<root>_query`. For `users.orders` that's `flusso_user_query::Orders`, whose handles produce `Query<Orders>`, not `Query<Root>`:
 
 ```rust
-use flusso_user_query::Orders;
-
-fn big_delivered() -> Query<Orders> {
-    Orders::status().eq("delivered").and(Orders::total().gt(100))
-}
+{{#include ../../../dev/query-manual/tests/manual/nested.rs:scope}}
 ```
 
 An `object` inside the array chains as usual: `Orders::shipping().carrier().eq("dhl")`. A deeper array gets its own namespace, `OrdersItems`.
@@ -21,9 +17,7 @@ An `object` inside the array chains as usual: `Orders::shipping().carrier().eq("
 `User::orders().any(child)` (or `.all(child)`) takes a `Query<Orders>` and returns a `Query<Root>`, a nested clause at the `orders` path, which composes with root queries like any other:
 
 ```rust
-let q = User::email().eq("ada@example.com")
-    .and(User::orders().any(big_delivered()));
-User::query().filter(q).send(&client).await?;
+{{#include ../../../dev/query-manual/tests/manual/nested.rs:by}}
 ```
 
 The scope tag keeps this honest. `User::email().eq(..).and(Orders::status().eq(..))` **does not compile**: a child constraint can't be applied at the wrong level by accident. Lifting composes through depth: `Orders::items().any(OrdersItems::quantity().gt(1))` is a `Query<Orders>`, which `User::orders().any(..)` lifts the rest of the way.
@@ -35,20 +29,7 @@ A matching parent still carries its **whole** array.
 `filter_nested` shapes the array each parent comes back with, without changing which parents match:
 
 ```rust
-let page = User::query()
-    .filter(User::orders().any(Orders::status().eq("delivered")))     // by
-    .filter_nested(                                                   // of
-        User::orders()
-            .matching(Orders::status().eq("delivered"))
-            .sort(Orders::placed_at().desc())
-            .size(5),
-    )
-    .send(&client).await?;
-
-for hit in &page.hits {
-    for order in &hit.source.orders {   // delivered, newest first, at most 5
-    }
-}
+{{#include ../../../dev/query-manual/tests/manual/nested.rs:of}}
 ```
 
 `matching(q)` takes a `Query<Orders>`; `.sort`, `.size`, `.from` are optional, and so is `matching` itself (drop it to keep every child but sort or cap). The client fetches the nested matches through `inner_hits` and **replaces** `hit.source.orders` with the subset before deserializing. A parent with no matching children still comes back, with an empty array; pair with `any` to drop those too.

@@ -17,6 +17,7 @@ members = [
   "apps/*",
   "dev/search-api",
   "dev/query-e2e",
+  "dev/query-manual",
   "dev/bench",
   "dev/test-postgres",
 ]

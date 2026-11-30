@@ -5,9 +5,7 @@ How the root derive finds `flusso.toml`, resolves the mapping with no database, 
 ## The one input: the index name
 
 ```rust
-#[derive(serde::Deserialize, FlussoRoot)]
-#[flusso(index = "users")]
-pub struct User { /* … */ }
+{{#include ../../../dev/query-manual/tests/manual/binding.rs:root}}
 ```
 
 At compile time the macro:
@@ -32,8 +30,7 @@ The convenience alias (`users`) is for clients that don't recompile against the 
 When flusso runs with an index prefix (`FLUSSO_INDEX_PREFIX=dev_`, writing `dev_users_<hash>`), give the client the same prefix:
 
 ```rust
-let client = Client::connect("https://localhost:9200")?
-    .index_prefix(std::env::var("FLUSSO_INDEX_PREFIX").unwrap_or_default());
+{{#include ../../../dev/query-manual/tests/manual/binding.rs:prefix}}
 ```
 
 The prefix is applied at **runtime**, on the transport: the derive still bakes the unprefixed `INDEX`, and the client prepends the prefix to every request path (and strips it from `_index` when decoding combined search). One compiled binary serves every environment. It must match the writer's prefix exactly.
@@ -43,8 +40,7 @@ The prefix is applied at **runtime**, on the transport: the derive still bakes t
 An `https://` certificate is verified against the Mozilla root bundle built into the client; the operating system's trust store is never read. For a cluster behind a private CA, add its PEM bundle:
 
 ```rust
-let client = Client::connect("https://search.internal:9200")?
-    .ca_file("/etc/flusso/opensearch-ca.pem")?;
+{{#include ../../../dev/query-manual/tests/manual/binding.rs:ca}}
 ```
 
 `ca_pem(bytes)` does the same from memory. Both add to the Mozilla roots; call either more than once to add several bundles. The certificates are read and parsed right there, so a missing file or a bundle with no certificate is an `Error::Ca` from the builder, not a failure at the first request. They also cover the fence's flusso endpoint ([`Client::flusso`](read-your-writes.md)).

@@ -1,0 +1,35 @@
+# The manual's `contracts` index: the stored fields its read-time fields read.
+version: 1
+table: contracts
+primary_key: id
+
+fields:
+  - keyword: id
+    required: true
+  - text: title
+    required: true
+  - keyword: owner_id
+    required: true
+  - timestamp: signed_at
+    required: false
+  - timestamp: starts_at
+    required: true
+  - timestamp: ends_at
+    required: true
+  - timestamp: notice_starts_at
+    required: true
+  - enum: state
+    required: true
+    variants: [active, suspended, terminated]
+  - boolean: auto_renew
+    required: true
+  - double: monthly_fee
+    required: true
+  - double: discounted_fee
+    required: false
+  - timestamp: discount_until
+    required: false
+  - object: billing
+    fields:
+      - keyword: country
+        required: false

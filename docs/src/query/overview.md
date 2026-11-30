@@ -20,15 +20,7 @@ Exactly one type binds to an index: the **root**, `#[derive(FlussoRoot)]`. It is
 Every other shape is a **fragment**, `#[derive(FlussoFragment)]`: no index, no path. It describes a shape and nothing else, so one declaration serves every place that shape appears, and each root that embeds it validates it at that path.
 
 ```rust
-#[derive(serde::Deserialize, FlussoFragment)]
-struct Address { city: String, zip: Option<String> }
-
-#[derive(serde::Deserialize, FlussoRoot)]
-#[flusso(index = "users")]
-struct User {
-    billing_address:  Address,     // checked against users.billingAddress
-    shipping_address: Address,     // checked against users.shippingAddress
-}
+{{#include ../../../dev/query-manual/tests/manual/overview.rs:fragments}}
 ```
 
 Retype one of `Address`'s fields and you get two errors, one per embedding.
@@ -36,26 +28,7 @@ Retype one of `Address`'s fields and you get two errors, one per embedding.
 ## A query, end to end
 
 ```rust
-use flusso_query::{Client, FlussoRoot};
-use flusso_user_query::Orders;              // the generated scope for users.orders
-
-let client = Client::connect("https://localhost:9200")?
-    .basic_auth("admin", std::env::var("OS_PASSWORD")?);
-
-let page = User::query()
-    .query(User::full_name().matches("ada lovelace"))       // text → analyzed
-    .filter(User::email().eq("ada@example.com"))            // keyword → exact
-    .filter(User::order_count().gte(5))                     // long → range
-    .filter(User::account().tier().eq("gold"))              // object, chained
-    .filter(User::orders().any(Orders::status().eq("delivered")))  // nested, lifted
-    .sort(User::order_count().desc())
-    .size(20)
-    .send(&client)
-    .await?;
-
-for hit in page.hits {
-    let user: &User = &hit.source;
-}
+{{#include ../../../dev/query-manual/tests/manual/overview.rs:query}}
 ```
 
 What won't compile: `User::email().matches(..)` (a text operator on a keyword), `User::full_name().eq(..)` (exact match on analyzed text), `User::nmae()`, and a struct declaring `email: Option<String>` when the schema says required.

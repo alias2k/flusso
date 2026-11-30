@@ -32,21 +32,7 @@ All three work on `Search` and on combined search (`MultiSearch`):
 A search filtered or sorted by a [rule field](read-time-fields.md#paging) carries its clock in the query, so the whole walk uses one context.
 
 ```rust
-let mut cursor: Option<PageCursor> = None;
-loop {
-    let page = User::query()
-        .filter(User::active().eq(true))
-        .sort(User::created_at().desc())
-        .size(500)
-        .cursor(cursor)
-        .send(&client)
-        .await?;
-    export(&page.hits);
-    match page.next {
-        Some(next) => cursor = Some(next),
-        None => break,
-    }
-}
+{{#include ../../../dev/query-manual/tests/manual/paging.rs:cursor}}
 ```
 
 - **The token is opaque.** `PageCursor` is a URL-safe string (`Display`/`FromStr`, serde as a string), so an HTTP API hands it out as `next` and takes it back as `?cursor=`. The `dev/search-api` example does exactly that.
