@@ -580,6 +580,13 @@ class FirstVersionOfALine(unittest.TestCase):
             self.assertIn("after the cut", line.changelog("libs/kernel"))
             self.assertIn("released with the cli group; no change of its own", line.changelog("apps/cli"))
 
+    def test_a_new_minor_flags_no_feature_or_breaking_change(self) -> None:
+        with self.cut() as line:
+            text = bump.body(line.branch, line.bump(), REPO_URL)
+
+        self.assertNotIn("[!NOTE]", text)
+        self.assertNotIn("[!WARNING]", text)
+
     def test_the_release_notes_are_that_section(self) -> None:
         with self.cut() as line:
             line.merge_bump()

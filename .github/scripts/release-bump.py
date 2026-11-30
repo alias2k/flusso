@@ -308,7 +308,8 @@ def body(branch: str, bumps: list[GroupBump], repo_url: str) -> str:
     lines += ["| Group | From | To | Group tag |", "| --- | --- | --- | --- |"]
     for bump in bumps:
         lines.append(f"| {bump.group} | {bump.previous or '—'} | {bump.version} | `{bump.group}-v{bump.version}` |")
-    breaking = [(bump.group, name, item) for bump in bumps for name, item in bump.breaking]
+    patches = [bump for bump in bumps if bump.version.patch > 0]
+    breaking = [(bump.group, name, item) for bump in patches for name, item in bump.breaking]
     if breaking:
         lines += ["", "> [!WARNING]", "> A breaking commit is on a release line, where only the patch moves:"]
         lines += [f"> - {group} / {name}: {item.description} ({item.sha[:12]})" for group, name, item in breaking]
@@ -318,7 +319,7 @@ def body(branch: str, bumps: list[GroupBump], repo_url: str) -> str:
                       f"> {bump.group} {version} is taken: a release of it started from "
                       f"{made[:12] if made else 'an unknown commit'} and did not finish. This bump moves to "
                       f"{bump.version}, whose sections list only the changes since; {version}'s stay as written."]
-    features = [(bump.group, name, item) for bump in bumps for name, item in bump.features]
+    features = [(bump.group, name, item) for bump in patches for name, item in bump.features]
     if features:
         lines += ["", "> [!NOTE]", "> A `feat` commit is on a release line, which takes fixes; check it belongs in a patch:"]
         lines += [f"> - {group} / {name}: {item.description} ({item.sha[:12]})" for group, name, item in features]
