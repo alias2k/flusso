@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.0](https://github.com/alias2k/flusso/compare/flusso-query-v0.19.0...flusso-query-v0.20.0) - 2026-11-30
+
+### Fixed
+
+- *(query)* every handle is Clone whatever its kind and subfield markers
+- *(query)* a search is Clone and Debug whatever its document type
+- *(query)* SortBuilder::by takes a bare direction of the caller's own type
+- *(query)* a SortBuilder tiebreak no longer cancels or_default
+
+### Other
+
+- *(query)* examples check what their pages say, and carry their imports
+- *(query)* date types come from the chrono feature; INDEX is the logical name
+
 ## [0.19.0](https://github.com/alias2k/flusso/compare/flusso-query-v0.18.0...flusso-query-v0.19.0) - 2026-11-30
 
 ### Fixed

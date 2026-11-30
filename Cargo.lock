@@ -1349,7 +1349,7 @@ dependencies = [
 
 [[package]]
 name = "flusso-query"
-version = "0.19.0"
+version = "0.20.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -1374,7 +1374,7 @@ dependencies = [
 
 [[package]]
 name = "flusso-query-derive"
-version = "0.19.0"
+version = "0.20.0"
 dependencies = [
  "flusso-config",
  "flusso-query",
