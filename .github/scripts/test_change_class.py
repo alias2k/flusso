@@ -102,7 +102,7 @@ class Placement(unittest.TestCase):
         self.assertIn(("flusso-design", "all()"), self.place("dev/users.schema.yml").tests)
         self.assertEqual(self.place("dev/postgres/init/01_schema.sql").crates, {"flusso-bench"})
         self.assertEqual({p for p, _ in self.place("plugin/skills/flusso-query/maps.md").tests},
-                         {"flusso-cli", "flusso-query-derive"})
+                         {"flusso-cli", "flusso-query-manual"})
 
     def test_files_no_crate_reads(self) -> None:
         for path in ("docs/src/SUMMARY.md", "README.md", "release-plz.toml", "deploy/helm/flusso/values.yaml",
@@ -188,7 +188,14 @@ class Graph(unittest.TestCase):
         affected = classify(m("sdk/query/src/lib.rs")).affected
         self.assertEqual(
             affected,
-            {"flusso-query", "flusso-query-derive", "flusso-query-e2e", "flusso-cli", "flusso-dev-search-api"},
+            {
+                "flusso-query",
+                "flusso-query-derive",
+                "flusso-query-e2e",
+                "flusso-query-manual",
+                "flusso-cli",
+                "flusso-dev-search-api",
+            },
         )
 
     def test_a_sink_stdout_change_runs_no_opensearch_part_its_crates_have_no_test_in(self) -> None:
@@ -249,6 +256,16 @@ class Jobs(unittest.TestCase):
         self.assertEqual(plan.affected, set())
         self.assertIn("package(flusso-script) & binary(dates)", plan.test_filter)
         self.assertEqual(ran(plan), {"test", "manual"})
+
+    def test_a_query_manual_page_runs_its_compiled_examples(self) -> None:
+        for page in ("docs/src/query/paging.md", "docs/src/query/document-structs.md"):
+            with self.subTest(page):
+                plan = classify(m(page))
+                self.assertEqual(plan.affected, set())
+                self.assertIn("(package(flusso-query-manual) & all())", plan.test_filter)
+                self.assertEqual(ran(plan), {"test", "manual"})
+        self.assertIn("binary(boundary)", classify(m("docs/src/query/document-structs.md")).test_filter)
+        self.assertNotIn("binary(boundary)", classify(m("docs/src/query/paging.md")).test_filter)
 
     def test_an_agent_doc_runs_its_path_check_and_no_crate(self) -> None:
         plan = classify(m(".claude/skills/coordinator/SKILL.md"))

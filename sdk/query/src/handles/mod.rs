@@ -180,40 +180,41 @@ pub(crate) fn match_all_value() -> Value {
 /// Field-category markers for [`trait@FlussoValue`]. Zero-size and uninhabited — they
 /// exist only as the `K` type parameter, so one type can be a valid value for
 /// several kinds (e.g. `String` is a [`kind::Keyword`], [`kind::Text`], and
-/// [`kind::Date`] value).
+/// [`kind::Date`] value). They are `Clone` and `Copy` so a handle deriving
+/// those over its `K` is too (issue #530).
 pub mod kind {
     /// A `keyword` field — an exact string.
-    #[derive(Debug)]
+    #[derive(Debug, Clone, Copy)]
     pub enum Keyword {}
     /// A `text` field — an analyzed string.
-    #[derive(Debug)]
+    #[derive(Debug, Clone, Copy)]
     pub enum Text {}
     /// A `boolean` field.
-    #[derive(Debug)]
+    #[derive(Debug, Clone, Copy)]
     pub enum Bool {}
     /// A `byte` field (`i8`).
-    #[derive(Debug)]
+    #[derive(Debug, Clone, Copy)]
     pub enum Byte {}
     /// A `short` field (`i16`).
-    #[derive(Debug)]
+    #[derive(Debug, Clone, Copy)]
     pub enum Short {}
     /// An `integer` field (`i32`).
-    #[derive(Debug)]
+    #[derive(Debug, Clone, Copy)]
     pub enum Integer {}
     /// A `long` field (`i64`).
-    #[derive(Debug)]
+    #[derive(Debug, Clone, Copy)]
     pub enum Long {}
     /// A `float` / `half_float` field (`f32`).
-    #[derive(Debug)]
+    #[derive(Debug, Clone, Copy)]
     pub enum Float {}
     /// A `double` field (`f64`).
-    #[derive(Debug)]
+    #[derive(Debug, Clone, Copy)]
     pub enum Double {}
     /// A `decimal` / `scaled_float` field (`rust_decimal::Decimal`).
-    #[derive(Debug)]
+    #[derive(Debug, Clone, Copy)]
     pub enum Decimal {}
     /// A `date`/`timestamp` field — an ISO-8601 string.
-    #[derive(Debug)]
+    #[derive(Debug, Clone, Copy)]
     pub enum Date {}
 }
 

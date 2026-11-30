@@ -1,0 +1,19 @@
+# The manual's `customers` index: custom values and enums.
+version: 1
+table: customers
+primary_key: id
+
+fields:
+  - integer: id
+    required: false
+  - decimal: balance
+    required: true
+  - enum: tier
+    required: true
+    variants: [free, pro, enterprise]
+  - uuid: ownerId
+    column: owner_id
+    required: true
+  - count: orderCount
+    table: orders
+    foreign_key: customer_id

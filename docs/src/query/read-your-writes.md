@@ -9,11 +9,7 @@ OpenSearch is fed asynchronously, so a read right after a database commit can mi
 Reads still go straight to OpenSearch. The client asks flusso one thing only: to hold a request until the position is readable. So it needs both addresses:
 
 ```rust
-use flusso_query::Client;
-
-let client = Client::connect("https://opensearch:9200")?
-    .flusso("http://flusso:9464")?      // flusso's public address, the one serving /status
-    .fence_sink("primary");             // the [sinks.<name>] this cluster is fed by
+{{#include ../../../dev/query-manual/tests/manual/read_your_writes.rs:connect}}
 ```
 
 `.fence_sink` is optional but worth setting: without it a fence waits for every sink of the deployment, and a stalled second sink holds up reads from a healthy one.
@@ -27,10 +23,7 @@ flusso-query = { version = "…", features = ["derive", "diesel-async"] }   # or
 ```
 
 ```rust
-use flusso_query::position;
-
-save_user(&mut conn, &user).await?;                                  // the write commits
-let position = position::diesel_async::current(&mut conn).await?;   // then the position
+{{#include ../../../dev/query-manual/tests/manual/read_your_writes.rs:position}}
 ```
 
 | Driver | Feature | Call |
@@ -49,13 +42,7 @@ Concurrent writers need no coordination. Each reads its own position after its o
 ## Fenced reads
 
 ```rust
-let fresh = client.after(&position);
-
-let user = User::get(&fresh, id).await?;                 // waits until applied
-let page = User::query()
-    .filter(User::team().eq(team))
-    .send(&fresh)                                        // waits until searchable
-    .await?;
+{{#include ../../../dev/query-manual/tests/manual/read_your_writes.rs:fenced}}
 ```
 
 `after` returns a `Client`: the same connection pool, plus the position. Every read through it waits first, at the level that read needs.
@@ -72,9 +59,7 @@ A fenced client waits **once per level and index**, not once per request, and it
 To wait explicitly, for instance before reads made elsewhere:
 
 ```rust
-client.wait(&position).await?;           // searchable on every index: every read sees the commit
-client.wait_on(&position, &["users"]).await?;  // searchable on these indexes only
-client.wait_applied(&position).await?;   // applied: a get sees it; returns sooner under a backlog
+{{#include ../../../dev/query-manual/tests/manual/read_your_writes.rs:explicit}}
 ```
 
 ## When the wait fails
@@ -101,11 +86,7 @@ A fence never falls back to a stale read. The read fails, and OpenSearch isn't a
 | `Unusable` | A `503` with a reason this client doesn't know, such as `detached`: an index the read covers is [detached](../operate/detached-index.md) and froze before the position. Retried like any `503`, though a detached index doesn't move, so the read fails at its timeout. |
 
 ```rust
-match User::get(&client.after(&position), id).await {
-    Ok(user) => respond(user),
-    Err(Error::FenceTimeout { .. }) => respond_accepted(),   // saved; the index will catch up
-    Err(error) => return Err(error.into()),
-}
+{{#include ../../../dev/query-manual/tests/manual/read_your_writes.rs:timeout}}
 ```
 
 ## Sizing the timeout

@@ -118,7 +118,6 @@ pub trait FlussoRoot: FlussoScope + DeserializeOwned {
 /// [`Search::ids`] for a page of bare document ids, [`Search::count`] for
 /// just the number of matches (all `&self`, so running consumes nothing) —
 /// or several searches go in one round-trip via [`Client::msearch`].
-#[derive(Debug, Clone)]
 pub struct Search<T> {
     index: String,
     hash: String,
@@ -138,6 +137,93 @@ pub struct Search<T> {
     /// The read-time fields to write into each hit before it decodes.
     computation: Option<crate::rules::Computation>,
     _marker: PhantomData<fn() -> T>,
+}
+
+// By hand, not derived: a derive would ask `T: Clone`/`T: Debug` of the
+// document type, which the search only names (issue #530).
+impl<T> Clone for Search<T> {
+    fn clone(&self) -> Self {
+        let Self {
+            index,
+            hash,
+            bool_query,
+            raw,
+            sort,
+            from,
+            size,
+            nested,
+            min_score,
+            track_total_hits,
+            track_scores,
+            search_after,
+            collapse,
+            post_filter,
+            highlight,
+            computation,
+            _marker: _,
+        } = self;
+        Self {
+            index: index.clone(),
+            hash: hash.clone(),
+            bool_query: bool_query.clone(),
+            raw: raw.clone(),
+            sort: sort.clone(),
+            from: *from,
+            size: *size,
+            nested: nested.clone(),
+            min_score: *min_score,
+            track_total_hits: track_total_hits.clone(),
+            track_scores: *track_scores,
+            search_after: search_after.clone(),
+            collapse: collapse.clone(),
+            post_filter: post_filter.clone(),
+            highlight: highlight.clone(),
+            computation: computation.clone(),
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<T> std::fmt::Debug for Search<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            index,
+            hash,
+            bool_query,
+            raw,
+            sort,
+            from,
+            size,
+            nested,
+            min_score,
+            track_total_hits,
+            track_scores,
+            search_after,
+            collapse,
+            post_filter,
+            highlight,
+            computation,
+            _marker: _,
+        } = self;
+        f.debug_struct("Search")
+            .field("index", index)
+            .field("hash", hash)
+            .field("bool_query", bool_query)
+            .field("raw", raw)
+            .field("sort", sort)
+            .field("from", from)
+            .field("size", size)
+            .field("nested", nested)
+            .field("min_score", min_score)
+            .field("track_total_hits", track_total_hits)
+            .field("track_scores", track_scores)
+            .field("search_after", search_after)
+            .field("collapse", collapse)
+            .field("post_filter", post_filter)
+            .field("highlight", highlight)
+            .field("computation", computation)
+            .finish()
+    }
 }
 
 impl<T> Search<T> {
@@ -700,11 +786,40 @@ where
 /// A [`Search`] paged by [`PageCursor`] — built by [`Search::cursor`]. Only
 /// the keep-alive and the terminals are reachable: the query is fixed and the
 /// cursor owns the page position.
-#[derive(Debug, Clone)]
 pub struct CursorSearch<T> {
     search: Search<T>,
     cursor: Option<PageCursor>,
     pin: Option<Duration>,
+}
+
+impl<T> Clone for CursorSearch<T> {
+    fn clone(&self) -> Self {
+        let Self {
+            search,
+            cursor,
+            pin,
+        } = self;
+        Self {
+            search: search.clone(),
+            cursor: cursor.clone(),
+            pin: *pin,
+        }
+    }
+}
+
+impl<T> std::fmt::Debug for CursorSearch<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            search,
+            cursor,
+            pin,
+        } = self;
+        f.debug_struct("CursorSearch")
+            .field("search", search)
+            .field("cursor", cursor)
+            .field("pin", pin)
+            .finish()
+    }
 }
 
 /// A page of bare document ids from [`CursorSearch::ids`], with the cursor

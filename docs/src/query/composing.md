@@ -9,20 +9,7 @@ A handle's operator returns a `Query<S>` tagged with the **scope** it was built 
 ## Two styles
 
 ```rust
-// Combinator style.
-let q = User::email().eq("ada@example.com")
-    .and(User::order_count().gte(5))
-    .and(User::orders().any(Orders::status().eq("delivered").and(Orders::total().gt(0))));
-User::query().query(q).send(&client).await?;
-
-// Clause style.
-User::query()
-    .query(User::full_name().matches("ada"))         // scored (must)
-    .filter(User::order_count().gte(5))              // cached, no score
-    .must_not(User::email().prefix("test-"))
-    .should(User::orders().any(Orders::status().eq("delivered")))
-    .send(&client)
-    .await?;
+{{#include ../../../dev/query-manual/tests/manual/composing.rs:styles}}
 ```
 
 | Clause | Scores | Bool slot | Use for |
@@ -39,10 +26,7 @@ User::query()
 `Option<Q>` is itself a query where `None` contributes nothing, so a request's optional parameters `.map` straight into the chain:
 
 ```rust
-User::query()
-    .filter(params.email.map(|e| User::email().eq(e)))
-    .filter(params.min_orders.map(|n| User::order_count().gte(n)))
-    .send(&client).await?;
+{{#include ../../../dev/query-manual/tests/manual/composing.rs:optional}}
 ```
 
 `and(None)` is the identity and `must_not(None)` excludes nothing.
@@ -52,12 +36,7 @@ User::query()
 Every operator returns a small builder carrying its options plus the universal `boost(f32)` and `name(&str)`. With none set it renders the DSL shorthand. A builder drops into a clause directly; no `.build()`.
 
 ```rust
-User::query()
-    .should(User::full_name().matches("acme").boost(2.0))
-    .should(User::full_name().keyword().wildcard("*acme*").case_insensitive())
-    .should(User::full_name().matches("acme").fuzziness(Fuzziness::Auto))
-    .min_should_match(1)
-    .send(&client).await?;
+{{#include ../../../dev/query-manual/tests/manual/composing.rs:options}}
 ```
 
 | Query | Options |
@@ -89,11 +68,7 @@ What's left for [`raw`](results-and-escape-hatch.md#the-escape-hatch): `knn`, `g
 `Type::query()` takes no client. A `Search<T>` is a plain `Clone` value with no lifetime: build it in a helper, store it, hand a `&Client` to the terminal (`send`, `ids`, `count`) when it's time.
 
 ```rust
-fn busy_users() -> Search<User> {
-    User::query().filter(User::order_count().gte(5))
-}
-let page = busy_users().send(&client).await?;
-let next = busy_users().from(20).send(&client).await?;
+{{#include ../../../dev/query-manual/tests/manual/composing.rs:values}}
 ```
 
 ## Related

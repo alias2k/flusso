@@ -1407,6 +1407,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "flusso-query-manual"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "diesel",
+ "diesel-async",
+ "flusso-query",
+ "futures",
+ "pulldown-cmark",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "flusso-script"
 version = "0.19.0"
 dependencies = [
@@ -3071,6 +3087,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3e36c2f31e0a47f9280fb347ef5e461ffcd2c52dd520d8e216b52f93b0b0d7d6"
 dependencies = [
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "pulldown-cmark"
+version = "0.13.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3db2be46835f013dd3f4fa7f5f7402c537787b54ebb6fe2b94bbdd7e2669bb7b"
+dependencies = [
+ "bitflags",
+ "memchr",
+ "unicase",
 ]
 
 [[package]]

@@ -1,0 +1,107 @@
+# The manual's running example: the dev store's users (dev/users.schema.yml),
+# plus the root fields other pages filter and sort on.
+version: 1
+table: users
+primary_key: id
+
+fields:
+  - integer: id
+    required: false
+  - keyword: email
+    required: true
+  - text: fullName
+    column: full_name
+    required: false
+  - boolean: active
+    required: true
+  - keyword: team
+    required: false
+  - timestamp: createdAt
+    column: created_at
+    required: false
+  - geo: location
+    lat: latitude
+    lon: longitude
+    required: false
+  - object: account
+    fields:
+      - enum: tier
+        required: true
+        variants: [free, gold, platinum]
+      - keyword: country
+        required: false
+      - timestamp: createdAt
+        column: account_created_at
+        required: true
+  - object: billingAddress
+    fields:
+      - keyword: city
+        column: billing_city
+        required: true
+      - keyword: zip
+        column: billing_zip
+        required: false
+  - object: shippingAddress
+    fields:
+      - keyword: city
+        column: shipping_city
+        required: true
+      - keyword: zip
+        column: shipping_zip
+        required: false
+  - has_one: profile
+    table: profiles
+    foreign_key: user_id
+    primary_key: user_id
+    fields:
+      - text: bio
+        required: false
+  - has_many: addresses
+    table: addresses
+    foreign_key: user_id
+    primary_key: id
+    fields:
+      - keyword: city
+        required: true
+  - has_many: orders
+    table: orders
+    foreign_key: user_id
+    primary_key: id
+    fields:
+      - enum: status
+        required: true
+        variants: [pending, paid, shipped, delivered, cancelled]
+      - decimal: total
+        required: true
+      - timestamp: placedAt
+        column: placed_at
+        required: true
+      - has_one: shipping
+        table: shipments
+        foreign_key: order_id
+        primary_key: order_id
+        fields:
+          - keyword: carrier
+            required: true
+      - has_many: items
+        table: order_items
+        foreign_key: order_id
+        primary_key: id
+        fields:
+          - integer: productId
+            column: product_id
+            required: true
+          - integer: quantity
+            required: true
+  - count: orderCount
+    table: orders
+    foreign_key: user_id
+  - sum: lifetimeValue
+    table: orders
+    column: total
+    value_type: decimal
+    foreign_key: user_id
+  - avg: avgOrderValue
+    table: orders
+    column: total
+    foreign_key: user_id

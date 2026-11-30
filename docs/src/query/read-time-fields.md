@@ -16,21 +16,9 @@ The test: a function that needs nothing from the request is a write-time field.
 The request-time values live in one consumer-defined type, the root's **context**. Naming it changes the entry points: they take it.
 
 ```rust
-#[derive(Clone)]
-struct Viewing { now: DateTime<Utc>, viewer: String, rate: f64 }
+{{#include ../../../dev/query-manual/tests/manual/read_time_fields.rs:context}}
 
-#[derive(Deserialize, FlussoRoot)]
-#[flusso(index = "contracts", context = Viewing)]
-struct Contract {
-    id: String,
-    #[flusso(rules = visible_state)]
-    state: ContractState,
-    #[flusso(computed = days_left)]
-    days_left: i64,
-}
-
-let page = Contract::query(&cx).send(&client).await?;
-let one = Contract::get(&cx, &client, "c1").await?;
+{{#include ../../../dev/query-manual/tests/manual/read_time_fields.rs:entry_points}}
 ```
 
 A root without `context` is untouched: `Contract::query()`, `Contract::get(&client, id)`. Code generic over roots reaches either through `R::query_in(cx)` / `R::get_in(cx, …)`, where `R::Context` is `()` for a plain root.
@@ -42,29 +30,13 @@ A root without `context` is untouched: `Contract::query()`, `Contract::get(&clie
 A rule function returns an ordered list of *condition → outcome* arms. The first arm whose condition holds decides the value.
 
 ```rust
-fn visible_state(cx: &Viewing) -> Rules<ContractState> {
-    let doc = Contract::doc();
-    Rules::when(doc.signed_at().missing())
-        .then(ContractState::Draft)
-        .when(doc.state().eq(ContractState::Terminated).or(doc.ends_at().lt(cx.now)))
-        .then(ContractState::Closed)
-        .when(doc.notice_starts_at().lte(cx.now).and(doc.auto_renew().eq(false)))
-        .then(ContractState::Expiring)
-        .otherwise(doc.state())
-}
+{{#include ../../../dev/query-manual/tests/manual/read_time_fields.rs:rules}}
 ```
 
 That one list gives four things, all answered by the index from the stored fields the rules read:
 
 ```rust
-let state = Contract::state(&cx);                    // the rule field, for this context
-
-Contract::query(&cx)
-    .filter(state.eq(ContractState::Expiring))       // also ne, any_of, lt, lte, gt, gte, between
-    .sort(state.asc())
-    .send(&client).await?;                           // every hit's `state` is decided too
-
-let tabs = state.counts(&Contract::query(&cx), &client).await?;   // [(Draft, 3), (Closed, 12), …]
+{{#include ../../../dev/query-manual/tests/manual/read_time_fields.rs:rule_field}}
 ```
 
 The value is decided in Rust on each fetched document; the filter is the same conditions as a plain query. A listing never shows a value its own filter does not select.
@@ -130,12 +102,7 @@ A rule sort travels in the score, which costs three things:
 A computed function takes whatever it needs from the document, plus the context, and returns the field's type:
 
 ```rust
-#[derive(Deserialize)]
-struct Term { ends_at: DateTime<Utc>, state: ContractState }
-
-fn days_left(term: &Term, cx: &Viewing) -> i64 {
-    (term.ends_at - cx.now).num_days()
-}
+{{#include ../../../dev/query-manual/tests/manual/read_time_fields.rs:computed}}
 ```
 
 - The first argument is any `Deserialize` type. It reads from the document with the rule fields already written, so `state` above is the *visible* state.

@@ -50,14 +50,14 @@ level with `#[flusso(scope = "Purchases")]` on the root field at that `nested` o
   both a derive and a trait, imported by the same name.
 - `flusso-query-derive` — the proc-macros: `FlussoRoot`, `FlussoFragment`, `FlussoMultiDocument`,
   `FlussoValue`, `FlussoMap`.
-- Optional features: **`derive`**, **`decimal`** (`rust_decimal::Decimal`), **`chrono`** / **`time`**
-  (date leaves; pick one, or `String` for raw ISO-8601), **`uuid`** (`uuid::Uuid` as a `keyword`
+- Optional features: **`derive`**, **`decimal`** (`rust_decimal::Decimal`), **`chrono`**
+  (date leaves, or `String` for raw ISO-8601), **`uuid`** (`uuid::Uuid` as a `keyword`
   value), **`diesel`** / **`diesel-async`** (`position::…::current`, for fenced reads).
 
 ## The shape of a consumer
 
 ```rust
-use flusso_query::{Client, FlussoFragment, FlussoRoot};
+use flusso_query::{Client, FlussoFragment, FlussoRoot, Sortable};
 
 #[derive(Debug, Clone, serde::Deserialize, FlussoRoot)]
 #[flusso(index = "users")]              // the only required input: which index
@@ -472,8 +472,8 @@ them can't silently disarm the guarantee.
 | `short` / `integer` / `long` | `i16` / `i32` / `i64` | `Number` |
 | `float` / `double` | `f32` / `f64` | `Number` |
 | `decimal` | `Decimal` (feature) or `f64` *(`_source` keeps every digit; indexed as `double`)* | `Number` |
-| `date` | `time::Date` / `chrono` (feature) | `Date` |
-| `timestamp` | `time::OffsetDateTime` / `chrono` | `Date` |
+| `date` | `chrono::NaiveDate` (`chrono` feature) | `Date` |
+| `timestamp` | `chrono::DateTime<Utc>` / `NaiveDateTime` (`chrono` feature) | `Date` |
 | `binary` | `String` (base64) | `Binary` |
 | `json` | `serde_json::Value`, any `HashMap`/`BTreeMap<String, _>`, or a `Vec` of them | `Json` |
 | `geo` | `GeoPoint { lat, lon }` (reads every stored form: object, `[lon, lat]`, `"lat,lon"`, WKT, GeoJSON, geohash) | `Geo` |

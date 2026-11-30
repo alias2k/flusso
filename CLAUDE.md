@@ -22,7 +22,8 @@ endpoint is documented once, on a page under `docs/src/reference/`, and the how-
 there instead of restating it. Adapter option tables are **generated** (`just schema-gen` →
 `docs/src/reference/generated/`) and included by the adapter pages; edit the doc comment on the
 adapter's config struct, never the table. Docker recipes are `docs/src/deploy/docker.md`, the query
-manual is the sixteen chapters under `docs/src/query/`, the designer is
+manual is the sixteen chapters under `docs/src/query/` (every Rust block an include of compiled code,
+see `dev/query-manual` under Commands), the designer is
 `docs/src/author/design-visually.md` + `designer-reference.md`, and the human-facing
 architecture tour is `docs/src/contribute/` (this file stays the agent-facing index). Page
 types, templates, and the ownership rule are in `docs/STYLE.md`. Every crate has its own
@@ -367,6 +368,24 @@ Postgres wrote: a mapped number field is an item-level rejection `on_error` deci
   `Postgres::default`, `with_tag`/`with_name`, and a `GenericImage` naming Postgres or a non-literal
   image. The crate is a **path-only dev-dependency** of the published crates (`cargo publish` strips
   it), so it stays outside the layering.
+- **The query manual's Rust examples are compiled and checked** (issue #526). Every Rust block under
+  `docs/src/query/` is an mdBook `{{#include}}` of an anchor in `dev/query-manual/tests/manual/<page>.rs`
+  (`flusso-query-manual`, unpublished), flush left (`#[rustfmt::skip]` on each page module),
+  compiled by that crate's one test binary against its own `flusso.toml` (the manual's example store,
+  which the derive finds by walking up; widen it there, never the derive's fixtures). Where a page
+  states what an example does, a test runs the example as written and must fail when its meaning
+  changes: against `stub.rs` (a local stand-in for OpenSearch and flusso's `/wait`, recording each
+  request) or through the `rendered!`/`bodies!` macros (each statement of a block rendered). The
+  binary's `pages` module is the guard: blocks found with `pulldown-cmark` as mdBook finds them (any
+  fence, any depth, info string's first token `rust`/`rs` in any case, subfolders); a Rust block that is
+  no such include fails unless `ALLOWED` names it (page, FNV-1a hash of its whole text, reason), as does
+  an `{{#include}}`/`{{#rustdoc_include}}`/`{{#playground}}` outside a Rust block, raw HTML marked
+  `language-rust`, an anchor no page includes, a block repeated elsewhere drifting from its anchor
+  (`COPIES`: the plugin's map example and every Rust block of `sdk/query/README.md`, in `readme.rs`),
+  and a `flusso_query` name used before its page shows its import (`unimported`: the first block of a
+  page using a name shows its `use` line, later ones may rely on it; by name, plus `Sortable` for
+  `.asc()`/`.desc()`). Not caught: an anchor where the compiler doesn't look (a string literal, a
+  `#[cfg]`-off item). `change_class.py` runs the crate's tests on any `docs/src/query/**` change.
 - `apps/cli/tests/agent_docs_paths.rs` asserts every repo path named in `plugin/**`,
   `.claude/commands/**` and `.claude/skills/**` exists — the moved-file guard for those pointer-heavy trees. Ordinary test,
   caught by the nextest step.
@@ -3421,9 +3440,7 @@ and its error; or on a (shape, field) whose root and fragment outcomes differ un
 it (`*` = every field); outcomes are recorded in `tests/boundary.outcomes` (re-record with
 `FLUSSO_BLESS=1`), and each rule's phrase must appear in the manual. The outcome is only `refused`,
 not which check refused, so three refusals that another check backs up are pinned by their `ui`
-`.stderr` files instead (see the test's module doc). The manual's map example is included by anchor
-from `tests/ui_pass/docs_map_examples.rs`, and the plugin's is checked equal to it; its `SortBuilder`
-example likewise from `tests/ui_pass/docs_sort_examples.rs` (`the_docs_sort_example_is_the_tested_one`).
+`.stderr` files instead (see the test's module doc).
 
 **The output passes a strict consumer's lints (issue #431).** Code spanned on the user's tokens
 is linted as the user's code. The one allowance is `#[allow(clippy::assertions_on_constants)]` on a
@@ -3740,6 +3757,7 @@ Two CI guards in the `designer-frontend` job enforce this and will fail the buil
 | Query client (`flusso-query`) | `sdk/query/src/` (`cursor.rs`: page cursors; `walk.rs`: streaming a walk; `fence.rs`: fenced reads; `position.rs`: reading the source position; `rules/`: read-time fields — `condition.rs` the two-sided tests, `date.rs`, `handles.rs` the rule handles, `list.rs` `Rules`/`Plan`, `field.rs` `RuleField`, `computation.rs`) |
 | `#[derive(FlussoRoot)]` / `#[derive(FlussoFragment)]` proc-macros | `sdk/query-derive/src/` — `lib.rs` (entry points + `Attrs`), `doc.rs` (field parsing/validation + the recursive handle tree + `embed_checks`), `read_time.rs` (what `context`/`rules`/`computed` generate, and which stored fields get a rule handle), `fragment.rs` (the location-free shape check), `spec.rs` (baking a level into `&[FieldSpec]`), `resolve.rs` (finding `flusso.toml`); the const-check vocabulary is `sdk/query/src/check.rs`. Plus the `flusso-query-derive` memory note |
 | Runnable example (stack, seed, consumer) | `dev/` (`flusso.toml`, `postgres/init/`, `search-api/`) |
+| The query manual's Rust examples (compiled) + the guard that pages include them | `dev/query-manual/` (`flusso.toml` + schemas: the manual's example store; `tests/manual/<page>.rs`; `tests/manual/pages.rs`) |
 | The Postgres image tests and benches start (default tag, `FLUSSO_TEST_PG_TAG`, `Pinned` exceptions, `Container`) + its guard | `dev/test-postgres/` (`flusso-test-postgres`, `publish = false`, path-only dev-dependency), `.github/scripts/check-postgres-image.py` + `test_check_postgres_image.py`, `docs/src/contribute/testing.md` ("Which Postgres") |
 | Benchmarks: scenario harness, in-process + Docker benches, CI gate + history | `dev/bench/` (`flusso-bench`: `src/main.rs` phases, `scenario.rs` mixes, `scale.rs` presets, `startup.rs` time to `live`, `flusso.rs` child process, `scenarios/`), `libs/2-engine/benches/{engine,pipeline}.rs`, `libs/2-adapters/source-postgres/benches/{pgoutput,resolve,postgres,cases,review}.rs` + `tests/record_pgoutput.rs`, `libs/2-adapters/sink-opensearch/benches/{render,opensearch}.rs`, `.github/workflows/bench.yml`, `.github/scripts/bench-*.{py,sh}`, `.github/scripts/review-ab*.{sh,py}` (`just review-ab`, `review-digest`, `review-plans`; the two review modes' harness is `benches/review.rs`, over `cases.rs`'s roots), `docs/src/contribute/benchmarks.md`, ADR 0006 |
 | Registry image / containerized demo | `Dockerfile` (`runtime` target = config-less registry image; `demo` target = + baked dev lock), `docker-compose.demo.yml` (override adding the `flusso` service, built from the `demo` target), `.dockerignore`; user-facing shipping recipes in `docs/src/deploy/docker.md` |
@@ -3825,9 +3843,10 @@ Two CI guards in the `designer-frontend` job enforce this and will fail the buil
   OTLP exporter builds its own client and reads the OS store.
 - **The whole workspace publishes to crates.io** (so `cargo install flusso-cli` works), under a
   `flusso-*` package namespace. Every crate is published **except** `dev/search-api`
-  (`flusso-dev-search-api`), `dev/query-e2e` (`flusso-query-e2e`), `dev/bench` (`flusso-bench`), and
-  `dev/test-postgres` (`flusso-test-postgres`) — all `publish = false` (a runnable example, a live-e2e
-  guard, the benchmark harness, and the test Postgres image, not shipping code). The
+  (`flusso-dev-search-api`), `dev/query-e2e` (`flusso-query-e2e`), `dev/query-manual`
+  (`flusso-query-manual`), `dev/bench` (`flusso-bench`), and `dev/test-postgres` (`flusso-test-postgres`)
+  — all `publish = false` (a runnable example, a live-e2e guard, the query manual's compiled examples,
+  the benchmark harness, and the test Postgres image, not shipping code). The
   catch: a crate's published **package name** (`flusso-engine`, `flusso-kernel`, …) differs
   from the **extern name** code uses (`engine`, `kernel`, `source_postgres`, …). Two mechanisms keep that split
   so the rename needs **no source change**: each lib sets `[lib] name = "<extern>"`, and each

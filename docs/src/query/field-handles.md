@@ -37,10 +37,7 @@ A custom money type queries with no cast (`Order::total().eq(Money(d))`) as long
 The sink enriches `text`/`keyword` fields with subfields (`auto_subfields`, on by default), and the handles expose them typed:
 
 ```rust
-User::full_name()                      // Text    → analyzed match
-User::full_name().keyword()            // Keyword → exact, wildcard, prefix
-User::full_name().keyword_lowercase()  // Keyword → case-insensitive match and sort
-User::email().text()                   // Text    → full-text over a keyword
+{{#include ../../../dev/query-manual/tests/manual/field_handles.rs:subfields}}
 ```
 
 A `wildcard` belongs on `.keyword()`, not the analyzed handle, which matches tokens. The accessors exist **only when the subfield is provisioned**, and the derive enforces it: a handle is stamped `WithSubfields` only when every OpenSearch sink has `auto_subfields` on, the field doesn't say [`subfields: false`](../reference/field-types.md#subfields), and it declares no custom `fields`. Otherwise the handle is `NoSubfields` and `.keyword()`/`.text()`/`.keyword_lowercase()` (and the `Text::any_of` and `Text::asc` sugar built on them) don't exist.

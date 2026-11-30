@@ -1398,6 +1398,36 @@ mod reading {
         Ok(())
     }
 
+    /// A root that is neither `Clone` nor `Debug` (issue #530).
+    #[derive(Deserialize)]
+    struct Plain {}
+
+    impl FlussoScope for Plain {
+        const PATH: &'static [Segment] = &[];
+    }
+
+    impl FlussoRoot for Plain {
+        type Context = Clock;
+        const INDEX: &'static str = "contracts";
+        const SCHEMA_HASH: &'static str = "xxxxxx";
+    }
+
+    #[tokio::test]
+    async fn a_search_of_a_root_that_is_not_clone_clones_and_counts() -> Result {
+        let (client, _seen) = stub().await?;
+        let search = Plain::query_in(&NOON_CLOCK);
+        let copy = search.clone();
+        assert!(format!("{copy:?}").contains("contracts"));
+        assert!(format!("{:?}", copy.clone().cursor(None)).contains("contracts"));
+        let state = RuleField::new(
+            state_at(&NOON_CLOCK).order(["open", "closed"].map(str::to_owned)),
+            &[],
+        );
+        let counts = state.counts(&copy, &client).await?;
+        assert_eq!(counts, [("open".to_owned(), 10), ("closed".to_owned(), 11)]);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_rule_list_that_cannot_be_evaluated_sends_nothing() -> Result {
         let (client, seen) = stub().await?;

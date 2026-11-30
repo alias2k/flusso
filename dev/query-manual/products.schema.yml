@@ -1,0 +1,41 @@
+# The manual's `products` index: the maps of Maps, and a stored-only join.
+version: 1
+table: products
+primary_key: id
+
+fields:
+  - integer: id
+    required: false
+  - keyword: sku
+    required: true
+  # Translated names, one key per language.
+  - map: name
+    values: text
+    required: true
+  - map: labels
+    values: keyword
+    required: false
+  - map: prices
+    values: double
+    required: false
+  - map: costs
+    values: decimal
+    required: false
+  # The plugin skill's map example reads these (plugin/skills/flusso-query/maps.md).
+  - map: title
+    values: text
+    required: true
+  - map: codes
+    values: keyword
+    required: false
+  - has_many: priceHistory
+    table: price_changes
+    foreign_key: product_id
+    primary_key: id
+    indexed: false
+    fields:
+      - double: price
+        required: true
+      - timestamp: changedAt
+        column: changed_at
+        required: true

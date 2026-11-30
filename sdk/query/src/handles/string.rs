@@ -361,14 +361,14 @@ impl<S> AsQuery<S> for FuzzyQuery<S> {
 /// `Text::asc`) — are in scope. The default for a hand-written handle; the
 /// derive stamps it on a field only when every OpenSearch sink has
 /// `auto_subfields` on and the field declares no custom `fields`.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub enum WithSubfields {}
 
 /// Type-state marker: this handle's field has **no** auto subfields, so the
 /// subfield accessors don't exist — calling one is a compile error, not a 400.
 /// The derive stamps it when subfields aren't provisioned; subfield leaves
 /// (`.keyword()`) also carry it, since a subfield has no further subfields.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub enum NoSubfields {}
 
 /// An exact, aggregatable string field (`keyword`, `enum`, `uuid`). `Sub` is a

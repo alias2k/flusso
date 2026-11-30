@@ -7,11 +7,7 @@ A schema `map` field has runtime keys and one declared value type. Each key is m
 `handle_fn` picks the handle from the map's `values`: `TextMap` for `text`/`identifier`, `KeywordMap` for `keyword`/`enum`/`uuid`, `DateMap` for dates, `NumberMap` for the numerics.
 
 ```rust
-Product::name().key("it").matches("scarpe")            // one key: a Text leaf
-Product::name().matches("scarpe")                      // every key
-Product::prices().between(10, 50)                      // a price in any currency
-Product::name().has_key("it")                          // presence of one key
-Product::name().exists()                               // any key
+{{#include ../../../dev/query-manual/tests/manual/maps.rs:handles}}
 ```
 
 ## One key
@@ -19,9 +15,7 @@ Product::name().exists()                               // any key
 `.key(..)` takes a `&str` and returns the handle a plain field of the value kind gets: `Text`, `Keyword`, `Number<K>`, `Date`. A `TextMap`/`KeywordMap` carries the field's subfield marker (`WithSubfields` when every OpenSearch sink has `auto_subfields` on), so a key has the subfield accessors exactly when a plain field would:
 
 ```rust
-Product::name().key("en").matches("cafe")                         // finds "Café"
-Product::name().key("en").keyword_lowercase().wildcard("*excav*") // part of a word
-Product::labels().key("color").eq("Dark Red")                     // exact term on a keyword
+{{#include ../../../dev/query-manual/tests/manual/maps.rs:one_key}}
 ```
 
 ## Every key
@@ -37,8 +31,7 @@ The map handle mirrors the plain handle of its value kind: same operator names, 
 Each takes two map-only options:
 
 ```rust
-Product::name().matches("scarpe").prefer("it", 3.0).prefer("en", 1.0)
-Product::name().match_phrase("scarpe rosse").prefer("it", 1.0).only_preferred()
+{{#include ../../../dev/query-manual/tests/manual/maps.rs:prefer}}
 ```
 
 - **`prefer(key, weight)`** weights one key (`name.it^3`). Add several to rank keys, the user's locale first. In a filter (a range, an exact value) it changes nothing; it only matters where the clause scores.
@@ -66,9 +59,7 @@ A pattern that matches no field (a map with no keys indexed yet) matches nothing
 With subfields, a string map also mirrors the plain handle's subfield accessors. Each returns a map handle over that subfield of every key:
 
 ```rust
-Product::name().keyword().eq("Red Shoes")          // TextMap → exact, any key
-Product::labels().keyword_lowercase().eq("sale")   // KeywordMap → case-insensitive, any key
-Product::labels().text().matches("sale")           // KeywordMap → analyzed, any key
+{{#include ../../../dev/query-manual/tests/manual/maps.rs:views}}
 ```
 
 **Why a `KeywordMap` with subfields runs its exact operators on `.keyword`.** `labels.*` matches every key *and* every key's `.text` and `.keyword_lowercase`, and a field pattern can't leave them out: `eq("sale")` over it would also match "big sale now" and "Sale". So the sink gives every key of a keyword map an exact `.keyword` subfield (see [Objects and maps](../reference/objects-and-maps.md#map)), and `eq`, `any_of`, `prefix`, `wildcard`, `regexp` and `fuzzy` render over `labels.*.keyword`. `Product::labels().keyword()` is that view. Without subfields, `labels.*` is exactly the keys, so the operators render there.
@@ -76,7 +67,7 @@ Product::labels().text().matches("sale")           // KeywordMap → analyzed, a
 ## Part of a word, across keys
 
 ```rust
-Product::query().query(Product::name().contains("excav"))   // "Excavator", in any key
+{{#include ../../../dev/query-manual/tests/manual/maps.rs:contains}}
 ```
 
 `contains` (on `TextMap` and `KeywordMap`, with subfields) is a case- and accent-insensitive substring match over every key's `.keyword_lowercase`: a `query_string` of `*excav*` on `name.*.keyword_lowercase`, the value escaped so it's matched literally. `prefer` and `only_preferred` work as above. An empty or whitespace-only value matches nothing (it renders `match_none`), like a full-text query with no terms. A leading wildcard scans the terms, so it's slower than `matches` on a large index; a value over 256 characters isn't indexed in the subfield and never matches.
@@ -92,7 +83,7 @@ A map field deserializes into `HashMap<String, V>` or `BTreeMap<String, V>`, wit
 Every map's keys are `String`. The fields take no `#[flusso(…)]`. What the derive takes on trust is [one list](document-structs.md#what-the-derive-trusts).
 
 ```rust
-{{#include ../../../sdk/query-derive/tests/ui_pass/docs_map_examples.rs:translation}}
+{{#include ../../../dev/query-manual/tests/manual/maps.rs:translation}}
 ```
 
 Use the derive rather than a hand-written `impl FlussoMap<K>`: a fragment validates through const metadata the derive emits, so a hand impl alone compiles at a root but fails inside a `FlussoFragment`, with the error pointing at the derive. Writing that metadata by hand works too: `FlussoValueMeta` with `KINDS = [Object]` and `MAP_VALUES` set to the value kind, plus [`embeddable!`](enums-and-values.md#hand-written-values). The value kind is checked symmetrically: a `text` wrapper at a `keyword` map fails the build. Number and date maps have no derive tag; use `HashMap`/`BTreeMap` for those.

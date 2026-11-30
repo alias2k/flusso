@@ -1,0 +1,33 @@
+# The query manual's example store: the indexes its Rust examples
+# (`docs/src/query/`) are written against. No database is touched — the derive
+# only loads and resolves this, at compile time, found by walking up from this
+# crate's directory.
+
+[source]
+type = "postgres"
+connection_url = "postgres://app@localhost/store"
+
+[[index]]
+name = "users"
+schema = "users.schema.yml"
+enabled = true
+
+[[index]]
+name = "orders"
+schema = "orders.schema.yml"
+enabled = true
+
+[[index]]
+name = "products"
+schema = "products.schema.yml"
+enabled = true
+
+[[index]]
+name = "customers"
+schema = "customers.schema.yml"
+enabled = true
+
+[[index]]
+name = "contracts"
+schema = "contracts.schema.yml"
+enabled = true

@@ -1,0 +1,32 @@
+[package]
+name = "flusso-query-manual"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "The query manual's Rust examples, compiled against the manual's example store. Not published."
+# A guard, not shipping code (like dev/query-e2e).
+publish = false
+
+[lints]
+workspace = true
+
+# Everything lives in [dev-dependencies]: the crate has no lib code, only the
+# test binary holding the examples.
+[dev-dependencies]
+flusso-query = { path = "../../sdk/query", features = ["derive", "chrono", "decimal", "uuid", "diesel", "diesel-async"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+# The README's first example returns an `anyhow::Result`.
+anyhow.workspace = true
+futures.workspace = true
+axum = { workspace = true }
+# A local stand-in for OpenSearch that records what an example sends.
+tokio = { workspace = true, features = ["rt", "macros", "net", "io-util"] }
+# The guard reads the pages' code blocks as mdBook does (mdBook 0.5 parses with 0.13).
+pulldown-cmark = { version = "0.13", default-features = false }
+# The read-your-writes examples' connection types: the versions `flusso-query`'s
+# `diesel` and `diesel-async` features build on.
+diesel = { version = "2.3", default-features = false, features = ["postgres_backend"] }
+diesel-async = { version = "0.9", default-features = false }

@@ -5,16 +5,7 @@ A cursor search can hand back the whole walk as one `futures::Stream` of pages, 
 ## The terminals
 
 ```rust
-use futures::TryStreamExt;
-
-let mut hits = Order::query()
-    .filter(Order::status().eq("delivered"))
-    .size(500)
-    .cursor(None)
-    .hits(&client);
-while let Some(hit) = hits.try_next().await? {
-    export(hit.source);
-}
+{{#include ../../../dev/query-manual/tests/manual/streaming.rs:terminals}}
 ```
 
 | Terminal | Yields | On |
@@ -73,25 +64,7 @@ Two edge cases expire on their own instead: a first page dropped while its reque
 Stream every match to the client as NDJSON, one line per document, without holding the result set in memory. With axum:
 
 ```rust
-use axum::body::Body;
-use axum::http::header;
-use axum::response::IntoResponse;
-use axum::BoxError;
-use futures::StreamExt;
-
-async fn export(State(client): State<Client>) -> impl IntoResponse {
-    let walk = Order::query()
-        .size(500)
-        .cursor(None)
-        .point_in_time() // one consistent copy, however long the download takes
-        .hits(&client);
-    let lines = walk.map(|hit| -> Result<Vec<u8>, BoxError> {
-        let mut line = serde_json::to_vec(&hit?.source)?;
-        line.push(b'\n');
-        Ok(line)
-    });
-    ([(header::CONTENT_TYPE, "application/x-ndjson")], Body::from_stream(lines))
-}
+{{#include ../../../dev/query-manual/tests/manual/streaming.rs:http}}
 ```
 
 - **Pages follow the download.** The next page is fetched only as the client reads; a slow client means slow paging, not a growing buffer.
@@ -103,21 +76,7 @@ async fn export(State(client): State<Client>) -> impl IntoResponse {
 Walk every match in pages and save the checkpoint after each one, so a crash or a deploy resumes where it stopped:
 
 ```rust
-use futures::TryStreamExt;
-
-let start = load_checkpoint()?.map(|token| token.parse::<PageCursor>()).transpose()?;
-let mut pages = User::query()
-    .sort(User::created_at().asc()) // stable: a live walk must not sort on a value that changes
-    .size(1000)
-    .cursor(start)
-    .pages(&client);
-while let Some(page) = pages.try_next().await? {
-    process(&page.hits).await?;
-    match pages.cursor() {
-        Some(next) => save_checkpoint(&next.to_string())?,
-        None => mark_done()?, // the last page: a re-run must not start over
-    }
-}
+{{#include ../../../dev/query-manual/tests/manual/streaming.rs:batch}}
 ```
 
 - **Walk live for a job that can pause.** A pinned cursor dies with its keep-alive; a live cursor never expires.

@@ -7,10 +7,7 @@ Two multi-index shapes: independent searches sharing one round-trip, and one que
 `client.msearch(..)` takes a tuple of `&Search<T>` (arity 1 to 8, mixed document types) and returns one typed response per slot, in order. Each slot keeps its own query, sort, pagination, and `filter_nested`.
 
 ```rust
-let users_q  = User::query().query(User::full_name().matches(&q)).size(10);
-let orders_q = Order::query().filter(Order::status().eq("open")).size(5);
-
-let (users, orders) = client.msearch((&users_q, &orders_q)).await?;
+{{#include ../../../dev/query-manual/tests/manual/several_indexes.rs:msearch}}
 ```
 
 A slot-level failure fails the whole call naming the slot; no partial results. For many searches of **one** type, `client.msearch_all(&searches)` returns `Vec<SearchResponse<T>>`.
@@ -20,24 +17,7 @@ A slot-level failure fails the whole call naming the slot; no partial results. F
 Declare which document types blend as an enum with one variant per type. A root with a [context](read-time-fields.md#the-context) cannot be a variant: a blended search has nowhere to take the context from, so it is a compile error.
 
 ```rust
-#[derive(Debug, FlussoMultiDocument)]
-enum StoreItem {
-    User(User),
-    Order(Order),
-}
-
-let page = StoreItem::query()
-    .query(multi_match("ada", [User::full_name(), Order::customer_name()]))
-    .size(20)
-    .send(&client)
-    .await?;
-
-for hit in page.hits {
-    match hit.source {
-        StoreItem::User(u) => …,
-        StoreItem::Order(o) => …,
-    }
-}
+{{#include ../../../dev/query-manual/tests/manual/several_indexes.rs:blended}}
 ```
 
 Root-scope queries compose across types because `Query<Root>` carries no document type. Each hit is decoded into the variant owning its `_index`. `count(&client)` works on the union too.
