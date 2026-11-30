@@ -1,13 +1,13 @@
 //! Worked `flusso-query` consumer: typed document structs + queries against a
 //! `users` index. Self-contained illustration — adapt the index name and fields
 //! to your own `flusso.toml`. Requires `flusso-query` with the `derive` feature
-//! (and `time` for the date leaf types used below).
+//! (and `chrono` for the date leaf types used below).
 //!
 //! Cargo.toml:
-//!   flusso-query = { version = "*", features = ["derive", "time"] }
+//!   flusso-query = { version = "*", features = ["derive", "chrono"] }
 //!   serde = { version = "1", features = ["derive"] }
 //!   tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
-//!   time = "0.3"
+//!   chrono = { version = "0.4", features = ["serde"] }
 
 use flusso_query::{
     Client, FlussoFragment, FlussoMultiDocument, FlussoRoot, FlussoValue, Search, SortBuilder,
@@ -51,7 +51,7 @@ pub struct Account {
     pub tier: Tier,
     pub country: Option<String>,
     #[serde(rename = "createdAt")]
-    pub created_at: time::OffsetDateTime,
+    pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize, FlussoFragment)]
@@ -59,7 +59,7 @@ pub struct Order {
     pub status: String,
     pub total: f64,
     #[serde(rename = "placedAt")]
-    pub placed_at: time::OffsetDateTime,
+    pub placed_at: chrono::DateTime<chrono::Utc>,
 }
 
 // ── Reusable, client-free query value ───────────────────────────────────────
