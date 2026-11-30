@@ -74,7 +74,9 @@ flusso ships three ways:
   `flusso-cli-v*` in its deployment rules too.
 - **`prerelease`**: the nightly and candidate image pushes (`prerelease.yml`). It holds the Docker
   Hub secrets and no crates.io token, and allows `main` and `release/*`. The Docker Hub secrets are
-  environment secrets only, not repository secrets.
+  environment secrets only, not repository secrets. The nightly runs on a schedule from the moment
+  `prerelease.yml` is on `main`, so this environment and its secrets exist before that, or the first
+  nightly's image push fails (GitHub creates a missing environment empty).
 
 ## The release GitHub App
 
