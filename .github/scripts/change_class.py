@@ -115,17 +115,17 @@ RUST_READS = (
         "binary(dates) & test(every_replacement_on_the_upgrade_page_runs)",
     ),
     RustRead(
-        "the derive's trusted rules and its map and sort examples are in the manual",
+        "the derive's trusted rules are in the manual",
         "flusso-query-derive",
-        (
-            "docs/src/query/document-structs.md",
-            "docs/src/query/maps.md",
-            "docs/src/query/sorting.md",
-            "plugin/skills/flusso-query/maps.md",
-        ),
-        "binary(boundary) & (test(=every_trusted_rule_is_in_the_manual)"
-        " | test(=the_docs_map_examples_are_the_tested_ones)"
-        " | test(=the_docs_sort_example_is_the_tested_one))",
+        ("docs/src/query/document-structs.md",),
+        "binary(boundary) & test(=every_trusted_rule_is_in_the_manual)",
+    ),
+    RustRead(
+        "every Rust block of the query manual includes an example the crate compiles, and the plugin's map"
+        " example is the compiled one",
+        "flusso-query-manual",
+        ("docs/src/query/*.md", "plugin/skills/flusso-query/maps.md"),
+        "all()",
     ),
     RustRead(
         "the live stream is opened only through `rereads::open` (a walk of every Rust source)",
