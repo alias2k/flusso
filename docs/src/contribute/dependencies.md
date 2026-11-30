@@ -43,7 +43,7 @@ Left out on purpose:
 
 - **GitHub Actions** — read the release notes when an action jumps a major version.
 
-> ℹ️ **Info** — a merged bump doesn't publish anything: only a group tag on a release line does. A bump lands on `main` and reaches a line only when it's cherry-picked there; a breaking update changes the dependency requirements of every crate that uses it, which a release line takes only as a patch.
+> ℹ️ **Info** — a merged bump doesn't publish anything: only a release of a line does ([Releasing](releasing.md)). A bump lands on `main` and reaches a line only when it's cherry-picked there; a breaking update changes the dependency requirements of every crate that uses it, which a release line takes only as a patch.
 
 ## When the advisory check goes red
 

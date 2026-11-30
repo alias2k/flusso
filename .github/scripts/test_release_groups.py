@@ -388,6 +388,198 @@ class CheckTag(unittest.TestCase):
                 self.check(repo, "query-v0.19.1")
 
 
+class Button(unittest.TestCase):
+    """What the "Release a line" button decides before anything is tagged or published."""
+
+    def test_the_line_is_the_release_branch_the_run_was_started_on(self) -> None:
+        self.assertEqual(rg.check_line("release/0.19"), (0, 19))
+        for ref, ref_type, said in (("main", "branch", "the branch `main`"), ("fix/sort", "branch", "the branch `fix/sort`"),
+                                    ("libs-v0.19.1", "tag", "the tag `libs-v0.19.1`"),
+                                    ("release/0.19", "tag", "the tag `release/0.19`"),
+                                    ("release/0.19.1", "branch", "the branch `release/0.19.1`")):
+            with self.subTest(ref=ref), self.assertRaises(rg.Refused) as refused:
+                rg.check_line(ref, ref_type)
+            self.assertIn(f"this run is on {said}", str(refused.exception))
+            self.assertIn('a `release/X.Y` branch picked under "Use workflow from"', str(refused.exception))
+
+    def test_groups_come_after_the_groups_they_depend_on(self) -> None:
+        with Repo() as repo:
+            self.assertEqual(rg.group_order(METADATA, rg.crates(repo.root), rg.groups(repo.root)), ["libs", "cli", "query"])
+
+    def test_a_group_is_pending_until_published_tagged_and_released(self) -> None:
+        with Repo("0.19.1") as repo:
+            released(repo, "flusso-kernel", "flusso-config")
+            run(repo.root, "git", "tag", "-a", "flusso-query-v0.19.1", "-m", "release")
+            on_registry = {"flusso-kernel", "flusso-config", "flusso-query", "flusso-query-derive"}
+
+            found = rg.pending(repo.root, METADATA, published=lambda name, _: name in on_registry,
+                               released=lambda tag: not tag.startswith("flusso-query-derive"))
+
+            self.assertEqual([(group, str(version)) for group, version in found], [("cli", "0.19.1"), ("query", "0.19.1")])
+
+    def test_a_finished_release_without_a_group_tag_is_not_pending(self) -> None:
+        with Repo("0.19.0") as repo:
+            for name, _ in CRATES.values():
+                run(repo.root, "git", "tag", "-a", f"{name}-v0.19.0", "-m", "release-plz")
+
+            self.assertEqual(rg.pending(repo.root, METADATA, published=lambda *_: True, released=lambda _: True), [])
+
+    def test_one_group_can_be_asked_for_alone(self) -> None:
+        with Repo("0.19.1") as repo:
+            found = rg.pending(repo.root, METADATA, "query", published=lambda *_: False, released=lambda _: False)
+
+            self.assertEqual([group for group, _ in found], ["query"])
+            with self.assertRaisesRegex(rg.Refused, "there is no `docs` group"):
+                rg.pending(repo.root, METADATA, "docs", published=lambda *_: False, released=lambda _: False)
+
+    def test_a_group_released_by_the_same_run_counts_as_released(self) -> None:
+        with Repo("0.19.1") as repo:
+            run(repo.root, "git", "update-ref", "refs/remotes/origin/release/0.19", "HEAD")
+            args = dict(published=lambda *_: False, available=lambda name, _: name != "flusso-config",
+                        commit_of=lambda *_: None)
+
+            with self.assertRaisesRegex(rg.Refused, "not on crates.io"):
+                rg.check_tag(repo.root, "query-v0.19.1", repo.head(), RULES, PASSED, METADATA, **args)
+            self.assertEqual(rg.check_tag(repo.root, "query-v0.19.1", repo.head(), RULES, PASSED, METADATA,
+                                          releasing=frozenset({"libs"}), **args), ("query", V("0.19.1")))
+
+    def test_a_dependency_groups_unreleased_change_passes_when_the_run_releases_it(self) -> None:
+        with Repo("0.19.1") as repo:
+            released(repo, "flusso-kernel", "flusso-config")
+            (repo.root / "libs/config/lib.rs").write_text("fixed")
+            run(repo.root, "git", "add", "-A")
+            run(repo.root, "git", "commit", "-qm", "fix(config): a fix")
+            run(repo.root, "git", "update-ref", "refs/remotes/origin/release/0.19", "HEAD")
+            args = dict(published=lambda *_: False, available=lambda *_: True, commit_of=lambda *_: None)
+
+            with self.assertRaisesRegex(rg.Refused, "holding changes no release holds"):
+                rg.check_tag(repo.root, "query-v0.19.1", repo.head(), RULES, PASSED, METADATA, **args)
+            rg.check_tag(repo.root, "query-v0.19.1", repo.head(), RULES, PASSED, METADATA,
+                         releasing=frozenset({"libs"}), **args)
+
+    def test_the_summary_lists_each_crate_and_what_is_left_to_publish(self) -> None:
+        with Repo("0.19.1") as repo:
+            text = rg.summary(repo.root, ["libs-v0.19.1", "query-v0.19.1"], repo.head(),
+                              published=lambda name, _: name == "flusso-kernel")
+
+        self.assertIn("| libs | flusso-kernel | 0.19.1 | published already |", text)
+        self.assertIn("| libs | flusso-config | 0.19.1 | **to publish** |", text)
+        self.assertIn("| query | flusso-query-derive | 0.19.1 | **to publish** |", text)
+        self.assertNotIn("flusso-cli", text)
+
+
+class Report(unittest.TestCase):
+    def test_it_lists_each_crate_the_runs_its_tags_started_and_the_binaries_to_check(self) -> None:
+        looks = []
+
+        def runs(tag: str) -> list[dict]:
+            looks.append(tag)
+            if tag == "flusso-cli-v0.19.1" and looks.count(tag) < 2:
+                return []
+            return [{"workflowName": "Release", "url": "https://x/1", "status": "in_progress"}]
+
+        with Repo("0.19.1") as repo:
+            text = rg.report(repo.root, ["libs-v0.19.1", "cli-v0.19.1"], "alias2k/flusso", runs=runs,
+                             sleep=lambda _: None, clock=lambda: 0)
+
+        self.assertIn("| flusso-kernel | 0.19.1 | [crates.io](https://crates.io/crates/flusso-kernel/0.19.1) | "
+                      "[flusso-kernel-v0.19.1](https://github.com/alias2k/flusso/releases/tag/flusso-kernel-v0.19.1) |", text)
+        self.assertIn("- `flusso-cli-v0.19.1`: [Release](https://x/1) (in_progress)", text)
+        self.assertIn("- `flusso-config-v0.19.1`: [Release](https://x/1)", text)
+        self.assertNotIn("flusso-kernel-v0.19.1`:", text)
+        self.assertIn("*binaries uploaded*", text)
+
+    def test_a_tag_whose_run_never_shows_is_named(self) -> None:
+        clock = [0.0]
+
+        def sleep(seconds: float) -> None:
+            clock[0] += seconds
+
+        with Repo("0.19.1") as repo:
+            text = rg.report(repo.root, ["query-v0.19.1"], "alias2k/flusso", runs=lambda _: [], wait=30,
+                             sleep=sleep, clock=lambda: clock[0])
+
+        self.assertIn("- `flusso-query-v0.19.1`: no run found yet", text)
+        self.assertNotIn("*binaries uploaded*", text)
+
+
+class WaitChecks(unittest.TestCase):
+    def wait(self, looks: list, minutes: float = 10) -> list[float]:
+        clock = [0.0]
+        slept = []
+
+        def sleep(seconds: float) -> None:
+            slept.append(seconds)
+            clock[0] += seconds
+
+        answers = iter(looks)
+        rg.wait_checks(lambda: RULES, lambda: next(answers), "a" * 40, minutes, sleep=sleep, clock=lambda: clock[0],
+                       interval=60)
+        return slept
+
+    def test_it_waits_until_every_required_check_passed(self) -> None:
+        running = [check_run("clippy + tests", None, 1, status="in_progress")]
+
+        self.assertEqual(self.wait([[], running, PASSED]), [60, 60])
+
+    def test_a_failed_check_stops_it_at_once(self) -> None:
+        failed = [check_run("clippy + tests", "failure", 1), check_run("manual (build + links)", None, 2, "queued")]
+
+        with self.assertRaisesRegex(rg.Refused, "failed on aaaaaaaaaaaa: `clippy \\+ tests` ended failure"):
+            self.wait([failed])
+
+    def test_it_gives_up_when_the_time_is_up(self) -> None:
+        with self.assertRaisesRegex(rg.Refused, "did not finish within 2 minutes: `clippy \\+ tests` has not run"):
+            self.wait([[]] * 10, minutes=2)
+
+    def test_a_line_without_required_checks_is_refused(self) -> None:
+        with self.assertRaisesRegex(rg.Refused, "no required status checks"):
+            rg.wait_checks(lambda: [], lambda: [], "a" * 40, 1)
+
+
+class GroupTagsOfTheButton(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.remote = pathlib.Path(self.tmp.name) / "remote.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(self.remote)], check=True)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_the_button_tag_is_pushed_once_and_carries_its_trailer(self) -> None:
+        with Repo("0.19.1") as repo:
+            run(repo.root, "git", "remote", "add", "origin", str(self.remote))
+            rg.push_group_tag(repo.root, "libs-v0.19.1", repo.head(), TAGGER, "run 1")
+            rg.push_group_tag(repo.root, "libs-v0.19.1", repo.head(), TAGGER, "run 2")
+
+            self.assertTrue(rg.made_by_button(repo.root, "libs-v0.19.1"))
+            listed = run(repo.root, "git", "ls-remote", "--tags", "origin")
+            self.assertIn(repo.head(), rg.tag_commits(listed)["libs-v0.19.1"])
+            self.assertEqual(listed.count("refs/tags/libs-v0.19.1\n"), 1)
+            self.assertIn("run 1", run(repo.root, "git", "for-each-ref", "--format=%(contents)", "refs/tags/libs-v0.19.1"))
+
+    def test_a_tag_at_another_commit_is_never_moved(self) -> None:
+        with Repo("0.19.1") as repo:
+            run(repo.root, "git", "remote", "add", "origin", str(self.remote))
+            first = repo.head()
+            rg.push_group_tag(repo.root, "libs-v0.19.1", first, TAGGER, "run 1")
+            run(repo.root, "git", "commit", "-q", "--allow-empty", "-m", "later")
+
+            with self.assertRaisesRegex(rg.Refused, "exists on origin at another commit"):
+                rg.push_group_tag(repo.root, "libs-v0.19.1", repo.head(), TAGGER, "run 2")
+
+    def test_a_hand_pushed_tag_is_not_the_buttons(self) -> None:
+        with Repo("0.19.1") as repo:
+            run(repo.root, "git", "tag", "-a", "libs-v0.19.1", "-m", "libs-v0.19.1")
+            run(repo.root, "git", "tag", "cli-v0.19.1")
+            run(repo.root, "git", "tag", "-a", "query-v0.19.1", "-m", f"see\n\nnot {rg.BUTTON_TRAILER}")
+
+            self.assertFalse(rg.made_by_button(repo.root, "libs-v0.19.1"))
+            self.assertFalse(rg.made_by_button(repo.root, "cli-v0.19.1"))
+            self.assertFalse(rg.made_by_button(repo.root, "query-v0.19.1"))
+            self.assertFalse(rg.made_by_button(repo.root, "libs-v9.9.9"))
+
+
 class Binaries(unittest.TestCase):
     PLAN = {"ci": {"github": {"artifacts_matrix": {"include": [
         {"targets": ["aarch64-apple-darwin"]}, {"targets": ["x86_64-unknown-linux-gnu"]},
@@ -513,6 +705,13 @@ class Publishing(unittest.TestCase):
 
         self.assertEqual(ran, ["cargo", "publish", "--dry-run", "-p", "flusso-query-derive", "-p", "flusso-query"])
         self.assertEqual(self.log.read_text(), "cargo publish --dry-run -p flusso-query-derive -p flusso-query\n")
+
+    def test_several_groups_publish_in_one_command_in_dependency_order(self) -> None:
+        with Repo("0.19.1") as repo:
+            ran = rg.publish(repo.root, ["libs", "query"], METADATA, dry_run=True, published=lambda *_: False)
+
+        self.assertEqual(ran, ["cargo", "publish", "--dry-run", "-p", "flusso-kernel", "-p", "flusso-config",
+                               "-p", "flusso-query-derive", "-p", "flusso-query"])
 
     def test_a_group_wholly_published_runs_nothing(self) -> None:
         with Repo("0.19.1") as repo:

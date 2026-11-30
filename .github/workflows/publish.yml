@@ -1,40 +1,18 @@
 name: publish
 
-# A release: a group tag (`libs-vX.Y.Z`, `cli-vX.Y.Z`, `query-vX.Y.Z`; the groups
-# are release-groups.toml) pushed on a commit of `release/X.Y`. The process is
-# docs/src/contribute/releasing.md; the rules are .github/scripts/release_groups.py.
+# A group tag pushed by hand (`libs-vX.Y.Z`, `cli-vX.Y.Z`, `query-vX.Y.Z`; the
+# groups are release-groups.toml) on a commit of `release/X.Y`. The documented
+# way to release is the button, release-line.yml; this is the way around it,
+# for one group (docs/src/contribute/releasing.md).
 #
-#   verify   Refuses the tag unless its commit is on `release/X.Y`, the group's
-#            manifests there hold exactly that version, no crate of the group is
-#            already tagged or on crates.io at that version from another commit,
-#            the version rules hold, every required check of `release/X.Y`
-#            passed on that commit, and every crate of another group it depends
-#            on is on crates.io (not yanked) at that version.
-#   publish  The group's crates to crates.io, a dependency before its dependents,
-#            each version already there skipped, so a failed run can be re-run.
-#            In the `release` environment, which holds CARGO_REGISTRY_TOKEN, whose
-#            deployment rules must allow these tags, and whose required reviewer
-#            approves every publish (this workflow file comes from the tagged
-#            commit, so `verify` alone gates nothing an edited copy skips).
-#   tag      The per-crate tags (`flusso-cli-v0.19.1`, …), one push each and
-#            authenticated as the release GitHub App, so they start what a release
-#            starts: docker.yml and release.yml on `flusso-cli-v*`, pages.yml on
-#            `flusso-{config,cli,query}-v*` (a push made with the workflow token
-#            would start nothing). Then one GitHub release per crate, its notes the
-#            crate's CHANGELOG.md section. flusso-cli's is created as a draft:
-#            release.yml attaches its binaries and publishes it, marked latest
-#            only at the highest version.
+# The work is publish-groups.yml, shared with the button: the same `verify`,
+# the same publish in the `release` environment (one approval by an owner of
+# the organization), the same per-crate tags. A group tag the button pushed
+# carries its trailer (release_groups.py `made_by_button`): the button's own run
+# publishes it, so this run ends there, green. A trailer forged on a hand tag
+# only stops this run publishing anything.
 #
 # Nothing else publishes: a merge into `main` or `release/X.Y` never does.
-#
-# A rehearsal (`workflow_dispatch`, run on the line with `--ref release/X.Y`,
-# naming the tag to be) runs `verify` in report mode on the line's tip (each
-# refusal a warning) and `rehearse`: the exact `cargo publish` the publish job
-# would run, with `--dry-run`, in no environment, with no registry token and no
-# App token. It packages and builds every crate of the group as crates.io would
-# get it; it uploads, tags and approves nothing.
-#
-#   gh workflow run publish.yml --ref release/0.19 -f tag=query-v0.19.1
 
 on:
   push:
@@ -42,19 +20,11 @@ on:
       - 'libs-v[0-9]+.[0-9]+.[0-9]+'
       - 'cli-v[0-9]+.[0-9]+.[0-9]+'
       - 'query-v[0-9]+.[0-9]+.[0-9]+'
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: The group tag to rehearse (`libs-v0.19.1`); run it with the line as the ref.
-        required: true
-        type: string
 
 # One run per tag, never cancelled: GitHub keeps one pending run per group and
 # cancels an older pending one, so a shared group would drop a tag pushed while
-# two others wait. Tags of different groups run at once; a group whose
-# dependency group is not on crates.io yet is refused by `verify` and re-run
-# once it is. A cancelled publish leaves a group half on crates.io; a re-run of
-# the same tag finishes it.
+# two others wait. A cancelled publish leaves a group half on crates.io; a
+# re-run of the same tag finishes it.
 concurrency:
   group: publish-${{ github.ref }}
   cancel-in-progress: false
@@ -62,120 +32,38 @@ concurrency:
 permissions: {}
 
 jobs:
-  verify:
-    name: verify the tag
+  origin:
+    name: who publishes this tag
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      button: ${{ steps.made.outputs.button }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Pushed by the button?
+        id: made
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          git fetch --force --no-tags origin "refs/tags/$TAG:refs/tags/$TAG"
+          button=$(python3 .github/scripts/release_groups.py made-by-button --tag "$TAG")
+          echo "button=$button" >> "$GITHUB_OUTPUT"
+          if [ "$button" = true ]; then
+            echo "::notice::$TAG was pushed by the \"Release a line\" button; its run publishes it"
+          fi
+
+  publish:
+    needs: origin
+    if: needs.origin.outputs.button != 'true'
+    uses: ./.github/workflows/publish-groups.yml
     permissions:
       contents: read
       checks: read
-    outputs:
-      group: ${{ steps.check.outputs.group }}
-      version: ${{ steps.check.outputs.version }}
-    steps:
-      # Branches and tags with fetch-depth 0: the release line's history.
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
-      - uses: ./.github/actions/pinned-rust
-
-      - name: Check the tag
-        id: check
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag || github.ref_name }}
-          REPORT: ${{ github.event_name == 'workflow_dispatch' && '--report' || '' }}
-        run: |
-          set -euo pipefail
-          version="${TAG##*-v}"
-          line="release/${version%.*}"
-          # The rules a pull request into the line must pass, and the check runs
-          # of the tagged commit. A line without rules, or a missing check, refuses.
-          gh api "repos/$GITHUB_REPOSITORY/rules/branches/$line" > "$RUNNER_TEMP/rules.json" \
-            || echo '[]' > "$RUNNER_TEMP/rules.json"
-          gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?per_page=100" \
-            --jq '.check_runs[]' > "$RUNNER_TEMP/check-runs.json"
-          cargo metadata --no-deps --format-version 1 > "$RUNNER_TEMP/metadata.json"
-          python3 .github/scripts/release_groups.py check-tag --tag "$TAG" --sha "$GITHUB_SHA" \
-            --rules "$RUNNER_TEMP/rules.json" --check-runs "$RUNNER_TEMP/check-runs.json" \
-            --metadata "$RUNNER_TEMP/metadata.json" --output "$GITHUB_OUTPUT" $REPORT
-
-  rehearse:
-    name: rehearse the publish (dry run)
-    needs: verify
-    if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: ./.github/actions/pinned-rust
-
-      - name: Publish the group with --dry-run
-        env:
-          GROUP: ${{ needs.verify.outputs.group }}
-        run: |
-          set -euo pipefail
-          cargo metadata --no-deps --format-version 1 > "$RUNNER_TEMP/metadata.json"
-          python3 .github/scripts/release_groups.py publish --group "$GROUP" --metadata "$RUNNER_TEMP/metadata.json" --dry-run
-
-  publish:
-    name: publish to crates.io
-    needs: verify
-    if: github.event_name == 'push'
-    runs-on: ubuntu-latest
-    environment: release
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: ./.github/actions/pinned-rust
-
-      - name: Publish the group
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-          GROUP: ${{ needs.verify.outputs.group }}
-        run: |
-          set -euo pipefail
-          cargo metadata --no-deps --format-version 1 > "$RUNNER_TEMP/metadata.json"
-          python3 .github/scripts/release_groups.py publish --group "$GROUP" --metadata "$RUNNER_TEMP/metadata.json"
-
-  tag:
-    name: tag the crates and create the releases
-    needs: [verify, publish]
-    if: github.event_name == 'push'
-    runs-on: ubuntu-latest
-    # Everything here pushes and writes with the App's token; the workflow
-    # token needs nothing.
-    permissions: {}
-    steps:
-      # The release App (repository variable RELEASE_PLZ_APP_CLIENT_ID, secret
-      # RELEASE_PLZ_APP_PRIVATE_KEY; the App needs contents: write). Its pushes
-      # start workflows, the workflow token's do not.
-      - name: Generate GitHub App token
-        id: app-token
-        uses: actions/create-github-app-token@v3
-        with:
-          client-id: ${{ vars.RELEASE_PLZ_APP_CLIENT_ID }}
-          private-key: ${{ secrets.RELEASE_PLZ_APP_PRIVATE_KEY }}
-
-      - uses: actions/checkout@v7
-        with:
-          token: ${{ steps.app-token.outputs.token }}
-
-      # The tags are annotated and made by the App's bot user, which pushes them.
-      - name: Push the per-crate tags and create the releases
-        env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          APP: ${{ steps.app-token.outputs.app-slug }}
-          GROUP: ${{ needs.verify.outputs.group }}
-          VERSION: ${{ needs.verify.outputs.version }}
-        run: |
-          set -euo pipefail
-          bot="${APP}[bot]"
-          id=$(gh api "users/${bot}" --jq .id)
-          python3 .github/scripts/release_groups.py tag-and-release \
-            --group "$GROUP" --version "$VERSION" --sha "$GITHUB_SHA" \
-            --tagger-name "$bot" --tagger-email "${id}+${bot}@users.noreply.github.com"
+      actions: read
+    with:
+      tags: ${{ github.ref_name }}
+      sha: ${{ github.sha }}
+    secrets: inherit

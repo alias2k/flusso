@@ -12,7 +12,7 @@ the site root (`alias2k.github.io/flusso/`) serves `docs/` as of the **newest re
 highest released `major.minor`** (`release_groups.py manual-tags`), `/main/` serves `main`'s tip with an "unreleased" banner and `noindex` (overlays in
 `docs/channels/`, built by `.github/scripts/build-manuals.sh`); the versioned editor schemas sit
 beside them under `/schemas/`. `pages.yml` deploys only from `main`: a push to `main` rebuilds both,
-and a release tag (`flusso-{config,cli,query}-v*`, pushed by `publish.yml` with the release App so it
+and a release tag (`flusso-{config,cli,query}-v*`, pushed by `publish-groups.yml` with the release App so it
 fires workflows) dispatches a `main` run, which moves the root to that release. So a docs change reaches
 `/main/` at merge and the root once it's on the newest release line and that line releases.
 `docs/src/SUMMARY.md` is the page tree: seven parts (Start here, Author, Deploy, Operate,
@@ -3868,24 +3868,35 @@ Two CI guards in the `designer-frontend` job enforce this and will fail the buil
   internal `[workspace.dependencies]` reqs are **minor-precision** (`"0.19"`) — load-bearing: a
   patch never touches the crates depending on the patched one, so a libs patch releases libs alone.
   Never tighten those reqs to patch precision. `main` is the nightly; `release/X.Y` holds one minor;
-  **nothing publishes on a merge**. A release is a group tag `libs-vX.Y.Z` / `cli-vX.Y.Z` /
-  `query-vX.Y.Z` on `release/X.Y`, one `publish.yml` run per tag (concurrency per ref; a shared group
-  drops a pending run): `verify` refuses it unless the commit is on the line, the group's manifests
-  hold that version, no crate of the group is tagged or on crates.io at it from another commit
+  **nothing publishes on a merge**. A release is a press of **Release a line** (`release-line.yml`,
+  `workflow_dispatch`; the line is the branch picked under "Use workflow from", refused unless a
+  `release/X.Y` branch, `check_line`, so a line's own tooling releases it and a tooling fix is
+  backported to each line; inputs `group`, `dry-run`; one run per line): it merges an open bump pull request as the release App (a pull-request-only bypass actor of
+  the `release/**` ruleset) at the head whose required checks it waited for (`wait_checks`,
+  `WAIT_MINUTES`), waits for the merge's checks, finds the groups whose manifest version isn't
+  finished (`pending`: a crate off crates.io, or missing its crate tag or GitHub release; nothing
+  pending ends green), and calls `publish-groups.yml`, which a hand-pushed group tag
+  `libs-vX.Y.Z` / `cli-vX.Y.Z` / `query-vX.Y.Z` also calls through `publish.yml` (one copy; guard
+  `test_release_workflows.py`). There `verify` runs `check-tag` per group in dependency order
+  (`group_order`) before any tag: the commit is on the line, the group's manifests hold that
+  version, no crate of the group is tagged or on crates.io at it from another commit
   (`made_elsewhere`: the tag, or the `.crate`'s `.cargo_vcs_info.json`; a version is one commit and a
   group tag is never moved), the version rules hold, the line's required checks (read from the
-  branch's rules) passed on the commit, and every crate of another group it depends on is on
-  crates.io, not yanked, at the version there, and no group it depends on has a change no release of
-  it holds (`unreleased_dependencies`, the bump's rule); then the `release` environment (**the
-  organization's owners as required reviewers**, one approval, kept by hand in `RELEASING.md`: the
-  real gate, since the tag runs the tagged commit's `publish.yml`; plus tag rulesets) publishes the
-  group's pending crates in one `cargo publish -p … -p …` (cargo 1.90's multi-package publish, in
-  `cargo metadata` dependency order), skipping versions already published (re-runnable); a
-  `workflow_dispatch` (`tag`, run on the line) rehearses it: `verify --report` and the same command
-  with `--dry-run`, no environment, no token. The `tag` job (workflow token: no
-  permissions) pushes the annotated per-crate tags, made by the App's bot user, one per push with the
-  release App (`RELEASE_PLZ_APP_*`; a workflow-token push fires nothing, and GitHub fires nothing for
-  >3 tags in one push), which start `docker.yml`/`release.yml`/`pages.yml` as before, plus a GitHub
+  branch's rules) passed on the commit, every crate of another group it depends on is on crates.io,
+  not yanked, and no group it depends on has a change no release of it holds
+  (`unreleased_dependencies`, the bump's rule), a group released earlier in the same press counting
+  as released (`releasing`); its summary lists every crate about to be published. Then the `publish`
+  job, the only one with `CARGO_REGISTRY_TOKEN`, in the `release` environment (**the organization's
+  owners as required reviewers**, one approval per press, kept by hand in `RELEASING.md`: the real
+  gate, since a run reads its workflow from the line or tag; plus tag rulesets), pushes the group tags
+  (button only, as the App, carrying `BUTTON_TRAILER`, so their `publish.yml` run skips:
+  `made_by_button`) and runs one `cargo publish -p … -p …` over every pending crate of the press
+  (cargo 1.90's multi-package publish), skipping versions already published (a re-press continues).
+  `dry-run` merges, tags and uploads nothing: `verify --report` on the bump's head (else the tip) and
+  the same command with `--dry-run`, no environment, no token. The `tag` job pushes the annotated
+  per-crate tags, made by the App's bot user, one per push with the release App
+  (`RELEASE_PLZ_APP_*`; a workflow-token push fires nothing, and GitHub fires nothing for >3 tags in
+  one push), which start `docker.yml`/`release.yml`/`pages.yml`, plus a GitHub
   release per crate (`flusso-cli`'s a draft `release.yml` publishes once its binaries are in). On every push to a line, `release-pr.yml` runs `release-bump.py` and opens
   `release-bump/X.Y`: the next patch of each group a commit since its tag changed (`History.touches`:
   a file its package holds per `include`/`exclude`, so `apps/cli/ADOPTIONS.md` counts; an inherited

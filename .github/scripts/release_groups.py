@@ -1,9 +1,18 @@
 #!/usr/bin/env python3
 """The release groups, and the rules every release workflow shares (issue #529).
 
+    release_groups.py check-line --ref <dispatch ref> [--ref-type branch|tag]
+    release_groups.py pending --metadata <file> [--group <group>] [--root <repo>] [--output <file>]
+    release_groups.py wait-checks --repo <owner/name> --branch <branch> --sha <sha> --minutes <n>
     release_groups.py check-tag --tag <tag> --sha <sha> --rules <file> --check-runs <file>
-                                --metadata <file> [--root <repo>] [--line-ref <ref>] [--output <file>]
-    release_groups.py publish --group <group> --metadata <file> [--root <repo>] [--dry-run]
+                                --metadata <file> [--releasing <group>]... [--root <repo>]
+                                [--line-ref <ref>] [--report] [--output <file>]
+    release_groups.py summary --tag <tag>... --sha <sha> [--root <repo>]
+    release_groups.py group-tag --tag <tag> --sha <sha> --tagger-name <name> --tagger-email <email>
+                                --note <text> [--root <repo>]
+    release_groups.py made-by-button --tag <tag> [--root <repo>]
+    release_groups.py report --tag <tag>... --repo <owner/name> [--root <repo>]
+    release_groups.py publish --group <group>... --metadata <file> [--root <repo>] [--dry-run]
     release_groups.py tag-and-release --group <group> --version <version> --sha <sha>
                                       --tagger-name <name> --tagger-email <email> [--root <repo>]
     release_groups.py latest --prefix <tag prefix> --version <version>      (tag names on stdin)
@@ -19,6 +28,10 @@ How a release happens is owned by `docs/src/contribute/releasing.md`. This modul
   manifests hold that version and whose required checks passed (`check-tag`). A pre-release tag
   (`-rc.N`) is no release. A version is made of one commit: a crate already on crates.io, or
   already tagged, from another commit refuses the tag (a fix needing new code is the next patch).
+- **The button** ("Release a line", `release-line.yml`) releases every group a line has pending
+  (`pending`: a crate of its manifest version not on crates.io, or a crate tag missing) in one
+  run, through the same `check-tag` and `publish` a hand-pushed tag runs; the group tags it pushes
+  carry `BUTTON_TRAILER`, so `publish.yml` leaves them to it (`made_by_button`).
 - **Publish order** is the dependency graph of `cargo metadata` (every kind of dependency that
   carries a version requirement, since `cargo publish` keeps those), ties broken by the order in
   `release-groups.toml` (`publish_order`). A crate version already in the registry is skipped, so
@@ -46,6 +59,7 @@ import pathlib
 import re
 import subprocess
 import sys
+import time
 
 MINIMUM_PYTHON = (3, 11)
 if sys.version_info < MINIMUM_PYTHON:
@@ -75,6 +89,8 @@ PASSING_CONCLUSIONS = {"success", "neutral", "skipped"}
 # point the tests at local copies.
 CRATES_INDEX = "https://index.crates.io"
 CRATES_DOWNLOAD = "https://static.crates.io/crates"
+# The trailer of a group tag the button pushed: `publish.yml` publishes nothing for such a tag.
+BUTTON_TRAILER = "Released-by: release-line.yml"
 NIGHTLY = "nightly"
 CANDIDATE = "rc"
 
@@ -437,26 +453,59 @@ def read_check_runs(text: str) -> list[dict]:
     return runs
 
 
-def failed_checks(required: list[tuple[str, int | None]], runs: list[dict]) -> list[str]:
-    """Each required check without a passing run on the commit, with what it shows instead.
+def check_state(required: list[tuple[str, int | None]], runs: list[dict]) -> list[tuple[bool, str]]:
+    """Each required check without a passing run on the commit: (still to come, what it shows).
 
+    Still to come is a check that hasn't run or hasn't completed; the rest ended without passing.
     The newest run of a name decides, so a re-run that passed clears an earlier failure.
     """
-    failed = []
+    found = []
     for context, app in required:
         matching = [
             run for run in runs
             if run.get("name") == context and (app is None or (run.get("app") or {}).get("id") == app)
         ]
         if not matching:
-            failed.append(f"`{context}` has not run on this commit")
+            found.append((True, f"`{context}` has not run on this commit"))
             continue
         newest = max(matching, key=lambda run: run.get("id", 0))
         if newest.get("status") != "completed":
-            failed.append(f"`{context}` is {newest.get('status')}")
+            found.append((True, f"`{context}` is {newest.get('status')}"))
         elif newest.get("conclusion") not in PASSING_CONCLUSIONS:
-            failed.append(f"`{context}` ended {newest.get('conclusion')}")
-    return failed
+            found.append((False, f"`{context}` ended {newest.get('conclusion')}"))
+    return found
+
+
+def failed_checks(required: list[tuple[str, int | None]], runs: list[dict]) -> list[str]:
+    """Each required check without a passing run on the commit, with what it shows instead."""
+    return [text for _, text in check_state(required, runs)]
+
+
+def wait_checks(read_rules, read_runs, sha: str, minutes: float, sleep=time.sleep, clock=time.monotonic,
+                interval: float = 30) -> None:
+    """Wait until every required check passed on `sha`; `Refused` once one failed or time is up.
+
+    `read_rules` and `read_runs` ask GitHub again on each look, so a check started late counts.
+    """
+    required = required_checks(read_rules())
+    if not required:
+        raise Refused("the line has no required status checks; extend the line's ruleset (RELEASING.md) "
+                      "so a release waits for CI")
+    deadline = clock() + minutes * 60
+    while True:
+        state = check_state(required, read_runs())
+        failed = [text for waiting, text in state if not waiting]
+        if failed:
+            raise Refused(f"the required checks failed on {sha[:12]}: {'; '.join(failed)}. Fix the line "
+                          "(a new commit), then press the button again")
+        if not state:
+            print(f"every required check passed on {sha[:12]}")
+            return
+        if clock() >= deadline:
+            raise Refused(f"the required checks on {sha[:12]} did not finish within {minutes:g} minutes: "
+                          f"{'; '.join(text for _, text in state)}. Press the button again once they pass")
+        print(f"waiting for {sha[:12]}: {'; '.join(text for _, text in state)}", flush=True)
+        sleep(interval)
 
 
 def unpublished_dependencies(
@@ -561,11 +610,14 @@ def check_tag(
     published=None,
     available=None,
     commit_of=None,
+    releasing: frozenset[str] = frozenset(),
 ) -> tuple[str, Version]:
     """The group and version `tag` releases, once every refusal rule passed; else `Refused`.
 
-    `published`, `available` and `commit_of` ask the registry (`is_published`, `is_available`,
-    `published_commit`); the tests pass their own.
+    `releasing` names the other groups released by the same run (the button), in dependency order
+    before this one: what they hold at `sha` will be on crates.io before this group publishes, so
+    they count as released. `published`, `available` and `commit_of` ask the registry
+    (`is_published`, `is_available`, `published_commit`); the tests pass their own.
     """
     published = published or is_published
     available = available or is_available
@@ -584,7 +636,7 @@ def check_tag(
     if off:
         raise Refused(
             f"`{tag}` releases {version}, but at {sha[:12]} the {group} group holds {', '.join(off)}; "
-            "merge the bump pull request first, then tag its merge"
+            "merge the bump pull request first (the button does), then release its merge"
         )
 
     elsewhere = made_elsewhere(root, trains[group], version, sha, published, commit_of)
@@ -602,27 +654,183 @@ def check_tag(
     required = required_checks(rules)
     if not required:
         raise Refused(
-            f"`{branch}` has no required status checks; extend the repository ruleset to `release/**` "
-            "(docs/src/contribute/releasing.md) so a release waits for CI"
+            f"`{branch}` has no required status checks; give `release/**` its ruleset (RELEASING.md) so a "
+            "release waits for CI"
         )
     failed = failed_checks(required, runs)
     if failed:
         raise Refused(f"the required checks have not passed on {sha[:12]}: " + "; ".join(failed))
 
-    missing = unpublished_dependencies(metadata, workspace, trains, group, available)
+    missing = [
+        entry for entry in unpublished_dependencies(metadata, workspace, trains, group, available)
+        if group_of(trains, entry.split()[0]) not in releasing
+    ]
     if missing:
         raise Refused(
             f"the {group} group depends on versions that are not on crates.io (or yanked): "
-            f"{', '.join(missing)}; release those groups first, then re-run this tag's workflow"
+            f"{', '.join(missing)}; release them in the same press (the button with every group) or first"
         )
-    unreleased = unreleased_dependencies(root, trains, dependency_groups(metadata, workspace, trains, group), sha)
+    needed = [other for other in dependency_groups(metadata, workspace, trains, group) if other not in releasing]
+    unreleased = unreleased_dependencies(root, trains, needed, sha)
     if unreleased:
         raise Refused(
             f"the {group} group depends on groups holding changes no release holds at {sha[:12]}: "
-            f"{'; '.join(unreleased)}. Release those groups first (merge their bump pull request, tag "
-            f"it), then tag {group} on a commit with their release"
+            f"{'; '.join(unreleased)}. Release them in the same press (the button with every group) or "
+            f"first, then {group}"
         )
     return group, version
+
+
+def check_line(ref: str, ref_type: str = "branch") -> tuple[int, int]:
+    """The line the button releases: the `release/X.Y` branch the run was started on."""
+    match = LINE_BRANCH.match(ref) if ref_type == "branch" else None
+    if not match:
+        kind = "the tag" if ref_type == "tag" else "the branch"
+        raise Refused(
+            f"the button releases the branch it is run on, and this run is on {kind} `{ref}`, which is no "
+            "release line. Run it again with a `release/X.Y` branch picked under \"Use workflow from\" "
+            "(or `gh workflow run release-line.yml --ref release/X.Y`)"
+        )
+    return int(match["major"]), int(match["minor"])
+
+
+def group_order(metadata: dict, workspace: dict[str, Crate], trains: dict[str, list[str]]) -> list[str]:
+    """Every group, each after the groups it depends on; ties keep `release-groups.toml`'s order."""
+    needs = {group: set(dependency_groups(metadata, workspace, trains, group)) for group in trains}
+    order: list[str] = []
+    while len(order) < len(trains):
+        ready = [group for group in trains if group not in order and needs[group] <= set(order)]
+        if not ready:
+            raise Refused(f"the groups {', '.join(g for g in trains if g not in order)} depend on each other")
+        order.append(ready[0])
+    return order
+
+
+def has_tag(root: pathlib.Path, tag: str) -> bool:
+    return git(root, "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}", check=False).returncode == 0
+
+
+def has_release(tag: str) -> bool:
+    return subprocess.run(["gh", "release", "view", tag], capture_output=True).returncode == 0
+
+
+def pending(root: pathlib.Path, metadata: dict, only: str | None = None, published=None,
+            released=None) -> list[tuple[str, Version]]:
+    """The groups the tree's manifests hold a release of that isn't finished, in dependency order.
+
+    Finished: every crate on crates.io at the manifest version, with its crate tag and its GitHub
+    release. A group tag alone is no release (releases before the button made none).
+    """
+    published = published or is_published
+    released = released or has_release
+    trains = groups(root)
+    workspace = crates(root)
+    if only is not None and only not in trains:
+        raise Refused(f"there is no `{only}` group; the groups are {', '.join(trains)}")
+    found = []
+    for group in group_order(metadata, workspace, trains):
+        if only is not None and group != only:
+            continue
+        version = workspace[trains[group][0]].version
+        unfinished = [
+            name for name in trains[group]
+            if not published(name, version) or not has_tag(root, crate_tag(name, version))
+            or not released(crate_tag(name, version))
+        ]
+        if unfinished:
+            found.append((group, Version.parse(version)))
+    return found
+
+
+def push_group_tag(root: pathlib.Path, tag: str, sha: str, tagger: tuple[str, str], note: str,
+                   remote: str = "origin") -> None:
+    """Push the button's annotated group tag at `sha`, once: kept when it is there already."""
+    listed = git(root, "ls-remote", "--tags", remote, f"refs/tags/{tag}", f"refs/tags/{tag}^{{}}").stdout
+    if tag in tag_names(listed):
+        if sha not in tag_commits(listed).get(tag, set()):
+            raise Refused(f"`{tag}` exists on {remote} at another commit; it is never moved")
+        print(f"{tag} exists at {sha[:12]}; kept")
+        return
+    identity = {"GIT_COMMITTER_NAME": tagger[0], "GIT_COMMITTER_EMAIL": tagger[1]}
+    git(root, "tag", "-f", "-a", tag, "-m", f"{tag}\n\n{note}\n\n{BUTTON_TRAILER}", sha, env=identity)
+    git(root, "push", remote, f"refs/tags/{tag}")
+    print(f"pushed {tag}")
+
+
+def made_by_button(root: pathlib.Path, tag: str) -> bool:
+    """Whether the annotated `tag` carries the button's trailer (a lightweight tag never does)."""
+    if git(root, "cat-file", "-t", f"refs/tags/{tag}", check=False).stdout.strip() != "tag":
+        return False
+    text = git(root, "for-each-ref", "--format=%(contents)", f"refs/tags/{tag}").stdout
+    return any(line.strip() == BUTTON_TRAILER for line in text.splitlines())
+
+
+def summary(root: pathlib.Path, tags: list[str], sha: str, published=None) -> str:
+    """What a run releases at `sha`, as Markdown: one row per crate, and what is done already."""
+    published = published or is_published
+    trains = groups(root)
+    lines = [f"Commit `{sha[:12]}`.", "", "| Group | Crate | Version | crates.io |", "| --- | --- | --- | --- |"]
+    for tag in tags:
+        group, version = parse_group_tag(tag, trains)
+        for name in trains[group]:
+            state = "published already" if published(name, str(version)) else "**to publish**"
+            lines.append(f"| {group} | {name} | {version} | {state} |")
+    return "\n".join(lines) + "\n"
+
+
+def triggers_runs(tag: str) -> bool:
+    """Whether pushing this crate tag starts workflows (release.yml, docker.yml, pages.yml)."""
+    return tag.startswith(f"{BINARY_CRATE}-v") or tag.startswith(MANUAL_TAG_PREFIXES)
+
+
+def runs_of(repo: str, tag: str) -> list[dict]:
+    listed = subprocess.run(
+        ["gh", "run", "list", "--repo", repo, "--branch", tag, "--event", "push", "--limit", "20",
+         "--json", "workflowName,url,status,conclusion"],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    return json.loads(listed or "[]")
+
+
+def report(root: pathlib.Path, tags: list[str], repo: str, runs=None, wait: float = 180,
+           sleep=time.sleep, clock=time.monotonic) -> str:
+    """What a run released, as Markdown: each crate with its links, the runs its tags started
+    (looked for up to `wait` seconds) and what is still to check."""
+    runs = runs or (lambda tag: runs_of(repo, tag))
+    trains = groups(root)
+    url = f"https://github.com/{repo}"
+    lines = ["| Crate | Version | crates.io | GitHub release |", "| --- | --- | --- | --- |"]
+    started: dict[str, list[dict]] = {}
+    for tag in tags:
+        group, version = parse_group_tag(tag, trains)
+        for name in trains[group]:
+            crate = crate_tag(name, version)
+            lines.append(f"| {name} | {version} | [crates.io](https://crates.io/crates/{name}/{version}) | "
+                         f"[{crate}]({url}/releases/tag/{crate}) |")
+            if triggers_runs(crate):
+                started[crate] = []
+    deadline = clock() + wait
+    while True:
+        for crate in started:
+            if not started[crate]:
+                started[crate] = runs(crate)
+        if all(started.values()) or clock() >= deadline:
+            break
+        sleep(15)
+    lines += ["", "Started by the tags:", ""]
+    for crate, found in started.items():
+        if not found:
+            lines.append(f"- `{crate}`: no run found yet; look under Actions for the tag")
+        for run in found:
+            lines.append(f"- `{crate}`: [{run.get('workflowName')}]({run.get('url')}) ({run.get('status')})")
+    cli = [crate for crate in started if crate.startswith(f"{BINARY_CRATE}-v")]
+    lines += ["", "Still to check:", ""]
+    if cli:
+        lines.append(f"- the `Release` run of `{cli[0]}` ends green: its last job, *binaries uploaded*, fails unless "
+                     "an archive of every planned target reached the release, which stays a draft until then")
+        lines.append(f"- the `docker` run of `{cli[0]}` pushed the image")
+    lines.append("- the manual and the schemas: the `pages` run on `main` that the tags dispatch")
+    return "\n".join(lines) + "\n"
 
 
 # ─── publishing ───────────────────────────────────────────────────────────────
@@ -725,16 +933,22 @@ def publish_command(names: list[str], dry_run: bool) -> list[str]:
     return command
 
 
-def publish(root: pathlib.Path, group: str, metadata: dict, dry_run: bool, published=None) -> list[str]:
-    """Publish every crate of `group` not yet in the registry, with one `cargo publish`; returns it.
+def publish(root: pathlib.Path, group: str | list[str], metadata: dict, dry_run: bool, published=None) -> list[str]:
+    """Publish every crate of `group` (one or several) not yet in the registry, with one
+    `cargo publish`; returns the command.
 
     A crate already on crates.io at its version is left out, so a run that failed partway is re-run
-    as it is. `dry_run` runs the same command with `--dry-run`: packaged and verified, nothing sent.
+    as it is. `dry_run` runs the same command with `--dry-run`: packaged and verified, nothing sent,
+    each crate verified against the others' packages (so a group's dependents against the line's
+    libs when the run releases both).
     """
     published = published or is_published
     workspace = crates(root)
+    trains = groups(root)
+    names = [name for each in ([group] if isinstance(group, str) else group) for name in trains[each]]
+    group = " + ".join([group] if isinstance(group, str) else group)
     pending = []
-    for name in publish_order(metadata, groups(root)[group]):
+    for name in publish_order(metadata, names):
         version = workspace[name].version
         if published(name, version):
             print(f"{name} {version} is on crates.io already; skipped")
@@ -964,9 +1178,45 @@ def main(argv: list[str]) -> int:
     check.add_argument("--line-ref", help="the release branch ref (default origin/release/X.Y)")
     check.add_argument("--report", action="store_true",
                        help="a rehearsal: print what would refuse the tag as a warning and exit 0")
+    check.add_argument("--releasing", action="append", default=[],
+                       help="a group released before this one by the same run")
+
+    line = commands.add_parser("check-line")
+    line.add_argument("--ref", required=True)
+    line.add_argument("--ref-type", default="branch")
+
+    pend = commands.add_parser("pending")
+    pend.add_argument("--metadata", required=True)
+    pend.add_argument("--group", help="only this group")
+
+    waiter = commands.add_parser("wait-checks")
+    waiter.add_argument("--repo", required=True)
+    waiter.add_argument("--branch", required=True, help="the branch whose rules name the required checks")
+    waiter.add_argument("--sha", required=True)
+    waiter.add_argument("--minutes", type=float, required=True)
+    waiter.add_argument("--interval", type=float, default=30)
+
+    summ = commands.add_parser("summary")
+    summ.add_argument("--tag", action="append", required=True)
+    summ.add_argument("--sha", required=True)
+
+    group_tag = commands.add_parser("group-tag")
+    group_tag.add_argument("--tag", required=True)
+    group_tag.add_argument("--sha", required=True)
+    group_tag.add_argument("--note", required=True)
+    group_tag.add_argument("--remote", default="origin")
+    group_tag.add_argument("--tagger-name", required=True)
+    group_tag.add_argument("--tagger-email", required=True)
+
+    reported = commands.add_parser("report")
+    reported.add_argument("--tag", action="append", required=True)
+    reported.add_argument("--repo", required=True)
+
+    button = commands.add_parser("made-by-button")
+    button.add_argument("--tag", required=True)
 
     publish_cmd = commands.add_parser("publish")
-    publish_cmd.add_argument("--group", required=True)
+    publish_cmd.add_argument("--group", action="append", required=True)
     publish_cmd.add_argument("--metadata", required=True)
     publish_cmd.add_argument("--dry-run", action="store_true")
 
@@ -997,9 +1247,9 @@ def main(argv: list[str]) -> int:
     setter.add_argument("crate")
     setter.add_argument("version")
 
-    for sub in (check, publish_cmd, release, pre, setter):
+    for sub in (check, publish_cmd, release, pre, setter, pend, summ, group_tag, button, reported):
         sub.add_argument("--root", type=pathlib.Path, default=ROOT)
-    for sub in (check, pre):
+    for sub in (check, pre, pend):
         sub.add_argument("--output", help="append the results here ($GITHUB_OUTPUT)")
     args = parser.parse_args(argv)
 
@@ -1012,6 +1262,7 @@ def main(argv: list[str]) -> int:
                     read_check_runs(pathlib.Path(args.check_runs).read_text()),
                     json.loads(pathlib.Path(args.metadata).read_text()),
                     args.line_ref,
+                    releasing=frozenset(args.releasing),
                 )
             except Refused as refusal:
                 if not args.report:
@@ -1019,6 +1270,33 @@ def main(argv: list[str]) -> int:
                 print(f"::warning::the tag would be refused: {refusal}")
                 group, version = parse_group_tag(args.tag, groups(args.root.resolve()))
             write_outputs(args.output, {"group": group, "version": str(version), "line": line_text(version.line)})
+        elif args.command == "check-line":
+            line = check_line(args.ref, args.ref_type)
+            print(f"releasing {args.ref} ({line_text(line)}.x)")
+        elif args.command == "pending":
+            found = pending(args.root.resolve(), json.loads(pathlib.Path(args.metadata).read_text()), args.group)
+            tags = [f"{group}-v{version}" for group, version in found]
+            print("pending: " + (", ".join(tags) if tags else "nothing"))
+            write_outputs(args.output, {"tags": " ".join(tags)})
+        elif args.command == "wait-checks":
+            def gh_json(*call: str) -> str:
+                return subprocess.run(["gh", "api", *call], check=True, capture_output=True, text=True).stdout
+
+            wait_checks(
+                lambda: json.loads(gh_json(f"repos/{args.repo}/rules/branches/{args.branch}") or "[]"),
+                lambda: read_check_runs(gh_json("--paginate", f"repos/{args.repo}/commits/{args.sha}/check-runs?per_page=100",
+                                                "--jq", ".check_runs[]")),
+                args.sha, args.minutes, interval=args.interval,
+            )
+        elif args.command == "summary":
+            print(summary(args.root.resolve(), args.tag, args.sha), end="")
+        elif args.command == "group-tag":
+            push_group_tag(args.root.resolve(), args.tag, args.sha, (args.tagger_name, args.tagger_email), args.note,
+                           args.remote)
+        elif args.command == "report":
+            print(report(args.root.resolve(), args.tag, args.repo), end="")
+        elif args.command == "made-by-button":
+            print("true" if made_by_button(args.root.resolve(), args.tag) else "false")
         elif args.command == "publish":
             publish(args.root.resolve(), args.group, json.loads(pathlib.Path(args.metadata).read_text()), args.dry_run)
         elif args.command == "tag-and-release":

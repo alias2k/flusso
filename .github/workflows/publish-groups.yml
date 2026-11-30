@@ -1,0 +1,251 @@
+name: publish groups
+
+# The one publish of the release groups (docs/src/contribute/releasing.md), called
+# by both ways a release starts, so they run the same checks and the same publish:
+#
+#   release-line.yml  the button: every group a line has pending, in dependency
+#                     order, with the group tags pushed here, behind one approval.
+#   publish.yml       a group tag pushed by hand: that group alone.
+#
+# The rules are .github/scripts/release_groups.py.
+#
+#   verify    `check-tag` for each group at the commit, before any tag or upload:
+#             on the line, the manifests at that version, nothing of it made from
+#             another commit, the version rules, the line's required checks
+#             passed, every dependency group on crates.io or released earlier in
+#             this run, and no dependency group holding an unreleased change. Then
+#             the run page lists every crate and version about to be published.
+#   rehearse  A dry run (`dry-run`): the same `cargo publish`, with `--dry-run`,
+#             in no environment, with no registry or App token.
+#   publish   In the `release` environment, the only job that sees
+#             CARGO_REGISTRY_TOKEN, and that waits for one approval by an owner
+#             of the organization (its required reviewers). With
+#             `push-group-tags`, it pushes each group tag first, as the release
+#             App, carrying the button's trailer (publish.yml leaves such a tag to
+#             this run); then one `cargo publish` for every crate not on crates.io
+#             yet, a dependency before its dependents. Re-running publishes only
+#             what is missing and never moves a tag.
+#   tag       The per-crate tags, one push each as the release App, so Docker,
+#             the binaries and the manual follow; a GitHub release per crate
+#             (flusso-cli's a draft release.yml publishes once its binaries are
+#             in). Then the run page lists what was released, the runs the tags
+#             started and what is still to check.
+
+on:
+  workflow_call:
+    inputs:
+      tags:
+        description: The group tags to release (`libs-v0.19.1 cli-v0.19.1`), space-separated, each after the groups it depends on.
+        required: true
+        type: string
+      sha:
+        description: The commit they release.
+        required: true
+        type: string
+      line-ref:
+        description: The ref the commit must be on (a dry run over an open bump pull request); empty is `origin/release/X.Y`.
+        required: false
+        type: string
+        default: ""
+      dry-run:
+        description: Verify in report mode and rehearse the publish; no tag, no upload, no environment.
+        required: false
+        type: boolean
+        default: false
+      push-group-tags:
+        description: Push the group tags before publishing (the button); a hand-pushed tag exists already.
+        required: false
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  verify:
+    name: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      checks: read
+    steps:
+      # Branches and tags with fetch-depth 0: the line's history.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: ./.github/actions/pinned-rust
+
+      - name: Check every group
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAGS: ${{ inputs.tags }}
+          SHA: ${{ inputs.sha }}
+          LINE_REF: ${{ inputs.line-ref }}
+          REPORT: ${{ inputs.dry-run && '--report' || '' }}
+        run: |
+          set -euo pipefail
+          read -ra tags <<< "$TAGS"
+          version="${tags[0]##*-v}"
+          line="release/${version%.*}"
+          # The rules a pull request into the line must pass, and the commit's
+          # check runs. A line without rules, or a missing check, refuses.
+          gh api "repos/$GITHUB_REPOSITORY/rules/branches/$line" > "$RUNNER_TEMP/rules.json" \
+            || echo '[]' > "$RUNNER_TEMP/rules.json"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$SHA/check-runs?per_page=100" \
+            --jq '.check_runs[]' > "$RUNNER_TEMP/check-runs.json"
+          cargo metadata --no-deps --format-version 1 > "$RUNNER_TEMP/metadata.json"
+          before=()
+          for tag in "${tags[@]}"; do
+            python3 .github/scripts/release_groups.py check-tag --tag "$tag" --sha "$SHA" \
+              --rules "$RUNNER_TEMP/rules.json" --check-runs "$RUNNER_TEMP/check-runs.json" \
+              --metadata "$RUNNER_TEMP/metadata.json" ${LINE_REF:+--line-ref "$LINE_REF"} $REPORT "${before[@]}"
+            before+=(--releasing "${tag%-v*}")
+          done
+          {
+            if [ -n "$REPORT" ]; then echo "### A rehearsal would publish"; else echo "### About to publish"; fi
+            echo
+            python3 .github/scripts/release_groups.py summary $(printf -- '--tag %s ' "${tags[@]}") --sha "$SHA"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  rehearse:
+    name: rehearse the publish (dry run)
+    needs: verify
+    if: inputs.dry-run
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+
+      - uses: ./.github/actions/pinned-rust
+
+      - name: cargo publish --dry-run
+        env:
+          TAGS: ${{ inputs.tags }}
+        run: |
+          set -euo pipefail
+          read -ra tags <<< "$TAGS"
+          cargo metadata --no-deps --format-version 1 > "$RUNNER_TEMP/metadata.json"
+          python3 .github/scripts/release_groups.py publish $(for tag in "${tags[@]}"; do printf -- '--group %s ' "${tag%-v*}"; done) \
+            --metadata "$RUNNER_TEMP/metadata.json" --dry-run
+
+  publish:
+    name: publish to crates.io
+    needs: verify
+    if: ${{ !inputs.dry-run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      # Only for the group tags; the token never reaches the publish step.
+      - name: Generate GitHub App token
+        id: app-token
+        if: inputs.push-group-tags
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.RELEASE_PLZ_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_PLZ_APP_PRIVATE_KEY }}
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: ./.github/actions/pinned-rust
+
+      # Annotated, made by the App's bot user, one push each, carrying the
+      # button's trailer: their publish.yml runs see it and publish nothing.
+      - name: Push the group tags
+        if: inputs.push-group-tags
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP: ${{ steps.app-token.outputs.app-slug }}
+          TAGS: ${{ inputs.tags }}
+          SHA: ${{ inputs.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          bot="${APP}[bot]"
+          id=$(gh api "users/${bot}" --jq .id)
+          header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git config --local http.https://github.com/.extraheader "$header"
+          trap 'git config --local --unset-all http.https://github.com/.extraheader' EXIT
+          for tag in $TAGS; do
+            python3 .github/scripts/release_groups.py group-tag --tag "$tag" --sha "$SHA" \
+              --tagger-name "$bot" --tagger-email "${id}+${bot}@users.noreply.github.com" \
+              --note "Released by the \"Release a line\" workflow: $RUN_URL"
+          done
+
+      - name: Publish the groups
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          TAGS: ${{ inputs.tags }}
+        run: |
+          set -euo pipefail
+          cargo metadata --no-deps --format-version 1 > "$RUNNER_TEMP/metadata.json"
+          python3 .github/scripts/release_groups.py publish $(for tag in $TAGS; do printf -- '--group %s ' "${tag%-v*}"; done) \
+            --metadata "$RUNNER_TEMP/metadata.json"
+
+  tag:
+    name: tag the crates and create the releases
+    needs: [verify, publish]
+    if: ${{ !inputs.dry-run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # The pushes and releases use the App's token; the workflow token only
+    # lists the runs the tags started.
+    permissions:
+      actions: read
+    steps:
+      # The release App (repository variable RELEASE_PLZ_APP_CLIENT_ID, secret
+      # RELEASE_PLZ_APP_PRIVATE_KEY; the App needs contents: write). Its pushes
+      # start workflows, the workflow token's do not.
+      - name: Generate GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.RELEASE_PLZ_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_PLZ_APP_PRIVATE_KEY }}
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+          token: ${{ steps.app-token.outputs.token }}
+
+      - name: Push the per-crate tags and create the releases
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP: ${{ steps.app-token.outputs.app-slug }}
+          TAGS: ${{ inputs.tags }}
+          SHA: ${{ inputs.sha }}
+        run: |
+          set -euo pipefail
+          bot="${APP}[bot]"
+          id=$(gh api "users/${bot}" --jq .id)
+          for tag in $TAGS; do
+            python3 .github/scripts/release_groups.py tag-and-release \
+              --group "${tag%-v*}" --version "${tag##*-v}" --sha "$SHA" \
+              --tagger-name "$bot" --tagger-email "${id}+${bot}@users.noreply.github.com"
+          done
+
+      - name: Say what was released
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAGS: ${{ inputs.tags }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### Released"
+            echo
+            python3 .github/scripts/release_groups.py report $(printf -- '--tag %s ' $TAGS) --repo "$GITHUB_REPOSITORY"
+          } >> "$GITHUB_STEP_SUMMARY"

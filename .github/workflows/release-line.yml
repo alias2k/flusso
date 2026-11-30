@@ -1,0 +1,247 @@
+name: Release a line
+
+# The button (docs/src/contribute/releasing.md): Actions → "Release a line" →
+# Run workflow, pick the release branch under "Use workflow from", Run. Nothing
+# is typed: the line is the branch the run is on. Or:
+#
+#   gh workflow run release-line.yml --ref release/0.19
+#
+# It does, in order, and stops with a message at the first thing that is not
+# right, having changed nothing it can't stand behind:
+#
+#   1. The run is on a `release/X.Y` branch (`check_line`); anything else (main,
+#      a work branch, a tag) stops it, saying what to pick.
+#   2. An open bump pull request (`release-bump/X.Y`) is merged once its required
+#      checks passed, as the release App (a bypass actor of the line's ruleset
+#      for pull requests only); the merge must be of the head whose checks were
+#      read, so a bump refreshed meanwhile stops the run. Then the required
+#      checks on the line's commit are waited for (WAIT_MINUTES).
+#   3. The groups whose manifest version there is not finished (`pending`: a crate
+#      not on crates.io, or without its crate tag or its GitHub release), in
+#      dependency order. None: the run says so and ends green.
+#   4. publish-groups.yml, the publish a hand-pushed tag runs too: every check
+#      before any tag, the run page listing what is about to be published, one
+#      approval by an owner of the organization, the group tags, one
+#      `cargo publish`, the per-crate tags, and what was released.
+#
+# Pressing it again continues where a run stopped: a published crate is skipped,
+# a tag is kept where it is and never moved. `dry-run` merges nothing, tags
+# nothing, uploads nothing and asks no approval: it checks the bump pull request's
+# head when one is open (else the line's tip), in report mode, and runs the
+# publish with `--dry-run`.
+#
+# The workflow file and scripts are the line's own: the tooling on a line is what
+# releases that line, so a fix to it is backported to each maintained line. The
+# `release` environment's deployment rules must allow `release/*`.
+
+on:
+  workflow_dispatch:
+    inputs:
+      group:
+        description: Release only this group; `all` is every group with something to release.
+        required: false
+        type: choice
+        options: [all, libs, cli, query]
+        default: all
+      dry-run:
+        description: Rehearse only, from the bump pull request's head if one is open; merges, tags and publishes nothing.
+        required: false
+        type: boolean
+        default: false
+
+run-name: ${{ inputs.dry-run && 'Rehearse' || 'Release' }} ${{ github.ref_name }}${{ inputs.group != 'all' && format(' ({0})', inputs.group) || '' }}
+
+# One run per line at a time; a second press waits for the first and then finds
+# what is left (most often nothing). Never cancelled: a run cut short mid-publish
+# is finished by the next press.
+concurrency:
+  group: release-line-${{ github.ref_name }}
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  # How long to wait for the bump pull request's checks, then the merge's.
+  WAIT_MINUTES: 120
+
+jobs:
+  prepare:
+    name: merge the bump and find what is pending
+    runs-on: ubuntu-latest
+    timeout-minutes: 270
+    permissions:
+      contents: read
+      checks: read
+      pull-requests: read
+      actions: read
+    outputs:
+      tags: ${{ steps.pending.outputs.tags }}
+      sha: ${{ steps.commit.outputs.sha }}
+      line-ref: ${{ steps.commit.outputs.line-ref }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Check the line
+        run: python3 .github/scripts/release_groups.py check-line --ref "$GITHUB_REF_NAME" --ref-type "$GITHUB_REF_TYPE"
+
+      - name: Find the bump pull request
+        id: bump
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LINE: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          found=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "release-bump/${LINE#release/}" --base "$LINE" \
+            --state open --json number,headRefOid,url --jq '.[0] // empty')
+          if [ -n "$found" ]; then
+            {
+              echo "number=$(jq -r .number <<< "$found")"
+              echo "head=$(jq -r .headRefOid <<< "$found")"
+              echo "url=$(jq -r .url <<< "$found")"
+            } >> "$GITHUB_OUTPUT"
+            echo "open bump pull request: $(jq -r .url <<< "$found")"
+          else
+            echo "no open bump pull request into $LINE"
+          fi
+
+      # A hand-pushed group tag of this line still publishing would race this
+      # run for the same versions.
+      - name: No hand-pushed tag publishing this line
+        if: ${{ !inputs.dry-run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LINE: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          busy=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow publish.yml --limit 100 \
+            --json status,headBranch,url \
+            --jq "[.[] | select(.status != \"completed\" and (.headBranch | test(\"-v${LINE#release/}[.]\")))] | map(.headBranch + \" \" + .url) | .[]")
+          if [ -n "$busy" ]; then
+            echo "::error::a hand-pushed tag of $LINE is still publishing; wait for it to end, then press the button again: $busy"
+            exit 1
+          fi
+
+      - name: Generate GitHub App token
+        id: app-token
+        if: ${{ !inputs.dry-run && steps.bump.outputs.number }}
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.RELEASE_PLZ_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_PLZ_APP_PRIVATE_KEY }}
+
+      - name: Wait for the bump pull request's checks
+        if: ${{ !inputs.dry-run && steps.bump.outputs.number }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LINE: ${{ github.ref_name }}
+          HEAD: ${{ steps.bump.outputs.head }}
+        run: |
+          python3 .github/scripts/release_groups.py wait-checks --repo "$GITHUB_REPOSITORY" \
+            --branch "$LINE" --sha "$HEAD" --minutes "$WAIT_MINUTES"
+
+      # The merge commit keeps GitHub's "Merge pull request #N from …" title,
+      # which the bump reads to link each change to its pull request.
+      - name: Merge the bump pull request
+        id: merge
+        if: ${{ !inputs.dry-run && steps.bump.outputs.number }}
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          NUMBER: ${{ steps.bump.outputs.number }}
+          HEAD: ${{ steps.bump.outputs.head }}
+        run: |
+          set -euo pipefail
+          if ! merged=$(gh api -X PUT "repos/$GITHUB_REPOSITORY/pulls/$NUMBER/merge" \
+              -f merge_method=merge -f sha="$HEAD" --jq .sha); then
+            echo "::error::the bump pull request #$NUMBER could not be merged at ${HEAD:0:12} (refreshed since its checks were read, or the App may not merge into the line); press the button again"
+            exit 1
+          fi
+          echo "sha=$merged" >> "$GITHUB_OUTPUT"
+          echo "merged #$NUMBER as $merged"
+
+      - name: Pick the commit
+        id: commit
+        env:
+          LINE: ${{ github.ref_name }}
+          DRY_RUN: ${{ inputs.dry-run }}
+          MERGED: ${{ steps.merge.outputs.sha }}
+          HEAD: ${{ steps.bump.outputs.head }}
+        run: |
+          set -euo pipefail
+          git fetch --force origin "+refs/heads/$LINE:refs/remotes/origin/$LINE"
+          if [ -n "$MERGED" ]; then
+            sha="$MERGED"; line_ref=""
+          elif [ "$DRY_RUN" = true ] && [ -n "$HEAD" ]; then
+            bump="release-bump/${LINE#release/}"
+            git fetch --force origin "+refs/heads/$bump:refs/remotes/origin/$bump"
+            sha="$HEAD"; line_ref="origin/$bump"
+          else
+            sha=$(git rev-parse "origin/$LINE"); line_ref=""
+          fi
+          git fetch --force origin "$sha"
+          git checkout --quiet --detach "$sha"
+          printf 'sha=%s\nline-ref=%s\n' "$sha" "$line_ref" >> "$GITHUB_OUTPUT"
+          echo "releasing from $sha"
+
+      - name: Wait for the line's checks
+        if: ${{ !inputs.dry-run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LINE: ${{ github.ref_name }}
+          SHA: ${{ steps.commit.outputs.sha }}
+        run: |
+          python3 .github/scripts/release_groups.py wait-checks --repo "$GITHUB_REPOSITORY" \
+            --branch "$LINE" --sha "$SHA" --minutes "$WAIT_MINUTES"
+
+      - uses: ./.github/actions/pinned-rust
+
+      - name: What is pending
+        id: pending
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GROUP: ${{ inputs.group }}
+        run: |
+          set -euo pipefail
+          cargo metadata --no-deps --format-version 1 > "$RUNNER_TEMP/metadata.json"
+          only=()
+          if [ "$GROUP" != all ]; then only=(--group "$GROUP"); fi
+          python3 .github/scripts/release_groups.py pending --metadata "$RUNNER_TEMP/metadata.json" \
+            "${only[@]}" --output "$GITHUB_OUTPUT"
+
+      - name: Summary
+        env:
+          LINE: ${{ github.ref_name }}
+          SHA: ${{ steps.commit.outputs.sha }}
+          TAGS: ${{ steps.pending.outputs.tags }}
+          MERGED: ${{ steps.merge.outputs.sha }}
+          BUMP: ${{ steps.bump.outputs.url }}
+          DRY_RUN: ${{ inputs.dry-run }}
+        run: |
+          {
+            echo "### $LINE at \`${SHA:0:12}\`"
+            echo
+            if [ -n "$MERGED" ]; then echo "- merged the bump pull request: $BUMP"; fi
+            if [ "$DRY_RUN" = true ] && [ -n "$BUMP" ]; then echo "- rehearsing the open bump pull request's head: $BUMP"; fi
+            if [ -n "$TAGS" ]; then
+              echo "- to release, in this order: \`${TAGS// /\`, \`}\`"
+            else
+              echo "- **nothing to release**: every group's version here is on crates.io, tagged and released"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    needs: prepare
+    if: needs.prepare.outputs.tags != ''
+    uses: ./.github/workflows/publish-groups.yml
+    permissions:
+      contents: read
+      checks: read
+      actions: read
+    with:
+      tags: ${{ needs.prepare.outputs.tags }}
+      sha: ${{ needs.prepare.outputs.sha }}
+      line-ref: ${{ needs.prepare.outputs.line-ref }}
+      dry-run: ${{ inputs.dry-run }}
+      push-group-tags: true
+    secrets: inherit
