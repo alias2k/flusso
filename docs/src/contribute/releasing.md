@@ -25,7 +25,7 @@ release-plz decides each train's bump on its own, so a release PR can take libs 
 1. On `main`, bump **every** train's manifests to that minor's `.0`: each crate's `version`, the `[workspace.dependencies]` requirements (`"0.19"`), the derive's exact pin in `sdk/query/Cargo.toml` (`=0.19.0`), and `Cargo.lock`. Bumping only the lagging train would leave `main` on two minors.
 2. release-plz regenerates the PR. A manifest version already above the one on crates.io is kept: release-plz only writes its changelog entry.
 
-`.github/scripts/check-release-trains.py` enforces the rule in CI's `scripts` job, reading the trains from `release-plz.toml`. It fails when a train's crates differ in version, when two trains differ in `major.minor`, or when a publishable crate is in no train. So the release PR fails until step 1 lands.
+`.github/scripts/check-release-trains.py` enforces the rule in `clippy + tests`' build job, on every run, reading the trains from `release-plz.toml`. It fails when a train's crates differ in version, when two trains differ in `major.minor`, or when a publishable crate is in no train. So the release PR fails until step 1 lands.
 
 ## Getting a libs fix into the binaries
 

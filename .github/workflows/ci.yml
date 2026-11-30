@@ -18,11 +18,12 @@ env:
 jobs:
   # `clippy + tests` runs in parts (issue #444; docs/src/contribute/testing.md):
   #
-  #   plan     Docs-only? Read-side scope? The parts and their filters
+  #   plan     Code changed? Read-side scope? The parts and their filters
   #            (.github/scripts/test-parts.py, the one home of the split).
   #   build    Builds every test binary once into a nextest archive, checks the
-  #            parts hold each test of the run exactly once, uploads it. On a
-  #            docs-only change, runs only what reads the changed docs.
+  #            parts hold each test of the run exactly once, uploads it. Checks
+  #            the release trains share a minor and the lock holds. When no
+  #            code changed, only those two checks.
   #   lint     fmt, clippy, the two `cargo check`s, the hash-seed guard, doc
   #            links.
   #   doctests The workspace doctests, on the build job's cache.
@@ -43,52 +44,40 @@ jobs:
     name: "tests: plan"
     runs-on: ubuntu-latest
     outputs:
-      docs_only: ${{ steps.change.outputs.docs_only }}
-      cargo: ${{ steps.change.outputs.cargo }}
-      nextest_packages: ${{ steps.change.outputs.nextest_packages }}
-      nextest_filter: ${{ steps.change.outputs.nextest_filter }}
-      doc_packages: ${{ steps.change.outputs.doc_packages }}
-      read_side_only: ${{ steps.scope.outputs.read_side_only }}
+      run: ${{ steps.change.outputs.run }}
+      packages: ${{ steps.change.outputs.packages }}
+      tests: ${{ steps.change.outputs.tests }}
+      archive: ${{ steps.change.outputs.archive }}
+      crates: ${{ steps.change.outputs.crates }}
+      lock_check: ${{ steps.change.outputs.lock_check }}
       parts: ${{ steps.parts.outputs.parts }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 2
 
-      # A docs-only pull request (issue #402) skips what documentation can't
-      # break; `clippy + tests` still reports, and this job's summary says what
-      # was skipped. `fetch-depth: 2` gives the merge commit's base for the diff.
-      - name: Docs-only?
+      # Each job runs only when the part of the repo it checks changed
+      # (issues #402, #518; the rule: .github/scripts/change_class.py). Here:
+      # which crates are affected (the parts run only their tests, plus any
+      # test that reads a changed file), and whether a manifest changed.
+      # `clippy + tests` reports either way; this job's summary lists every
+      # changed file's place and each job, run or skipped, with why.
+      # `fetch-depth: 2` gives a pull request's merge commit its base.
+      - name: What changed?
         id: change
         uses: ./.github/actions/change-class
         with:
           job: test
 
-      # PRs confined to the query release train (sdk/query, sdk/query-derive,
-      # dev/query-e2e — see release-plz.toml) skip the Postgres/OpenSearch e2e
-      # suites those paths can't break (test-parts.py's READ_SIDE_SCOPE);
-      # everything else, and every push to main, runs the full set. Decided
-      # from the PR's own file list (REST, paginated — `gh pr view --json
-      # files` caps at 100 files). Fails open: any file outside those trees
-      # means the full run.
-      - name: Decide e2e scope
-        id: scope
-        if: github.event_name == 'pull_request' && steps.change.outputs.docs_only != 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          files=$(gh api "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --paginate --jq '.[].filename')
-          if [ -n "$files" ] && ! printf '%s\n' "$files" | grep -qvE '^(sdk/query|sdk/query-derive|dev/query-e2e)/'; then
-            echo "read_side_only=true" >> "$GITHUB_OUTPUT"
-          fi
-
+      # Scoped to the affected crates (every crate when `packages` is unset).
       - name: The parts
         id: parts
         env:
-          READ_SIDE_ONLY: ${{ steps.scope.outputs.read_side_only }}
+          PACKAGES: ${{ steps.change.outputs.packages }}
+          TESTS: ${{ steps.change.outputs.tests }}
         run: |
           set -euo pipefail
-          python3 .github/scripts/test-parts.py matrix ${READ_SIDE_ONLY:+--read-side-only} >>"$GITHUB_OUTPUT"
+          python3 .github/scripts/test-parts.py matrix ${PACKAGES:+--packages "$PACKAGES" --tests "$TESTS"} >>"$GITHUB_OUTPUT"
 
   build:
     name: "tests: build (archive)"
@@ -99,39 +88,63 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # Shared with the postgres-matrix legs (postgres-matrix.yml). A docs-only
-      # run builds little: it must never be saved as the build cache. The key
+      # Shared with the postgres-matrix legs (postgres-matrix.yml). The key
       # `test` is the one the single `clippy + tests` job saved under, so the
       # cache `main` already holds keeps serving until Cargo.lock changes.
       - uses: ./.github/actions/rust-test-setup
-        if: needs.plan.outputs.docs_only != 'true' || needs.plan.outputs.cargo == 'true'
+        if: needs.plan.outputs.run != 'false'
         with:
           shared-key: test
-          save-if: ${{ github.ref == 'refs/heads/main' && needs.plan.outputs.docs_only != 'true' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      # Every test binary of the workspace, built once; the parts run them.
+      # No crate is affected but a Cargo.toml or Cargo.lock changed (only
+      # workspace members' versions moved): the toolchain alone, for the lock
+      # check.
+      - name: Install Rust (lock check only)
+        if: needs.plan.outputs.run == 'false' && needs.plan.outputs.lock_check == 'true'
+        uses: ./.github/actions/pinned-rust
+
+      # The release trains (release-plz.toml's version_groups) share
+      # `major.minor`: a release PR that leaves one on the old minor fails here
+      # until main bumps it.
+      - name: Check the release trains share a minor
+        run: python3 .github/scripts/check-release-trains.py
+
+      # The workspace resolves with the committed lock and every exact pin
+      # (`=x.y.z`) holds, without compiling: a stale lock or an unsatisfiable
+      # requirement fails here.
+      - name: Check the workspace resolves with its lock
+        if: needs.plan.outputs.lock_check != 'false'
+        run: cargo metadata --format-version 1 --locked >/dev/null
+
+      # The test binaries of the packages that run (every package unless the
+      # plan names them), built once; the parts run them.
       - name: Build the test binaries (nextest archive)
-        if: needs.plan.outputs.docs_only != 'true'
-        run: cargo nextest archive --workspace --archive-file "$RUNNER_TEMP/nextest-archive.tar.zst"
+        if: needs.plan.outputs.run != 'false'
+        env:
+          ARCHIVE: ${{ needs.plan.outputs.archive }}
+        run: cargo nextest archive ${ARCHIVE:---workspace} --archive-file "$RUNNER_TEMP/nextest-archive.tar.zst"
 
-      # Lists the run (`--run-ignored all`, under the read-side scope when it
-      # applies) and each part: every test must be in exactly one part, or this
-      # names it and says where to add its binary. Writes the count the
-      # `clippy + tests` verdict holds the parts' JUnit reports to.
+      # Lists the run (`--run-ignored all`, scoped as the plan's parts are)
+      # and each part: every test must be in exactly one part, or this names it
+      # and says where to add its binary. Writes the count the `clippy + tests`
+      # verdict holds the parts' JUnit reports to.
       - name: Check the parts hold every test once
         id: check
-        if: needs.plan.outputs.docs_only != 'true'
+        if: needs.plan.outputs.run != 'false'
         env:
-          READ_SIDE_ONLY: ${{ needs.plan.outputs.read_side_only }}
+          PACKAGES: ${{ needs.plan.outputs.packages }}
+          TESTS: ${{ needs.plan.outputs.tests }}
+          ARCHIVE: ${{ needs.plan.outputs.archive }}
         run: |
-          .github/scripts/test-parts.py check ${READ_SIDE_ONLY:+--read-side-only} \
-            --summary "$GITHUB_STEP_SUMMARY" --output "$GITHUB_OUTPUT" -- --workspace
+          .github/scripts/test-parts.py check ${PACKAGES:+--packages "$PACKAGES" --tests "$TESTS"} \
+            --summary "$GITHUB_STEP_SUMMARY" --output "$GITHUB_OUTPUT" -- ${ARCHIVE:---workspace}
 
       # Already zstd-compressed (about 1 GB). Kept 7 days, so "Re-run failed
       # jobs" can re-run a part that flaked within a working week; artifact
       # storage is free on a public repository and expires on its own.
       - name: Upload the archive
-        if: needs.plan.outputs.docs_only != 'true'
+        if: needs.plan.outputs.run != 'false'
         uses: actions/upload-artifact@v7
         with:
           name: nextest-archive
@@ -140,41 +153,10 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-      # Docs-only: only the tests that read the changed files (the selection
-      # lives in change_class.py's DOC_TESTS), and clippy (its doc lints read a
-      # README compiled with `include_str!`), the doctests and the doc links of
-      # each crate whose compiled README changed.
-      - name: Test what reads the changed docs
-        if: needs.plan.outputs.docs_only == 'true' && needs.plan.outputs.nextest_filter != ''
-        env:
-          PACKAGES: ${{ needs.plan.outputs.nextest_packages }}
-          FILTER: ${{ needs.plan.outputs.nextest_filter }}
-        run: cargo nextest run --profile ci $PACKAGES -E "$FILTER"
-
-      - name: Clippy, doctests and doc links of the crates whose README changed
-        if: needs.plan.outputs.docs_only == 'true' && needs.plan.outputs.doc_packages != ''
-        env:
-          PACKAGES: ${{ needs.plan.outputs.doc_packages }}
-        run: |
-          set -euo pipefail
-          for package in $PACKAGES; do
-            cargo clippy -p "$package"
-            cargo test --doc -p "$package"
-            RUSTDOCFLAGS="-D warnings" cargo doc -p "$package" --no-deps --document-private-items
-          done
-
-      - name: Upload the docs-only test report
-        if: always() && needs.plan.outputs.docs_only == 'true'
-        uses: actions/upload-artifact@v7
-        with:
-          name: nextest-junit-docs-only
-          path: target/nextest/ci/junit.xml
-          if-no-files-found: ignore
-
   lint:
     name: "tests: lint (fmt, clippy, checks, doc links)"
     needs: plan
-    if: needs.plan.outputs.docs_only != 'true'
+    if: needs.plan.outputs.run != 'false' && needs.plan.outputs.crates != 'false'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -227,7 +209,7 @@ jobs:
   doctests:
     name: "tests: doctests"
     needs: plan
-    if: needs.plan.outputs.docs_only != 'true'
+    if: needs.plan.outputs.run != 'false' && needs.plan.outputs.crates != 'false'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -244,7 +226,7 @@ jobs:
   tests:
     name: "tests: ${{ matrix.part.name }}"
     needs: [plan, build]
-    if: needs.plan.outputs.docs_only != 'true'
+    if: needs.plan.outputs.run != 'false' && needs.plan.outputs.parts != '[]'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -295,8 +277,8 @@ jobs:
       # it: `env!("CARGO_BIN_EXE_flusso")` and `CARGO_TARGET_TMPDIR` are paths
       # baked in at compile time. `--run-ignored all` includes the `#[ignore]`d
       # container-backed e2e tests; the `ci` profile gives them retries, test
-      # groups and a longer timeout. A part may hold no test under the
-      # read-side scope.
+      # groups and a longer timeout. A part may hold no test of the affected
+      # crates.
       - name: Test
         env:
           FILTER: ${{ matrix.part.filter }}
@@ -327,7 +309,8 @@ jobs:
     name: clippy + tests
     needs: [plan, build, lint, doctests, tests]
     # Runs whatever the parts did: a failed, cancelled or skipped part is red
-    # here, except the jobs a docs-only change skips (all but plan and build).
+    # here, except the jobs skipped when no crate is affected (all but plan
+    # and build).
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -336,7 +319,7 @@ jobs:
           sparse-checkout: .github/scripts
 
       - name: Download the parts' test reports
-        if: needs.plan.outputs.docs_only != 'true'
+        if: needs.plan.outputs.run != 'false'
         uses: actions/download-artifact@v8
         with:
           pattern: nextest-junit-*
@@ -355,14 +338,27 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+
+      # Runs only when what it checks changed (change_class.py); otherwise
+      # every step below is skipped and the job is green, with why in its
+      # summary.
+      - name: Changed?
+        id: change
+        uses: ./.github/actions/change-class
+        with:
+          job: manual
 
       - uses: taiki-e/install-action@v2
+        if: steps.change.outputs.run != 'false'
         with:
           tool: mdbook@0.5.4,lychee
 
       # mdBook logs a failed `{{#include}}` as ERROR yet exits 0; the Pages
       # build refuses such a book (build-manuals.sh), so refuse it here first.
       - name: Build the book
+        if: steps.change.outputs.run != 'false'
         run: |
           set -euo pipefail
           NO_COLOR=1 mdbook build docs 2>&1 | tee mdbook.log
@@ -375,12 +371,14 @@ jobs:
       # external URLs are not the book's responsibility and would make the job
       # flaky.
       - name: Check internal links and anchors
+        if: steps.change.outputs.run != 'false'
         run: lychee --offline --include-fragments --root-dir "$PWD/docs/book" 'docs/book/**/*.html'
 
       # The README, crate docs, rustdoc, and plugin skills deep-link into the
       # published manual by absolute URL. Each must land on a page in this build
       # (issue #117: every one of them 404'd before the restructure).
       - name: Check the repo's deep links into the manual
+        if: steps.change.outputs.run != 'false'
         run: .github/scripts/check-manual-links.sh docs/book
 
   scripts:
@@ -388,6 +386,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+
+      # Runs only when what it checks changed (change_class.py); otherwise
+      # every step below is skipped and the job is green, with why in its
+      # summary.
+      - name: Changed?
+        id: change
+        uses: ./.github/actions/change-class
+        with:
+          job: scripts
 
       # Stdlib only, no Docker: the benchmark scripts over a snapshot of
       # the real `main` history, review-ab's stamp and table
@@ -398,20 +407,15 @@ jobs:
       # summary and nightly issue (test_postgres_matrix.py, issue #348), and
       # the reproducible-seed guard over recorded `cargo tree` output
       # (test_check_ahash_seed.py, issue #355; the guard itself runs in
-      # `test`), and the docs-only rule against this checkout
-      # (test_change_class.py, issue #402), and the split of `clippy + tests`
+      # `test`), and the rule of which job runs for a change, against this
+      # checkout (test_change_class.py, issues #402, #518), and the split of `clippy + tests`
       # into parts with its guards (test_test_parts.py, issue #444), and the
       # guard that the release trains share a minor
       # (test_check_release_trains.py), each picked up by the `test_*.py`
       # pattern.
       - name: Test the CI scripts
+        if: steps.change.outputs.run != 'false'
         run: python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
-
-      # The release trains share `major.minor` (release-plz.toml's
-      # version_groups); a release PR that leaves one train on the old minor
-      # fails here until main bumps it.
-      - name: Check the release trains share a minor
-        run: python3 .github/scripts/check-release-trains.py
 
   # flusso's alert rules and the Helm chart, with promtool and helm from
   # their Docker images (Docker is on the runner; nothing to install): the
@@ -422,7 +426,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+
+      # Runs only when what it checks changed (change_class.py); otherwise
+      # every step below is skipped and the job is green, with why in its
+      # summary.
+      - name: Changed?
+        id: change
+        uses: ./.github/actions/change-class
+        with:
+          job: alerts
+
       - name: Check the alert rules and the chart
+        if: steps.change.outputs.run != 'false'
         run: bash .github/scripts/check-alerts.sh
 
   fuzz:
@@ -433,8 +450,10 @@ jobs:
         with:
           fetch-depth: 2
 
-      # Docs-only pull requests skip the rest (issue #402).
-      - name: Docs-only?
+      # Runs only when what it checks changed (change_class.py); otherwise
+      # every step below is skipped and the job is green, with why in its
+      # summary.
+      - name: Changed?
         id: change
         uses: ./.github/actions/change-class
         with:
@@ -450,20 +469,20 @@ jobs:
       # every run with no code change. Bump this date once a later nightly is
       # confirmed to compile the fuzz target again.
       - name: Install Rust (nightly)
-        if: steps.change.outputs.docs_only != 'true'
+        if: steps.change.outputs.run != 'false'
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: nightly-2026-07-22
 
       - name: Install cargo-fuzz
-        if: steps.change.outputs.docs_only != 'true'
+        if: steps.change.outputs.run != 'false'
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-fuzz
 
       # Saved from `main` only; pull requests restore it (issue #444).
       - name: Cache build artifacts
-        if: steps.change.outputs.docs_only != 'true'
+        if: steps.change.outputs.run != 'false'
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: libs/2-adapters/source-postgres/fuzz
@@ -480,7 +499,7 @@ jobs:
       # which isn't installed and whose static crt is incompatible with the ASan
       # the fuzzer needs ("sanitizer is incompatible with statically linked libc").
       - name: Fuzz pgoutput decoder (60s)
-        if: steps.change.outputs.docs_only != 'true'
+        if: steps.change.outputs.run != 'false'
         working-directory: libs/2-adapters/source-postgres
         run: cargo +nightly-2026-07-22 fuzz run pgoutput_decode --target x86_64-unknown-linux-gnu -- -max_total_time=60
 
@@ -508,8 +527,10 @@ jobs:
         with:
           fetch-depth: 2
 
-      # Docs-only pull requests skip the rest (issue #402).
-      - name: Docs-only?
+      # Runs only when what it checks changed (change_class.py); otherwise
+      # every step below is skipped and the job is green, with why in its
+      # summary.
+      - name: Changed?
         id: change
         uses: ./.github/actions/change-class
         with:
@@ -518,18 +539,18 @@ jobs:
       # The pinned toolchain only: another one beside it would change the
       # cache key on every stable release (issue #444).
       - name: Install Rust
-        if: steps.change.outputs.docs_only != 'true'
+        if: steps.change.outputs.run != 'false'
         uses: ./.github/actions/pinned-rust
 
       # Saved from `main` only; pull requests restore it (issue #444).
       - name: Cache build artifacts
-        if: steps.change.outputs.docs_only != 'true'
+        if: steps.change.outputs.run != 'false'
         uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check the CLI
-        if: steps.change.outputs.docs_only != 'true'
+        if: steps.change.outputs.run != 'false'
         run: cargo check -p flusso-cli --locked
 
   designer-frontend:
@@ -540,15 +561,17 @@ jobs:
         with:
           fetch-depth: 2
 
-      # Docs-only pull requests skip the rest (issue #402).
-      - name: Docs-only?
+      # Runs only when what it checks changed (change_class.py); otherwise
+      # every step below is skipped and the job is green, with why in its
+      # summary.
+      - name: Changed?
         id: change
         uses: ./.github/actions/change-class
         with:
           job: designer
 
       - name: Install Node
-        if: steps.change.outputs.docs_only != 'true'
+        if: steps.change.outputs.run != 'false'
         uses: actions/setup-node@v7
         with:
           node-version: 22
@@ -556,17 +579,17 @@ jobs:
           cache-dependency-path: apps/design/frontend/package-lock.json
 
       - name: Install deps
-        if: steps.change.outputs.docs_only != 'true'
+        if: steps.change.outputs.run != 'false'
         working-directory: apps/design/frontend
         run: npm ci
 
       - name: Format check
-        if: steps.change.outputs.docs_only != 'true'
+        if: steps.change.outputs.run != 'false'
         working-directory: apps/design/frontend
         run: npm run format:check
 
       - name: Lint
-        if: steps.change.outputs.docs_only != 'true'
+        if: steps.change.outputs.run != 'false'
         working-directory: apps/design/frontend
         run: npm run lint -- --max-warnings 0
 
@@ -574,7 +597,7 @@ jobs:
       # catalog, and every locale must define the same key set — so a new feature
       # can't ship UI without its translations. See scripts/check-i18n.mjs.
       - name: Check translations are complete
-        if: steps.change.outputs.docs_only != 'true'
+        if: steps.change.outputs.run != 'false'
         working-directory: apps/design/frontend
         run: npm run check:i18n
 
@@ -582,7 +605,7 @@ jobs:
       # name box applies its name, the rename chips) under Node's own test
       # runner, which strips the types.
       - name: Test the frontend model
-        if: steps.change.outputs.docs_only != 'true'
+        if: steps.change.outputs.run != 'false'
         working-directory: apps/design/frontend
         run: npm test
 
@@ -591,12 +614,12 @@ jobs:
       # fail if it drifts from what's committed — a reproducible `npm ci` + Vite
       # build yields identical (content-hashed) output for the same source.
       - name: Build the SPA
-        if: steps.change.outputs.docs_only != 'true'
+        if: steps.change.outputs.run != 'false'
         working-directory: apps/design/frontend
         run: npm run build
 
       - name: Check the committed dist is up to date
-        if: steps.change.outputs.docs_only != 'true'
+        if: steps.change.outputs.run != 'false'
         run: |
           if ! git diff --quiet -- apps/design/dist; then
             echo "::error::apps/design/dist is stale — run 'npm --prefix apps/design/frontend ci && npm --prefix apps/design/frontend run build' and commit the result."

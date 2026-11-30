@@ -39,7 +39,16 @@ permissions:
 # If there's a prerelease-style suffix to the version, then the release(s)
 # will be marked as a prerelease.
 on:
+  # On a pull request only `dist plan` runs; it reads the manifests, the lock and
+  # dist's config. The one job gated by a `paths:` filter instead of
+  # .github/actions/change-class: dist's generated `plan` job feeds outputs to
+  # conditions downstream, which a skipped step would leave empty.
   pull_request:
+    paths:
+      - "dist-workspace.toml"
+      - "**/Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/release.yml"
   push:
     tags:
       # Hand-narrowed from dist's default '**[0-9]+.[0-9]+.[0-9]+*'. flusso-cli is
