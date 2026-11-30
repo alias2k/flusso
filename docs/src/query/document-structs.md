@@ -128,8 +128,8 @@ A root and a fragment accept the same types at the same fields, with two excepti
 | `short` / `integer` / `long` | `i16` / `i32` / `i64` | `Number<kind::Short \| Integer \| Long>` |
 | `float` / `double` | `f32` / `f64`, or `Decimal` at a `double` | `Number<kind::Float \| Double>` |
 | `decimal` | `Decimal` (`decimal` feature) or `f64` | `Number<kind::Decimal>` |
-| `date` | `time::Date` or chrono's | `Date` |
-| `timestamp` | `time::OffsetDateTime` or chrono's | `Date` |
+| `date` | `chrono::NaiveDate` (`chrono` feature) or `String` | `Date` |
+| `timestamp` | `chrono::DateTime<Utc>` or `NaiveDateTime` (`chrono` feature) or `String` | `Date` |
 | `binary` | `String` (base64) | `Binary` |
 | `json` | `serde_json::Value`, any `HashMap`/`BTreeMap<String, _>`, or a `Vec` of them; with `array: true`, see [Arrays](#arrays) | `Json`; none with `indexed: false` |
 | `map` | `HashMap<String, V>`, `BTreeMap<String, V>`, or a `#[derive(FlussoMap)]` struct | `TextMap` / `KeywordMap` / `NumberMap` / `DateMap` |
@@ -143,7 +143,7 @@ A root and a fragment accept the same types at the same fields, with two excepti
 | `ids` aggregate | `Vec<i64>` or `Vec<String>` | `Number` / `Keyword` |
 | `exists` aggregate | `bool` | `Bool` |
 
-Dates sit behind a feature so a caller picks `time` or `chrono` (or `String` for raw ISO-8601).
+Date types sit behind the `chrono` feature; `String` reads the raw ISO-8601 text without it.
 
 ### String alternatives
 

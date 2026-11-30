@@ -21,7 +21,7 @@ A root takes one `index`, one `config`, one `scope_mod` and one `context` (the t
 
 ## Index name and schema hash
 
-The resolved mapping's content hash is `SCHEMA_HASH`, the same hash `flusso build` writes into `flusso.lock` and the sink folds into the alias name. `User::INDEX` is the physical name `users_<hash>`, and `get`/`query` use it directly. A structural schema change rotates the hash and the mapping together, so the next `cargo build` regenerates the binding against the new index. Both consts are public for logging and admin.
+The resolved mapping's content hash is `SCHEMA_HASH`, the same hash `flusso build` writes into `flusso.lock` and the sink folds into the alias name. `User::INDEX` is the index name (`users`) and `User::physical_index()` the physical name `users_<hash>`, which `get`/`query` address directly. A structural schema change rotates the hash and the mapping together, so the next `cargo build` regenerates the binding against the new index. Both consts are public for logging and admin.
 
 The convenience alias (`users`) is for clients that don't recompile against the schema; a derived binding doesn't need it.
 
