@@ -32,8 +32,9 @@
 # train releases: land a `fix(cli): adopt …` commit appending a line to
 # apps/cli/ADOPTIONS.md (docker/dist build in-tree from the tag checkout, so
 # any cli release carries main-tip libs). `flusso-dev-search-api`,
-# `flusso-query-e2e`, `flusso-bench` and `flusso-test-postgres` are
-# publish = false in their manifests, so release-plz skips them automatically.
+# `flusso-query-e2e`, `flusso-query-manual`, `flusso-bench` and
+# `flusso-test-postgres` are publish = false in their manifests, so release-plz
+# skips them automatically.
 
 [workspace]
 # Surface accidental SemVer breakage as a note in the release PR.

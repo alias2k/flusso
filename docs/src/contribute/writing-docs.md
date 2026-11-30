@@ -25,6 +25,16 @@ CI does the same on every PR and also asserts that every `alias2k.github.io/flus
 
 When a page moves, add an `[output.html.redirect]` entry in `docs/book.toml` and update `CLAUDE.md`'s pointers and any plugin skill naming the old path; `agent_docs_paths.rs` fails the build on a dangling repo path.
 
+### Rust examples in the query manual
+
+Every Rust block in `docs/src/query/` is compiled code. It lives in `dev/query-manual/tests/manual/<page>.rs`, between `// ANCHOR: <name>` and `// ANCHOR_END: <name>`, flush left (mdBook keeps the indentation of included lines), and the page includes it:
+
+```text
+\{{#include ../../../dev/query-manual/tests/manual/sorting.rs:builder}}
+```
+
+The examples compile against that crate's own `flusso.toml`, the manual's example store; an example needing a field the store lacks adds it there. One that talks to a cluster sits in a function nothing calls. `cargo nextest run -p flusso-query-manual` compiles them all and fails on a Rust block that isn't such an include, unless the guard's `ALLOWED` list names it with its reason (generated code shown as signatures, the shape of a library type).
+
 ## Where the book is published
 
 The Pages site serves the book twice. The root, `alias2k.github.io/flusso/`, is `docs/` as of the newest release tag of any train; `/main/` is `docs/` as of `main`, with a banner saying it is unreleased and `noindex`. A docs change shows up under `/main/` when it merges and at the root with the next release.
