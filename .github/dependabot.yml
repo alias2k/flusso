@@ -43,7 +43,7 @@ updates:
           - "*"
     ignore:
       # flusso's own crates: path dependencies with minor-precision requirements that
-      # release-plz owns (release-plz.toml, "three independent trains"). Dependabot
+      # the release process owns (release-groups.toml, three release groups). Dependabot
       # already skips path and renamed dependencies; this keeps it that way.
       - dependency-name: flusso-*
     # reqwest stays on 0.12 for now (root Cargo.toml); issue #218 moves it to 0.13,

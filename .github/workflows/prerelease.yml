@@ -1,0 +1,146 @@
+name: prerelease
+
+# Nightly and candidate builds (docs/src/contribute/releasing.md). Nothing goes to
+# crates.io; the crates are used as a git dependency instead.
+#
+#   main          `nightly`: once a day, unless its pre-release is already built
+#                 from main's tip (published, holding its assets), or on a
+#                 dispatch with `force`. The Docker image `nightly` and binaries
+#                 on the rolling pre-release `flusso-cli-v<version>-nightly`.
+#   release/X.Y   a candidate: on every push. The Docker image `X.Y-rc` and
+#                 binaries on the rolling pre-release `flusso-cli-v<next patch>-rc`.
+#
+# The builds are the release ones, called with the pre-release version:
+# release.yml (dist) uploads into a draft, `<tag>-next`; docker-image.yml (shared
+# with docker.yml) runs only once the binaries are in. Only when both passed does
+# `publish` replace the channel's earlier pre-release with the draft, so a failed
+# build leaves the previous one in place, and the next run builds again. The
+# pre-release's tag is created with the workflow token, which starts no workflow,
+# and never matches the stable `flusso-cli-vX.Y.Z` triggers of docker.yml,
+# release.yml or pages.yml. GitHub never marks a pre-release as the latest release.
+
+on:
+  schedule:
+    - cron: "41 2 * * *"
+  push:
+    branches: ["release/**"]
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Build even when this commit's pre-release is already built.
+        type: boolean
+        default: false
+
+concurrency:
+  group: prerelease-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  plan:
+    name: plan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      build: ${{ steps.plan.outputs.build }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      draft: ${{ steps.plan.outputs.draft }}
+      docker_tags: ${{ steps.plan.outputs.docker_tags }}
+      stale: ${{ steps.plan.outputs.stale }}
+      channel: ${{ steps.plan.outputs.channel }}
+    steps:
+      # Tags come with fetch-depth 0: the last nightly's commit, and which
+      # versions of the line are released.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: What to build
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          FORCE: ${{ inputs.force && '--force' || '' }}
+        run: |
+          python3 .github/scripts/release_groups.py prerelease \
+            --ref "$GITHUB_REF" --sha "$GITHUB_SHA" $FORCE --output "$GITHUB_OUTPUT"
+          cat "$GITHUB_OUTPUT"
+
+  # A fresh draft to build into; one an earlier failed run left is deleted
+  # (drafts have no tag yet).
+  draft:
+    name: draft
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Make the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          DRAFT: ${{ needs.plan.outputs.draft }}
+          CHANNEL: ${{ needs.plan.outputs.channel }}
+        run: |
+          set -euo pipefail
+          gh release delete "$DRAFT" --yes 2>/dev/null || true
+          if [ "$CHANNEL" = nightly ]; then
+            notes="The nightly build of \`main\` at ${GITHUB_SHA}. Unreleased: not on crates.io, may change or break."
+          else
+            notes="A release candidate of \`${GITHUB_REF_NAME}\` at ${GITHUB_SHA}. Not released yet: not on crates.io."
+          fi
+          gh release create "$DRAFT" --draft --prerelease --target "$GITHUB_SHA" --title "$TAG" --notes "$notes"
+
+  binaries:
+    needs: [plan, draft]
+    uses: ./.github/workflows/release.yml
+    permissions:
+      contents: write
+    with:
+      tag: ${{ needs.plan.outputs.tag }}
+      version: ${{ needs.plan.outputs.version }}
+      upload-to: ${{ needs.plan.outputs.draft }}
+
+  docker:
+    needs: [plan, binaries]
+    uses: ./.github/workflows/docker-image.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      version: ${{ needs.plan.outputs.version }}
+      tags: ${{ needs.plan.outputs.docker_tags }}
+      environment: prerelease
+      sha-tag: false
+    secrets: inherit
+
+  # Every build passed: the earlier pre-releases of this channel go, and the
+  # draft becomes the pre-release under its tag, made at this commit. Only the
+  # moment between the two steps has no pre-release.
+  publish:
+    name: publish the pre-release
+    needs: [plan, binaries, docker]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Replace the pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          DRAFT: ${{ needs.plan.outputs.draft }}
+          STALE: ${{ needs.plan.outputs.stale }}
+        run: |
+          set -euo pipefail
+          for old in $STALE "$TAG"; do
+            gh release delete "$old" --cleanup-tag --yes 2>/dev/null \
+              || gh api -X DELETE "repos/$GH_REPO/git/refs/tags/$old" 2>/dev/null \
+              || true
+          done
+          gh release edit "$DRAFT" --tag "$TAG" --target "$GITHUB_SHA" --draft=false --prerelease --latest=false

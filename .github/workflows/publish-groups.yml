@@ -1,0 +1,349 @@
+name: publish groups
+
+# The one publish of the release groups (docs/src/contribute/releasing.md), called
+# by both ways a release starts, so they run the same checks and the same publish:
+#
+#   release-line.yml  the button: every group a line has pending, in dependency
+#                     order, with the group tags pushed here, behind one approval.
+#   publish.yml       a group tag pushed by hand: that group alone.
+#
+# The rules are .github/scripts/release_groups.py. Each job holds only what it
+# needs; `test_release_workflows.py` pins it.
+#
+#   verify     `check-tag` for each group at the commit, before anything: on the
+#              line, the manifests at that version, nothing of it made from
+#              another commit, the version rules, the line's required checks
+#              passed, every dependency group on crates.io or released earlier
+#              in this run, and no dependency group holding an unreleased change.
+#              Then the crates left to publish (`publish-plan`), and the run page
+#              lists every crate and version about to be published. Read-only.
+#   rehearse   `cargo publish --dry-run` over those crates: each packaged and
+#              built from its package as crates.io would get it, build scripts
+#              and all, with no secret in the job. Always; for a dry run it is all.
+#   publish    In the `release` environment, the only job that sees
+#              CARGO_REGISTRY_TOKEN, and that waits for one approval by an owner
+#              of the organization (its required reviewers). It runs one thing
+#              from the repository: `cargo publish --no-verify` over the crates
+#              `verify` named (packaging runs no build script; the build was
+#              `rehearse`'s), with the credential provider pinned so no
+#              `.cargo/config.toml` can name another, and the toolchain named by
+#              the workflow. Right before it, each crate is looked up on
+#              crates.io: one already there from this commit is skipped (a re-run
+#              of this job finishes a partial publish), from another commit stops
+#              the run. No App key, no Python, no repository script.
+#   tag        As the release App (environment `release-app`): the group tags
+#              (with `push-group-tags`, carrying the button's trailer so
+#              publish.yml leaves them to this run), the per-crate tags, one push
+#              each, so Docker, the binaries and the manual follow, and a GitHub
+#              release per crate (flusso-cli's a draft release.yml publishes once
+#              its binaries are in). Then the run page lists what was released,
+#              the runs the tags started and what is still to check.
+#   aftermath  Only when something failed: which crates are on crates.io, which
+#              tags exist, and the recovery for this case.
+
+on:
+  workflow_call:
+    inputs:
+      tags:
+        description: The group tags to release (`libs-v0.19.1 cli-v0.19.1`), space-separated, each after the groups it depends on.
+        required: true
+        type: string
+      sha:
+        description: The commit they release.
+        required: true
+        type: string
+      line-ref:
+        description: The ref the commit must be on (a dry run over an open bump pull request); empty is `origin/release/X.Y`.
+        required: false
+        type: string
+        default: ""
+      dry-run:
+        description: Verify in report mode and rehearse the publish; no tag, no upload, no environment.
+        required: false
+        type: boolean
+        default: false
+      push-group-tags:
+        description: Push the group tags (the button); a hand-pushed tag exists already.
+        required: false
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  verify:
+    name: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      checks: read
+    outputs:
+      crates: ${{ steps.plan.outputs.crates }}
+      versions: ${{ steps.plan.outputs.versions }}
+    steps:
+      # Branches and tags with fetch-depth 0: the line's history.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: ./.github/actions/pinned-rust
+
+      - name: Check every group
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAGS: ${{ inputs.tags }}
+          SHA: ${{ inputs.sha }}
+          LINE_REF: ${{ inputs.line-ref }}
+          REPORT: ${{ inputs.dry-run && '--report' || '' }}
+        run: |
+          set -euo pipefail
+          read -ra tags <<< "$TAGS"
+          version="${tags[0]##*-v}"
+          line="release/${version%.*}"
+          # The rules a pull request into the line must pass, and the commit's
+          # check runs. A line without rules, or a missing check, refuses.
+          gh api "repos/$GITHUB_REPOSITORY/rules/branches/$line" > "$RUNNER_TEMP/rules.json" \
+            || echo '[]' > "$RUNNER_TEMP/rules.json"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$SHA/check-runs?per_page=100" \
+            --jq '.check_runs[]' > "$RUNNER_TEMP/check-runs.json"
+          cargo metadata --no-deps --format-version 1 > "$RUNNER_TEMP/metadata.json"
+          before=()
+          for tag in "${tags[@]}"; do
+            python3 .github/scripts/release_groups.py check-tag --tag "$tag" --sha "$SHA" \
+              --rules "$RUNNER_TEMP/rules.json" --check-runs "$RUNNER_TEMP/check-runs.json" \
+              --metadata "$RUNNER_TEMP/metadata.json" ${LINE_REF:+--line-ref "$LINE_REF"} $REPORT "${before[@]}"
+            before+=(--releasing "${tag%-v*}")
+          done
+
+      - name: The crates to publish
+        id: plan
+        env:
+          TAGS: ${{ inputs.tags }}
+          SHA: ${{ inputs.sha }}
+          DRY_RUN: ${{ inputs.dry-run }}
+        run: |
+          set -euo pipefail
+          read -ra tags <<< "$TAGS"
+          python3 .github/scripts/release_groups.py publish-plan \
+            $(for tag in "${tags[@]}"; do printf -- '--group %s ' "${tag%-v*}"; done) \
+            --metadata "$RUNNER_TEMP/metadata.json" --output "$GITHUB_OUTPUT"
+          {
+            if [ "$DRY_RUN" = true ]; then echo "### A release would publish"; else echo "### About to publish"; fi
+            echo
+            python3 .github/scripts/release_groups.py summary $(printf -- '--tag %s ' "${tags[@]}") --sha "$SHA"
+            if ! grep -q '^crates=.' "$GITHUB_OUTPUT"; then
+              echo
+              echo "Every crate is on crates.io already: the approval only lets the tags and releases be made."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  rehearse:
+    name: rehearse the publish, holding no secret
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+
+      - uses: ./.github/actions/pinned-rust
+
+      # One command for every crate: cargo (1.90 on) verifies each against the
+      # others' packages, so a dependent builds against what this run publishes.
+      - name: cargo publish --dry-run
+        env:
+          CRATES: ${{ needs.verify.outputs.crates }}
+        run: |
+          set -euo pipefail
+          if [ -z "$CRATES" ]; then echo "nothing left to publish"; exit 0; fi
+          args=()
+          for crate in $CRATES; do args+=(-p "$crate"); done
+          cargo publish --dry-run "${args[@]}"
+
+  publish:
+    name: publish to crates.io
+    needs: [verify, rehearse]
+    if: ${{ !inputs.dry-run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    environment: release
+    permissions:
+      contents: read
+    env:
+      # rust-toolchain.toml's channel, set here so cargo runs as `cargo +<channel>`
+      # and nothing in the checkout picks the toolchain; a guard test keeps the two equal.
+      RUST_CHANNEL: "1.95.0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+
+      - name: Install the pinned toolchain
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_CHANNEL" --profile minimal --no-self-update
+
+      # Asked of crates.io itself, here, right before the upload: a re-run of this
+      # job alone ("Re-run failed jobs") keeps `verify`'s list from before, and
+      # cargo stops at a crate already on crates.io. Each crate already there must
+      # have been packaged from this commit (its `.cargo_vcs_info.json`), else
+      # the run stops: a version is made of one commit. Any answer from crates.io
+      # but "there" or "not there" stops it too. Then `cargo publish --no-verify`
+      # over the rest: packaging alone (cargo's docs: the build that runs build
+      # scripts is the verify step, which `rehearse` ran without this token). The
+      # credential provider is set here, so no `.cargo/config.toml` can hand the
+      # token to a program of its own.
+      - name: cargo publish --no-verify
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_CREDENTIAL_PROVIDER: cargo:token
+          CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS: cargo:token
+          VERSIONS: ${{ needs.verify.outputs.versions }}
+          SHA: ${{ inputs.sha }}
+          INDEX: https://index.crates.io
+          DOWNLOAD: https://static.crates.io/crates
+        run: |
+          set -euo pipefail
+          args=()
+          skipped=()
+          for pair in $VERSIONS; do
+            name="${pair%@*}"
+            version="${pair##*@}"
+            case "$name" in flusso-?*) ;; *) echo "::error::not a flusso crate: $pair"; exit 1 ;; esac
+            case "$version" in [0-9]*.[0-9]*.[0-9]*) ;; *) echo "::error::not a version: $pair"; exit 1 ;; esac
+            code=$(curl -sS --retry 3 -o "$RUNNER_TEMP/index" -w '%{http_code}' "$INDEX/${name:0:2}/${name:2:2}/$name")
+            case "$code" in
+              404) args+=(-p "$name"); continue ;;
+              200) ;;
+              *) echo "::error::crates.io's index answered HTTP $code for $name; nothing was published, re-run this job"; exit 1 ;;
+            esac
+            listed=$(jq -r --arg v "$version" 'select(.vers == $v) | .vers' "$RUNNER_TEMP/index")
+            if [ -z "$listed" ]; then args+=(-p "$name"); continue; fi
+            curl -sSfL --retry 3 -o "$RUNNER_TEMP/crate" "$DOWNLOAD/$name/$name-$version.crate"
+            made=$(tar -xzOf "$RUNNER_TEMP/crate" "$name-$version/.cargo_vcs_info.json" | jq -r '.git.sha1')
+            if [ "$made" != "$SHA" ]; then
+              echo "::error::$name $version is on crates.io from ${made:0:12}, not from ${SHA:0:12}: a version is made of one commit, so this one is finished by the next patch (releasing.md)"
+              exit 1
+            fi
+            skipped+=("$name $version")
+          done
+          {
+            for crate in "${skipped[@]}"; do echo "- skipped $crate: on crates.io already, from this commit"; done
+            if [ "${#args[@]}" -eq 0 ]; then echo "- nothing left to publish"; fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "${#args[@]}" -eq 0 ]; then echo "every crate is on crates.io already"; exit 0; fi
+          cargo +"$RUST_CHANNEL" publish --no-verify "${args[@]}"
+
+  tag:
+    name: tag the crates and create the releases
+    needs: [verify, publish]
+    if: ${{ !inputs.dry-run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: release-app
+    # The pushes and releases use the App's token; the workflow token only
+    # lists the runs the tags started.
+    permissions:
+      actions: read
+    steps:
+      # The release App (repository variable RELEASE_PLZ_APP_CLIENT_ID, its key
+      # in the `release-app` environment; the App needs contents: write). Its
+      # pushes start workflows, the workflow token's do not. Minted here, with
+      # nothing to wait for between it and its uses.
+      - name: Generate GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.RELEASE_PLZ_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_PLZ_APP_PRIVATE_KEY }}
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+          fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token }}
+
+      # Annotated, made by the App's bot user, one push each, carrying the
+      # button's trailer: their publish.yml runs see it and publish nothing.
+      - name: Push the group tags
+        if: inputs.push-group-tags
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP: ${{ steps.app-token.outputs.app-slug }}
+          TAGS: ${{ inputs.tags }}
+          SHA: ${{ inputs.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          bot="${APP}[bot]"
+          id=$(gh api "users/${bot}" --jq .id)
+          for tag in $TAGS; do
+            python3 .github/scripts/release_groups.py group-tag --tag "$tag" --sha "$SHA" \
+              --tagger-name "$bot" --tagger-email "${id}+${bot}@users.noreply.github.com" \
+              --note "Released by the \"Release a line\" workflow: $RUN_URL"
+          done
+
+      - name: Push the per-crate tags and create the releases
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP: ${{ steps.app-token.outputs.app-slug }}
+          TAGS: ${{ inputs.tags }}
+          SHA: ${{ inputs.sha }}
+        run: |
+          set -euo pipefail
+          bot="${APP}[bot]"
+          id=$(gh api "users/${bot}" --jq .id)
+          for tag in $TAGS; do
+            python3 .github/scripts/release_groups.py tag-and-release \
+              --group "${tag%-v*}" --version "${tag##*-v}" --sha "$SHA" \
+              --tagger-name "$bot" --tagger-email "${id}+${bot}@users.noreply.github.com"
+          done
+
+      - name: Say what was released
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAGS: ${{ inputs.tags }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### Released"
+            echo
+            python3 .github/scripts/release_groups.py report $(printf -- '--tag %s ' $TAGS) --repo "$GITHUB_REPOSITORY"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  aftermath:
+    name: what a failed release left
+    needs: [verify, rehearse, publish, tag]
+    if: ${{ failure() && !inputs.dry-run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+          fetch-depth: 0
+
+      - name: Which crates and tags exist, and how to finish
+        env:
+          TAGS: ${{ inputs.tags }}
+          SHA: ${{ inputs.sha }}
+        run: |
+          set -euo pipefail
+          version="${TAGS%% *}"; version="${version##*-v}"
+          line="release/${version%.*}"
+          tip=$(git ls-remote origin "refs/heads/$line" | cut -f1)
+          {
+            echo "### This release did not finish"
+            echo
+            python3 .github/scripts/release_groups.py aftermath $(printf -- '--tag %s ' $TAGS) --sha "$SHA" --tip "${tip:-unknown}"
+          } >> "$GITHUB_STEP_SUMMARY"
