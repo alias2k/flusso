@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.1](https://github.com/alias2k/flusso/compare/flusso-query-derive-v0.19.0...flusso-query-derive-v0.19.1) - 2026-12-01
+
+### Fixed
+
+- *(query)* SortBuilder::by takes a bare direction of the caller's own type ([#527](https://github.com/alias2k/flusso/pull/527))
+
+### Other
+
+- *(query)* the SortBuilder examples are checked, a direction of your own included ([#528](https://github.com/alias2k/flusso/pull/528))
+- *(query)* every Rust example in the query manual is compiled code ([#528](https://github.com/alias2k/flusso/pull/528))
+- *(query)* the SortBuilder example is compiled code ([#520](https://github.com/alias2k/flusso/pull/520))
+
 ## [0.19.0](https://github.com/alias2k/flusso/compare/flusso-query-derive-v0.18.0...flusso-query-derive-v0.19.0) - 2026-11-30
 
 ### Fixed
