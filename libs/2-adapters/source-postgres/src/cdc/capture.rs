@@ -606,7 +606,8 @@ impl ChangeCapture for WalChangeCapture {
     }
 
     /// A position is a WAL LSN in Postgres's own text form (`0/16B3748`), what
-    /// `SELECT pg_current_wal_lsn()` returns.
+    /// a fence marker (`pg_logical_emit_message`) or `pg_current_wal_lsn()`
+    /// returns.
     fn parse_position(&self, text: &str) -> Result<SourcePosition> {
         Lsn::parse(text.trim())
             .map(|lsn| SourcePosition(lsn.as_u64()))
