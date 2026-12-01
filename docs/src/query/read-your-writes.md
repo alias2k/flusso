@@ -16,7 +16,7 @@ Reads still go straight to OpenSearch. The client asks flusso one thing only: to
 
 ## Reading the position
 
-The position comes from the database, after the commit. `flusso_query::position` has the statement and, behind a feature per driver, a helper that runs it:
+The position comes from the database, after the commit: the LSN of a small marker the statement writes to the WAL (the statements, and why, are in [The source position](../reference/source-postgres.md#the-source-position)). `flusso_query::position` has the statements and, behind a feature per driver, a helper that picks one and runs it:
 
 ```toml
 flusso-query = { version = "…", features = ["derive", "diesel-async"] }   # or "diesel"
@@ -30,7 +30,7 @@ flusso-query = { version = "…", features = ["derive", "diesel-async"] }   # or
 | --- | --- | --- |
 | Diesel | `diesel` | `position::diesel::current(&mut conn)?` |
 | diesel-async | `diesel-async` | `position::diesel_async::current(&mut conn).await?` |
-| anything else | none | run `position::CURRENT_SQL`, read one `text` column |
+| anything else | none | run `position::MARKER_FLUSH_SQL` on Postgres 17+, else `position::MARKER_SQL`; read one `text` column |
 
 Two rules, both easy to break without an error:
 

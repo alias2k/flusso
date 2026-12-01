@@ -1,8 +1,8 @@
 //! Fences: wait until a sink has caught up with a position a client read from
 //! the source, so the client can read its own write.
 //!
-//! A client commits, reads the source's own position (Postgres:
-//! `pg_current_wal_lsn()`), and asks a [`Fence`] to wait for it. The fence
+//! A client commits, reads the source's own position (Postgres: a fence
+//! marker, `pg_logical_emit_message`'s LSN), and asks a [`Fence`] to wait for it. The fence
 //! passes once every source commit at or before that position is, at the
 //! chosen sink (or at all of them), either **applied** (its flush returned: a
 //! fetch by id sees it) or **searchable** (a refresh covered

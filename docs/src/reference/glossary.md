@@ -40,6 +40,6 @@ The project's nouns, each with a pointer to the page that owns it.
 | **slot** | The Postgres logical replication slot flusso consumes. Its confirmed position is the resume point. | [Source: Postgres](source-postgres.md#capture) |
 | **slot lag** | Bytes between the WAL head and the slot's confirmed position. | [Metrics](metrics.md) |
 | **soft-delete** | A row marked deleted by a column or field rather than a `DELETE`; emits a tombstone. | [Filters and soft_delete](filters-and-soft-delete.md#soft_delete) |
-| **source position** | A point in the source's own change order, as a client reads it after a commit (Postgres: `pg_current_wal_lsn()`). What a fence waits for. | [Read your own writes](../operate/read-your-writes.md) |
+| **source position** | A point in the source's own change order, as a client reads it after a commit (Postgres: the LSN of a marker message written after it). What a fence waits for. | [Source: Postgres](source-postgres.md#the-source-position) |
 | **tombstone** | A `delete` operation for a document whose row was deleted, soft-deleted, or left the root filter set. | [Filters and soft_delete](filters-and-soft-delete.md) |
 | **type-first** | The schema's field grammar: `- <type>: <name>` plus siblings. | [Schema top-level keys](schema-top-level.md#fields) |

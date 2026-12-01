@@ -1109,7 +1109,8 @@ is the one concrete piece.
   `CONFIRM_BOUND` 5 s; an empty batch is still published and lands, keepalives move the horizon, a
   `backfill = false` lane lands).
 - **A fence only observes, per sink, at two levels (issue #136, ADR 0009).** A client reads the
-  **source position** after its commit (`pg_current_wal_lsn()`) and waits on the daemon's `Fence`
+  **source position** after its commit (the LSN of a non-transactional logical message it emits, the
+  **marker**; `pg_current_wal_lsn()` is the slow fallback, ADR 0009's last amendment) and waits on the daemon's `Fence`
   (`libs/3-daemon/src/fence.rs`; the CLI serves it as `GET /wait`) until a sink, or every sink, has
   every commit at or before it **applied** (its write and every earlier one returned) or **searchable** (a refresh covered
   it). Nothing is flushed or refreshed for a waiter. Four pieces,
@@ -1117,7 +1118,9 @@ is the one concrete piece.
   far a sink's lane landed (`Progress::lane(sink, Level::Applied | Searchable)`) into the source's
   terms. The Postgres `Positions` (`cdc/ack.rs`) reads it off the stamps plus a **horizon** (the LSN
   through which everything read is emitted: moved by the last change of a commit being emitted, and
-  by a keepalive or a filtered commit while nothing is buffered; seeded from the slot's
+  by a keepalive or a filtered commit while nothing is buffered (dropped otherwise), and by a
+  non-transactional logical message (any prefix; a transactional one moves nothing) under the same
+  guard, its move deferred until a held transaction is emitted, never dropped; seeded from the slot's
   `confirmed_flush_lsn`). `Before(o)` answers `o.fence_before`, **strictly below the oldest
   outstanding change's commit**, because the changes of one transaction share its commit LSN: a
   transaction split across batches is neither confirmed nor fenced until its last change has landed.
@@ -3645,8 +3648,11 @@ Nothing is spawned, so dropping the read stops it. Guards: `tests::fence` (stub 
 `tests::fence_pacing` (paused time: pacing, deadline, jitter spread over 500 clients), and
 `apps/cli`'s `fence_restart` e2e (the real binary stopped and restarted on one address, both
 levels; `flusso-query` is a path-only dev-dependency there).
-`position::CURRENT_SQL` is the statement; the `diesel`/`diesel-async` features add
-`position::{diesel,diesel_async}::current` (backend types only, no driver). Guarded by
+`position::MARKER_FLUSH_SQL` (Postgres 17+, `flush => true`) / `MARKER_SQL` emit the marker and return
+its LSN; `CURRENT_SQL` (`pg_current_wal_lsn()`) stays valid but waits for a keepalive on a quiet
+database. The `diesel`/`diesel-async` features add `position::{diesel,diesel_async}::current`
+(backend types only, no driver): `server_version_num` read once per process, the marker, and on its
+failure `pg_current_wal_lsn()` for the rest of the process (both failing returns the marker's error). Guarded by
 `tests::fence` (a local TCP stub standing in for both servers).
 
 **Read-time fields (issue #381, ADR 0011).** A root names a context type
