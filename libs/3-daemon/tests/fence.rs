@@ -20,6 +20,9 @@
 //!   all sinks times out, and passes once the sibling recovers.
 //! - **A commit visible later than its WAL** (issue #343): a fence never
 //!   reports applied for a commit flusso read before it was visible.
+//! - **A fence marker**: a position read with `flusso_query::position`'s
+//!   marker passes within [`MARKER_BOUND`] past another database's WAL, and is
+//!   the LSN the walsender sends; a role with only `LOGIN` may write one.
 //!
 //! Requires Docker. Ignored by default; run with:
 //!
@@ -433,6 +436,221 @@ async fn a_fence_never_covers_a_commit_read_before_it_was_visible() {
 
     let _ = stop.send(());
     deployment.await.unwrap().unwrap();
+}
+
+/// How long a fence on a marker may take with nothing but idle WAL after the
+/// commit: a write, a refresh and the marker's trip, never a keepalive away.
+const MARKER_BOUND: Duration = Duration::from_millis(500);
+
+/// A fence marker (`flusso_query::position`) is a position flusso is sent:
+/// a fence on it passes as soon as the commit before it is searchable, even
+/// with WAL flusso is never sent written in between (another database's, as
+/// Azure's `azure_sys` writes). The LSN the marker statement returns is the
+/// one the walsender sends, read here off a second `pgoutput` slot.
+///
+/// Contrast, the bug the marker fixes: `pg_current_wal_lsn()` read after that
+/// WAL names a position flusso hears of only at a later keepalive or commit.
+/// It is printed, not asserted: a stock Postgres here pings the walsender's
+/// client right after it reads the trailing WAL, so that fence passes in
+/// milliseconds too. The servers where it waits (seconds, measured in
+/// production) send no such ping, which a container doesn't reproduce.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Docker (starts Postgres and OpenSearch containers)"]
+async fn a_fence_on_a_marker_passes_past_wal_flusso_is_never_sent() {
+    let (_postgres, pg_port, pg_url) = start_postgres().await;
+    let pool = PgPoolOptions::new()
+        .max_connections(8)
+        .connect(&pg_url)
+        .await
+        .unwrap();
+    let (_opensearch, os_url) = start_opensearch().await;
+    exec(&pool, "CREATE TABLE things (id int PRIMARY KEY, name text)").await;
+    exec(
+        &pool,
+        "INSERT INTO things SELECT n, 'seed' FROM generate_series(1, 4) n",
+    )
+    .await;
+    exec(&pool, "CREATE PUBLICATION flusso FOR TABLE things").await;
+    exec(&pool, "CREATE DATABASE elsewhere").await;
+    let elsewhere = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&format!(
+            "{}/elsewhere",
+            pg_url.trim_end_matches("/postgres")
+        ))
+        .await
+        .unwrap();
+    exec(
+        &elsewhere,
+        "CREATE TABLE noise (id serial PRIMARY KEY, v text)",
+    )
+    .await;
+    exec(
+        &pool,
+        "SELECT pg_create_logical_replication_slot('probe', 'pgoutput')",
+    )
+    .await;
+    let marker_sql = marker_sql(&pool).await;
+
+    let (_gate, gated) = watch::channel(true);
+    let running = Daemon::new(
+        config(),
+        Arc::new(RealBackends {
+            pg_url: pg_url.clone(),
+            pg_port,
+            os_url: os_url.clone(),
+            audit: Arc::new(GatedSink {
+                open: gated.clone(),
+                others_open: gated,
+            }),
+            seeds: None,
+            seeds_refused: false,
+            primary_backfill: true,
+        }),
+    )
+    .start()
+    .await
+    .unwrap();
+    let fence = running.fence();
+    let status = running.status();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let deployment = tokio::spawn(running.run(async {
+        let _ = stopped.await;
+    }));
+    await_live(&status).await;
+    let client = Client {
+        pool: pool.clone(),
+        fence: fence.clone(),
+        http: reqwest::Client::new(),
+        os_url,
+    };
+    let warm = client.rename(4, "warm").await;
+    client.fence(&warm, FenceLevel::Searchable, PRIMARY).await;
+    sent_to(&pool, "flusso").await;
+
+    for round in 0..5 {
+        let name = format!("marked-{round}");
+        exec(
+            &pool,
+            &format!("UPDATE things SET name = '{name}' WHERE id = 1"),
+        )
+        .await;
+        exec(
+            &elsewhere,
+            "INSERT INTO noise (v) VALUES ('after the commit')",
+        )
+        .await;
+        let marker: String = sqlx::query_scalar(AssertSqlSafe(marker_sql))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let waited = client.fence(&marker, FenceLevel::Searchable, PRIMARY).await;
+        eprintln!("{marker_sql} -> {marker}: searchable after {waited:?}");
+        assert!(
+            waited < MARKER_BOUND,
+            "a fence on the marker {marker} took {waited:?}"
+        );
+        assert_eq!(client.search(&name).await, vec![1], "{name}");
+
+        let sent = sent_marker(&pool).await;
+        assert_eq!(
+            sent,
+            Some(lsn(&marker)),
+            "the marker statement returned {marker}; the walsender sent {}",
+            sent.map_or_else(|| "no marker".to_owned(), lsn_text)
+        );
+    }
+
+    exec(&pool, "UPDATE things SET name = 'unmarked' WHERE id = 2").await;
+    exec(
+        &elsewhere,
+        "INSERT INTO noise (v) VALUES ('after the commit')",
+    )
+    .await;
+    let current = client.position().await;
+    let waited = client
+        .fence(&current, FenceLevel::Searchable, PRIMARY)
+        .await;
+    eprintln!("pg_current_wal_lsn() -> {current}: searchable after {waited:?}");
+
+    let _ = stop.send(());
+    deployment.await.unwrap().unwrap();
+}
+
+/// A role with nothing but `LOGIN` may write a fence marker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Docker (starts a Postgres container)"]
+async fn a_role_with_only_login_writes_a_fence_marker() {
+    let (_postgres, _, pg_url) = start_postgres().await;
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&pg_url)
+        .await
+        .unwrap();
+    exec(&pool, "CREATE ROLE fencer LOGIN PASSWORD 'fencer'").await;
+    let version: String = sqlx::query_scalar("SHOW server_version")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let marker_sql = marker_sql(&pool).await;
+    let fencer = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&pg_url.replace("postgres:postgres@", "fencer:fencer@"))
+        .await
+        .unwrap();
+    for sql in [flusso_query::position::MARKER_SQL, marker_sql] {
+        let written = sqlx::query_scalar::<_, String>(AssertSqlSafe(sql))
+            .fetch_one(&fencer)
+            .await;
+        eprintln!("Postgres {version}, role fencer: {sql} -> {written:?}");
+        assert!(
+            written.is_ok(),
+            "Postgres {version} refused {sql} to a LOGIN role: {written:?}"
+        );
+    }
+}
+
+/// The marker statement for this server: flushed on Postgres 17 and later.
+async fn marker_sql(pool: &PgPool) -> &'static str {
+    let version: i32 = sqlx::query_scalar("SELECT current_setting('server_version_num')::int")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    if version >= 170_000 {
+        flusso_query::position::MARKER_FLUSH_SQL
+    } else {
+        flusso_query::position::MARKER_SQL
+    }
+}
+
+/// The LSN of the last fence marker the `probe` slot's walsender would send,
+/// as `pgoutput` puts it on the wire (its `Message`'s own LSN field). Moves
+/// the probe past it.
+async fn sent_marker(pool: &PgPool) -> Option<u64> {
+    let rows: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT data FROM pg_logical_slot_get_binary_changes('probe', NULL, NULL, \
+         'proto_version', '1', 'publication_names', 'flusso', 'messages', 'true')",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    rows.iter()
+        .filter(|data| data.first() == Some(&b'M'))
+        .filter(|data| {
+            data.get(10..)
+                .is_some_and(|rest| rest.starts_with(b"flusso.fence\0"))
+        })
+        .filter_map(|data| Some(u64::from_be_bytes(data.get(2..10)?.try_into().ok()?)))
+        .last()
+}
+
+fn lsn(text: &str) -> u64 {
+    let (high, low) = text.split_once('/').unwrap();
+    (u64::from_str_radix(high, 16).unwrap() << 32) | u64::from_str_radix(low, 16).unwrap()
+}
+
+fn lsn_text(lsn: u64) -> String {
+    format!("{:X}/{:X}", lsn >> 32, lsn & 0xFFFF_FFFF)
 }
 
 async fn start_postgres() -> (test_postgres::Container, u16, String) {
