@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build the two manuals the Pages site serves (issue #209):
 #
-#   <site>/        docs/ at the newest release tag of any train (libs, cli, query)
+#   <site>/        docs/ at the newest release tag of the highest released line
 #   <site>/main/   docs/ at main's tip, with a banner and noindex
 #
 # Each is built from a `git archive` of its whole ref into a temp dir, so the
@@ -23,12 +23,14 @@ channels="$repo/docs/channels"
 work="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/manuals.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 
-# One tag per train is enough: a train's crates release together.
-# Prereleases are skipped; the root documents what users install.
+# One tag per group is enough: a group's crates release together. The highest
+# released `major.minor` wins, so a patch of an older line never moves the root;
+# inside it, the newest tag (release_groups.py `manual-tags`). Prereleases are
+# skipped; the root documents what users install.
 release_tags() {
   git for-each-ref --sort=-creatordate --format='%(refname:short)' \
       'refs/tags/flusso-config-v*' 'refs/tags/flusso-cli-v*' 'refs/tags/flusso-query-v*' \
-    | grep -E '^flusso-(config|cli|query)-v[0-9]+\.[0-9]+\.[0-9]+$' || true
+    | python3 "$repo/.github/scripts/release_groups.py" manual-tags
 }
 
 # build <ref> <channel> <site-url> <out-dir>

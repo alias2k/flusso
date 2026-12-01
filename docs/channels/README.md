@@ -4,7 +4,7 @@ The site publishes the manual twice (`.github/workflows/pages.yml`, issue #209):
 
 | Path | Built from | Overlay |
 | --- | --- | --- |
-| `/flusso/` | `docs/` at the newest release tag of any train | `release/` |
+| `/flusso/` | `docs/` at the newest release tag of the highest released line | `release/` |
 | `/flusso/main/` | `docs/` at `main`'s tip | `main/` |
 
 Each directory here is an mdBook theme override holding only `head.hbs`.

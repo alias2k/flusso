@@ -8,7 +8,7 @@ flusso is going into a container. Two things get "compiled" and conflating them 
 
 ## Steps
 
-1. **Pick an image tag.** `alias2k/flusso:X.Y.Z` (exact, immutable, for production), `X.Y` (follows patches), `latest`, or `sha-<short>` (per commit). `ghcr.io/alias2k/flusso` is an identical mirror.
+1. **Pick an image tag.** `alias2k/flusso:X.Y.Z` (exact, immutable, for production), `X.Y` (follows patches), `latest` (the highest release), or `sha-<short>` (per commit). `ghcr.io/alias2k/flusso` is an identical mirror. Two unreleased tags exist for trying a change early: `nightly` (`main`, rebuilt daily) and `X.Y-rc` (the next patch of a line, rebuilt on every push); neither is for production.
 
 2. **Build the lock where the paths resolve.** Schema paths in `flusso.toml` are relative to that file, with no globbing, so the lock must be compiled where the referenced files exist. Locally, in CI, or from the image itself:
 

@@ -49,7 +49,7 @@ It finds code blocks as mdBook does: any fence, inside lists and quotes, `rust` 
 
 ## Where the book is published
 
-The Pages site serves the book twice. The root, `alias2k.github.io/flusso/`, is `docs/` as of the newest release tag of any train; `/main/` is `docs/` as of `main`, with a banner saying it is unreleased and `noindex`. A docs change shows up under `/main/` when it merges and at the root with the next release.
+The Pages site serves the book twice. The root, `alias2k.github.io/flusso/`, is `docs/` as of the newest release tag of the highest released `major.minor` (a patch of an older line never moves it); `/main/` is `docs/` as of `main`, with a banner saying it is unreleased and `noindex`. A docs change shows up under `/main/` when it merges and at the root once it's cherry-picked to the newest release line and that line releases.
 
 - `.github/scripts/build-manuals.sh` builds both, each from a `git archive` of its ref.
 - `docs/channels/` holds the two `head.hbs` overlays (the banner, the link between the two), passed as the theme directory at build time. They come from `main`, so an old tag builds unchanged. The book itself must not have a `theme/` directory or a `theme` key; the script refuses one.

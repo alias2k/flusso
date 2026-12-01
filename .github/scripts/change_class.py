@@ -23,7 +23,7 @@ these files, a copy that fails, any other event or an unreadable diff runs every
 2. a `Cargo.toml` or `Cargo.lock` in which only members' versions moved (`versions_only`): no
    crate; the lock check runs;
 3. a workspace crate: the longest member directory holding the file (its README included: it is
-   compiled in as doctests), except a `CHANGELOG.md`, which release-plz writes and nothing reads;
+   compiled in as doctests), except a `CHANGELOG.md`, which the bump pull request writes and nothing reads;
 4. `RUST_READS`: a file outside the crates a crate's tests or build read, which affects that crate
    (`test_change_class.py` finds such reads in Rust string literals and in config files naming
    `../` paths; anything else, as the query derive's walk up to `flusso.toml`, is listed by hand);
@@ -179,7 +179,7 @@ NOTHING_RUST = (
     "LICENSE",
     "deny.toml",  # audit.yml has its own paths
     "dist-workspace.toml",  # release.yml's plan has its own paths
-    "release-plz.toml",  # read by the trains guard, which runs in every build job
+    "release-groups.toml",  # read by the version rules, which run in every build job
     "Dockerfile",  # no pull-request job builds it
     "docker-compose.yml",
     "docker-compose.demo.yml",
@@ -206,7 +206,7 @@ PATH_JOBS = {
         "**.rs",  # the Postgres-image guard and the Rust-reads guard scan every source
         "**Cargo.toml",
         "**Cargo.lock",
-        "release-plz.toml",
+        "release-groups.toml",
         ".config/**",
         "rust-toolchain.toml",
         "deploy/**",
@@ -240,7 +240,17 @@ WORKFLOW_JOBS = {
     ("bench.yml", "scenarios"): "scenarios",
 }
 # Workflows left alone by the rule: their scripts run only the `scripts` job.
-UNGATED_WORKFLOWS = ("pages.yml", "postgres-matrix.yml", "release-plz.yml", "docker.yml", "release.yml", "audit.yml")
+UNGATED_WORKFLOWS = (
+    "pages.yml",
+    "postgres-matrix.yml",
+    "publish.yml",
+    "release-pr.yml",
+    "prerelease.yml",
+    "docker.yml",
+    "docker-image.yml",
+    "release.yml",
+    "audit.yml",
+)
 
 # What each gated job leaves out when it is skipped, for its summary.
 SKIPPED = {
@@ -614,7 +624,7 @@ class Placer:
             if path in MANIFESTS:
                 return Place("the workspace's manifest or lock", everything=True, lock_check=True)
         if pathlib.PurePosixPath(path).name == "CHANGELOG.md":
-            return Place("a changelog release-plz writes; no build or test reads one")
+            return Place("a changelog the bump pull request writes; no build or test reads one")
         if crate is not None:
             why = f"in `{crate}`" + (f", read by {readers}" if readers else "")
             return Place(why, crates=frozenset({crate}) | built, tests=tested, lock_check=is_manifest(path))
