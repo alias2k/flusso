@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.1](https://github.com/alias2k/flusso/compare/flusso-cli-v0.18.0...flusso-cli-v0.18.1) - 2026-12-01
+
+### Other
+
+- *(release)* release the 0.18 line by group tag ([#529](https://github.com/alias2k/flusso/issues/529)) ([#537](https://github.com/alias2k/flusso/pull/537))
+
 ## [0.18.0](https://github.com/alias2k/flusso/compare/flusso-cli-v0.17.0...flusso-cli-v0.18.0) - 2026-11-19
 
 ### Added
