@@ -87,16 +87,17 @@ section; this is the builder's surface.
 
 | Verb | Does |
 | --- | --- |
-| `.by(handle, dir)` | `dir` is a `SortOrder`, an `OrderBy`, or an `Option` of either. A `None` skips the field, so a request's `Option<dir>` flows straight in. |
+| `.by(handle, dir)` | `dir` is anything `Into<OrderBy>` (a `SortOrder`, an `OrderBy`, your own direction enum), bare or in an `Option`. A `None` skips the field, so a request's `Option<dir>` flows straight in. |
 | `.near(geo, center)` | geo distance; skips on `None` |
 | `.score()` / `.score_if(cond)` | relevance |
-| `.tiebreak(handle)` | stable final key |
-| `.or_default(sort)` | fallback when the builder would otherwise be empty |
+| `.tiebreak(handle)` | stable final key (ascending), always sorted last, in the order given |
+| `.or_default(sort)` | fallback when nothing but tiebreaks was added |
 | `.raw(sort)` | escape hatch, exempt from dedup |
 | `.build()` / `IntoIterator` | hand to `Search::sorts(..)`, also `MultiSearch` / `NestedProjection` |
 
-`by` / `near` / `tiebreak` / `or_default` dedup by sort key, first wins. Convert your own direction
-enum once with `impl From<MyDir> for OrderBy`. `OrderBy::asc()` / `::desc()` carry the same
+`by` / `near` / `score` dedup by sort key, first wins. A tiebreak on a field already sorted (or
+sorted by the applied default) is dropped. Convert your own direction enum once with
+`impl From<MyDir> for OrderBy`; then `MyDir` and `Option<MyDir>` both go into `by`. `OrderBy::asc()` / `::desc()` carry the same
 modifiers as a field sort (`missing_*`, `mode`, `numeric_type`, `unmapped_type`, `format`).
 
 For a single key outside a builder, `Sort::score()` and `Sort::script(type, src, order)` exist;

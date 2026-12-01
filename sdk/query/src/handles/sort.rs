@@ -778,20 +778,14 @@ impl From<SortOrder> for OrderBy {
 /// The optionality carrier for [`SortBuilder::by`]: an absent order skips the
 /// field. A local newtype because coherence forbids `impl From<…> for Option<_>`.
 ///
-/// `SortOrder`, `OrderBy`, and — via the umbrella impl — `Option<T: Into<OrderBy>>`
-/// all flow in, so a consumer's `Option<MyDir>` self-skips on `None` after one
-/// `impl From<MyDir> for OrderBy`.
+/// Anything `Into<OrderBy>` flows in, bare or in an `Option`: a [`SortOrder`],
+/// an [`OrderBy`], or a consumer's own direction enum after one
+/// `impl From<MyDir> for OrderBy`. A `None` skips the field.
 #[derive(Debug, Clone)]
 pub struct MaybeOrderBy(Option<OrderBy>);
 
-impl From<OrderBy> for MaybeOrderBy {
-    fn from(order: OrderBy) -> Self {
-        Self(Some(order))
-    }
-}
-
-impl From<SortOrder> for MaybeOrderBy {
-    fn from(order: SortOrder) -> Self {
+impl<T: Into<OrderBy>> From<T> for MaybeOrderBy {
+    fn from(order: T) -> Self {
         Self(Some(order.into()))
     }
 }
@@ -805,10 +799,10 @@ impl<T: Into<OrderBy>> From<Option<T>> for MaybeOrderBy {
 /// Builds the `sort` array, one fluent verb per concern — each absorbing its own
 /// optionality so a request maps straight through with no per-field `if let`.
 ///
-/// `by`/`near`/`tiebreak`/`or_default` **dedup** by sort key (first wins), so a
-/// field added twice — or an explicit sort that a tiebreak/default would repeat —
-/// appears once; `raw` is exempt. `or_default` only contributes when the builder
-/// would otherwise be empty.
+/// `by`/`near`/`score` **dedup** by sort key (first wins), so a field added
+/// twice appears once; `raw` is exempt. Tiebreaks always sort last and are
+/// dropped on a field already sorted. `or_default` contributes only when nothing
+/// but tiebreaks was added.
 ///
 /// ```
 /// use flusso_query::{SortBuilder, SortOrder, OrderBy};
@@ -827,6 +821,7 @@ impl<T: Into<OrderBy>> From<Option<T>> for MaybeOrderBy {
 pub struct SortBuilder {
     sorts: Vec<Sort>,
     fallback: Option<Sort>,
+    tiebreaks: Vec<Sort>,
 }
 
 impl SortBuilder {
@@ -836,21 +831,11 @@ impl SortBuilder {
         Self::default()
     }
 
-    /// Push `sort` unless its dedup id is already present (first wins).
-    fn push_unique(&mut self, sort: Sort) {
-        if !self
-            .sorts
-            .iter()
-            .any(|existing| existing.dedup_id() == sort.dedup_id())
-        {
-            self.sorts.push(sort);
-        }
-    }
-
     /// Sort by a field — or by a map key with fallback
-    /// (`Type::field().sort_key("it").or("en")`). `dir` accepts a [`SortOrder`],
-    /// an [`OrderBy`], or an `Option` of either (a `None` skips it), so a
-    /// request's `Option<dir>` flows straight in. Nesting-aware: a field (or map)
+    /// (`Type::field().sort_key("it").or("en")`). `dir` accepts anything
+    /// `Into<OrderBy>` (a [`SortOrder`], an [`OrderBy`], your own direction
+    /// enum), bare or in an `Option` (a `None` skips it), so a request's
+    /// `Option<dir>` flows straight in. Nesting-aware: a field (or map)
     /// inside `nested` arrays renders the right `nested` chain from its scope.
     ///
     /// Map-key sorts render a `_script` sort but dedup on the field path, so
@@ -861,7 +846,7 @@ impl SortBuilder {
     #[must_use]
     pub fn by<H: Sortable>(mut self, handle: H, dir: impl Into<MaybeOrderBy>) -> Self {
         if let Some(order) = dir.into().0 {
-            self.push_unique(order.into_sort(&handle));
+            push_unique(&mut self.sorts, order.into_sort(&handle));
         }
         self
     }
@@ -871,7 +856,7 @@ impl SortBuilder {
     #[must_use]
     pub fn near<S>(mut self, handle: Geo<S>, center: impl Into<Option<GeoPoint>>) -> Self {
         if let Some(center) = center.into() {
-            self.push_unique(handle.distance_from(center));
+            push_unique(&mut self.sorts, handle.distance_from(center));
         }
         self
     }
@@ -879,7 +864,7 @@ impl SortBuilder {
     /// Sort by relevance `_score` (descending).
     #[must_use]
     pub fn score(mut self) -> Self {
-        self.push_unique(Sort::score());
+        push_unique(&mut self.sorts, Sort::score());
         self
     }
 
@@ -902,13 +887,18 @@ impl SortBuilder {
 
     /// A stable final sort key (ascending) — append a unique field so equal
     /// leading keys still page deterministically.
+    ///
+    /// Tiebreaks sort after every other sort, in the order given, wherever they
+    /// are called in the chain. One on a field already sorted (by `by`, `near`,
+    /// `score`, the applied default, or an earlier tiebreak) is dropped. A
+    /// tiebreak alone does not stop [`or_default`](Self::or_default) applying.
     #[must_use]
     pub fn tiebreak<H: Sortable>(mut self, handle: H) -> Self {
-        self.push_unique(handle.asc());
+        self.tiebreaks.push(handle.asc());
         self
     }
 
-    /// A fallback used only if nothing else lands in the builder.
+    /// A fallback used only if nothing but tiebreaks lands in the builder.
     #[must_use]
     pub fn or_default(mut self, sort: impl Into<Sort>) -> Self {
         if self.fallback.is_none() {
@@ -917,15 +907,32 @@ impl SortBuilder {
         self
     }
 
-    /// Finish: the `sort` array (the fallback, if set, when otherwise empty).
+    /// Finish: the `sort` array — the sorts added, or the fallback when none
+    /// were, then each tiebreak on a field not already sorted.
     #[must_use]
-    pub fn build(mut self) -> Vec<Sort> {
-        if self.sorts.is_empty()
-            && let Some(fallback) = self.fallback
-        {
-            self.sorts.push(fallback);
+    pub fn build(self) -> Vec<Sort> {
+        let Self {
+            mut sorts,
+            fallback,
+            tiebreaks,
+        } = self;
+        if sorts.is_empty() {
+            sorts.extend(fallback);
         }
-        self.sorts
+        for tiebreak in tiebreaks {
+            push_unique(&mut sorts, tiebreak);
+        }
+        sorts
+    }
+}
+
+/// Push `sort` unless its dedup id is already in `sorts` (first wins).
+fn push_unique(sorts: &mut Vec<Sort>, sort: Sort) {
+    if !sorts
+        .iter()
+        .any(|existing| existing.dedup_id() == sort.dedup_id())
+    {
+        sorts.push(sort);
     }
 }
 
