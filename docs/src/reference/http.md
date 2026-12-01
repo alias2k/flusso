@@ -73,7 +73,7 @@ The live status document as JSON: the deployment, then one block per sink.
 | `sinks.<name>.lanes.<index>.gaps` | list, absent | The changes each reattach accepted as missing, oldest first: `{"from", "to"}`, in the source's text, `null` for an end not known; `"settling": true` while `to` isn't known yet (flusso settles it at its next read of the records while it holds the slot). A fence refuses a position inside any of them. A gap whose `to` is at or below its `from` (`{"from": "24", "to": "24"}`) is **empty**: the index lost nothing, and no position is refused for it; it is listed like any other until a seed. Absent while none, and once a seed rebuilt the index. See [What a gap means](../operate/detached-index.md#what-a-gap-means). |
 | `sinks.<name>.lanes.<index>.backfill_checkpoints` | int, absent | Times this run recorded how far the lane's backfill got, so a restart resumes after it (about one every 10 s while a backfill lands); absent while 0. Staying absent through a long backfill means nothing lands. See [Postgres source](source-postgres.md), "An interrupted backfill resumes". |
 
-A source position is in the source's own text form: for Postgres, a WAL LSN such as `0/16B3748`, comparable with `pg_current_wal_lsn()`. Both positions keep moving while the watched tables are idle, because the source follows unrelated WAL too.
+A source position is in the source's own text form: for Postgres, a WAL LSN such as `0/16B3748`, comparable with `pg_current_wal_lsn()` and with the marker a client reads ([The source position](source-postgres.md#the-source-position)). Both positions keep moving while the watched tables are idle, because the source follows unrelated WAL too.
 
 ```json
 {
@@ -244,7 +244,7 @@ Prometheus exposition text. `404` with a note when metrics are disabled. Series 
 
 ## GET /wait?position=\<position\>
 
-Hold the request until a commit is readable: a fence. `position` is what the client read from the source after its commit; for Postgres, the result of `SELECT pg_current_wal_lsn()`. The answer comes once every source commit at or before it has reached the requested level, or the timeout passes.
+Hold the request until a commit is readable: a fence. `position` is what the client read from the source after its commit; for Postgres, the LSN of a marker written after the commit (see [The source position](source-postgres.md#the-source-position)). The answer comes once every source commit at or before it has reached the requested level, or the timeout passes.
 
 | Parameter | Type | Default | Meaning |
 | --- | --- | --- | --- |

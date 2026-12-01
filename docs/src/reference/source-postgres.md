@@ -140,6 +140,31 @@ With `synchronous_standby_names` set and `synchronous_commit` at `remote_write` 
 - **flusso can't be the synchronous standby.** If `synchronous_standby_names` takes in flusso's `application_name`, by name or by `*` in any form (`*`, `ANY 1 (*)`, `FIRST 2 (a, *)`), every commit would wait for flusso to confirm it while flusso waits for the commit to become visible. flusso refuses to start against such a server, and `flusso check` fails on it, both naming the setting and the remedy: take the name out (or give flusso another `application_name`), or, for `*`, replace it with the names of the synchronous standbys; renaming flusso doesn't help there. `*` is refused even where other standbys could fill the quorum, since flusso counts among the candidates. If the setting changes while flusso runs, the first held commit shows it: after 5 seconds flusso stops with the same message, and the ingest engine's restarts keep refusing until the setting no longer takes it in.
 - **PostgreSQL 17's `synchronized_standby_slots`** makes the walsender wait for the listed physical standbys before it sends a change. That narrows the window but doesn't close it: the commit's session still has to wake up and finish after the standby answers.
 
+## The source position
+
+A Postgres source position is a WAL LSN in its text form (`0/16B3748`). A client reads it after its commit and hands it to a [fence](http.md#get-waitpositionposition). The statement that reads it writes a **marker**: a non-transactional logical decoding message, whose LSN is the position.
+
+| Statement | `flusso_query::position` | When |
+| --- | --- | --- |
+| `SELECT pg_logical_emit_message(false, 'flusso.fence', '', true)::text` | `MARKER_FLUSH_SQL` | Postgres 17 or newer |
+| `SELECT pg_logical_emit_message(false, 'flusso.fence', '')::text` | `MARKER_SQL` | before 17 |
+| `SELECT pg_current_wal_lsn()::text` | `CURRENT_SQL` | the fallback: correct, slow on a quiet database |
+
+`position::diesel::current` and `position::diesel_async::current` pick the statement themselves: they read `server_version_num` once per process, run the marker, and return its LSN. If the marker fails (a missing privilege, `wal_level` not `logical`), they run `pg_current_wal_lsn()` on the same connection and keep using it for the rest of the process. If that fails too, they return the marker's error.
+
+- **Why a marker.** `pg_current_wal_lsn()` is the end of the whole server's WAL, which also holds WAL the logical walsender never sends: other databases on the server (Azure's `azure_sys`, say), checkpoints, vacuum, transactions still open. flusso's horizon stops at the client's commit and moves past it only on a keepalive or the next decoded commit. When the keepalive comes is up to the server; on a quiet one the fence can wait seconds or time out. A marker is decoded and sent like a change, so flusso reaches it as soon as it has read the WAL between the commit and the marker.
+- **Why it's correct.** The marker is written after the commit returned, so it lies after the commit in the WAL. Decoding is sequential: when flusso reads the marker, every commit before it has been read and emitted.
+- **The flush.** On 17 and newer the fourth argument (`flush => true`) flushes the record, so the walsender sees it at once. Before 17 it waits for the WAL writer: up to `wal_writer_delay`, 200 ms by default.
+- **What it costs.** One small WAL record per position read.
+- **What moves the horizon.** Any non-transactional logical message, flusso's prefix or not, while nothing is open or held: the same guard as a keepalive. Unlike a keepalive it is never dropped. Behind a commit held until it is visible (see [Behind a synchronous standby](#behind-a-synchronous-standby)) the move waits until that commit is emitted. A transactional message moves nothing.
+
+> ℹ️ **Info** — If the application's role can't execute `pg_logical_emit_message`, the helpers fall back to `pg_current_wal_lsn()`: fences stay correct and keep the old latency on a quiet database. To give the role the marker:
+>
+> ```sql
+> GRANT EXECUTE ON FUNCTION pg_logical_emit_message(boolean, text, text) TO app;
+> GRANT EXECUTE ON FUNCTION pg_logical_emit_message(boolean, text, text, boolean) TO app;  -- Postgres 17+
+> ```
+
 ## Replica identity
 
 flusso wants every table an index reads to log its **whole old row** on update and delete: `REPLICA IDENTITY FULL`. Two things read that old row (the WAL **pre-image**):
