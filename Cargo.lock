@@ -1158,7 +1158,7 @@ dependencies = [
 
 [[package]]
 name = "flusso-cli"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1243,7 +1243,7 @@ dependencies = [
 
 [[package]]
 name = "flusso-design"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -1346,7 +1346,7 @@ dependencies = [
 
 [[package]]
 name = "flusso-query"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -1371,7 +1371,7 @@ dependencies = [
 
 [[package]]
 name = "flusso-query-derive"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "flusso-config",
  "flusso-query",
