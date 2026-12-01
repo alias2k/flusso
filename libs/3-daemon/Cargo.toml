@@ -52,4 +52,7 @@ sink-opensearch = { path = "../2-adapters/sink-opensearch", package = "flusso-si
 sqlx.workspace = true
 testcontainers-modules = { workspace = true, features = ["postgres", "http_wait"] }
 test-postgres.workspace = true
+# The fence marker e2e reads its position with the statements the query
+# client publishes. Path only, so `cargo publish` strips it.
+flusso-query = { path = "../../sdk/query" }
 reqwest = { workspace = true, features = ["json", "rustls"] }

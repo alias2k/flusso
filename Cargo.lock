@@ -1224,6 +1224,7 @@ dependencies = [
  "flusso-config",
  "flusso-engine",
  "flusso-kernel",
+ "flusso-query",
  "flusso-sink",
  "flusso-sink-opensearch",
  "flusso-source",
