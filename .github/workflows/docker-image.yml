@@ -1,0 +1,209 @@
+name: docker image
+
+# Builds the registry-ready `runtime` image from the Dockerfile at the caller's
+# commit and pushes it to GitHub Container Registry (ghcr.io) and Docker Hub
+# (docker.io) under the tags the caller names, plus `sha-<short>` when asked. Called by
+# docker.yml (a release) and prerelease.yml (a nightly or a candidate); the
+# callers decide the tags, this workflow only builds and pushes.
+#
+# Each platform builds on its own native runner (amd64 + arm64), pushes by digest,
+# then a merge job assembles one multi-arch manifest list per registry. Native
+# arm64 avoids QEMU emulation (~75min → ~10min); see issue #33.
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: The image's VERSION build argument (`0.19.1`, `0.20.0-nightly`).
+        required: true
+        type: string
+      tags:
+        description: The image tags to push, one per line (`0.19.1`, `0.19`, `latest`; `nightly`).
+        required: true
+        type: string
+      environment:
+        description: >-
+          The environment the pushes run in, which holds the Docker Hub secrets.
+          A release uses `docker` (or `release` when the repository variable
+          DOCKER_ENVIRONMENT says so); a pre-release uses `prerelease`. Neither
+          `docker` nor `prerelease` holds a crates.io token.
+        required: true
+        type: string
+      sha-tag:
+        description: >-
+          Also push `sha-<short>`. A release does; a nightly or a candidate does
+          not, or one built from a release's commit would take that tag over.
+        required: false
+        type: boolean
+        default: true
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+  # Docker Hub target — the alias2k org namespace (not the login username).
+  DOCKERHUB_IMAGE: docker.io/alias2k/flusso
+
+jobs:
+  build:
+    name: build & push (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    environment: ${{ inputs.environment }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      # Filesystem-safe form of the platform (linux/amd64 → linux-amd64) for the
+      # per-platform cache scope and digest artifact name.
+      - name: Prepare platform slug
+        run: echo "PLATFORM_SLUG=${PLATFORM//\//-}" >> "$GITHUB_ENV"
+        env:
+          PLATFORM: ${{ matrix.platform }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Personal access token of an alias2k org member with write access; namespace
+      # is the org (DOCKERHUB_IMAGE below), not the login username.
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Image metadata (OCI labels)
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+            ${{ env.DOCKERHUB_IMAGE }}
+
+      - name: Build and push by digest (runtime target)
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: runtime
+          platforms: ${{ matrix.platform }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ inputs.version }}
+            REVISION=${{ github.sha }}
+          # Digest-only push (no tags yet) to both registries; the merge job
+          # assembles the tagged manifest list from these digests.
+          outputs: type=image,"name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }},${{ env.DOCKERHUB_IMAGE }}",push-by-digest=true,name-canonical=true,push=true
+          # Per-platform scope so the two halves stop clobbering each other in the
+          # 10 GB gha cache.
+          cache-from: type=gha,scope=build-${{ env.PLATFORM_SLUG }}
+          cache-to: type=gha,mode=max,scope=build-${{ env.PLATFORM_SLUG }}
+
+      - name: Export digest
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+
+      - name: Upload digest
+        uses: actions/upload-artifact@v7
+        with:
+          name: digests-${{ env.PLATFORM_SLUG }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    name: merge manifest & push tags
+    needs: build
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@v8
+        with:
+          path: /tmp/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # One `type=raw` per requested tag, plus `sha-<short>` when asked.
+      - name: Tag list
+        id: tags
+        env:
+          TAGS: ${{ inputs.tags }}
+          SHA_TAG: ${{ inputs.sha-tag }}
+        run: |
+          {
+            echo 'list<<EOF'
+            while IFS= read -r tag; do
+              if [ -n "$tag" ]; then echo "type=raw,value=$tag"; fi
+            done <<< "$TAGS"
+            if [ "$SHA_TAG" = true ]; then echo 'type=sha,format=short'; fi
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Image metadata (tags)
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+            ${{ env.DOCKERHUB_IMAGE }}
+          tags: ${{ steps.tags.outputs.list }}
+
+      # A manifest list is registry-local, so assemble one per registry from the
+      # per-platform digests pushed by the build job. Tags are filtered per
+      # registry from the metadata-action output.
+      - name: Create and push manifest lists
+        working-directory: /tmp/digests
+        run: |
+          docker buildx imagetools create \
+            $(jq -cr '.tags | map(select(startswith("${{ env.REGISTRY }}")) | "-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
+            $(printf '${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@sha256:%s ' *)
+
+          docker buildx imagetools create \
+            $(jq -cr '.tags | map(select(startswith("docker.io")) | "-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
+            $(printf '${{ env.DOCKERHUB_IMAGE }}@sha256:%s ' *)
+
+      - name: Inspect manifests
+        env:
+          FIRST: ${{ fromJSON(steps.meta.outputs.json).tags[0] }}
+        run: |
+          tag="${FIRST##*:}"
+          docker buildx imagetools inspect "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:$tag"
+          docker buildx imagetools inspect "${{ env.DOCKERHUB_IMAGE }}:$tag"

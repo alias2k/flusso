@@ -12,7 +12,7 @@ the site root (`alias2k.github.io/flusso/`) serves `docs/` as of the **newest re
 train**, `/main/` serves `main`'s tip with an "unreleased" banner and `noindex` (overlays in
 `docs/channels/`, built by `.github/scripts/build-manuals.sh`); the versioned editor schemas sit
 beside them under `/schemas/`. `pages.yml` deploys only from `main`: a push to `main` rebuilds both,
-and a release tag (`flusso-{config,cli,query}-v*`, pushed by the release-plz App so it fires
+and a release tag (`flusso-{config,cli,query}-v*`, pushed by `publish-groups.yml` with the release App so it fires
 workflows) dispatches a `main` run, which moves the root to that release. So a docs change reaches
 `/main/` at merge and the root at the next release.
 `docs/src/SUMMARY.md` is the page tree: seven parts (Start here, Author, Deploy, Operate,
@@ -2453,22 +2453,13 @@ Two CI guards in the `designer-frontend` job enforce this and will fail the buil
   So `use kernel::…`, `package(flusso-source-postgres)` in `.config/nextest.toml`, and the
   fuzz crate's `package = "flusso-source-postgres"` path-dep all coexist. Shared listing metadata
   (license, repo, authors, keywords, readme) lives in `[workspace.package]`; crates inherit it
-  with `.workspace = true`, and set their own `description` + `categories`. **Releases are three
-  independent trains** (issue #110; the `version_group`s in `release-plz.toml`): **libs** (every
-  `libs/*` crate, one version), **cli** (`flusso-cli` + `flusso-design` — the SPA ships in the
-  binary), **query** (`flusso-query` + `flusso-query-derive`, the derive exact-pinned `=x.y.z`
-  serde-style). Each crate owns its `version` (no shared `[workspace.package] version`), and the
-  internal `[workspace.dependencies]` reqs are **minor-precision** (`"0.15"`) — that precision is
-  load-bearing: release-plz rewrites a dependent's req only when the new version stops matching,
-  so a libs *patch* releases nothing but libs, while a libs 0.x *minor* (breaking) legitimately
-  cascades a bump into the dependent trains. Never tighten those reqs to patch precision. A libs
-  fix reaches the docker/dist binaries only via a cli-train release: land a `fix(cli): adopt …`
-  commit appending to `apps/cli/ADOPTIONS.md` (the binaries build in-tree from the tag, so they
-  always carry main-tip libs). **Publish order within a train is still bottom-up** (a dep must be
-  on crates.io before its dependents): `flusso-kernel` → `flusso-kernel-derive` → the ports
-  (`flusso-source`/`flusso-stream`/`flusso-sink`) → `flusso-config` → the adapters →
-  `flusso-engine` → `flusso-daemon`, then apps on top (`flusso-design` → `flusso-cli`;
-  `flusso-query-derive` → `flusso-query`). The pre-0.16 names (`flusso-schema-core`, …) stay on
+  with `.workspace = true`, and set their own `description` + `categories`. **Releases are per group, from a
+  release line, by the button** (issue #529): this is the 0.18 line, released by the "Release a
+  line" workflow run on `release/0.18` (`release-line.yml`; a hand-pushed group tag
+  `libs-v0.18.Z` / `cli-v0.18.Z` / `query-v0.18.Z` runs the same `publish-groups.yml`). The process is
+  `docs/src/contribute/releasing.md`, the rules `.github/scripts/release_groups.py`, the groups
+  `release-groups.toml`; the internal `[workspace.dependencies]` reqs stay minor-precision. A libs
+  fix reaches the binaries only via a cli release (`apps/cli/ADOPTIONS.md`). The pre-0.16 names (`flusso-schema-core`, …) stay on
   crates.io at their last release; `scripts/tombstone-crates.sh` publishes a final pointer README
   under each (manual, needs a token; ADR 0004).
 - **Agent-facing docs follow `writing-for-agents`, not `docs/STYLE.md`.** `plugin/**`,

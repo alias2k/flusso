@@ -1,0 +1,69 @@
+name: publish
+
+# A group tag pushed by hand (`libs-vX.Y.Z`, `cli-vX.Y.Z`, `query-vX.Y.Z`; the
+# groups are release-groups.toml) on a commit of `release/X.Y`. The documented
+# way to release is the button, release-line.yml; this is the way around it,
+# for one group (docs/src/contribute/releasing.md).
+#
+# The work is publish-groups.yml, shared with the button: the same `verify`,
+# the same publish in the `release` environment (one approval by an owner of
+# the organization), the same per-crate tags. A group tag the button pushed
+# carries its trailer (release_groups.py `made_by_button`): the button's own run
+# publishes it, so this run ends there, green. A trailer forged on a hand tag
+# only stops this run publishing anything.
+#
+# Nothing else publishes: a merge into `main` or `release/X.Y` never does.
+
+on:
+  push:
+    tags:
+      - 'libs-v[0-9]+.[0-9]+.[0-9]+'
+      - 'cli-v[0-9]+.[0-9]+.[0-9]+'
+      - 'query-v[0-9]+.[0-9]+.[0-9]+'
+
+# One run per tag, never cancelled: GitHub keeps one pending run per group and
+# cancels an older pending one, so a shared group would drop a tag pushed while
+# two others wait. A cancelled publish leaves a group half on crates.io; a
+# re-run of the same tag finishes it.
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  origin:
+    name: who publishes this tag
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      button: ${{ steps.made.outputs.button }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Pushed by the button?
+        id: made
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          git fetch --force --no-tags origin "refs/tags/$TAG:refs/tags/$TAG"
+          button=$(python3 .github/scripts/release_groups.py made-by-button --tag "$TAG")
+          echo "button=$button" >> "$GITHUB_OUTPUT"
+          if [ "$button" = true ]; then
+            echo "::notice::$TAG was pushed by the \"Release a line\" button; its run publishes it"
+          fi
+
+  publish:
+    needs: origin
+    if: needs.origin.outputs.button != 'true'
+    uses: ./.github/workflows/publish-groups.yml
+    permissions:
+      contents: read
+      checks: read
+      actions: read
+    with:
+      tags: ${{ github.ref_name }}
+      sha: ${{ github.sha }}
+    secrets: inherit

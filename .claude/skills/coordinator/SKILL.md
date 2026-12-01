@@ -120,7 +120,7 @@ File a new issue **only** when the fix is big enough to be its own task, or touc
 A new issue filed during the round is started without asking, unless the owner froze it, it is a designer bug, or it needs a decision that is theirs.
 Every issue and PR carries one or more area labels: `area: engine`, `area: source-postgres`, `area: sinks`, `area: config`, `area: query`, `area: designer`, `area: cli`, `area: benchmarks`, `area: docs`, `area: ci-release`.
 Respect the owner's freezes in the Plan: a frozen issue is not started, planned or split.
-Releases are the owner's: never merge a release-plz PR.
+Releases are the owner's (`docs/src/contribute/releasing.md`): never run the **Release a line** or **Cut a release line** workflows (`release-line.yml`, `cut-line.yml`), not even as a dry run, never merge a bump pull request (`release-bump/X.Y`), never push a group tag (`libs-v*`, `cli-v*`, `query-v*`) and never create or move a `release/*` branch. A fix lands on `main` first; its backport to a line is a cherry-pick pull request into `release/X.Y`, which the owner asks for.
 
 ## Safety
 

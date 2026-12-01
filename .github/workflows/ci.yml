@@ -2,13 +2,14 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "release/**"]
   pull_request:
 
-# Newer pushes to the same ref supersede in-flight runs.
+# A newer push to a pull request supersedes its run; a push run is never
+# cancelled, since a release tag needs its commit's checks.
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -23,6 +24,17 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 2
+
+      # The release version rules (docs/src/contribute/releasing.md).
+      - name: Check the version rules
+        env:
+          BRANCH: ${{ github.event_name == 'pull_request' && github.base_ref || github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          lines=$(git ls-remote --heads origin 'refs/heads/release/*' | awk '{print $2}')
+          python3 .github/scripts/check-release-trains.py --branch "$BRANCH" \
+            --default-branch "$DEFAULT_BRANCH" --release-lines "$lines"
 
       # A docs-only pull request (issue #402) skips the steps below that
       # documentation can't break; the job still reports under its name, and
@@ -204,6 +216,13 @@ jobs:
       # `test`), and the docs-only rule against this checkout
       # (test_change_class.py, issue #402), each picked up by the `test_*.py`
       # pattern.
+      # PyYAML reads the workflows for the release guards (workflow_text.py).
+      - name: PyYAML
+        run: |
+          python3 -c 'import yaml' 2> /dev/null && exit 0
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends python3-yaml
+
       - name: Test the CI scripts
         run: python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
 
