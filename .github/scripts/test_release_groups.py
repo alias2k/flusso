@@ -333,11 +333,13 @@ class CheckTag(unittest.TestCase):
             files["rules"].write_text("[]")
             files["runs"].write_text("")
             files["metadata"].write_text(json.dumps(METADATA))
+            index = pathlib.Path(base) / "index"
+            index.mkdir()
             result = subprocess.run(
                 [sys.executable, str(HERE / "release_groups.py"), "check-tag", "--tag", "query-v0.19.1", "--sha",
                  repo.head(), "--rules", str(files["rules"]), "--check-runs", str(files["runs"]), "--metadata",
                  str(files["metadata"]), "--root", str(repo.root), "--output", str(files["out"]), "--report"],
-                capture_output=True, text=True,
+                capture_output=True, text=True, env={**os.environ, "RELEASE_INDEX_URL": index.as_uri()},
             )
 
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
