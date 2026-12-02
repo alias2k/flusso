@@ -842,11 +842,6 @@ fn handle(
             }
         }
 
-        // A non-transactional message (a fence marker) is sent as soon as it
-        // is decoded, after every commit before it: like a keepalive it moves
-        // the horizon, but one that finds changes buffered is kept until they
-        // are emitted, since a fence waits on exactly this position. A
-        // transactional message is part of its transaction, not a position.
         ReplicationEvent::Message {
             transactional: false,
             lsn,
@@ -859,6 +854,7 @@ fn handle(
                 state.deferred_through = state.deferred_through.max(Some(lsn));
             }
         }
+        // A transactional message belongs to its transaction: it is no position.
         ReplicationEvent::Message {
             transactional: true,
             ..

@@ -20,7 +20,7 @@ From Rust, `flusso-query` runs the steps below itself: see [Reading your own wri
    SELECT pg_logical_emit_message(false, 'flusso.fence', '', true)::text;   -- 0/16B3748; before Postgres 17, without the last argument
    ```
 
-   The statement writes a marker to the WAL and returns its LSN. Every commit made before it lies before the marker, the caller's own included, and flusso reaches the marker as soon as it has read up to it. `SELECT pg_current_wal_lsn()` works too, but on a quiet database the fence can wait seconds for it. The statements, and what happens when the role can't run the marker, are in [The source position](../reference/source-postgres.md#the-source-position).
+   The statement writes a marker to the WAL and returns its LSN. Every commit made before it lies before the marker, the caller's own included, and flusso reaches the marker as soon as it has read up to it. `SELECT pg_current_wal_lsn()` works too, but a fence on it passes only once the server sends flusso a keepalive past it. The statements, and what happens when the role can't run the marker, are in [The source position](../reference/source-postgres.md#the-source-position).
 
 3. **Wait.**
 

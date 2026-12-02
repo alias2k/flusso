@@ -402,7 +402,7 @@ let page = User::query().filter(..).send(&fresh).await?;   // waits until search
   by server version and fall back to `pg_current_wal_lsn()` if the role can't emit the marker. With
   any other driver, run `position::MARKER_FLUSH_SQL` on Postgres 17+, else `position::MARKER_SQL`, and
   read one `text` column. `position::CURRENT_SQL` (`pg_current_wal_lsn()`) is still correct, but a
-  fence on it can wait seconds on a quiet database.
+  fence on it passes only once the server sends flusso a keepalive past it.
 - **Read it after the commit, outside the transaction, on the primary.** Inside the transaction it
   lies before the commit; on a replica it is the replica's own position. Both return a fence that
   passes too early, with no error. This is the one way to get it wrong, so check it in review.

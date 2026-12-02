@@ -222,8 +222,8 @@ pub trait ChangeCapture: std::fmt::Debug + Send + Sync {
     }
 
     /// Parse a position a client read from the source (Postgres: an LSN's
-    /// text, from a fence marker or `pg_current_wal_lsn()`). The default refuses: the mechanism has no
-    /// position a client could read.
+    /// text, from a fence marker or `pg_current_wal_lsn()`). The default
+    /// refuses: the mechanism has no position a client could read.
     fn parse_position(&self, text: &str) -> Result<SourcePosition> {
         let _ = text;
         Err(SourceError::Unsupported(
