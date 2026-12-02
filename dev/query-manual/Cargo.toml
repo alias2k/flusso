@@ -29,4 +29,4 @@ pulldown-cmark = { version = "0.13", default-features = false }
 # The read-your-writes examples' connection types: the versions `flusso-query`'s
 # `diesel` and `diesel-async` features build on.
 diesel = { version = "2.3", default-features = false, features = ["postgres_backend"] }
-diesel-async = { version = "0.9", default-features = false }
+diesel-async = { version = "0.10", default-features = false }
