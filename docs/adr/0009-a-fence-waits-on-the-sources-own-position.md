@@ -58,3 +58,20 @@ The consequence "a backfill is not fenced, and neither is an index mid-reindex" 
   - During an on-demand reindex the serving generation gets nothing new, so the lane still vouches for what it had reached when the rebuild began.
   - After a `Fresh` source it vouches for nothing until seeded.
 - **Where it's written up:** `docs/adr/0012-stage-notes/fence-rebuilding.md`.
+
+## Amendment: the position is a marker written after the commit
+
+The mechanism's first step changed. The client no longer reads `pg_current_wal_lsn()`: it writes a **marker**, a non-transactional logical decoding message (`pg_logical_emit_message(false, 'flusso.fence', '')`), and the marker's LSN is the source position. `flusso-query`'s `position::diesel::current` and `position::diesel_async::current` keep their signatures and do it.
+
+- **Why it changed.** `pg_current_wal_lsn()` is the end of the whole server's WAL, which also holds WAL the logical walsender never sends to flusso: other databases on the server, checkpoints, vacuum, transactions still open. The horizon stops at the client's commit and moves past it only on a keepalive or the next decoded commit, so how soon a fence passes depends on when the server sends that keepalive, not on the client's commit. A stock Postgres sends one within milliseconds; nothing in the protocol promises it.
+- **Why it's correct.** The marker is written after the commit returned, so it lies after the commit in the WAL. Decoding is sequential, so when flusso reads the marker every commit before it has been read and emitted.
+- **Why it's fast.** The marker already exists when the client asks; flusso only decodes the WAL between the commit and the marker.
+- **Not the rejected "flusso hands out its own marker".** That marker was routed through flusso, a call per write. This one is still read from the source by the client: one statement on its own connection, no call to flusso. Positions stay WAL LSNs, comparable with `pg_current_wal_lsn()`; `/wait`, `Client::after` and `Client::wait` are unchanged.
+
+Consequences:
+
+- **One small WAL record per position read.**
+- **The flush follows the server version.** On Postgres 17 and newer the helpers pass `flush => true`, so the walsender sees the marker at once; before 17 it waits for the WAL writer, up to `wal_writer_delay` (200 ms by default). The version is read once per process (`server_version_num`).
+- **A fallback keeps fences correct.** If the marker fails (a missing privilege, `wal_level` not `logical`), the helpers run `pg_current_wal_lsn()` on the same connection and keep it for the rest of the process: correct, with the old latency on a quiet database. If both fail they return the marker's error. `position::CURRENT_SQL` stays valid; `position::MARKER_SQL` and `position::MARKER_FLUSH_SQL` are the statements for any other driver.
+- **Any non-transactional message moves the horizon**, flusso's prefix or not, under a keepalive's guard: nothing open or held. The stream already asked for messages (`messages 'true'`). A transactional message moves nothing.
+- **Behind the visibility hold (ADR 0010) the move is deferred, not dropped.** A keepalive that arrives while a commit is held is ignored; a marker's move waits until the held transaction is emitted, so a fence on it never passes the held commit and never misses the marker.
