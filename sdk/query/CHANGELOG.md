@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.2](https://github.com/alias2k/flusso/compare/flusso-query-v0.19.1...flusso-query-v0.19.2) - 2026-12-02
+
+### Fixed
+
+- *(query)* read the fence position from a marker written after the commit ([#544](https://github.com/alias2k/flusso/pull/544))
+
+### Other
+
+- trim the fence marker's comments to what was checked ([#544](https://github.com/alias2k/flusso/pull/544))
+
 ## [0.19.1](https://github.com/alias2k/flusso/compare/flusso-query-v0.19.0...flusso-query-v0.19.1) - 2026-12-01
 
 ### Fixed

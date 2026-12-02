@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.1](https://github.com/alias2k/flusso/compare/flusso-source-v0.19.0...flusso-source-v0.19.1) - 2026-12-02
+
+### Fixed
+
+- *(source-postgres)* a non-transactional logical message moves the horizon ([#544](https://github.com/alias2k/flusso/pull/544))
+
+### Other
+
+- trim the fence marker's comments to what was checked ([#544](https://github.com/alias2k/flusso/pull/544))
+
 ## [0.19.0](https://github.com/alias2k/flusso/compare/flusso-source-v0.18.0...flusso-source-v0.19.0) - 2026-11-30
 
 ### Added
