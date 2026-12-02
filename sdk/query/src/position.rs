@@ -18,9 +18,8 @@
 //! [`CURRENT_SQL`] (`pg_current_wal_lsn()`) is the end of the **whole server's**
 //! WAL: other databases, checkpoints, vacuum, transactions still open. flusso
 //! is sent nothing for that WAL, so its position passes it only at a
-//! keepalive, whenever the server sends one, or the next watched commit. A
-//! fence on it can wait seconds, or time out, while your write is long
-//! indexed.
+//! keepalive or the next watched commit. When that comes is up to the
+//! server, not to your commit.
 //!
 //! On Postgres 17 and later, [`MARKER_FLUSH_SQL`] also flushes the message, so
 //! the walsender sees it at once. Earlier servers send it once the WAL writer
@@ -81,6 +80,8 @@ pub const MARKER_FLUSH_SQL: &str =
 
 #[cfg(any(feature = "diesel", feature = "diesel-async", test))]
 mod mode {
+    //! Which statement this process reads a position with, decided once.
+
     use std::sync::atomic::{AtomicU8, Ordering};
 
     /// The first `server_version_num` whose `pg_logical_emit_message` takes `flush`.
@@ -262,7 +263,6 @@ pub mod diesel_async {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::mode::{self, Mode};
     use super::{CURRENT_SQL, MARKER_FLUSH_SQL, MARKER_SQL};

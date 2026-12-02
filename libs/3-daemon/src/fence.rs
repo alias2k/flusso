@@ -2,8 +2,8 @@
 //! the source, so the client can read its own write.
 //!
 //! A client commits, reads the source's own position (Postgres: a fence
-//! marker, `pg_logical_emit_message`'s LSN), and asks a [`Fence`] to wait for it. The fence
-//! passes once every source commit at or before that position is, at the
+//! marker, `pg_logical_emit_message`'s LSN), and asks a [`Fence`] to wait for
+//! it. The fence passes once every source commit at or before that position is, at the
 //! chosen sink (or at all of them), either **applied** (its flush returned: a
 //! fetch by id sees it) or **searchable** (a refresh covered
 //! it: a search sees it). See [`FenceLevel`].

@@ -442,18 +442,9 @@ async fn a_fence_never_covers_a_commit_read_before_it_was_visible() {
 /// commit: a write, a refresh and the marker's trip, never a keepalive away.
 const MARKER_BOUND: Duration = Duration::from_millis(500);
 
-/// A fence marker (`flusso_query::position`) is a position flusso is sent:
-/// a fence on it passes as soon as the commit before it is searchable, even
-/// with WAL flusso is never sent written in between (another database's, as
-/// Azure's `azure_sys` writes). The LSN the marker statement returns is the
-/// one the walsender sends, read here off a second `pgoutput` slot.
-///
-/// Contrast, the bug the marker fixes: `pg_current_wal_lsn()` read after that
-/// WAL names a position flusso hears of only at a later keepalive or commit.
-/// It is printed, not asserted: a stock Postgres here pings the walsender's
-/// client right after it reads the trailing WAL, so that fence passes in
-/// milliseconds too. The servers where it waits (seconds, measured in
-/// production) send no such ping, which a container doesn't reproduce.
+/// Another database's WAL lies between the commit and the marker. The LSN
+/// the marker statement returns is checked against the one the walsender
+/// sends, read off a second `pgoutput` slot.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs Docker (starts Postgres and OpenSearch containers)"]
 async fn a_fence_on_a_marker_passes_past_wal_flusso_is_never_sent() {
@@ -545,7 +536,6 @@ async fn a_fence_on_a_marker_passes_past_wal_flusso_is_never_sent() {
             .await
             .unwrap();
         let waited = client.fence(&marker, FenceLevel::Searchable, PRIMARY).await;
-        eprintln!("{marker_sql} -> {marker}: searchable after {waited:?}");
         assert!(
             waited < MARKER_BOUND,
             "a fence on the marker {marker} took {waited:?}"
@@ -560,18 +550,6 @@ async fn a_fence_on_a_marker_passes_past_wal_flusso_is_never_sent() {
             sent.map_or_else(|| "no marker".to_owned(), lsn_text)
         );
     }
-
-    exec(&pool, "UPDATE things SET name = 'unmarked' WHERE id = 2").await;
-    exec(
-        &elsewhere,
-        "INSERT INTO noise (v) VALUES ('after the commit')",
-    )
-    .await;
-    let current = client.position().await;
-    let waited = client
-        .fence(&current, FenceLevel::Searchable, PRIMARY)
-        .await;
-    eprintln!("pg_current_wal_lsn() -> {current}: searchable after {waited:?}");
 
     let _ = stop.send(());
     deployment.await.unwrap().unwrap();
@@ -602,7 +580,6 @@ async fn a_role_with_only_login_writes_a_fence_marker() {
         let written = sqlx::query_scalar::<_, String>(AssertSqlSafe(sql))
             .fetch_one(&fencer)
             .await;
-        eprintln!("Postgres {version}, role fencer: {sql} -> {written:?}");
         assert!(
             written.is_ok(),
             "Postgres {version} refused {sql} to a LOGIN role: {written:?}"
@@ -624,8 +601,8 @@ async fn marker_sql(pool: &PgPool) -> &'static str {
 }
 
 /// The LSN of the last fence marker the `probe` slot's walsender would send,
-/// as `pgoutput` puts it on the wire (its `Message`'s own LSN field). Moves
-/// the probe past it.
+/// read off `pgoutput`'s `Message` (`M`, flags, LSN, prefix). Moves the probe
+/// past it.
 async fn sent_marker(pool: &PgPool) -> Option<u64> {
     let rows: Vec<Vec<u8>> = sqlx::query_scalar(
         "SELECT data FROM pg_logical_slot_get_binary_changes('probe', NULL, NULL, \
