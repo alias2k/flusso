@@ -396,10 +396,13 @@ let user = User::get(&fresh, id).await?;            // waits until applied
 let page = User::query().filter(..).send(&fresh).await?;   // waits until searchable
 ```
 
-- **The position** is `SELECT pg_current_wal_lsn()::text` (`position::CURRENT_SQL`). Helpers:
-  `position::diesel::current(&mut conn)` (feature `diesel`) and
-  `position::diesel_async::current(&mut conn).await` (feature `diesel-async`). With any other driver,
-  run `CURRENT_SQL` and read one `text` column.
+- **The position** is the LSN of a marker the statement writes after the commit
+  (`pg_logical_emit_message`). Helpers: `position::diesel::current(&mut conn)` (feature `diesel`) and
+  `position::diesel_async::current(&mut conn).await` (feature `diesel-async`); they pick the statement
+  by server version and fall back to `pg_current_wal_lsn()` if the role can't emit the marker. With
+  any other driver, run `position::MARKER_FLUSH_SQL` on Postgres 17+, else `position::MARKER_SQL`, and
+  read one `text` column. `position::CURRENT_SQL` (`pg_current_wal_lsn()`) is still correct, but a
+  fence on it passes only once the server sends flusso a keepalive past it.
 - **Read it after the commit, outside the transaction, on the primary.** Inside the transaction it
   lies before the commit; on a replica it is the replica's own position. Both return a fence that
   passes too early, with no error. This is the one way to get it wrong, so check it in review.

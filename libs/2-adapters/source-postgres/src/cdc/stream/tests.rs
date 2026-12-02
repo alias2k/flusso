@@ -20,6 +20,7 @@ fn state() -> (DecodeState, Arc<Positions>) {
         pending: VecDeque::new(),
         readable: HashSet::new(),
         unchecked: HashSet::new(),
+        deferred_through: None,
         last_emitted: None,
         last_snapshot: None,
         read_tables: Some(HashSet::new()),
@@ -1120,6 +1121,71 @@ fn a_transaction_on_no_table_an_index_reads_is_not_held() {
     decode.read_tables = Some(HashSet::from([TableName::try_new("users").unwrap()]));
     transaction(&mut decode, 8, 200);
     assert!(decode.next_change().is_none(), "users is read: held");
+}
+
+fn marker(lsn: u64, transactional: bool) -> ReplicationEvent {
+    ReplicationEvent::Message {
+        transactional,
+        lsn: Lsn::from_u64(lsn),
+        prefix: "flusso.fence".to_owned(),
+        content: Default::default(),
+    }
+}
+
+#[test]
+fn a_fence_marker_with_nothing_buffered_moves_the_horizon() {
+    let (mut decode, ack) = state();
+    handle(&mut decode, marker(100, false)).unwrap();
+    assert_eq!(ack.reached(Landed::Idle), 100);
+    assert_eq!(released(&ack), 100);
+}
+
+/// A marker read behind a commit not yet visible waits for it, then moves the
+/// horizon the moment it is emitted, with no keepalive or commit after it.
+#[test]
+fn a_fence_marker_behind_a_held_transaction_moves_the_horizon_once_it_is_emitted() {
+    let (mut decode, ack) = holding_state();
+    transaction(&mut decode, 7, 100);
+    handle(&mut decode, marker(150, false)).unwrap();
+    assert!(decode.next_change().is_none(), "held");
+    assert!(
+        ack.reached(Landed::Free) < 100,
+        "no fence may claim the held commit"
+    );
+
+    decode.seen_by(&Snapshots::seeing(&[7]).snapshot_now());
+    let (position, _) = decode.next_change().unwrap();
+    assert_eq!(ack.reached(Landed::Through(position)), 150);
+    assert_eq!(decode.deferred_through, None, "applied once");
+}
+
+#[test]
+fn a_transactional_message_moves_nothing() {
+    let (mut decode, ack) = state();
+    handle(&mut decode, marker(100, true)).unwrap();
+    assert_eq!(ack.reached(Landed::Idle), 0);
+    assert_eq!(decode.deferred_through, None);
+}
+
+/// A commit emitted past a deferred marker already moved the horizon beyond
+/// it: the marker is dropped, never pulling the horizon back.
+#[test]
+fn a_commit_past_a_deferred_marker_supersedes_it() {
+    let (mut decode, ack) = holding_state();
+    transaction(&mut decode, 7, 100);
+    handle(&mut decode, marker(150, false)).unwrap();
+    transaction(&mut decode, 8, 200);
+
+    decode.seen_by(&Snapshots::seeing(&[7, 8]).snapshot_now());
+    let (first, _) = decode.next_change().unwrap();
+    assert_eq!(
+        ack.reached(Landed::Through(first)),
+        100,
+        "the marker lies past a commit still buffered"
+    );
+    let (second, _) = decode.next_change().unwrap();
+    assert_eq!(ack.reached(Landed::Through(second)), 200);
+    assert_eq!(decode.deferred_through, None);
 }
 
 /// A stream over `decode`, a scripted client and `snapshots`, holding at most

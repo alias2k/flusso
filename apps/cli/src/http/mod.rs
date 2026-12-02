@@ -397,8 +397,9 @@ async fn metrics(State(state): State<PublicState>) -> impl IntoResponse {
 /// (`GET /wait?position=<text>[&until=applied|searchable][&sink=<name>][&index=<name>]…[&timeout_ms=<n>]`).
 ///
 /// `position` is what the client read from the source after its commit
-/// (Postgres: `SELECT pg_current_wal_lsn()`). The request is held until the
-/// named sink, or every sink, has, for the named indexes (`index`, repeatable)
+/// (Postgres: a fence marker, `flusso_query::position::MARKER_SQL`). The
+/// request is held until the named sink, or every sink, has, for the named
+/// indexes (`index`, repeatable)
 /// or every index, every commit at or before it `applied` (a fetch by id sees
 /// it) or `searchable` (a search sees it; the default), then answers `200`. `408` when `timeout_ms` (default 5000, at most 60000) passes
 /// first; both carry the position reached. Nothing is refreshed or hurried on

@@ -194,6 +194,7 @@ class Graph(unittest.TestCase):
                 "flusso-query-e2e",
                 "flusso-query-manual",
                 "flusso-cli",
+                "flusso-daemon",
                 "flusso-dev-search-api",
             },
         )

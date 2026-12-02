@@ -26,6 +26,14 @@
 //! no table an index reads needs no check. Commit order is kept: one held
 //! transaction holds back every later one.
 //!
+//! A fence marker (a non-transactional logical message, written by
+//! `flusso_query::position` after a client's commit) moves the horizon to its
+//! LSN, like a keepalive. Decoding is sequential, so every commit before it
+//! was already read; a marker that finds some still buffered waits in
+//! `deferred_through` and moves the horizon once they are emitted. A fence on
+//! the marker then passes as soon as the commits before it land, with no
+//! keepalive needed.
+//!
 //! The loop also hands the confirmed position to the replication client: on
 //! every turn, during a hold too, and the moment a confirmation moves it,
 //! without waiting for the next replication event. The client reports it to
@@ -334,6 +342,9 @@ struct DecodeState {
     /// The xids in `pending` no snapshot has shown visible yet: what the next
     /// snapshot read is checked against.
     unchecked: HashSet<u32>,
+    /// The highest fence marker read while changes were buffered: the horizon
+    /// moves to it once `pending` drains with no transaction open.
+    deferred_through: Option<u64>,
     /// The xid of the last change emitted.
     last_emitted: Option<u32>,
     /// The newest snapshot the stream read, and when: a commit it already
@@ -364,8 +375,22 @@ impl DecodeState {
         let position = self.ack.emit(lsn, last_of_commit);
         if last_of_commit {
             self.readable.remove(&xid);
+            if self.deferred_through.is_some_and(|marker| marker <= lsn) {
+                self.deferred_through = None;
+            }
         }
+        self.settle_deferred();
         Some((position, event))
+    }
+
+    /// Move the horizon to a deferred fence marker once nothing is buffered.
+    fn settle_deferred(&mut self) {
+        if !self.open_txn.is_empty() || !self.pending.is_empty() {
+            return;
+        }
+        if let Some(marker) = self.deferred_through.take() {
+            self.ack.read_through(marker);
+        }
     }
 
     /// The xid of the front transaction while it may not be read back yet.
@@ -442,6 +467,7 @@ pub(crate) fn build<C: Replication, V: Visibility>(
             pending: VecDeque::new(),
             readable: HashSet::new(),
             unchecked: HashSet::new(),
+            deferred_through: None,
             last_emitted: None,
             last_snapshot: None,
             read_tables: settings.read_tables,
@@ -816,8 +842,23 @@ fn handle(
             }
         }
 
-        // Logical messages are not changes.
-        ReplicationEvent::Message { .. } => {}
+        ReplicationEvent::Message {
+            transactional: false,
+            lsn,
+            ..
+        } => {
+            let lsn = lsn.as_u64();
+            if state.open_txn.is_empty() && state.pending.is_empty() {
+                state.ack.read_through(lsn);
+            } else {
+                state.deferred_through = state.deferred_through.max(Some(lsn));
+            }
+        }
+        // A transactional message belongs to its transaction: it is no position.
+        ReplicationEvent::Message {
+            transactional: true,
+            ..
+        } => {}
 
         ReplicationEvent::Begin { xid, .. } => {
             state.open_txn.clear();
@@ -832,6 +873,7 @@ fn handle(
                 // doesn't pin WAL retention. Same guard rationale as keepalive.
                 if state.pending.is_empty() {
                     state.ack.read_through(lsn);
+                    state.settle_deferred();
                 }
             } else {
                 let xid = state.open_xid;

@@ -127,7 +127,7 @@ The live stream having no change ready right now. A change arriving on a quiet s
 _Avoid_: idle, empty, drained (that is the lanes)
 
 **Source position**:
-A point in the source's own change order, as a client can read it from the source itself after a commit (Postgres: the WAL LSN `pg_current_wal_lsn()` returns). Ordered: every commit made before it was read lies at or before it. Unlike a position, it is meaningful outside the source, so it is what a client hands to a fence.
+A point in the source's own change order, as a client can read it from the source itself after a commit (Postgres: the WAL LSN of a marker, a non-transactional logical message written after the commit; `pg_current_wal_lsn()` also works, more slowly on a quiet database). Ordered: every commit made before it was read lies at or before it. Unlike a position, it is meaningful outside the source, so it is what a client hands to a fence.
 _Avoid_: token, LSN (outside the Postgres adapter), cursor, checkpoint, offset
 
 **Fence**:
