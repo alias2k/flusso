@@ -132,6 +132,8 @@ pub(super) struct Queue {
     oldest: AtomicU64,
     routed: AtomicU64,
     folding: AtomicBool,
+    /// How many times its builder entered or left the fold.
+    folds: AtomicU64,
     /// Its builder is held (§3.9 §5): its live batch refused by the budget,
     /// or a publish blocked on a full lane, since its last live grant.
     /// Written by the builder.
@@ -229,6 +231,7 @@ impl Lead {
                     oldest: AtomicU64::new(u64::MAX),
                     routed: AtomicU64::new(read),
                     folding: AtomicBool::new(false),
+                    folds: AtomicU64::new(0),
                     held: AtomicBool::new(false),
                     exempt: AtomicBool::new(false),
                     ceiling: AtomicUsize::new(usize::MAX),
@@ -298,8 +301,17 @@ impl Lead {
         if let Some(queue) = self.queues.get(queue) {
             queue.oldest.store(u64::MAX, Ordering::Relaxed);
             queue.folding.store(folding, Ordering::Relaxed);
+            queue.folds.fetch_add(1, Ordering::Relaxed);
         }
         self.wake();
+    }
+
+    /// How many times builder `queue` entered or left the fold: unchanged
+    /// across a stretch, the builder neither took a backlog nor will.
+    fn folds_counted(&self, queue: usize) -> u64 {
+        self.queues
+            .get(queue)
+            .map_or(0, |queue| queue.folds.load(Ordering::Relaxed))
     }
 
     /// The reader routed builder `queue` a slice from its `first`th read to
@@ -563,6 +575,8 @@ struct Reading<'a> {
     /// Per slice, the read number of its newest change on its index's own
     /// root table.
     own: Vec<Option<u64>>,
+    /// Each builder's fold count when the run's documents were marked.
+    folds: Vec<u64>,
     counted: u64,
     uncounted: usize,
     deadline: Instant,
@@ -591,6 +605,7 @@ impl Reader {
             changes: Vec::new(),
             slices: vec![Vec::new(); builders],
             own: vec![None; builders],
+            folds: vec![0; builders],
             uncounted: 0,
             deadline: Instant::now(),
         };
@@ -804,6 +819,7 @@ impl Reader {
         // no index reports its own.
         let mut resolved = Some(resolved);
         let mut ahead = false;
+        let mut yielded = false;
         for first in [true, false] {
             for at in 0..reading.slices.len() {
                 let own = reading.own.get(at).copied().flatten();
@@ -814,11 +830,20 @@ impl Reader {
                 else {
                     continue;
                 };
-                if !first && std::mem::take(&mut ahead) {
-                    polled_once().await;
-                }
                 let changes = std::mem::take(slice);
-                if self.lead.folds(at) {
+                if !first && std::mem::take(&mut ahead) {
+                    for (queue, folds) in reading.folds.iter_mut().enumerate() {
+                        *folds = self.lead.folds_counted(queue);
+                    }
+                    polled_once().await;
+                    yielded = true;
+                }
+                // A builder that folded during the yield took the run's
+                // documents with its backlog, or will: they were marked
+                // before it. Still folding or not, it gets no slice.
+                let folded = yielded
+                    && reading.folds.get(at).copied() != Some(self.lead.folds_counted(at));
+                if folded || self.lead.folds(at) {
                     continue;
                 }
                 let run = Run {

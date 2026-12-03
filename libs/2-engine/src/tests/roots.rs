@@ -324,7 +324,10 @@ async fn a_freed_permit_goes_to_the_root_tables_build_ahead_of_older_waiters() {
 /// document landed, the embedding indexes' builds never ended. The next run
 /// confirms nothing and lets no fence on an embedding index pass until the
 /// change is read again; then every part is built and delivered again, the
-/// landed one included, and only then is the change confirmed.
+/// landed one included, and only then is the change confirmed. Every index
+/// has a permit, so the parts land apart with or without the root index's
+/// priority: this pins what a part landing early must never weaken, and
+/// holds on the engine before #547 too.
 #[tokio::test(start_paused = true)]
 async fn a_run_that_dies_between_two_parts_redelivers_every_part() {
     let documents = Embedding::new(&["accounts", "orders"]);
@@ -361,7 +364,7 @@ async fn a_run_that_dies_between_two_parts_redelivers_every_part() {
             max_changes: 256,
             max_delay: Duration::from_millis(10),
         })
-        .with_builds(2)
+        .with_builds(3)
         .with_stop(stop.clone())
     };
 

@@ -1369,3 +1369,31 @@ async fn a_run_touching_no_root_table_is_handed_over_at_once() {
     assert_eq!(handed.len(), 2);
     assert!(handed.iter().all(|run| run.own.is_none()));
 }
+
+/// The yield before the other slices lets a folding builder run: it takes
+/// its backlog, the run's documents (marked before the yield) with it, and
+/// leaves the fold. Its slice is then not handed: every document of it is
+/// taken, and a slice would only queue changes with nothing left to build.
+#[tokio::test(start_paused = true)]
+async fn a_builder_that_folded_during_the_yield_is_handed_no_slice() {
+    let table = |name: &str| Some(TableName::try_new(name).unwrap());
+    for stays in [false, true] {
+        let (reader, mut orders_runs, mut users_runs) =
+            reader_of_both(vec![table("orders"), table("users")]);
+        let lead = Arc::clone(&reader.lead);
+        let mut reading = std::pin::pin!(reader.run(stream_of(&[0, 1], true)));
+
+        assert!(futures::poll!(reading.as_mut()).is_pending());
+        assert_eq!(received(&mut users_runs).len(), 1);
+        lead.fold(0, true);
+        if !stays {
+            lead.fold(0, false);
+        }
+
+        assert!(futures::poll!(reading.as_mut()).is_pending());
+        assert!(
+            received(&mut orders_runs).is_empty(),
+            "orders folded since the marks (still folding: {stays}): its backlog holds them"
+        );
+    }
+}
