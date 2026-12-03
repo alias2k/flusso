@@ -60,6 +60,9 @@ pub(super) struct Candidate {
     /// It holds `max_changes` changes: a live build may start beside a
     /// running one.
     pub(super) full: bool,
+    /// A run it takes from holds a change of the index's own root table
+    /// ([`Run::own`]): its build goes ahead at the gate (G4′).
+    pub(super) own: bool,
     /// The queue position just past its last change: (run, change in run).
     end: Option<(usize, usize)>,
 }
@@ -78,6 +81,7 @@ impl Candidate {
             read: 0,
             changes: 0,
             full,
+            own: false,
             end: None,
         }
     }
@@ -230,6 +234,7 @@ impl Runs {
         let closes = self.last_grant.map_or(first, |grant| grant.max(first)) + self.max_delay;
         let mut candidate: Option<Candidate> = None;
         let mut count = 0;
+        let mut own = false;
         'runs: for (at_run, run) in self.queue.iter().enumerate() {
             let skip = if at_run == 0 { self.taken } else { 0 };
             for (at_change, (position, read_at, read)) in run.changes.iter().enumerate().skip(skip)
@@ -238,11 +243,13 @@ impl Runs {
                     break 'runs;
                 }
                 count += 1;
+                own |= run.own;
                 candidate = Some(Candidate {
                     position: *position,
                     read: *read,
                     changes: count,
                     full: count == self.max_changes,
+                    own,
                     end: Some((at_run, at_change + 1)),
                 });
             }
@@ -346,6 +353,7 @@ mod tests {
             changes: vec![(Position::new(seq), Instant::now(), read)],
             read,
             resolved: Duration::ZERO,
+            own: false,
         }
     }
 
@@ -385,5 +393,41 @@ mod tests {
             (candidate.position, candidate.changes),
             (Position::new(3), 2)
         );
+    }
+
+    /// G4′: a batch taking from a run that holds a change of the index's own
+    /// root table is `own`; the next batch, from other runs, isn't.
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_is_own_while_it_takes_from_a_run_holding_a_root_change() {
+        let (sender, handed) = mpsc::unbounded_channel();
+        let lead = Lead::new(
+            MaxWaiting {
+                per_index: 100,
+                total: 100,
+            },
+            0,
+        );
+        let mut runs = Runs::new(
+            2,
+            Duration::from_secs(1),
+            lead,
+            handed,
+            Arc::new(NoopObserver),
+        );
+        sender.send(run(0, 1)).unwrap();
+        sender
+            .send(Run {
+                own: true,
+                ..run(1, 2)
+            })
+            .unwrap();
+        sender.send(run(2, 3)).unwrap();
+        let candidate = runs.candidate(true).unwrap();
+        assert_eq!(candidate.changes, 2);
+        assert!(candidate.own);
+        runs.granted(candidate, false);
+        let candidate = runs.candidate(true).unwrap();
+        assert_eq!(candidate.position, Position::new(2));
+        assert!(!candidate.own);
     }
 }

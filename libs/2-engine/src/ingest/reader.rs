@@ -19,6 +19,17 @@
 //!
 //! So whatever the builder sees of a run is already marked and counted.
 //!
+//! **Root indexes first** (issue #547). With several builders, a slice
+//! holding a change of its index's own root table ([`Run::own`]) is handed
+//! over first, and the reader then lets the task's woken futures be polled
+//! once before it hands over the rest: that index's builder asks the gate
+//! for its permit before any builder of an index that only embeds the row
+//! has its slice. What a writer reads back is built first, however large the
+//! change's fan-out. Every mark, the count and `routed` come before the
+//! first slice, as for any run. (Past 60 indexes builders share wake-up
+//! groups, so one that shares the root builder's may be polled beside it;
+//! the gate's G4′ still puts the root build ahead in the line.)
+//!
 //! **The lead** (R2). Before reading a run the reader waits while one index
 //! has [`MaxWaiting::per_index`] documents waiting (marked, not taken), every
 //! index together has [`MaxWaiting::total`], or `total` changes are read and
@@ -46,7 +57,7 @@ use std::task::Poll;
 
 use futures::task::AtomicWaker;
 use futures::{FutureExt, StreamExt};
-use kernel::{IndexName, Position};
+use kernel::{IndexName, Position, TableName};
 use source::cdc::{ChangeEvent, LiveChange};
 use source::document::{DocumentBuilder, DocumentId};
 use tokio::sync::{mpsc, oneshot};
@@ -77,6 +88,10 @@ pub(super) struct Run {
     /// [`Stage::Resolve`](crate::Stage::Resolve) once it closed the idle
     /// wait before it, so the two are reported in the order they happened.
     pub(super) resolved: Duration,
+    /// One of its changes is to the builder's index's own root table: its
+    /// documents are what a writer reads back, so its build goes ahead of
+    /// other indexes' at the gate (G4′). Never set with one builder.
+    pub(super) own: bool,
 }
 
 impl Run {
@@ -516,6 +531,9 @@ pub(super) struct Reader {
     /// Each builder's hand-over, in the lead's queue order, with the index it
     /// builds. With one builder it is handed every change.
     pub(super) runs: Vec<(IndexName, mpsc::UnboundedSender<Run>)>,
+    /// Each builder's index's root table, in the same order
+    /// ([`DocumentBuilder::root_tables`]); none known when shorter.
+    pub(super) roots: Vec<Option<TableName>>,
     /// What `/status` shows of each index: which one the reader waits on.
     pub(super) states: Option<Arc<IndexStates>>,
     /// A test's look at each run just before it is handed over.
@@ -541,6 +559,8 @@ struct Reading<'a> {
     /// With several builders, each one's slice of the run: the changes that
     /// touched its index, with their read numbers.
     slices: Vec<Vec<(Position, Instant, u64)>>,
+    /// Which slices hold a change of their index's own root table.
+    own: Vec<bool>,
     counted: u64,
     uncounted: usize,
     deadline: Instant,
@@ -557,19 +577,18 @@ impl Drop for Reading<'_> {
 impl Reader {
     /// Read runs until the stop or the stream's end (see the module docs).
     pub(super) async fn run(self, mut live: LiveStream) -> Result<Ended> {
+        let builders = if self.runs.len() > 1 {
+            self.runs.len()
+        } else {
+            0
+        };
         let mut reading = Reading {
             progress: &self.progress,
             marks: Vec::with_capacity(self.batch.max_changes),
             counted: self.progress.changes_read(),
             changes: Vec::new(),
-            slices: vec![
-                Vec::new();
-                if self.runs.len() > 1 {
-                    self.runs.len()
-                } else {
-                    0
-                }
-            ],
+            slices: vec![Vec::new(); builders],
+            own: vec![false; builders],
             uncounted: 0,
             deadline: Instant::now(),
         };
@@ -588,7 +607,7 @@ impl Reader {
             reading.changes = Vec::with_capacity(self.batch.max_changes.min(64));
             self.resolve(&mut reading, position, event, started).await?;
             let ended = self.drain_ready(&mut live, &mut reading).await?;
-            self.hand_over(&mut reading, started);
+            self.hand_over(&mut reading, started).await;
             if ended {
                 return Ok(self.end(live, true, false));
             }
@@ -729,14 +748,18 @@ impl Reader {
                     continue;
                 }
                 previous = Some(&id.index);
-                if let Some(slice) = self
-                    .runs
-                    .iter()
-                    .position(|(index, _)| *index == id.index)
-                    .and_then(|at| reading.slices.get_mut(at))
+                let Some(queue) = self.runs.iter().position(|(index, _)| *index == id.index) else {
+                    continue;
+                };
+                if let Some(slice) = reading.slices.get_mut(queue)
                     && slice.last().is_none_or(|(_, _, last)| *last != read)
                 {
                     slice.push((position, at, read));
+                }
+                if let Some(own) = reading.own.get_mut(queue)
+                    && self.roots.get(queue).and_then(Option::as_ref) == Some(event.table())
+                {
+                    *own = true;
                 }
             }
         }
@@ -748,8 +771,10 @@ impl Reader {
     }
 
     /// Mark the run's documents, count its changes, route its last, then
-    /// hand it over (R1; routed after the marks, §3.9 D1).
-    fn hand_over(&self, reading: &mut Reading<'_>, started: Instant) {
+    /// hand it over (R1; routed after the marks, §3.9 D1): the slices of
+    /// the indexes whose own root table changed first, the rest once their
+    /// builders had a poll (see the module docs).
+    async fn hand_over(&self, reading: &mut Reading<'_>, started: Instant) {
         let Some(&(last, _, _)) = reading.changes.last() else {
             return;
         };
@@ -768,6 +793,7 @@ impl Reader {
                 changes,
                 read,
                 resolved,
+                own: false,
             };
             self.hand(0, run);
             return;
@@ -775,21 +801,34 @@ impl Reader {
         // The run's `Resolve` goes with its first slice; a run that touched
         // no index reports its own.
         let mut resolved = Some(resolved);
-        for at in 0..reading.slices.len() {
-            let Some(slice) = reading.slices.get_mut(at).filter(|slice| !slice.is_empty()) else {
-                continue;
-            };
-            let changes = std::mem::take(slice);
-            if self.lead.folds(at) {
-                continue;
+        let mut ahead = false;
+        for own in [true, false] {
+            for at in 0..reading.slices.len() {
+                if reading.own.get(at).copied().unwrap_or(false) != own {
+                    continue;
+                }
+                let Some(slice) = reading.slices.get_mut(at).filter(|slice| !slice.is_empty())
+                else {
+                    continue;
+                };
+                if !own && std::mem::take(&mut ahead) {
+                    polled_once().await;
+                }
+                let changes = std::mem::take(slice);
+                if self.lead.folds(at) {
+                    continue;
+                }
+                let run = Run {
+                    read: changes.last().map_or(read, |(_, _, read)| *read),
+                    changes,
+                    resolved: resolved.take().unwrap_or_default(),
+                    own,
+                };
+                self.hand(at, run);
+                ahead |= own;
             }
-            let run = Run {
-                read: changes.last().map_or(read, |(_, _, read)| *read),
-                changes,
-                resolved: resolved.take().unwrap_or_default(),
-            };
-            self.hand(at, run);
         }
+        reading.own.fill(false);
         if let Some(resolved) = resolved {
             self.observer.on_stage(
                 crate::observer::StageTiming::new(crate::observer::Stage::Resolve, resolved)
@@ -813,6 +852,22 @@ impl Reader {
             let _ = runs.send(run);
         }
     }
+}
+
+/// Pending once, woken at once: the futures of the task already woken (the
+/// builders just handed a slice) are polled before the caller goes on. The
+/// wake-up is the future's own, so under [`together`](mod@super::together)
+/// it costs a flag, not a trip through the scheduler.
+async fn polled_once() {
+    let mut yielded = false;
+    std::future::poll_fn(|cx| {
+        if std::mem::replace(&mut yielded, true) {
+            return Poll::Ready(());
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await;
 }
 
 /// The reader's end: the stream for the builder to close, and how it ended.

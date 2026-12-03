@@ -23,6 +23,14 @@
 //!   it goes to the oldest eligible backfill waiter: a steady trickle can't
 //!   starve a backfill, and `builds = 1` still runs one. A grant only one
 //!   kind could take doesn't move the count.
+//! - **G4′.** Within the live line, a waiter whose batch holds a change of
+//!   its index's own root table ([`Waiter::set_first`]) goes ahead of older
+//!   live waiters (issue #547): what a writer reads back doesn't wait for
+//!   the builds of the indexes that embed the row. Every fourth time such a
+//!   waiter stands behind an older eligible one, the permit goes to the
+//!   oldest instead, so a steady stream of root changes can't starve the
+//!   rest. Only eligible waiters are passed: G5 and G6 are read in line
+//!   order, as before.
 //! - **G5.** The gate's own budget is asked at grant, under the gate's lock
 //!   (gate, then budget): refused, the waiter keeps its place, becomes
 //!   ineligible, and the permit goes on. The gate makes every refusal itself,
@@ -81,6 +89,10 @@ thread_local! {
 /// How many of every kind of contested grant go to backfill.
 const BACKFILL_EVERY: u64 = 4;
 
+/// How many of every live grant with a root waiter behind an older one go to
+/// the oldest (G4′).
+const OLDEST_EVERY: u64 = 4;
+
 /// The permits of every build of the ingest side.
 #[derive(Debug)]
 pub(crate) struct Gate {
@@ -113,6 +125,9 @@ impl std::fmt::Debug for BeforeReserve {
 struct State {
     free: usize,
     contested: u64,
+    /// How many live grants were made with a root waiter behind an older
+    /// eligible one (G4′).
+    passed: u64,
     /// The waiters of each kind, oldest first.
     live: VecDeque<Waiting>,
     backfill: VecDeque<Waiting>,
@@ -122,6 +137,8 @@ struct State {
 #[derive(Debug)]
 struct Waiting {
     id: u64,
+    /// Its batch holds a change of its index's root table (G4′).
+    first: bool,
     /// Its last refusal: standing only at that generation (G3).
     refused: Option<Refusal>,
     /// The refusal came while it was behind (G6): standing only while it
@@ -189,15 +206,46 @@ impl State {
                     id: waiting.id,
                     eligible,
                     behind,
+                    first: waiting.first,
                 })
             })
     }
 
-    /// The oldest eligible waiter of `work`'s line.
+    /// The oldest eligible waiter of `work`'s line, and the oldest eligible
+    /// one whose batch holds a root change when that is another (G4′).
+    fn fronts(&self, work: Work, now: u64) -> (Option<u64>, Option<u64>) {
+        let mut oldest = None;
+        let mut first = None;
+        for standing in self
+            .standing(work, now)
+            .filter(|standing| standing.eligible)
+        {
+            if standing.first {
+                first = Some(standing.id);
+                break;
+            }
+            oldest.get_or_insert(standing.id);
+        }
+        match oldest {
+            None => (first, None),
+            Some(_) => (oldest, first),
+        }
+    }
+
+    /// The waiter of `work`'s line the next permit is offered to: the oldest
+    /// eligible one, or the root waiter behind it, except every
+    /// [`OLDEST_EVERY`]th time (G4′).
     fn front(&self, work: Work, now: u64) -> Option<u64> {
-        self.standing(work, now)
-            .find(|standing| standing.eligible)
-            .map(|standing| standing.id)
+        match self.fronts(work, now) {
+            (_, Some(first)) if !(self.passed + 1).is_multiple_of(OLDEST_EVERY) => Some(first),
+            (oldest, _) => oldest,
+        }
+    }
+
+    /// Whether a root waiter of the live line stands behind an older
+    /// eligible one.
+    fn is_passing(&self, now: u64) -> bool {
+        self.fronts(Work::Live, now).1.is_some()
     }
 
     /// Whether both lines have an eligible waiter.
@@ -251,6 +299,7 @@ struct Standing {
     id: u64,
     eligible: bool,
     behind: bool,
+    first: bool,
 }
 
 /// A waiter in a line ([`Gate::join`]): dropped before its grant, it leaves
@@ -261,6 +310,7 @@ pub(crate) struct Waiter {
     id: u64,
     /// What it reserves from the gate's budget when offered a permit.
     parts: Vec<(IndexName, usize)>,
+    first: bool,
     granted: bool,
 }
 
@@ -309,6 +359,18 @@ pub(crate) enum Asked {
 }
 
 impl Waiter {
+    /// Its batch holds a change of its index's root table, or no longer
+    /// (G4′): it keeps its place in the line, and its refusal.
+    pub(crate) fn set_first(&mut self, first: bool) {
+        if std::mem::replace(&mut self.first, first) == first {
+            return;
+        }
+        if let Some(waiting) = self.gate.state().waiting_mut(self.work, self.id) {
+            waiting.first = first;
+        }
+        self.gate.notify_changed();
+    }
+
     /// Its batch is now `parts` (G9′, round 2): it keeps its place, and its
     /// refusal while the batch grows (a refusal is monotone in size); a
     /// batch that shrinks has its refusal cleared, or a stale refusal by the
@@ -366,6 +428,9 @@ impl Waiter {
                     if state.is_contested(now) {
                         state.contested += 1;
                     }
+                    if self.work == Work::Live && state.is_passing(now) {
+                        state.passed += 1;
+                    }
                     state.free -= 1;
                     let id = self.id;
                     state.line_mut(self.work).retain(|waiting| waiting.id != id);
@@ -401,6 +466,7 @@ impl Gate {
             state: Mutex::new(State {
                 free: permits.max(1),
                 contested: 0,
+                passed: 0,
                 live: VecDeque::new(),
                 backfill: VecDeque::new(),
                 next_id: 0,
@@ -564,6 +630,7 @@ impl Gate {
             self.budget.watch();
             state.line_mut(work).push_back(Waiting {
                 id,
+                first: false,
                 refused: None,
                 behind: false,
             });
@@ -575,6 +642,7 @@ impl Gate {
             work,
             id,
             parts,
+            first: false,
             granted: false,
         }
     }

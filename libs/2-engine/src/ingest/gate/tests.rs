@@ -934,3 +934,91 @@ fn a_waiter_that_grows_keeps_its_refusal_and_one_that_shrinks_drops_it() {
         "shrunk below the room left, its refusal is gone and it is granted"
     );
 }
+
+/// G4′ (issue #547): a live waiter whose batch holds a change of its
+/// index's root table is offered the permit ahead of older live waiters.
+#[test]
+fn a_root_waiter_goes_ahead_of_older_live_waiters() {
+    let gate = Gate::new(1, unlimited());
+    let held = take(&gate, Work::Live).unwrap();
+    let mut older = gate.join(Work::Live, Vec::new());
+    let mut root = gate.join(Work::Live, Vec::new());
+    root.set_first(true);
+    drop(held);
+    assert!(matches!(older.try_grant(), Asked::NotNow(_)));
+    let Asked::Granted(permit, _) = root.try_grant() else {
+        panic!("the root waiter is offered the permit");
+    };
+    drop(permit);
+    assert!(matches!(older.try_grant(), Asked::Granted(..)));
+}
+
+/// G4′: a waiter that is no longer a root waiter stands where it joined.
+#[test]
+fn a_waiter_no_longer_holding_a_root_change_keeps_its_place() {
+    let gate = Gate::new(1, unlimited());
+    let mut older = gate.join(Work::Live, Vec::new());
+    let mut younger = gate.join(Work::Live, Vec::new());
+    younger.set_first(true);
+    younger.set_first(false);
+    assert!(matches!(younger.try_grant(), Asked::NotNow(_)));
+    assert!(matches!(older.try_grant(), Asked::Granted(..)));
+}
+
+/// G4′: every fourth grant made while a root waiter stands behind an older
+/// one goes to the oldest, so root changes can't starve the rest; a root
+/// waiter with no one ahead moves no count.
+#[test]
+fn every_fourth_grant_past_an_older_waiter_goes_to_the_oldest() {
+    let gate = Gate::new(1, unlimited());
+    let root = |gate: &Arc<Gate>| {
+        let mut waiter = gate.join(Work::Live, Vec::new());
+        waiter.set_first(true);
+        waiter
+    };
+    for _ in 0..5 {
+        assert!(
+            matches!(root(&gate).try_grant(), Asked::Granted(..)),
+            "alone in the line"
+        );
+    }
+    let mut older = gate.join(Work::Live, Vec::new());
+    for _ in 0..3 {
+        assert!(matches!(older.try_grant(), Asked::NotNow(_)));
+        assert!(matches!(root(&gate).try_grant(), Asked::Granted(..)));
+    }
+    let mut fourth = root(&gate);
+    assert!(
+        matches!(fourth.try_grant(), Asked::NotNow(_)),
+        "the fourth is the oldest waiter's"
+    );
+    let Asked::Granted(permit, _) = older.try_grant() else {
+        panic!("the oldest waiter is offered the fourth permit");
+    };
+    drop(permit);
+    assert!(matches!(fourth.try_grant(), Asked::Granted(..)));
+}
+
+/// G4′ beside G4: the kinds are decided first, so every fourth contested
+/// grant is still the backfill waiter's, whatever the live line holds.
+#[test]
+fn a_root_waiter_takes_no_turn_from_backfill() {
+    let gate = Gate::new(1, unlimited());
+    let mut backfill = gate.join(Work::Backfill, Vec::new());
+    let mut granted = Vec::new();
+    for _ in 0..4 {
+        let mut root = gate.join(Work::Live, Vec::new());
+        root.set_first(true);
+        match root.try_grant() {
+            Asked::Granted(..) => granted.push(Work::Live),
+            _ => {
+                assert!(matches!(backfill.try_grant(), Asked::Granted(..)));
+                granted.push(Work::Backfill);
+            }
+        }
+    }
+    assert_eq!(
+        granted,
+        [Work::Live, Work::Live, Work::Live, Work::Backfill]
+    );
+}

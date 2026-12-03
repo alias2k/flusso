@@ -76,6 +76,7 @@ impl IngestEngine {
                     live: candidate,
                     documents: self.waiting(builds, candidate.position)?,
                     full: candidate.full,
+                    first: candidate.own,
                 })
             });
             let backfill = snapshot
