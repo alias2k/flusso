@@ -1922,6 +1922,7 @@ mod records;
 mod refresh;
 mod resume;
 mod seeding;
+mod small;
 mod snapshot;
 mod spikes;
 mod staging;
