@@ -27,13 +27,19 @@
 //! **Selection.** Live items (they carry a position) go before backfill items,
 //! on every lane, except every fourth grant both could take, which goes to
 //! backfill. Among the lanes with a candidate of the chosen kind, a **small
-//! lane** goes first (#548): one with at most [`SMALL_LANE`] documents
-//! waiting in the window (and at most half a write), the one with the fewest,
-//! then the oldest item. So a one-document index is not queued behind
-//! another index's backlog. The other lanes take turns, so a busy index never
-//! starves another, and every fourth write start a small and a large lane
-//! both wanted goes to the large lane whose turn it is: with `G` large lanes
-//! holding an admissible item, each starts a write within `4·G` such starts.
+//! lane** goes before the others in three write starts of four that both
+//! wanted (#548): one with at most [`SMALL_LANE`] documents unwritten (and at
+//! most half a write), counting what waits in the window and what its writes
+//! out hold, so a lane with a bulk out is not small. So a one-document index
+//! is not queued behind another index's backlog. Among small lanes, a front
+//! item that has waited the merge wait goes first, the oldest such, so
+//! fresher items never keep passing it; with none that old, the lane with
+//! the fewest documents unwritten. The other lanes take turns, so a busy
+//! index never starves another, and every fourth write start a small and a
+//! large lane both wanted goes to the large lane whose turn it is: with `G`
+//! large lanes holding an admissible item, each starts a write within `4·G`
+//! such starts. The count is the run's, not a lane's, so a lone small item
+//! that meets the fourth such start waits for that large write.
 //! Within a lane, its earliest admissible item. A `SnapshotComplete` is a barrier on its lane: once
 //! everything before it on the lane is written, it seeds its index
 //! ([`mark_seeded`](sink::Sink::mark_seeded)) as a flight holding one write
@@ -52,8 +58,8 @@
 //! max_changes`, and the sink's [`write_limit`](sink::Sink::write_limit)),
 //! never splitting an item. A write of large lanes takes them a lane at a
 //! time from the first's lane on; a write of small lanes takes the oldest
-//! item first, and two small items always fit, so the oldest small item
-//! waiting is in the next small write its lane may join. So a burst over
+//! item first, and two small items always fit. A lane with a write out
+//! joins no other lane's write, and writes alone. So a burst over
 //! many indexes goes out in writes of about a batch, as with one lane per
 //! sink, and several small items of one lane go out together (#397); and a
 //! small lane's write, which returns only when its slowest part does, never
@@ -68,9 +74,10 @@
 //! default), counted from when the item became ready and from when the
 //! youngest write out was sent, whichever ends first: a write out longer
 //! than the bound is not waited for, so a stalled or slow lane holds no
-//! other index's writes past it. A small lane's item waits only for a write
-//! of small lanes: one that becomes ready while a bulk is out starts at once
-//! (#548). Backfill is never held (with a backfill
+//! other index's writes past it. Each class waits only for writes of its own
+//! (#548): a small lane's item that becomes ready while a bulk is out starts
+//! at once, and so does a large lane's while a small write is out, when a
+//! slot is free. Backfill is never held (with a backfill
 //! item waiting nothing is), nor is anything on an ordered sink, one lane, or
 //! without merging. The slot cap and a quiet lane's one item still apply.
 //!
@@ -179,8 +186,9 @@ use crate::policy::FailurePolicy;
 /// items behind blocked ones and live items behind backfill.
 const LOOKAHEAD: usize = 32;
 
-/// The most documents a lane may have waiting in the window and still be a
-/// small lane, written apart from the others and before them (#548). On a
+/// The most documents a lane may have unwritten and still be a small lane,
+/// written apart from the others and, three starts in four, before them
+/// (#548). On a
 /// single-node OpenSearch a caught-up write of one index took the same 9 to
 /// 10 ms from 1 to 32 documents, 12 ms at 64 and 16 ms at 256, and a write
 /// of 13 indexes 34 to 38 ms whatever it held; at 16 a lane is a sixteenth of
@@ -327,8 +335,8 @@ struct Flight {
     probe: Option<usize>,
     /// The fresh build the probe writes in its item's place (F5).
     substitute: Option<Box<Substituted>>,
-    /// Every part came from a small lane: the writes a small lane's item is
-    /// held for.
+    /// Every part came from a small lane. A small lane's item is held only
+    /// for such a write, any other lane's only for the others.
     small: bool,
 }
 
@@ -1790,8 +1798,8 @@ impl<'a> Run<'a> {
     /// waiting item is live (backfill is never held), on a merging, unordered
     /// sink with several lanes, and only for a write out shorter than the
     /// merge wait: a stalled or slow write is not waited for. A small lane's
-    /// items are held only for a write of small lanes, the others for any
-    /// write. A hold ends when its oldest waiting item has waited the merge
+    /// items are held only for a write of small lanes, the others only for
+    /// the other writes. A hold ends when its oldest waiting item has waited the merge
     /// wait, or when every write it waits for reaches that age, whichever
     /// comes first; a write returning ends it sooner, when nothing younger
     /// is out.
@@ -1836,11 +1844,11 @@ impl<'a> Run<'a> {
                 Queue::Complete { .. } => {}
             }
         }
-        let until = |oldest_ready: Option<Instant>, only_small: bool| {
+        let until = |oldest_ready: Option<Instant>, small: bool| {
             let youngest_write = self
                 .flying
                 .iter()
-                .filter(|(_, flight)| flight.small || !only_small)
+                .filter(|(_, flight)| flight.small == small)
                 .map(|(_, flight)| flight.started)
                 .max()?;
             let until = oldest_ready?.min(youngest_write) + bound;
@@ -1859,29 +1867,37 @@ impl<'a> Run<'a> {
         }
     }
 
-    /// The documents each lane has waiting in the window.
-    fn waiting_documents(&self) -> Vec<usize> {
-        let mut waiting = vec![0usize; self.lanes.len()];
+    /// The documents each lane has unwritten: waiting in the window, and in
+    /// its writes that are out.
+    fn unwritten_documents(&self) -> Vec<usize> {
+        let mut unwritten = vec![0usize; self.lanes.len()];
         for queued in &self.window {
             if let (Queue::Batch { batch, .. }, Some(documents)) =
-                (&queued.item, waiting.get_mut(queued.lane))
+                (&queued.item, unwritten.get_mut(queued.lane))
             {
                 *documents += batch.envelopes.len();
             }
         }
-        waiting
+        for part in self.flying.iter().flat_map(|(_, flight)| &flight.parts) {
+            if let Some(documents) = unwritten.get_mut(part.lane) {
+                *documents += part.batch.envelopes.len();
+            }
+        }
+        unwritten
     }
 
-    /// The most documents a small lane has waiting: [`SMALL_LANE`], and half
-    /// a write, so two small items always fit in one.
+    /// The most documents a small lane has unwritten: [`SMALL_LANE`], and
+    /// half a write, so two small items always fit in one.
     fn small_most(&self) -> usize {
         SMALL_LANE.min(self.merge_limit() / 2)
     }
 
-    /// Which lanes are small: few documents waiting in the window.
+    /// Which lanes are small: few documents unwritten. A lane with a bulk
+    /// out is not: its next item could not be reported before that bulk
+    /// lands, and a write beside it would cost the lane a refresh of its own.
     fn small_lanes(&self) -> Vec<bool> {
         let most = self.small_most();
-        self.waiting_documents()
+        self.unwritten_documents()
             .into_iter()
             .map(|documents| documents <= most)
             .collect()
@@ -2029,10 +2045,10 @@ impl<'a> Run<'a> {
             (false, true) => &backfill,
             (false, false) => return Pick::default(),
         };
-        let waiting = self.waiting_documents();
+        let unwritten = self.unwritten_documents();
         let most = self.small_most();
         let is_small = |lane: usize| {
-            waiting
+            unwritten
                 .get(lane)
                 .is_some_and(|documents| *documents <= most)
         };
@@ -2066,16 +2082,29 @@ impl<'a> Run<'a> {
                     _ => (None, u64::MAX),
                 })
         } else {
-            // The small lane with the fewest documents waiting, its oldest
-            // item; among the others lanes take turns: the first with a
-            // candidate at or after the one whose turn it is.
-            let small = (0..lanes)
-                .filter(|lane| is_small(*lane))
-                .filter_map(|lane| {
-                    front(lane).map(|at| (waiting.get(lane).copied().unwrap_or(0), at))
+            // Among the small lanes, the oldest front item that has waited
+            // the merge wait, so fresher items of lanes with fewer documents
+            // can't keep passing it; with none, the front of the lane with
+            // the fewest documents unwritten. Among the others lanes take
+            // turns: the first with a candidate at or after the one whose
+            // turn it is.
+            let now = Instant::now();
+            let wait = self.engine.merge_wait;
+            let small_fronts = || (0..lanes).filter(|lane| is_small(*lane)).filter_map(front);
+            let waited = small_fronts()
+                .filter(|at| {
+                    self.window
+                        .get(*at)
+                        .is_some_and(|queued| queued.ready_at + wait <= now)
                 })
-                .min()
-                .map(|(_, at)| at);
+                .min();
+            let small = waited.or_else(|| {
+                small_fronts().min_by_key(|at| {
+                    let lane = self.window.get(*at).map(|queued| queued.lane);
+                    let documents = lane.and_then(|lane| unwritten.get(lane)).copied();
+                    (documents.unwrap_or(0), *at)
+                })
+            });
             let turn = self.turn;
             let large = (0..lanes)
                 .map(|offset| (turn + offset) % lanes)
