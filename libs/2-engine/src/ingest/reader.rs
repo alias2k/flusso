@@ -29,16 +29,23 @@
 //! passes, while the reverse lookups for the indexes that only embed the
 //! row are still out.
 //!
-//! **A burst is one slice.** Before the first of those lookups, and again
-//! before each one after it, the reader takes every change the stream has
-//! ready on the same table, resolves its root scope and hands the root
-//! indexes one slice for all of them: their builder takes a burst as one
-//! batch, and a row changed twice is built once. The changes whose lookups
-//! are owed wait in order, at most a run's worth of them, and a change to
-//! another table waits behind them unresolved. The lookups go one per turn
-//! of the run; a run cut at its deadline or `max_changes` counts, routes and
-//! hands over the changes resolved whole and leaves the rest to the next
-//! run, so the embedding indexes wait no longer than a run for theirs.
+//! **Only a reader that has caught up hands a slice ahead, and a burst is
+//! one slice.** Before the first of those lookups, and again before each
+//! one after it, the reader takes every change the stream has ready on the
+//! same table and resolves its root scope. When the stream then has nothing
+//! more ready (or the reader holds a run's worth), the root indexes are
+//! handed one slice for all of them: a lone change's document goes out at
+//! once, a burst on one table is one batch for its index, and a row changed
+//! twice is built once. When a change to another table is ready behind
+//! them, the reader is behind: nothing goes ahead, and the root documents
+//! leave with the run as every other one, since a slice per root change
+//! would be a build, a lane item and a write per change. The changes whose
+//! lookups are owed wait in order, at most a run's worth of them, and the
+//! change to another table waits behind them unresolved. The lookups go one
+//! per turn of the run; a run cut at its deadline or `max_changes` counts,
+//! routes and hands over the changes resolved whole and leaves the rest to
+//! the next run, so the embedding indexes wait no longer than a run for
+//! theirs.
 //!
 //! What keeps that safe:
 //!
@@ -946,18 +953,24 @@ impl Reader {
     }
 
     /// Resolve the root scope of every change the stream has ready on the
-    /// table whose changes are owed their rest, then mark and hand over
-    /// those root documents in one slice per index: a burst on a root table
-    /// is one batch for its index, and a row changed twice is built once.
-    /// `since` is the read number of a change just put with them and not
-    /// handed over yet.
+    /// table whose changes are owed their rest; then, **only when the
+    /// stream has nothing more ready** (or the reader holds a run's worth),
+    /// mark and hand over those root documents in one slice per index: a
+    /// burst on a root table is one batch for its index, and a row changed
+    /// twice is built once. `since` is the read number of a change just put
+    /// with them and not handed over yet.
     ///
-    /// Only the same table: the rest of an owed change names no index
-    /// rooted at its own table, and may name any other, so a change to
-    /// another table waits ([`Reading::peeked`]) until every lookup before
-    /// it answered, or its index's documents would be marked out of read
-    /// order. At most a run's worth of changes is held, nothing is read
-    /// once the stop is requested, and the stream is never awaited.
+    /// While more is ready on another table the reader is behind, and
+    /// nothing goes ahead: a slice per root change would be a build, a lane
+    /// item and a write per change where a run makes one of each per index.
+    /// The root documents then leave with the run, as every other one.
+    ///
+    /// Only the same table is resolved ahead: the rest of an owed change
+    /// names no index rooted at its own table, and may name any other, so a
+    /// change to another table waits ([`Reading::peeked`]) until every
+    /// lookup before it answered, or its index's documents would be marked
+    /// out of read order. Nothing is read once the stop is requested, and
+    /// the stream is never awaited.
     async fn gather(
         &self,
         live: &mut LiveStream,
@@ -965,15 +978,20 @@ impl Reader {
         at: Instant,
         mut since: Option<u64>,
     ) -> Result<()> {
-        while reading.peeked.is_none()
-            && !reading.ended
-            && reading.changes.len() + reading.rest.len() < self.batch.max_changes
-            && !self.stop.is_requested()
-        {
+        let mut caught_up = reading.ended;
+        while reading.peeked.is_none() && !reading.ended && !self.stop.is_requested() {
+            if reading.changes.len() + reading.rest.len() >= self.batch.max_changes {
+                caught_up = true;
+                break;
+            }
             let (position, event) = match live.next().now_or_never() {
-                None => break,
+                None => {
+                    caught_up = true;
+                    break;
+                }
                 Some(None) => {
                     reading.ended = true;
+                    caught_up = true;
                     break;
                 }
                 Some(Some(Err(error))) => return Err(error.into()),
@@ -990,7 +1008,7 @@ impl Reader {
             let read = self.resolve_roots(reading, position, event, at).await?;
             since.get_or_insert(read);
         }
-        if let Some(since) = since {
+        if let Some(since) = since.filter(|_| caught_up) {
             self.hand_roots(reading, since);
         }
         Ok(())

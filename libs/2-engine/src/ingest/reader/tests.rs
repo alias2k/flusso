@@ -1627,11 +1627,9 @@ async fn an_earlier_change_of_the_index_is_marked_with_its_root_document() {
     let split = Split::new(0);
     let (reader, mut orders_runs, mut users_runs) = reader_of_split(&split, plenty());
     let progress = Arc::clone(&reader.progress);
-    let mut reading = std::pin::pin!(reader.run(open_stream(vec![
-        change_on("orders", 1),
-        change_on("users", 2),
-        change_on("orders", 3),
-    ])));
+    let (feed, stream) = fed_stream();
+    feed.send(change_on("orders", 1)).unwrap();
+    let mut reading = std::pin::pin!(reader.run(stream));
 
     assert!(futures::poll!(reading.as_mut()).is_pending());
     let to_orders = received(&mut orders_runs);
@@ -1640,18 +1638,15 @@ async fn an_earlier_change_of_the_index_is_marked_with_its_root_document() {
     assert!(received(&mut users_runs).is_empty());
     assert_eq!(progress.waiting_on(&users()), 0);
 
+    feed.send(change_on("users", 2)).unwrap();
     split.rest.add_permits(1);
     assert!(futures::poll!(reading.as_mut()).is_pending());
     let to_users = received(&mut users_runs);
     assert_eq!(to_users.len(), 1);
     assert_eq!(to_users[0].own, Some(2));
     assert_eq!(
-        to_users[0]
-            .changes
-            .iter()
-            .map(|(_, _, read)| *read)
-            .collect::<Vec<_>>(),
-        [1, 2],
+        reads(&to_users),
+        [vec![1, 2]],
         "the earlier change that reached users rides the root change's slice"
     );
     assert_eq!(
@@ -1666,26 +1661,23 @@ async fn an_earlier_change_of_the_index_is_marked_with_its_root_document() {
     );
     assert_eq!(progress.changes_read(), 0);
 
-    split.rest.add_permits(2);
+    feed.send(change_on("orders", 3)).unwrap();
+    split.rest.add_permits(1);
     assert!(futures::poll!(reading.as_mut()).is_pending());
-    assert_eq!(progress.changes_read(), 3);
-    assert!(futures::poll!(reading.as_mut()).is_pending());
-    let runs: Vec<Run> = received(&mut orders_runs);
-    let reads: Vec<Vec<u64>> = runs
-        .iter()
-        .map(|run| run.changes.iter().map(|(_, _, read)| *read).collect())
-        .collect();
+    let to_orders = received(&mut orders_runs);
     assert_eq!(
-        reads,
+        reads(&to_orders),
         [vec![2, 3]],
         "what users' change touched of orders rides orders' own next change, in read order"
     );
-    assert_eq!(runs[0].own, Some(3));
-    let last: Vec<Vec<u64>> = received(&mut users_runs)
-        .iter()
-        .map(|run| run.changes.iter().map(|(_, _, read)| *read).collect())
-        .collect();
-    assert_eq!(last, [vec![3]]);
+    assert_eq!(to_orders[0].own, Some(3));
+    assert_eq!(progress.changes_read(), 0);
+
+    split.rest.add_permits(1);
+    assert!(futures::poll!(reading.as_mut()).is_pending());
+    assert_eq!(progress.changes_read(), 3);
+    assert!(futures::poll!(reading.as_mut()).is_pending());
+    assert_eq!(reads(&received(&mut users_runs)), [vec![3]]);
     assert_eq!(progress.waiting_on(&orders()), 3);
     assert_eq!(progress.waiting_on(&users()), 3);
 }
@@ -1719,17 +1711,20 @@ async fn a_run_cut_between_the_two_steps_counts_its_change_unmarked() {
     assert!(matches!(outcome, Err(EngineError::Source(_))));
 
     assert_eq!(
-        received(&mut users_runs).len(),
-        1,
-        "the root slice went out"
+        reads(&received(&mut users_runs)),
+        [vec![1, 2, 3]],
+        "the root slice went out once nothing more was ready"
     );
-    assert_eq!(received(&mut orders_runs).len(), 1);
+    assert!(
+        received(&mut orders_runs).is_empty(),
+        "orders' own change had more ready behind it: it waited for the run, which was cut"
+    );
     assert_eq!(
         progress.waiting_on(&users()),
         3,
         "the group's root documents, and the earlier change's"
     );
-    assert_eq!(progress.waiting_on(&orders()), 1);
+    assert_eq!(progress.waiting_on(&orders()), 0, "never marked");
     assert_eq!(
         progress.changes_read(),
         3,
@@ -1739,7 +1734,7 @@ async fn a_run_cut_between_the_two_steps_counts_its_change_unmarked() {
     assert_eq!(progress.frontier(&orders()), 0);
 
     // The root documents are built and land all the same.
-    for index in [users(), orders()] {
+    for index in [users()] {
         let lane = LaneKey::new(index.clone(), primary());
         let taken = progress
             .take_through(&index, Position::new(2), &|_| false)
@@ -1829,19 +1824,23 @@ async fn a_stop_between_the_two_steps_hands_over_the_whole_change() {
     let (reader, mut orders_runs, mut users_runs) = reader_of_split(&split, plenty());
     let progress = Arc::clone(&reader.progress);
     let stop = reader.stop.clone();
-    let mut task = ReaderTask::spawn(
-        reader,
-        open_stream(vec![
-            change_on("users", 5),
-            change_on("users", 6),
-            change_on("orders", 7),
-            change_on("users", 8),
-        ]),
-    );
+    let (feed, stream) = fed_stream();
+    feed.send(change_on("users", 5)).unwrap();
+    feed.send(change_on("users", 6)).unwrap();
+    let mut task = ReaderTask::spawn(reader, stream);
     settle().await;
     assert_eq!(reads(&received(&mut users_runs)), [vec![1, 2]]);
     assert_eq!(progress.changes_read(), 0);
 
+    feed.send(change_on("orders", 7)).unwrap();
+    feed.send(change_on("users", 8)).unwrap();
+    split.rest.add_permits(1);
+    settle().await;
+    assert_eq!(
+        split.scoped.load(Ordering::Relaxed),
+        4,
+        "the second lookup is out"
+    );
     stop.request();
     settle().await;
     assert_eq!(
@@ -1951,12 +1950,14 @@ async fn a_burst_on_a_root_table_reaches_its_index_in_one_slice() {
     assert_eq!(progress.waiting_on(&orders()), 2);
 }
 
-/// Only changes to the same table are resolved ahead: the rest of an
-/// earlier change may name any other index, so a change to another table
-/// waits for it, or that index's documents would be marked out of read
-/// order. It is resolved, in its turn, once the group before it is whole.
+/// A reader that is behind hands nothing ahead (the reference scenario's
+/// burst: one slice per root change was one build, lane item and write per
+/// change). With a change to another table ready behind a root change, the
+/// root documents wait for the run like every other one, and each index
+/// gets one slice. Only the last change, with nothing ready behind it, goes
+/// ahead, and it takes its index's earlier changes of the run with it.
 #[tokio::test(start_paused = true)]
-async fn a_change_to_another_table_ends_the_group() {
+async fn a_backlog_of_changes_to_several_tables_is_handed_over_as_a_run() {
     let split = Split::new(0);
     let (reader, mut orders_runs, mut users_runs) = reader_of_split(&split, plenty());
     let progress = Arc::clone(&reader.progress);
@@ -1968,41 +1969,78 @@ async fn a_change_to_another_table_ends_the_group() {
     ])));
 
     assert!(futures::poll!(reading.as_mut()).is_pending());
-    assert_eq!(reads(&received(&mut users_runs)), [vec![1, 2]]);
-    assert!(received(&mut orders_runs).is_empty());
-    assert_eq!(
-        progress.waiting_on(&orders()),
-        0,
-        "orders' own change waits for the lookups before it"
-    );
-
-    split.rest.add_permits(2);
-    assert!(futures::poll!(reading.as_mut()).is_pending());
-    let to_orders = received(&mut orders_runs);
-    assert_eq!(
-        reads(&to_orders),
-        [vec![1, 2, 3]],
-        "what the users changes touched of orders rides its own change, in read order"
-    );
-    assert_eq!(to_orders[0].own, Some(3));
-    assert_eq!(progress.oldest_unbuilt(&orders()), Some(1));
-    assert_eq!(progress.waiting_on(&orders()), 3);
     assert!(
         received(&mut users_runs).is_empty(),
-        "the users change after it is not resolved ahead of orders' lookup"
+        "orders' change is ready behind them: nothing goes ahead"
     );
-    assert_eq!(progress.waiting_on(&users()), 2);
+    assert!(received(&mut orders_runs).is_empty());
+    assert_eq!(progress.waiting(), 0, "nothing is marked ahead either");
+    assert_eq!(
+        split.scoped.load(Ordering::Relaxed),
+        3,
+        "the group's root scopes, and the first lookup out"
+    );
 
-    split.rest.add_permits(1);
+    split.rest.add_permits(3);
     assert!(futures::poll!(reading.as_mut()).is_pending());
-    assert_eq!(reads(&received(&mut users_runs)), [vec![3, 4]]);
+    assert_eq!(
+        reads(&received(&mut users_runs)),
+        [vec![1, 2, 3, 4]],
+        "the last change has nothing behind it: users' slice of the run goes ahead"
+    );
+    assert_eq!(progress.oldest_unbuilt(&users()), Some(1));
+    assert!(received(&mut orders_runs).is_empty());
+    assert_eq!(progress.waiting_on(&orders()), 0);
     assert_eq!(progress.changes_read(), 0);
 
     split.rest.add_permits(1);
     assert!(futures::poll!(reading.as_mut()).is_pending());
     assert_eq!(progress.changes_read(), 4);
     assert!(futures::poll!(reading.as_mut()).is_pending());
-    assert_eq!(reads(&received(&mut orders_runs)), [vec![4]]);
+    let to_orders = received(&mut orders_runs);
+    assert_eq!(
+        reads(&to_orders),
+        [vec![1, 2, 3, 4]],
+        "one slice for the run"
+    );
+    assert_eq!(to_orders[0].own, Some(3));
+    assert!(received(&mut users_runs).is_empty());
+}
+
+/// Only changes to the same table are resolved ahead: the rest of an
+/// earlier change may name any other index, so a change to another table
+/// waits for it, unresolved, or that index's documents would be marked out
+/// of read order.
+#[tokio::test(start_paused = true)]
+async fn a_change_to_another_table_waits_for_the_lookups_before_it() {
+    let split = Split::new(0);
+    let (reader, mut orders_runs, mut users_runs) = reader_of_split(&split, plenty());
+    let progress = Arc::clone(&reader.progress);
+    let (feed, stream) = fed_stream();
+    feed.send(change_on("users", 1)).unwrap();
+    let mut reading = std::pin::pin!(reader.run(stream));
+    assert!(futures::poll!(reading.as_mut()).is_pending());
+    assert_eq!(reads(&received(&mut users_runs)), [vec![1]]);
+
+    feed.send(change_on("orders", 2)).unwrap();
+    assert!(futures::poll!(reading.as_mut()).is_pending());
+    assert!(received(&mut orders_runs).is_empty());
+    assert_eq!(
+        progress.waiting_on(&orders()),
+        0,
+        "orders' own change waits for the lookup before it"
+    );
+    assert_eq!(split.scoped.load(Ordering::Relaxed), 2);
+
+    split.rest.add_permits(1);
+    assert!(futures::poll!(reading.as_mut()).is_pending());
+    let to_orders = received(&mut orders_runs);
+    assert_eq!(
+        reads(&to_orders),
+        [vec![1, 2]],
+        "what users' change touched of orders is marked with orders' own, in read order"
+    );
+    assert_eq!(progress.oldest_unbuilt(&orders()), Some(1));
 }
 
 /// A run is still cut at its deadline while a group's lookups go on: the
@@ -2173,14 +2211,14 @@ async fn a_root_builder_folding_after_its_slice_went_ahead_is_handed_nothing_mor
     let (reader, mut orders_runs, mut users_runs) = reader_of_split(&split, plenty());
     let progress = Arc::clone(&reader.progress);
     let lead = Arc::clone(&reader.lead);
-    let mut reading = std::pin::pin!(reader.run(open_stream(vec![
-        change_on("users", 1),
-        change_on("orders", 2),
-    ])));
+    let (feed, stream) = fed_stream();
+    feed.send(change_on("users", 1)).unwrap();
+    let mut reading = std::pin::pin!(reader.run(stream));
 
     assert!(futures::poll!(reading.as_mut()).is_pending());
     assert_eq!(reads(&received(&mut users_runs)), [vec![1]]);
     lead.fold(1, true);
+    feed.send(change_on("orders", 2)).unwrap();
 
     split.rest.add_permits(2);
     assert!(futures::poll!(reading.as_mut()).is_pending());
