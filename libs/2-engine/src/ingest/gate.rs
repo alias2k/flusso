@@ -148,6 +148,11 @@ struct Waiting {
     /// The refusal came while it was behind (G6): standing only while it
     /// still is.
     behind: bool,
+    /// The limit refused it the last time it was asked: the room a release
+    /// brings is its to be asked for before a root waiter passes it (G4′).
+    /// Apart from `refused`, which a shrinking batch clears: the estimate
+    /// moves on every settle, and the claim lasts until the next ask.
+    claims: bool,
 }
 
 /// A build's permit; dropping it gives it back.
@@ -211,17 +216,18 @@ impl State {
                     eligible,
                     behind,
                     first: waiting.first,
-                    claims: waiting.refused.is_some_and(|refusal| refusal.by_limit),
+                    claims: waiting.claims,
                 })
             })
     }
 
     /// The oldest eligible waiter of `work`'s line, and the oldest eligible
     /// one whose batch holds a root change when that is another (G4′). No
-    /// waiter is passed while it holds a refusal by the limit, of any
-    /// generation: the room a release brought is its to be asked for first
-    /// (G6), and once asked it is granted, refused again (the root waiter is
-    /// then behind it) or refused by its share (passed).
+    /// waiter is passed while the limit refused it the last time it was
+    /// asked, whatever the generation and whatever its batch is now: the
+    /// room a release brought is its to be asked for first (G6), and once
+    /// asked it is granted, refused again (the root waiter is then behind
+    /// it) or refused by its share (passed).
     fn fronts(&self, work: Work, now: u64) -> (Option<u64>, Option<u64>) {
         let mut oldest = None;
         let mut first = None;
@@ -388,7 +394,8 @@ impl Waiter {
     /// Its batch is now `parts` (G9′, round 2): it keeps its place, and its
     /// refusal while the batch grows (a refusal is monotone in size); a
     /// batch that shrinks has its refusal cleared, or a stale refusal by the
-    /// limit would hold younger waiters behind it (G6).
+    /// limit would hold younger waiters behind it (G6). Its claim on the
+    /// room it was refused stays until it is asked again (G4′).
     pub(crate) fn set_parts(&mut self, parts: Vec<(IndexName, usize)>) {
         let total =
             |parts: &[(IndexName, usize)]| -> usize { parts.iter().map(|(_, bytes)| *bytes).sum() };
@@ -462,6 +469,7 @@ impl Waiter {
                     if let Some(waiting) = state.waiting_mut(self.work, self.id) {
                         waiting.refused = Some(refusal);
                         waiting.behind = behind;
+                        waiting.claims = refusal.by_limit;
                     }
                     drop(state);
                     gate.notify_changed();
@@ -647,6 +655,7 @@ impl Gate {
                 first: false,
                 refused: None,
                 behind: false,
+                claims: false,
             });
             id
         };

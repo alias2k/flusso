@@ -945,9 +945,10 @@ is the one concrete piece.
   waiter ahead of older eligible live waiters, every fourth grant made past an older waiter
   (`OLDEST_EVERY`, counted in `State.passed` only while one is passed) going to the oldest; G4 (live
   or backfill) is decided first. **Budget standing stays in line order**: a waiter is behind (G6) by
-  its place whichever is asked first, and a root waiter passes no older waiter holding a refusal by
-  the limit, of any generation, until that one was asked again (`gate.rs`'s `fronts`,
-  `Standing.claims`), so room a release brought is offered first to the waiter that waited for it.
+  its place whichever is asked first, and a root waiter passes no older waiter the limit refused
+  the last time it was asked, whatever the generation and whatever its batch is now (a shrinking
+  estimate clears the refusal, not the claim), until that one was asked again (`gate.rs`'s `fronts`,
+  `Waiting.claims`), so room a release brought is offered first to the waiter that waited for it.
   Order per lane and per document is untouched: only which index's build starts first moves. Parts
   of one change still land per index: a position is confirmed, and a fence on every index passes,
   only once every index's part landed, and a run that dies between two parts rebuilds what its
@@ -964,6 +965,8 @@ is the one concrete piece.
   `a_run_that_dies_between_two_parts_redelivers_every_part`: a permit per index, so it holds
   before #547 too), `gate::tests`' `a_root_waiter_goes_ahead_of_older_live_waiters`,
   `a_root_waiter_takes_no_room_an_older_refused_waiter_waits_for`,
+  `a_root_waiter_takes_no_room_an_older_waiter_whose_batch_shrank_waits_for`,
+  `a_shrunk_waiters_claim_ends_when_it_is_asked_again`,
   `a_waiter_no_longer_holding_a_root_change_keeps_its_place`,
   `every_fourth_grant_past_an_older_waiter_goes_to_the_oldest`,
   `a_root_waiter_takes_no_turn_from_backfill`, `reader::tests`'

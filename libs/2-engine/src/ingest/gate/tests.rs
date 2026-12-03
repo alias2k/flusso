@@ -1032,6 +1032,62 @@ fn a_root_waiter_takes_no_room_an_older_refused_waiter_waits_for() {
     );
 }
 
+/// The older waiter's estimate moves between asks, as it does on every
+/// settle: a batch a byte smaller is still its claim on the room a release
+/// brought, until it is asked again. A shrink clears the refusal (G6: a
+/// stale one holds no one behind), not the claim.
+#[test]
+fn a_root_waiter_takes_no_room_an_older_waiter_whose_batch_shrank_waits_for() {
+    let budget = Arc::new(Budget::new(64 * KIB));
+    let _users = held(&budget, "users", 36);
+    let _orders = held(&budget, "orders", 8);
+    let other = held(&budget, "items", 4);
+    let gate = Gate::new(2, Arc::clone(&budget));
+    let mut older = gate.join(Work::Live, vec![(index("users"), 24 * KIB)]);
+    assert!(matches!(older.try_grant(), Asked::Refused(_)));
+    let mut root = gate.join(Work::Live, vec![(index("orders"), 8 * KIB)]);
+    root.set_first(true);
+    assert!(matches!(root.try_grant(), Asked::Refused(_)));
+
+    drop(other);
+    older.set_parts(vec![(index("users"), 24 * KIB - 1)]);
+    assert!(
+        matches!(older.try_grant(), Asked::Refused(_)),
+        "users is asked first for the room that came back, and is still too large"
+    );
+    assert!(
+        matches!(root.try_grant(), Asked::Refused(_)),
+        "orders reserves behind users: no room by the limit"
+    );
+    assert_eq!(budget.held().total, 44 * KIB, "nobody took the 4 KiB");
+}
+
+/// The claim lasts only until the waiter is asked again: a shrunk batch
+/// that now fits is granted, and the root waiter is then judged on its own.
+#[test]
+fn a_shrunk_waiters_claim_ends_when_it_is_asked_again() {
+    let budget = Arc::new(Budget::new(64 * KIB));
+    let _users = held(&budget, "users", 44);
+    let _orders = held(&budget, "orders", 8);
+    let gate = Gate::new(2, Arc::clone(&budget));
+    let mut older = gate.join(Work::Live, vec![(index("users"), 24 * KIB)]);
+    assert!(matches!(older.try_grant(), Asked::Refused(_)));
+    let mut root = gate.join(Work::Live, vec![(index("orders"), 8 * KIB)]);
+    root.set_first(true);
+    assert!(matches!(root.try_grant(), Asked::Refused(_)));
+
+    older.set_parts(vec![(index("users"), 4 * KIB)]);
+    assert!(
+        matches!(root.try_grant(), Asked::NotNow(_)),
+        "users shrank and was not asked yet: the room is its to be asked for first"
+    );
+    assert!(matches!(older.try_grant(), Asked::Granted(..)));
+    assert!(
+        matches!(root.try_grant(), Asked::Granted(..)),
+        "orders is asked now, with nobody ahead, and the 8 KiB left are its"
+    );
+}
+
 /// G4′ beside G4: the kinds are decided first, so every fourth contested
 /// grant is still the backfill waiter's, whatever the live line holds.
 #[test]
