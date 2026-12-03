@@ -39,7 +39,7 @@ use kernel::{
     RawFilterValue, Relation, SinkName, Through, ValueOpFilter, ViaHop,
 };
 use sink::{Result as SinkResult, Sink};
-use source::cdc::ChangeCapture;
+use source::cdc::{ChangeCapture, Landed};
 use source::document::{Document, DocumentBuilder, DocumentId};
 use source::{RowKey, SourceSpec};
 use source_postgres::{PgDocumentBuilder, ReplicationConfig, WalChangeCapture};
@@ -296,11 +296,11 @@ async fn an_update_of_unread_columns_rebuilds_nothing() {
     );
     let recorded = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::new(RecordingSink::new(&recorded));
-    let mut engine = tokio::spawn(run_deployment(
+    let (mut engine, progress) = deploy(
         Arc::new(WalChangeCapture::new(replication, url.clone())),
         documents,
         sink,
-    ));
+    );
 
     let exec = |sql: &'static str| {
         let pool = pool.clone();
@@ -324,6 +324,7 @@ async fn an_update_of_unread_columns_rebuilds_nothing() {
             .await
             .unwrap();
         expect_op(&mut engine, &recorded, &format!("upsert users {marker}")).await;
+        expect_landed(&mut engine, &progress, &recorded).await;
         assert_eq!(
             *recorded.lock().unwrap(),
             vec![format!("upsert users {marker}")],
@@ -408,7 +409,7 @@ async fn managed_replica_identity_skips_unread_columns_on_the_root_and_a_belongs
     );
     let recorded = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::new(RecordingSink::new(&recorded));
-    let mut engine = tokio::spawn(run_deployment(Arc::new(capture), documents, sink));
+    let (mut engine, progress) = deploy(Arc::new(capture), documents, sink);
     expect_op(&mut engine, &recorded, "upsert users 1").await;
 
     let identities: Vec<(String, String)> = sqlx::query_as(
@@ -432,6 +433,7 @@ async fn managed_replica_identity_skips_unread_columns_on_the_root_and_a_belongs
         marker += 1;
         rebuilt_by(
             &mut engine,
+            &progress,
             &recorded,
             &pool,
             sql,
@@ -525,7 +527,7 @@ async fn a_kept_identity_index_still_traces_deleted_and_reparented_rows() {
     );
     let recorded = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::new(RecordingSink::new(&recorded));
-    let mut engine = tokio::spawn(run_deployment(Arc::new(capture), documents, sink));
+    let (mut engine, progress) = deploy(Arc::new(capture), documents, sink);
     expect_op(&mut engine, &recorded, "upsert users 1").await;
     expect_op(&mut engine, &recorded, "upsert users 2").await;
 
@@ -556,6 +558,7 @@ async fn a_kept_identity_index_still_traces_deleted_and_reparented_rows() {
         marker += 1;
         rebuilt_by(
             &mut engine,
+            &progress,
             &recorded,
             &pool,
             sql,
@@ -648,11 +651,11 @@ async fn a_raw_filter_reading_the_root_row_rebuilds_on_that_column() {
     );
     let recorded = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::new(RecordingSink::new(&recorded));
-    let mut engine = tokio::spawn(run_deployment(
+    let (mut engine, progress) = deploy(
         Arc::new(WalChangeCapture::new(replication, url.clone())),
         documents,
         sink,
-    ));
+    );
     expect_op(&mut engine, &recorded, "upsert users 1").await;
 
     recorded.lock().unwrap().clear();
@@ -665,6 +668,7 @@ async fn a_raw_filter_reading_the_root_row_rebuilds_on_that_column() {
         .await
         .unwrap();
     expect_op(&mut engine, &recorded, "upsert users 100").await;
+    expect_landed(&mut engine, &progress, &recorded).await;
     assert!(
         recorded
             .lock()
@@ -743,11 +747,11 @@ async fn an_aggregate_via_hops_rebuilds_its_parent_from_every_hop() {
     );
     let recorded = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::new(RecordingSink::new(&recorded));
-    let mut engine = tokio::spawn(run_deployment(
+    let (mut engine, progress) = deploy(
         Arc::new(WalChangeCapture::new(replication, url.clone())),
         Arc::clone(&documents) as Arc<dyn DocumentBuilder>,
         sink,
-    ));
+    );
     expect_op(&mut engine, &recorded, "upsert users 1").await;
     expect_op(&mut engine, &recorded, "upsert users 2").await;
 
@@ -794,6 +798,7 @@ async fn an_aggregate_via_hops_rebuilds_its_parent_from_every_hop() {
             .await
             .unwrap();
         expect_op(&mut engine, &recorded, &format!("upsert users {marker}")).await;
+        expect_landed(&mut engine, &progress, &recorded).await;
         assert_eq!(
             *recorded.lock().unwrap(),
             vec![format!("upsert users {marker}")],
@@ -942,11 +947,11 @@ async fn a_self_reaching_via_rebuilds_every_ancestor_it_reaches() {
     );
     let recorded = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::new(RecordingSink::new(&recorded));
-    let mut engine = tokio::spawn(run_deployment(
+    let (mut engine, progress) = deploy(
         Arc::new(WalChangeCapture::new(replication, url.clone())),
         Arc::clone(&documents) as Arc<dyn DocumentBuilder>,
         sink,
-    ));
+    );
     for id in [1, 2, 10, 20, 100] {
         expect_op(&mut engine, &recorded, &format!("upsert categories {id}")).await;
     }
@@ -979,6 +984,7 @@ async fn a_self_reaching_via_rebuilds_every_ancestor_it_reaches() {
         let marker_op = format!("upsert categories {marker}");
         rebuilt_by(
             &mut engine,
+            &progress,
             &recorded,
             &pool,
             sql,
@@ -1125,11 +1131,11 @@ async fn a_via_under_a_nested_relation_rebuilds_the_root_from_every_hop() {
     );
     let recorded = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::new(RecordingSink::new(&recorded));
-    let mut engine = tokio::spawn(run_deployment(
+    let (mut engine, progress) = deploy(
         Arc::new(WalChangeCapture::new(replication, url.clone())),
         Arc::clone(&documents) as Arc<dyn DocumentBuilder>,
         sink,
-    ));
+    );
     expect_op(&mut engine, &recorded, "upsert users 1").await;
     expect_op(&mut engine, &recorded, "upsert users 2").await;
 
@@ -1175,6 +1181,7 @@ async fn a_via_under_a_nested_relation_rebuilds_the_root_from_every_hop() {
         let marker_op = format!("upsert users {marker}");
         rebuilt_by(
             &mut engine,
+            &progress,
             &recorded,
             &pool,
             sql,
@@ -1332,11 +1339,11 @@ async fn on_pairs_rebuild_the_parent_from_either_side() {
     );
     let recorded = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::new(RecordingSink::new(&recorded));
-    let mut engine = tokio::spawn(run_deployment(
+    let (mut engine, progress) = deploy(
         Arc::new(WalChangeCapture::new(replication, url.clone())),
         Arc::clone(&documents) as Arc<dyn DocumentBuilder>,
         sink,
-    ));
+    );
     expect_op(&mut engine, &recorded, "upsert orders 1").await;
     expect_op(&mut engine, &recorded, "upsert orders 2").await;
 
@@ -1387,6 +1394,7 @@ async fn on_pairs_rebuild_the_parent_from_either_side() {
             .await
             .unwrap();
         expect_op(&mut engine, &recorded, &format!("upsert orders {marker}")).await;
+        expect_landed(&mut engine, &progress, &recorded).await;
         assert_eq!(
             *recorded.lock().unwrap(),
             vec![format!("upsert orders {marker}")],
@@ -1528,11 +1536,11 @@ async fn an_aggregate_expression_rebuilds_from_each_operand() {
     );
     let recorded = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::new(RecordingSink::new(&recorded));
-    let mut engine = tokio::spawn(run_deployment(
+    let (mut engine, progress) = deploy(
         Arc::new(WalChangeCapture::new(replication, url.clone())),
         Arc::clone(&documents) as Arc<dyn DocumentBuilder>,
         sink,
-    ));
+    );
     expect_op(&mut engine, &recorded, "upsert orders 1").await;
     expect_op(&mut engine, &recorded, "upsert customers 1").await;
 
@@ -1571,6 +1579,7 @@ async fn an_aggregate_expression_rebuilds_from_each_operand() {
         marker += 1;
         rebuilt_by(
             &mut engine,
+            &progress,
             &recorded,
             &pool,
             sql,
@@ -1698,11 +1707,11 @@ async fn a_keyless_junction_rebuilds_every_parent_its_rows_link() {
             .unwrap(),
     );
     let recorded = Arc::new(Mutex::new(Vec::new()));
-    let mut engine = tokio::spawn(run_deployment(
+    let (mut engine, progress) = deploy(
         Arc::new(WalChangeCapture::new(replication(port), url.clone())),
         Arc::clone(&documents) as Arc<dyn DocumentBuilder>,
         Arc::new(RecordingSink::new(&recorded)),
-    ));
+    );
     expect_op(&mut engine, &recorded, "upsert users 1").await;
     expect_op(&mut engine, &recorded, "upsert users 2").await;
 
@@ -1733,6 +1742,7 @@ async fn a_keyless_junction_rebuilds_every_parent_its_rows_link() {
         marker += 1;
         rebuilt_by(
             &mut engine,
+            &progress,
             &recorded,
             &pool,
             sql,
@@ -1830,7 +1840,48 @@ async fn run_deployment(
     documents: Arc<dyn DocumentBuilder>,
     sink: Arc<dyn Sink>,
 ) -> engine::Result<()> {
-    let name = SinkName::try_new("recording").unwrap();
+    let progress = progress_of(documents.as_ref());
+    run_reporting_to(progress, capture, documents, sink).await
+}
+
+/// [`run_deployment`] as a task, with the progress its engines report to:
+/// what [`rebuilt_by`] waits on.
+fn deploy(
+    capture: Arc<dyn ChangeCapture>,
+    documents: Arc<dyn DocumentBuilder>,
+    sink: Arc<dyn Sink>,
+) -> (
+    tokio::task::JoinHandle<engine::Result<()>>,
+    Arc<engine::Progress>,
+) {
+    let progress = progress_of(documents.as_ref());
+    let engine = tokio::spawn(run_reporting_to(
+        Arc::clone(&progress),
+        capture,
+        documents,
+        sink,
+    ));
+    (engine, progress)
+}
+
+fn sink_name() -> SinkName {
+    SinkName::try_new("recording").unwrap()
+}
+
+fn progress_of(documents: &dyn DocumentBuilder) -> Arc<engine::Progress> {
+    Arc::new(engine::Progress::of(
+        documents.backfill_indexes(),
+        [sink_name()],
+    ))
+}
+
+async fn run_reporting_to(
+    progress: Arc<engine::Progress>,
+    capture: Arc<dyn ChangeCapture>,
+    documents: Arc<dyn DocumentBuilder>,
+    sink: Arc<dyn Sink>,
+) -> engine::Result<()> {
+    let name = sink_name();
     let stream: Arc<dyn Stream> = Arc::new(ChannelStream::over(
         1024,
         documents.backfill_indexes(),
@@ -1838,10 +1889,6 @@ async fn run_deployment(
     ));
     let continuity = capture.continuity().await?;
     let mappings = documents.index_mappings().await?;
-    let progress = Arc::new(engine::Progress::of(
-        documents.backfill_indexes(),
-        [name.clone()],
-    ));
     let sink_engine = SinkEngine::new(
         name.clone(),
         sink,
@@ -1894,12 +1941,40 @@ async fn poll_for(recorded: &Arc<Mutex<Vec<String>>>, op: &str) {
     }
 }
 
+/// Wait until the sink has landed every change routed to it, surfacing the
+/// engine's error if it stops first, or failing on a deadline.
+async fn expect_landed(
+    engine: &mut tokio::task::JoinHandle<engine::Result<()>>,
+    progress: &engine::Progress,
+    recorded: &Arc<Mutex<Vec<String>>>,
+) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let landed = async {
+        while matches!(progress.landed(), Landed::Before(_)) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for every routed change to land; recorded so far: {:?}",
+                recorded.lock().unwrap()
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        result = &mut *engine => panic!("engine stopped before landing its changes: {result:?}"),
+        () = landed => {}
+    }
+}
+
 /// Run `sql`, then `marker_sql` bound to `marker`, and return every operation
-/// recorded before the marker's `marker_op`, sorted and deduplicated. The
-/// marker commits after `sql`, so seeing it means every operation `sql`
-/// caused is recorded.
+/// recorded for them but the marker's `marker_op`, sorted and deduplicated.
+///
+/// The marker commits after `sql`, so its document arriving means the engine
+/// has routed every change `sql` made. It doesn't mean their documents are
+/// recorded: each index builds on its own, so the marker's can arrive first.
+/// Once nothing routed is left unlanded, they are.
 async fn rebuilt_by(
     engine: &mut tokio::task::JoinHandle<engine::Result<()>>,
+    progress: &engine::Progress,
     recorded: &Arc<Mutex<Vec<String>>>,
     pool: &sqlx::PgPool,
     sql: &str,
@@ -1918,6 +1993,7 @@ async fn rebuilt_by(
         .await
         .unwrap();
     expect_op(engine, recorded, marker_op).await;
+    expect_landed(engine, progress, recorded).await;
     let mut ops: Vec<String> = recorded
         .lock()
         .unwrap()
@@ -2748,15 +2824,16 @@ async fn every_relation_position_keyed_by(
             .unwrap(),
     );
     let recorded = Arc::new(Mutex::new(Vec::new()));
-    let mut engine = tokio::spawn(run_deployment(
+    let (mut engine, progress) = deploy(
         Arc::new(WalChangeCapture::new(replication(port), url.clone())),
         Arc::clone(&documents) as Arc<dyn DocumentBuilder>,
         Arc::new(RecordingSink::new(&recorded)),
-    ));
+    );
     let parent = |id: &str| format!("upsert parents {id}");
     expect_op(&mut engine, &recorded, &parent(id_a)).await;
     expect_op(&mut engine, &recorded, &parent(id_b)).await;
     expect_op(&mut engine, &recorded, "upsert kids 1").await;
+    expect_op(&mut engine, &recorded, "upsert grandkids 100").await;
 
     let marker_sql = "INSERT INTO grandkids (id) VALUES ($1)";
     let mut marker = 900;
@@ -2764,6 +2841,7 @@ async fn every_relation_position_keyed_by(
         marker += 1;
         rebuilt_by(
             &mut engine,
+            &progress,
             &recorded,
             &pool,
             &sql,
@@ -3051,11 +3129,11 @@ async fn a_link_spelled_differently_resolves_to_the_roots_own_key(
             .unwrap(),
     );
     let recorded = Arc::new(Mutex::new(Vec::new()));
-    let mut engine = tokio::spawn(run_deployment(
+    let (mut engine, progress) = deploy(
         Arc::new(WalChangeCapture::new(replication(port), url.clone())),
         Arc::clone(&documents) as Arc<dyn DocumentBuilder>,
         Arc::new(RecordingSink::new(&recorded)),
-    ));
+    );
     let parent = format!("upsert parents {id}");
     expect_op(&mut engine, &recorded, &parent).await;
 
@@ -3065,6 +3143,7 @@ async fn a_link_spelled_differently_resolves_to_the_roots_own_key(
         marker += 1;
         rebuilt_by(
             &mut engine,
+            &progress,
             &recorded,
             &pool,
             &sql,
@@ -3208,11 +3287,11 @@ async fn a_link_no_key_can_equal_matches_no_parent(
             .unwrap(),
     );
     let recorded = Arc::new(Mutex::new(Vec::new()));
-    let mut engine = tokio::spawn(run_deployment(
+    let (mut engine, progress) = deploy(
         Arc::new(WalChangeCapture::new(replication(port), url.clone())),
         Arc::clone(&documents) as Arc<dyn DocumentBuilder>,
         Arc::new(RecordingSink::new(&recorded)),
-    ));
+    );
     let parent = format!("upsert parents {id}");
     for op in [
         parent.as_str(),
@@ -3229,6 +3308,7 @@ async fn a_link_no_key_can_equal_matches_no_parent(
         marker += 1;
         rebuilt_by(
             &mut engine,
+            &progress,
             &recorded,
             &pool,
             &sql,
@@ -3513,11 +3593,11 @@ async fn root_key_lookups_for_a_burst(sql_type: &str, root: &str, link: &str, id
         .await
         .unwrap();
     let recorded = Arc::new(Mutex::new(Vec::new()));
-    let mut engine = tokio::spawn(run_deployment(
+    let (mut engine, progress) = deploy(
         Arc::new(WalChangeCapture::new(replication(port), url.clone())),
         Arc::new(documents),
         Arc::new(RecordingSink::new(&recorded)),
-    ));
+    );
     expect_op(&mut engine, &recorded, &format!("upsert parents {id}")).await;
     sqlx::query("SELECT pg_stat_statements_reset()")
         .execute(&pool)
@@ -3532,12 +3612,14 @@ async fn root_key_lookups_for_a_burst(sql_type: &str, root: &str, link: &str, id
     .execute(&pool)
     .await
     .unwrap();
-    // Committed after the burst, so its document comes after every kid's.
+    // Committed after the burst: once it is recorded and nothing routed is
+    // left unlanded, every document the burst caused is recorded.
     sqlx::query("INSERT INTO parents VALUES (99, 'marker')")
         .execute(&pool)
         .await
         .unwrap();
     expect_op(&mut engine, &recorded, "upsert parents 99").await;
+    expect_landed(&mut engine, &progress, &recorded).await;
     let recorded = recorded.lock().unwrap().clone();
     assert!(
         recorded
