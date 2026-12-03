@@ -984,8 +984,9 @@ fn every_fourth_grant_past_an_older_waiter_goes_to_the_oldest() {
     }
     let mut older = gate.join(Work::Live, Vec::new());
     for _ in 0..3 {
+        let mut passing = root(&gate);
         assert!(matches!(older.try_grant(), Asked::NotNow(_)));
-        assert!(matches!(root(&gate).try_grant(), Asked::Granted(..)));
+        assert!(matches!(passing.try_grant(), Asked::Granted(..)));
     }
     let mut fourth = root(&gate);
     assert!(
