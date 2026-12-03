@@ -1783,7 +1783,8 @@ async fn a_batch_survives_its_key_column_changing_from_text_to_name() {
 /// twice, and together they are what `resolve` answers. Every table of a
 /// store whose tables are roots of some indexes and relations of others
 /// (one table the root of two, a self-referencing `has_many`, a junction, a
-/// two-level nesting), with every shape of row images: none, an old row
+/// two-level nesting, an aggregate reaching a table through a `via` hop, a
+/// partitioned root), with every shape of row images: none, an old row
 /// that named another parent, an update of a column no document reads, an
 /// update of a read column, a key with a null.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1801,7 +1802,9 @@ async fn the_two_scopes_of_a_resolve_are_the_whole_resolve() {
         "CREATE TABLE orders (id bigint PRIMARY KEY, user_id bigint, total bigint, note text)",
         "CREATE TABLE items (id bigint PRIMARY KEY, order_id bigint, parent_id bigint, sku text, \
          shelf text)",
-        "CREATE TABLE tags (id bigint PRIMARY KEY, label text, colour text)",
+        "CREATE TABLE tags (id bigint PRIMARY KEY, label text, colour text) PARTITION BY HASH (id)",
+        "CREATE TABLE tags_0 PARTITION OF tags FOR VALUES WITH (MODULUS 2, REMAINDER 0)",
+        "CREATE TABLE tags_1 PARTITION OF tags FOR VALUES WITH (MODULUS 2, REMAINDER 1)",
         "CREATE TABLE user_tags (user_id bigint, tag_id bigint, PRIMARY KEY (user_id, tag_id))",
         "INSERT INTO teams VALUES (1, 'red', 'a'), (2, 'blue', 'b')",
         "INSERT INTO users VALUES (1, 'a@x.io', 0, 1), (2, 'b@x.io', 0, 1), (3, 'c@x.io', 0, 2), \
@@ -1924,6 +1927,12 @@ fields:
     fields:
       - keyword: email
         required: false
+  - count: memberOrders
+    table: orders
+    foreign_key: user_id
+    via:
+      - table: users
+        foreign_key: team_id
 ";
     let tags = "
 version: 1
