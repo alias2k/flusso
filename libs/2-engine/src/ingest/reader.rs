@@ -17,23 +17,47 @@
 //! 3. count the run's changes read ([`Progress::read_changes`]);
 //! 4. hand the run to the builder ([`Run`], over an unbounded channel).
 //!
-//! So whatever the builder sees of a run is already marked and counted.
+//! So whatever the builder sees of a run is already marked, and counted
+//! unless its slice went ahead (below).
 //!
-//! **Root indexes first** (issue #547). With several builders, a slice
-//! holding a change of its index's own root table ([`Run::own`]) is handed
-//! over first, and the reader then lets the task's woken futures be polled
-//! once before it hands over the rest, so that index's builder can ask the
-//! gate for its permit before a builder of an index that only embeds the row
-//! has its slice. Every mark, the count and `routed` come before the first
-//! slice, as for any run.
+//! **Root indexes first** (issue #547). With several builders, a change to
+//! some index's own root table is resolved in two steps
+//! ([`DocumentBuilder::resolve_scope`]): the documents of the indexes rooted
+//! at that table, then every other index's. Between the two, each root
+//! index's documents are marked and its slice ([`Run::own`]) handed to its
+//! builder, so the row's own document is built, and its lane's fence
+//! passes, while the reverse lookups for the indexes that only embed the
+//! row are still out. What keeps that safe:
 //!
-//! The yield is best effort, not the guarantee. A builder of an embedding
-//! index woken for another reason (a build landing, a budget release, a
-//! shared wake-up group past 60 indexes) is polled in the same pass and may
-//! already hold a waiter with older documents; the gate's G4′ is what puts
-//! the root build ahead of it in the line. The documents were marked before
-//! the yield, so a builder that enters or leaves the fold during it has them
-//! in its backlog and is handed no slice of the run.
+//! - **An index's documents are marked in read order.** The slice handed
+//!   ahead holds every change of the run so far that touched the index, and
+//!   all their documents are marked with it: every earlier change is
+//!   resolved whole by then. So a lane's newest position, and the index's
+//!   frontier, never name a change before one still unmarked.
+//! - **Only that index's documents are marked ahead.** Every other index's
+//!   wait for the run's end, with the count and `routed`. Until then no
+//!   frontier or catch-up covers the change (the count is still before it)
+//!   and no quiet lane answers through it (`routed` is), so confirmation, a
+//!   sink's committed count and a fence on any other index, or on every
+//!   index, wait for the change's last document.
+//! - **A run cut between the two steps** (a lookup failed) counts the
+//!   change read and never marked, like any cut run: nothing passes it
+//!   until its replay, which resolves it whole and builds the root document
+//!   again.
+//! - **A stop** is read between changes, never between a change's two
+//!   steps: the lookup ends and the run is handed over whole.
+//!
+//! At the run's end, when a root slice went ahead and the lookups never
+//! pended, the reader lets the task's woken futures be polled once before it
+//! hands over the rest, so the root index's builder asks the gate for its
+//! permit first. The yield is best effort, not the guarantee: a builder of
+//! an embedding index woken for another reason is polled in the same pass,
+//! and the gate's G4′ is what puts the root build ahead of it in the line.
+//! The documents were marked before the yield, so a builder that enters or
+//! leaves the fold during it has them in its backlog and is handed no slice
+//! of the run. A source that names its root tables and answers nothing for
+//! the root scope keeps the order of its hand-over: root slices first, at
+//! the run's end.
 //!
 //! **The lead** (R2). Before reading a run the reader waits while one index
 //! has [`MaxWaiting::per_index`] documents waiting (marked, not taken), every
