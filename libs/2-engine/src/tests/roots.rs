@@ -730,6 +730,53 @@ async fn a_stop_between_the_two_steps_publishes_the_rest_before_it_confirms() {
     running.sink.abort();
 }
 
+/// A stop with several changes owed their lookup costs one lookup, as on
+/// `main`: the one in flight ends, and its change lands and is confirmed.
+/// The others are given up. Their root documents, handed ahead, are
+/// written; nothing of them reaches the embedding indexes and nothing is
+/// confirmed past the first change, so the next start replays them.
+#[tokio::test(start_paused = true)]
+async fn a_stop_gives_up_the_changes_still_owed_a_lookup() {
+    let documents = Embedding::new(&["accounts", "orders"]).holding_lookups();
+    documents.fan_out.add_permits(64);
+    let sink = Gated::holding_id("none");
+    let stop = Stop::new();
+    let mut running = start_observed(
+        documents.indexes(),
+        vec![change("users", 1), change("users", 2), change("users", 3)],
+        256,
+        Arc::clone(&documents) as Arc<dyn DocumentBuilder>,
+        Arc::clone(&sink) as Arc<dyn Sink>,
+        &stop,
+        Arc::new(crate::NoopObserver),
+        4,
+    )
+    .await;
+    wait_for(|| sink.written("users").len() == 3).await;
+    stop.request();
+    documents.lookups.add_permits(8);
+    tokio::time::timeout(Duration::from_secs(5), &mut running.run)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        documents.lookups.available_permits(),
+        7,
+        "only the lookup in flight ended"
+    );
+    for name in ["accounts", "orders"] {
+        assert_eq!(sink.written(name).len(), FAN as usize, "{name}");
+    }
+    assert_eq!(sink.written("users").len(), 3);
+    assert_eq!(
+        running.confirmed.lock().unwrap().last(),
+        Some(&Position::new(0)),
+        "nothing is confirmed past the change resolved whole"
+    );
+    running.sink.abort();
+}
+
 /// The lookup for the embedding indexes fails after the root document was
 /// written. The run ends with the error; nothing was confirmed, and after
 /// the restart no fence on an embedding index, no fence on every index and

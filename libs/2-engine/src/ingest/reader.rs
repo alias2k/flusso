@@ -29,23 +29,31 @@
 //! passes, while the reverse lookups for the indexes that only embed the
 //! row are still out.
 //!
-//! **Only a reader that has caught up hands a slice ahead, and a burst is
-//! one slice.** Before the first of those lookups, and again before each
-//! one after it, the reader takes every change the stream has ready on the
-//! same table and resolves its root scope. When the stream then has nothing
-//! more ready (or the reader holds a run's worth), the root indexes are
-//! handed one slice for all of them: a lone change's document goes out at
-//! once, a burst on one table is one batch for its index, and a row changed
-//! twice is built once. When a change to another table is ready behind
-//! them, the reader is behind: nothing goes ahead, and the root documents
-//! leave with the run as every other one, since a slice per root change
-//! would be a build, a lane item and a write per change. The changes whose
-//! lookups are owed wait in order, at most a run's worth of them, and the
-//! change to another table waits behind them unresolved. The lookups go one
-//! per turn of the run; a run cut at its deadline or `max_changes` counts,
-//! routes and hands over the changes resolved whole and leaves the rest to
-//! the next run, so the embedding indexes wait no longer than a run for
-//! theirs.
+//! **A slice goes ahead of its run only from a reader that has caught up,
+//! and a burst is one slice.** Before the first of those lookups, and again
+//! before each one after it, the reader takes every change the stream has
+//! ready on the same table and resolves its root scope. When the stream
+//! then has nothing more ready (or the reader holds a run's worth), the
+//! root indexes are handed one slice for all of them: a lone change's
+//! document goes out at once, a burst on one table is one batch for its
+//! index, and a row changed twice is built once. When a change to another
+//! table is ready behind them, the reader is behind: nothing goes ahead of
+//! the run, since a slice per root change would be a build, a lane item and
+//! a write per change. The changes whose lookups are owed wait in order, at
+//! most a run's worth of them, and the change to another table waits behind
+//! them unresolved.
+//!
+//! **A run's cut hands over every document the run holds.** The lookups go
+//! one per turn of the run. A run cut at its deadline or `max_changes`
+//! counts and routes the changes resolved whole, and hands over their
+//! slices together with the root documents of the changes still owed their
+//! lookup, whether the reader has caught up or not: those are marked with
+//! the rest, and their index's slice runs past the read count as one handed
+//! ahead does. The owed changes go on in the next run. A run cut by its
+//! deadline makes only the lookups that fit in `max_delay`, and the next
+//! one takes more changes up to `max_changes`, so an owed change can wait
+//! several runs for its lookup: as long, end to end, as it waited unread in
+//! the stream when each change was resolved in one call.
 //!
 //! What keeps that safe:
 //!
@@ -67,9 +75,13 @@
 //!   change it read as read and never marked, like any cut run: nothing
 //!   passes them until their replay, which resolves each whole and builds
 //!   the root documents again.
-//! - **A stop** reads nothing more and ends no change between its two
-//!   steps: every lookup owed is made, and the change read past them
-//!   resolved, before the reader ends.
+//! - **A stop** costs at most the lookup in flight, as when each change was
+//!   resolved in one call. The changes still owed theirs, and the one taken
+//!   from the stream past them, are given up like a cut run's: read and
+//!   never marked, so nothing is confirmed past them and the next start
+//!   replays them. What was handed over of them (their root documents,
+//!   when they went ahead) is built and written, and written again by the
+//!   replay.
 //!
 //! At the run's end, when a root slice went ahead and the lookups never
 //! pended, the reader lets the task's woken futures be polled once before it
@@ -96,7 +108,11 @@
 //! the builder closes. An error (the stream's, a resolve's) ends it the same
 //! way, without handing over the run in progress. On every path its changes
 //! count as read, the run dropped included (the run's guard counts them when
-//! it is dropped), as each change did when `main` read it.
+//! it is dropped), as each change did when `main` read it. The one change
+//! taken from the stream and not resolved yet (`peeked`: the one that
+//! begins a run, or one waiting behind a group's lookups) is neither
+//! captured nor counted when the reader ends on an error or gives it up at
+//! a stop: nothing was confirmed past it, and it is replayed.
 //!
 //! ```text
 //! stream ─▶ resolve ─▶ mark ─▶ count ─▶ Run ──channel──▶ builder
@@ -657,6 +673,32 @@ struct Reading<'a> {
     deadline: Instant,
 }
 
+impl Reading<'_> {
+    /// Give up the changes not resolved whole: those owed their rest, and
+    /// the one taken from the stream past them. What of them is not marked
+    /// yet is dropped. They stay read and uncounted, so the guard counts
+    /// them read and never marked, as a run cut by an error leaves them:
+    /// nothing passes them until their replay.
+    fn abandon(&mut self) {
+        self.peeked = None;
+        let Some(&(_, _, from, _)) = self.rest.front() else {
+            return;
+        };
+        self.rest.clear();
+        for pending in &mut self.pending {
+            pending.retain(|(_, _, read)| *read < from);
+        }
+        for slice in &mut self.slices {
+            slice.retain(|(_, _, read)| *read < from);
+        }
+        for own in &mut self.own {
+            if own.is_some_and(|own| own >= from) {
+                *own = None;
+            }
+        }
+    }
+}
+
 impl Drop for Reading<'_> {
     fn drop(&mut self) {
         if self.uncounted > 0 {
@@ -691,8 +733,9 @@ impl Reader {
             uncounted: 0,
             deadline: Instant::now(),
         };
+        let mut handed = true;
         loop {
-            // A stop finishes what was already read and reads nothing more.
+            // A stop reads nothing more: `read_run` gives up what is owed.
             let room = self.room().await;
             if reading.rest.is_empty() && reading.peeked.is_none() {
                 if !room {
@@ -706,11 +749,15 @@ impl Reader {
                 }
             }
             let started = Instant::now();
-            reading.started = started;
+            // A run that resolved no change whole reported nothing: its
+            // time goes with the next one's.
+            if handed {
+                reading.started = started;
+            }
             reading.deadline = started + self.batch.max_delay;
             reading.changes = Vec::with_capacity(self.batch.max_changes.min(64));
             self.read_run(&mut live, &mut reading).await?;
-            self.hand_over(&mut reading).await;
+            handed = self.hand_over(&mut reading).await;
             if reading.ended && reading.rest.is_empty() && reading.peeked.is_none() {
                 return Ok(self.end(live, true, false));
             }
@@ -806,12 +853,19 @@ impl Reader {
     /// stream would block or ended, or the stop is requested. The lookups
     /// still owed to a root table's changes ([`Reading::rest`]) come before
     /// anything more is read, one per turn, and a run cut before them
-    /// leaves them to the next: a stop reads nothing more and still looks
-    /// every one of them up.
+    /// leaves them to the next.
+    ///
+    /// A stop costs at most the lookup in flight: the changes still owed
+    /// theirs, and the one taken past them, are given up
+    /// ([`Reading::abandon`]) and replayed on the next start.
     async fn read_run(&self, live: &mut LiveStream, reading: &mut Reading<'_>) -> Result<()> {
         let mut first = true;
         loop {
             let first = std::mem::take(&mut first);
+            if self.stop.is_requested() && !(first && reading.rest.is_empty()) {
+                reading.abandon();
+                return Ok(());
+            }
             // A full run reads no clock.
             if !first && reading.changes.len() >= self.batch.max_changes {
                 return Ok(());
@@ -963,7 +1017,10 @@ impl Reader {
     /// While more is ready on another table the reader is behind, and
     /// nothing goes ahead: a slice per root change would be a build, a lane
     /// item and a write per change where a run makes one of each per index.
-    /// The root documents then leave with the run, as every other one.
+    /// The root documents then leave at the run's cut
+    /// ([`hand_over`](Self::hand_over)), which hands over every document
+    /// the run holds: those of changes still owed their lookup included,
+    /// so a root slice can run past the read count there too.
     ///
     /// Only the same table is resolved ahead: the rest of an owed change
     /// names no index rooted at its own table, and may name any other, so a
@@ -1116,14 +1173,21 @@ impl Reader {
         }
     }
 
-    /// Mark the run's documents not yet marked, count its changes, route
-    /// its last, then hand over what was not handed ahead (R1; routed after
-    /// the marks, §3.9 D1). When a root index's slice went ahead in this
-    /// run, the rest goes once their builders had a poll (see the module
-    /// docs).
-    async fn hand_over(&self, reading: &mut Reading<'_>) {
+    /// Mark the run's documents not yet marked, count its changes resolved
+    /// whole, route the last of them, then hand over what was not handed
+    /// ahead (R1; routed after the marks, §3.9 D1). The documents marked
+    /// include the root documents of the changes still owed their lookup,
+    /// whose index's slice then ends past the count, as one handed ahead
+    /// does: only that index's documents, in read order, with the count
+    /// and `routed` at the last change resolved whole. When a root index's
+    /// slice went ahead in this run, the rest goes once their builders had
+    /// a poll (see the module docs).
+    ///
+    /// `false` when the run resolved no change whole: nothing is marked,
+    /// counted or handed over, and what it read goes with the next run.
+    async fn hand_over(&self, reading: &mut Reading<'_>) -> bool {
         let Some(&(last, _, _)) = reading.changes.last() else {
-            return;
+            return false;
         };
         self.progress.mark_reads(reading.marks.drain(..));
         for pending in &mut reading.pending {
@@ -1151,7 +1215,7 @@ impl Reader {
                 own: None,
             };
             self.hand(0, run);
-            return;
+            return true;
         }
         // What is left of the run's `Resolve` goes with its first slice; a
         // run with none left reports its own.
@@ -1203,6 +1267,7 @@ impl Reader {
                     .work(crate::observer::Work::Live),
             );
         }
+        true
     }
 
     /// Hand builder `at` its slice.

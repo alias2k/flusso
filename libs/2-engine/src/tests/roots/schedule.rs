@@ -5,15 +5,22 @@
 //! run restarts) and stops (a new process over the same source and sink).
 //!
 //! The source replays from what it was confirmed, each change under the
-//! position it had. Every document carries the newest change that touched
-//! it when it was built, so the checks are exact:
+//! position it had. A change reaches the database when the stream emits it:
+//! a document built then carries the newest change emitted that touches it,
+//! never one still to come, so the checks are exact at every change, not
+//! only at a document's first write:
 //!
 //! - nothing is confirmed past a change one of whose documents was not
 //!   written since;
 //! - no lane answers for a change one of its index's documents was not
 //!   written since, at either level, so no fence passes early;
+//! - the sink's committed count covers no change one of whose documents was
+//!   not written since;
+//! - while a stream is read, the read count covers only changes resolved
+//!   whole;
 //! - a document's written versions never go down;
-//! - at the end every document holds its newest change.
+//! - at the end every document holds its newest change, and every change
+//!   read is committed.
 //!
 //! A failure prints its seed; `FLUSSO_ROOTS_SEED=<seed>` replays it.
 
@@ -106,12 +113,30 @@ struct World {
     /// How many lookups, builds and writes failed.
     failed: [AtomicUsize; 3],
     /// Per document, the newest change emitted that touches it, from one.
-    stored: Mutex<HashMap<DocumentId, u64>>,
+    stored: Arc<Mutex<HashMap<DocumentId, u64>>>,
+    /// The stream being read, and the progress of the process reading it.
+    reading: Arc<Mutex<Reading>>,
+    progress: Mutex<Option<Arc<crate::Progress>>>,
     /// Per document, the version last written.
     written: Mutex<HashMap<(String, String), u64>>,
     /// The newest change confirmed.
     confirmed: Mutex<Option<u64>>,
     violations: Mutex<Vec<String>>,
+}
+
+/// One opened stream, in the read numbers of its process.
+#[derive(Debug, Default)]
+struct Reading {
+    /// The read count when the stream was opened.
+    base: u64,
+    /// The first change the stream emits.
+    start: u64,
+    /// How many changes it emitted, and how many were resolved whole.
+    emitted: u64,
+    whole: u64,
+    /// The run reading it was cut (a failed lookup, a stop): the changes it
+    /// read count as read and never marked from then on.
+    cut: bool,
 }
 
 impl World {
@@ -158,8 +183,36 @@ impl World {
         self.violations.lock().unwrap().push(what);
     }
 
+    /// The sink's committed count and the read count cover no change still
+    /// to be written, or to be resolved whole.
+    fn check_counts(&self, progress: &crate::Progress) {
+        let reading = self.reading.lock().unwrap();
+        let read = progress.changes_read();
+        if !reading.cut && read > reading.base + reading.whole {
+            self.violation(format!(
+                "{} changes are counted read, {} resolved whole",
+                read - reading.base,
+                reading.whole
+            ));
+        }
+        let committed = progress.committed(&primary());
+        if committed > read {
+            self.violation(format!("{committed} changes committed of {read} read"));
+        }
+        let Some(through) = committed
+            .checked_sub(reading.base + 1)
+            .map(|past| (reading.start + past).min(self.script.len() as u64 - 1))
+        else {
+            return;
+        };
+        if let Some(missing) = self.unwritten(through, None) {
+            self.violation(format!("committed through {through}: {missing}"));
+        }
+    }
+
     /// No lane of `progress` answers for a change its index does not hold.
     fn check_lanes(&self, progress: &crate::Progress) {
+        self.check_counts(progress);
         for name in INDEXES {
             let index = index(name);
             let lane = LaneKey::new(index.clone(), primary());
@@ -191,6 +244,19 @@ impl ChangeCapture for World {
 
     async fn live(&self) -> source::Result<BoxStream<'static, source::Result<LiveChange>>> {
         let start = self.confirmed.lock().unwrap().map_or(0, |seq| seq + 1) as usize;
+        let base = self
+            .progress
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or(0, |progress| progress.changes_read());
+        *self.reading.lock().unwrap() = Reading {
+            base,
+            start: start as u64,
+            ..Reading::default()
+        };
+        let stored = Arc::clone(&self.stored);
+        let reading = Arc::clone(&self.reading);
         let script: Vec<(usize, ChangeEvent, u64)> = self
             .script
             .iter()
@@ -200,14 +266,26 @@ impl ChangeCapture for World {
             .collect();
         Ok(Box::pin(futures::stream::unfold(
             script.into_iter(),
-            |mut script| async move {
-                let Some((at, event, pause)) = script.next() else {
-                    return std::future::pending().await;
-                };
-                if pause > 0 {
-                    tokio::time::sleep(Duration::from_millis(pause)).await;
+            move |mut script| {
+                let stored = Arc::clone(&stored);
+                let reading = Arc::clone(&reading);
+                async move {
+                    let Some((at, event, pause)) = script.next() else {
+                        return std::future::pending().await;
+                    };
+                    if pause > 0 {
+                        tokio::time::sleep(Duration::from_millis(pause)).await;
+                    }
+                    // The change is in the database once it is emitted.
+                    let mut stored = stored.lock().unwrap();
+                    for id in touched(event.table().as_ref(), key_of(event.key())) {
+                        let version = stored.entry(id).or_default();
+                        *version = (*version).max(at as u64 + 1);
+                    }
+                    drop(stored);
+                    reading.lock().unwrap().emitted += 1;
+                    Some((Ok((Position::new(at as u64), event)), script))
                 }
-                Some((Ok((Position::new(at as u64), event)), script))
             },
         )))
     }
@@ -231,22 +309,14 @@ impl ChangeCapture for World {
 struct Documents(Arc<World>);
 
 impl Documents {
-    /// A change is in the database before its documents are looked up.
-    fn store(&self, table: &TableName, key: &RowKey) {
-        let world = &self.0;
-        let k = key_of(key);
-        let at = world
-            .script
-            .iter()
-            .rposition(|(event, _)| event.table() == table && key_of(event.key()) == k);
-        let Some(at) = at else { return };
-        // The newest change of the row anywhere in the script may not be
-        // emitted yet: a build may read ahead of the stream, never behind.
-        let mut stored = world.stored.lock().unwrap();
-        for id in touched(table.as_ref(), k) {
-            let version = stored.entry(id).or_default();
-            *version = (*version).max(at as u64 + 1);
-        }
+    /// A change's last lookup answered: it is resolved whole.
+    fn resolved_whole(&self) {
+        self.0.reading.lock().unwrap().whole += 1;
+    }
+
+    /// A lookup failed: the run reading the stream is cut.
+    fn cut(&self) {
+        self.0.reading.lock().unwrap().cut = true;
     }
 }
 
@@ -259,7 +329,7 @@ impl DocumentBuilder for Documents {
         _: Option<&source::RowImage>,
         _: Option<&source::RowImage>,
     ) -> source::Result<Vec<DocumentId>> {
-        self.store(table, key);
+        self.resolved_whole();
         Ok(touched(table.as_ref(), key_of(key)))
     }
 
@@ -271,7 +341,6 @@ impl DocumentBuilder for Documents {
         _: Option<&source::RowImage>,
         _: Option<&source::RowImage>,
     ) -> source::Result<Vec<DocumentId>> {
-        self.store(table, key);
         let mut ids = touched(table.as_ref(), key_of(key));
         let is_root = |id: &DocumentId| id.index.as_ref() == table.as_ref();
         match scope {
@@ -280,8 +349,10 @@ impl DocumentBuilder for Documents {
                 let pause = self.0.draw(25);
                 tokio::time::sleep(Duration::from_millis(pause)).await;
                 if self.0.fails(LOOKUP, 14) {
+                    self.cut();
                     return Err(source::SourceError::Query("the lookup failed".to_owned()));
                 }
+                self.resolved_whole();
                 ids.retain(|id| !is_root(id));
             }
         }
@@ -398,7 +469,9 @@ fn world(seed: u64) -> Arc<World> {
         rng: Mutex::new(rng),
         faults: AtomicBool::new(true),
         failed: Default::default(),
-        stored: Mutex::default(),
+        stored: Arc::default(),
+        reading: Arc::default(),
+        progress: Mutex::new(None),
         written: Mutex::default(),
         confirmed: Mutex::new(None),
         violations: Mutex::default(),
@@ -412,6 +485,7 @@ async fn process(world: &Arc<World>, stop: Stop, until: impl Future<Output = ()>
     let indexes: Vec<IndexName> = INDEXES.iter().map(|name| index(name)).collect();
     let stream = Arc::new(ChannelStream::over(64, indexes.clone(), [primary()]));
     let progress = Arc::new(crate::Progress::of(indexes.clone(), [primary()]));
+    *world.progress.lock().unwrap() = Some(Arc::clone(&progress));
     let engine = SinkEngine::new(
         primary(),
         Arc::new(Written(Arc::clone(world))) as Arc<dyn Sink>,
@@ -464,6 +538,23 @@ async fn process(world: &Arc<World>, stop: Stop, until: impl Future<Output = ()>
     });
     until.await;
     world.check_lanes(&progress);
+    if *world.confirmed.lock().unwrap() == Some(world.script.len() as u64 - 1) {
+        let reading = world.reading.lock().unwrap();
+        assert_eq!(
+            progress.changes_read(),
+            reading.base + reading.emitted,
+            "seed {}: every change emitted is counted read",
+            world.seed
+        );
+        assert_eq!(
+            progress.committed(&primary()),
+            progress.changes_read(),
+            "seed {}: every change read is committed once all are confirmed",
+            world.seed
+        );
+    }
+    // A stop gives up the changes owed a lookup: they count read from here.
+    world.reading.lock().unwrap().cut = true;
     stop.request();
     let clean = tokio::time::timeout(Duration::from_secs(600), &mut run)
         .await
