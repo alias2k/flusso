@@ -80,6 +80,7 @@
 //!   └──────────── wait while the lead is reached ◀── take ──┘
 //! ```
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use std::task::Poll;
@@ -608,6 +609,17 @@ struct Reading<'a> {
     /// Per slice, the read number of its newest change on its index's own
     /// root table.
     own: Vec<Option<u64>>,
+    /// Changes to one root table whose root scope is resolved, marked and
+    /// handed over, and whose rest is still to look up, oldest first. They
+    /// are read and not counted; a run cut before their lookups leaves them
+    /// to the next.
+    rest: VecDeque<(Position, Instant, u64, ChangeEvent)>,
+    /// A change taken from the stream and not resolved yet: the one that
+    /// begins a run, or one to another table than `rest`'s, which waits for
+    /// their lookups.
+    peeked: Option<LiveChange>,
+    /// The stream ended; it is not polled again.
+    ended: bool,
     /// Each builder's fold count when the run's last documents were marked.
     folds: Vec<u64>,
     /// A root index's slice was handed over ahead in this run.
@@ -645,6 +657,9 @@ impl Reader {
             slices: vec![Vec::new(); builders],
             pending: vec![Vec::new(); builders],
             own: vec![None; builders],
+            rest: VecDeque::new(),
+            peeked: None,
+            ended: false,
             folds: vec![0; builders],
             ahead: false,
             started: Instant::now(),
@@ -653,23 +668,26 @@ impl Reader {
             deadline: Instant::now(),
         };
         loop {
-            if !self.room().await {
-                return Ok(self.end(live, false, true));
+            // A stop finishes what was already read and reads nothing more.
+            let room = self.room().await;
+            if reading.rest.is_empty() && reading.peeked.is_none() {
+                if !room {
+                    return Ok(self.end(live, false, true));
+                }
+                match next_live(&mut live, &self.stop).await {
+                    Next::Stopped => return Ok(self.end(live, false, true)),
+                    Next::Change(None) => return Ok(self.end(live, true, true)),
+                    Next::Change(Some(Err(error))) => return Err(error.into()),
+                    Next::Change(Some(Ok(change))) => reading.peeked = Some(change),
+                }
             }
-            let (position, event) = match next_live(&mut live, &self.stop).await {
-                Next::Stopped => return Ok(self.end(live, false, true)),
-                Next::Change(None) => return Ok(self.end(live, true, true)),
-                Next::Change(Some(Err(error))) => return Err(error.into()),
-                Next::Change(Some(Ok(change))) => change,
-            };
             let started = Instant::now();
             reading.started = started;
             reading.deadline = started + self.batch.max_delay;
             reading.changes = Vec::with_capacity(self.batch.max_changes.min(64));
-            self.resolve(&mut reading, position, event, started).await?;
-            let ended = self.drain_ready(&mut live, &mut reading).await?;
+            self.read_run(&mut live, &mut reading).await?;
             self.hand_over(&mut reading).await;
-            if ended {
+            if reading.ended && reading.rest.is_empty() && reading.peeked.is_none() {
                 return Ok(self.end(live, true, false));
             }
         }
@@ -759,27 +777,44 @@ impl Reader {
             .map(|(index, states)| states.pacing_reader(index))
     }
 
-    /// Read every change the stream has ready right now into the run, until
-    /// it is full, past its deadline, the stream would block, or the stop is
-    /// requested. Returns whether the stream ended.
-    async fn drain_ready(&self, live: &mut LiveStream, reading: &mut Reading<'_>) -> Result<bool> {
+    /// Read a run: the change that begins it, then every change the stream
+    /// has ready right now, until the run is full, past its deadline, the
+    /// stream would block or ended, or the stop is requested. The lookups
+    /// still owed to a root table's changes ([`Reading::rest`]) come before
+    /// anything more is read, one per turn, and a run cut before them
+    /// leaves them to the next: a stop reads nothing more and still looks
+    /// every one of them up.
+    async fn read_run(&self, live: &mut LiveStream, reading: &mut Reading<'_>) -> Result<()> {
+        let mut first = true;
         loop {
             // A full run reads no clock.
-            if reading.changes.len() >= self.batch.max_changes || self.stop.is_requested() {
-                return Ok(false);
-            }
+            let cut = reading.changes.len() >= self.batch.max_changes;
             let now = Instant::now();
-            if now >= reading.deadline {
-                return Ok(false);
+            if !std::mem::take(&mut first) && (cut || now >= reading.deadline) {
+                return Ok(());
             }
-            match live.next().now_or_never() {
-                None => return Ok(false),
-                Some(None) => return Ok(true),
-                Some(Some(Err(error))) => return Err(error.into()),
-                Some(Some(Ok((position, event)))) => {
-                    self.resolve(reading, position, event, now).await?;
+            if !reading.rest.is_empty() {
+                self.gather(live, reading, now, None).await?;
+                if let Some((position, at, read, event)) = reading.rest.pop_front() {
+                    self.resolve_rest(reading, (position, at, read), &event)
+                        .await?;
                 }
+                continue;
             }
+            let (position, event) = match reading.peeked.take() {
+                Some(change) => change,
+                None if reading.ended || self.stop.is_requested() => return Ok(()),
+                None => match live.next().now_or_never() {
+                    None => return Ok(()),
+                    Some(None) => {
+                        reading.ended = true;
+                        return Ok(());
+                    }
+                    Some(Some(Err(error))) => return Err(error.into()),
+                    Some(Some(Ok(change))) => change,
+                },
+            };
+            self.resolve(live, reading, position, event, now).await?;
         }
     }
 
@@ -788,55 +823,156 @@ impl Reader {
     ///
     /// With several builders, a change to some index's root table is
     /// resolved in two steps (issue #547): the documents of the indexes
-    /// rooted there first, marked and handed to their builders at once
-    /// ([`hand_roots`](Self::hand_roots)), then every other index's, whose
-    /// reverse lookups the row's own document no longer waits for.
+    /// rooted there first, with those of every change to the same table the
+    /// stream has ready ([`gather`](Self::gather)), marked and handed to
+    /// their builders at once ([`hand_roots`](Self::hand_roots)); then, a
+    /// change per turn of [`read_run`](Self::read_run), every other
+    /// index's, whose reverse lookups the rows' own documents no longer
+    /// wait for.
     async fn resolve(
         &self,
+        live: &mut LiveStream,
         reading: &mut Reading<'_>,
         position: Position,
         event: ChangeEvent,
         at: Instant,
     ) -> Result<()> {
+        if !reading.slices.is_empty()
+            && self
+                .roots
+                .iter()
+                .flatten()
+                .any(|root| root == event.table())
+        {
+            let read = self.resolve_roots(reading, position, event, at).await?;
+            return self.gather(live, reading, at, Some(read)).await;
+        }
         self.observer.on_change_captured();
         reading.uncounted += 1;
         let read = reading.counted + reading.uncounted as u64;
         let table = event.table();
-        let change = (position, at, read);
+        let affected = self
+            .resolver
+            .resolve(table, event.key(), event.before(), event.after())
+            .await?;
+        tracing::trace!(documents = affected.len(), "change resolved to documents");
         if reading.slices.is_empty() {
-            let affected = self
-                .resolver
-                .resolve(table, event.key(), event.before(), event.after())
-                .await?;
-            tracing::trace!(documents = affected.len(), "change resolved to documents");
             reading
                 .marks
                 .extend(affected.into_iter().map(|id| (id, position, read)));
-        } else if self.roots.iter().flatten().any(|root| root == table) {
-            for scope in [ResolveScope::Roots, ResolveScope::Rest] {
-                let affected = self
-                    .resolver
-                    .resolve_scope(scope, table, event.key(), event.before(), event.after())
-                    .await?;
-                tracing::trace!(
-                    documents = affected.len(),
-                    ?scope,
-                    "change resolved to documents"
-                );
-                self.route(reading, affected, change, table);
-                if scope == ResolveScope::Roots {
-                    self.hand_roots(reading, read);
-                }
-            }
         } else {
-            let affected = self
-                .resolver
-                .resolve(table, event.key(), event.before(), event.after())
-                .await?;
-            tracing::trace!(documents = affected.len(), "change resolved to documents");
-            self.route(reading, affected, change, table);
+            self.route(reading, affected, (position, at, read), table, false);
         }
+        reading.changes.push((position, at, read));
+        Ok(())
+    }
+
+    /// The first step for a change to a root table: count it read, resolve
+    /// the documents of the indexes rooted at its table and put it with the
+    /// changes whose rest is owed. Returns its read number.
+    async fn resolve_roots(
+        &self,
+        reading: &mut Reading<'_>,
+        position: Position,
+        event: ChangeEvent,
+        at: Instant,
+    ) -> Result<u64> {
+        self.observer.on_change_captured();
+        reading.uncounted += 1;
+        let read = reading.counted + reading.uncounted as u64;
+        let table = event.table();
+        let affected = self
+            .resolver
+            .resolve_scope(
+                ResolveScope::Roots,
+                table,
+                event.key(),
+                event.before(),
+                event.after(),
+            )
+            .await?;
+        tracing::trace!(
+            documents = affected.len(),
+            "root scope resolved to documents"
+        );
+        self.route(reading, affected, (position, at, read), table, true);
+        reading.rest.push_back((position, at, read, event));
+        Ok(read)
+    }
+
+    /// The second step: every other index's documents of a change whose
+    /// root scope went ahead. The change is resolved whole after it.
+    async fn resolve_rest(
+        &self,
+        reading: &mut Reading<'_>,
+        change: (Position, Instant, u64),
+        event: &ChangeEvent,
+    ) -> Result<()> {
+        let table = event.table();
+        let affected = self
+            .resolver
+            .resolve_scope(
+                ResolveScope::Rest,
+                table,
+                event.key(),
+                event.before(),
+                event.after(),
+            )
+            .await?;
+        tracing::trace!(documents = affected.len(), "rest resolved to documents");
+        self.route(reading, affected, change, table, false);
         reading.changes.push(change);
+        Ok(())
+    }
+
+    /// Resolve the root scope of every change the stream has ready on the
+    /// table whose changes are owed their rest, then mark and hand over
+    /// those root documents in one slice per index: a burst on a root table
+    /// is one batch for its index, and a row changed twice is built once.
+    /// `since` is the read number of a change just put with them and not
+    /// handed over yet.
+    ///
+    /// Only the same table: the rest of an owed change names no index
+    /// rooted at its own table, and may name any other, so a change to
+    /// another table waits ([`Reading::peeked`]) until every lookup before
+    /// it answered, or its index's documents would be marked out of read
+    /// order. At most a run's worth of changes is held, nothing is read
+    /// once the stop is requested, and the stream is never awaited.
+    async fn gather(
+        &self,
+        live: &mut LiveStream,
+        reading: &mut Reading<'_>,
+        at: Instant,
+        mut since: Option<u64>,
+    ) -> Result<()> {
+        while reading.peeked.is_none()
+            && !reading.ended
+            && reading.changes.len() + reading.rest.len() < self.batch.max_changes
+            && !self.stop.is_requested()
+        {
+            let (position, event) = match live.next().now_or_never() {
+                None => break,
+                Some(None) => {
+                    reading.ended = true;
+                    break;
+                }
+                Some(Some(Err(error))) => return Err(error.into()),
+                Some(Some(Ok(change))) => change,
+            };
+            let same = reading
+                .rest
+                .back()
+                .is_some_and(|(_, _, _, owed)| owed.table() == event.table());
+            if !same {
+                reading.peeked = Some((position, event));
+                break;
+            }
+            let read = self.resolve_roots(reading, position, event, at).await?;
+            since.get_or_insert(read);
+        }
+        if let Some(since) = since {
+            self.hand_roots(reading, since);
+        }
         Ok(())
     }
 
@@ -849,6 +985,7 @@ impl Reader {
         affected: Vec<DocumentId>,
         (position, at, read): (Position, Instant, u64),
         table: &TableName,
+        roots_only: bool,
     ) {
         // A change's documents come grouped by index: the builder is looked
         // up once per group, not per document.
@@ -859,16 +996,24 @@ impl Reader {
                 .is_some_and(|(index, _)| *index == id.index);
             if !same {
                 current = self.runs.iter().position(|(index, _)| *index == id.index);
+                let own = current.is_some_and(|queue| {
+                    self.roots.get(queue).and_then(Option::as_ref) == Some(table)
+                });
+                // A root scope names only indexes rooted at the table: any
+                // other index's documents come with the rest, in read order.
+                if roots_only && !own {
+                    current = None;
+                }
                 if let Some(queue) = current {
                     if let Some(slice) = reading.slices.get_mut(queue)
                         && slice.last().is_none_or(|(_, _, last)| *last != read)
                     {
                         slice.push((position, at, read));
                     }
-                    if let Some(own) = reading.own.get_mut(queue)
-                        && self.roots.get(queue).and_then(Option::as_ref) == Some(table)
+                    if let Some(newest) = reading.own.get_mut(queue)
+                        && own
                     {
-                        *own = Some(read);
+                        *newest = Some(read);
                     }
                 }
             }
@@ -879,19 +1024,24 @@ impl Reader {
     }
 
     /// Mark and hand over, ahead of the run, the slice of each index whose
-    /// own root table the change read `read`th changed.
+    /// own root table changed in a change read `since`th or later.
     ///
-    /// The slice holds every change of the run so far that touched the
-    /// index, and all their documents are marked with it, in read order:
-    /// every earlier change is resolved whole by now, so nothing of the
-    /// index at or before this change is still unmarked, which is what a
-    /// lane's newest position and the index's frontier are read from. No
-    /// other index's documents are marked here; the read count and `routed`
-    /// wait for the run's end, so no frontier, catch-up or quiet lane
-    /// answers for a change whose other documents are not marked yet.
-    fn hand_roots(&self, reading: &mut Reading<'_>, read: u64) {
+    /// The slice holds every change read so far that touched the index and
+    /// was not handed over, and all their documents are marked with it, in
+    /// read order: every change before the ones owed their rest is resolved
+    /// whole by now, and the rest of an owed change names no index rooted
+    /// at its table, so nothing of the index at or before these changes is
+    /// still unmarked, which is what a lane's newest position and the
+    /// index's frontier are read from. No other index's documents are
+    /// marked here; the read count and `routed` wait until a change is
+    /// resolved whole, so no frontier, catch-up or quiet lane answers for a
+    /// change whose other documents are not marked yet.
+    fn hand_roots(&self, reading: &mut Reading<'_>, since: u64) {
         for at in 0..reading.slices.len() {
-            if reading.own.get(at).copied().flatten() != Some(read) {
+            let Some(own) = reading.own.get(at).copied().flatten() else {
+                continue;
+            };
+            if own < since {
                 continue;
             }
             if let Some(pending) = reading.pending.get_mut(at) {
@@ -906,7 +1056,10 @@ impl Reader {
                 *own = None;
             }
             // A folding builder takes them with its backlog.
-            if changes.is_empty() || self.lead.folds(at) {
+            let Some(&(_, _, read)) = changes.last() else {
+                continue;
+            };
+            if self.lead.folds(at) {
                 continue;
             }
             let elapsed = reading.started.elapsed();
@@ -919,7 +1072,7 @@ impl Reader {
                     changes,
                     read,
                     resolved,
-                    own: Some(read),
+                    own: Some(own),
                 },
             );
         }
@@ -938,9 +1091,11 @@ impl Reader {
         for pending in &mut reading.pending {
             self.progress.mark_reads(pending.drain(..));
         }
-        let read = self
-            .progress
-            .read_changes(std::mem::take(&mut reading.uncounted) as u64);
+        // Only what is resolved whole is counted: a change owed its rest
+        // stays read and uncounted.
+        let whole = reading.changes.len().min(reading.uncounted);
+        reading.uncounted -= whole;
+        let read = self.progress.read_changes(whole as u64);
         reading.counted = read;
         self.progress.routed(last);
         let resolved = reading
