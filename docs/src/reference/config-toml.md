@@ -54,7 +54,7 @@ backfill = false
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `max_changes` | integer ≥ 1 | `256` | A batch groups at most this many changes, and one index's build takes at most this many documents. `1` commits per change. |
-| `max_delay_ms` | integer | `50` | The longest a batch stays open after its first change while changes keep arriving, in milliseconds. Also the window a backfill snapshot waits for straggling requests from other sinks, so a reindex fanned to every sink is one pass over the table, and the longest a sink holds a live batch that is ready while one of its writes is out, so batches of several indexes go out in one bulk request. |
+| `max_delay_ms` | integer | `50` | The longest a batch stays open after its first change while changes keep arriving, in milliseconds. Also the window a backfill snapshot waits for straggling requests from other sinks, so a reindex fanned to every sink is one pass over the table, and the longest a sink holds a live batch that is ready while one of its writes of the same kind ([small or large](#concurrency)) is out, so batches of several indexes go out in one bulk request. |
 
 A batch takes every change the stream has ready and is committed the moment the stream would block, so a lone change on a quiet stream is built at once and never waits for `max_delay_ms`; only a burst, which keeps the stream ready, fills batches to `max_changes`. Fewer changes per batch means more, smaller bulk requests; more means fewer round-trips under load. The defaults suit most deployments — tune only with a measured reason (see [Metrics](metrics.md)).
 
@@ -77,6 +77,16 @@ Precedence is flag (`--batch-max-changes` / `--batch-max-delay-ms`), then `FLUSS
 | `max_pending_documents` | integer ≥ 1 | `1000000` | Documents every [exempt](#a-stuck-index) index together may have waiting to be built before flusso stops reading changes for every index. |
 
 Several writes run at once, but never two holding the same document, so each document's later version still lands after its earlier one. Live changes go before backfill pages, except every fourth write slot both could take, so a backfill can't stall live indexing and live traffic can't starve a backfill.
+
+**An index with little to write goes first, in a request of its own kind.** On each sink an index is *small* while it has at most 16 documents unwritten there (waiting, or in a write still out) and at most half of what one write may hold (`[batch] max_changes`, or the sink's write limit when that is lower); otherwise it is *large*. After a change that fans out to many indexes, the index with one or two documents, often the changed row's own, isn't written with, or queued behind, the others' bulks.
+
+- **Small and large indexes never share a request.** Small indexes ready together share one, so a burst costs at most one more request, not one per index.
+- **A free write slot goes to a small index first**: the one with the fewest documents unwritten, or, once one has waited [`[batch] max_delay_ms`](#batch), that one, oldest first.
+- **Every fourth write slot both wanted goes to a large index**, the large ones taking turns, so a stream of small writes can't starve a backlog. A small write that meets that fourth slot waits for one large write.
+- **Each kind is held only for its own.** The `max_delay_ms` hold that merges ready batches waits for writes of the same kind: with a slot free, a small index never waits for a bulk, nor a large one for a small write.
+- **An index with a bulk still out is large.** Its next documents go when the bulk returns, not beside it.
+
+Live before backfill still comes first: the rule orders indexes within each. There is no option for it, and nothing is written sooner because a [`/wait`](http.md#get-waitpositionposition) is open.
 
 End to end on the `reference` benchmark, 2 and 4 writes backfilled about 1.4× faster than one, and 8 a little slower than 4; live latency and burst drain didn't move, since resolving changes on the ingest side bounds them. (ADR 0012's 3× was raw OpenSearch bulk throughput, not flusso end to end.) Raise it for a cluster with headroom, lower it if the cluster answers `429`. Above 64 is refused. Each write holds one delivered batch, so a sink holds up to `writes` + 32 batches beside its lane: see [stream: channel](stream-channel.md).
 
