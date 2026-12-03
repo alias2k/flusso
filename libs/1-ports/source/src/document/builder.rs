@@ -80,6 +80,16 @@ impl std::fmt::Display for BuildFailure {
     }
 }
 
+/// Which indexes' documents a [`DocumentBuilder::resolve_scope`] call answers
+/// for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ResolveScope {
+    /// The indexes whose root table is the changed table.
+    Roots,
+    /// Every other index.
+    Rest,
+}
+
 /// Turns changed rows into target documents — the read half of a source.
 ///
 /// Used in two steps so the engine can deduplicate between them:
@@ -100,16 +110,6 @@ impl std::fmt::Display for BuildFailure {
 /// Note that `resolve` takes the table, key, and row images as plain values
 /// rather than a capture event: document construction is independent of how the change was
 /// captured.
-/// Which indexes' documents a [`DocumentBuilder::resolve_scope`] call answers
-/// for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ResolveScope {
-    /// The indexes whose root table is the changed table.
-    Roots,
-    /// Every other index.
-    Rest,
-}
-
 #[async_trait]
 pub trait DocumentBuilder: std::fmt::Debug + Send + Sync {
     /// The documents the changed row affects. Empty if it touches nothing any
