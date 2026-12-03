@@ -804,10 +804,13 @@ impl Reader {
     async fn read_run(&self, live: &mut LiveStream, reading: &mut Reading<'_>) -> Result<()> {
         let mut first = true;
         loop {
+            let first = std::mem::take(&mut first);
             // A full run reads no clock.
-            let cut = reading.changes.len() >= self.batch.max_changes;
+            if !first && reading.changes.len() >= self.batch.max_changes {
+                return Ok(());
+            }
             let now = Instant::now();
-            if !std::mem::take(&mut first) && (cut || now >= reading.deadline) {
+            if !first && now >= reading.deadline {
                 return Ok(());
             }
             if !reading.rest.is_empty() {
