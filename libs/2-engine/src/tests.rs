@@ -1921,6 +1921,7 @@ mod pending;
 mod records;
 mod refresh;
 mod resume;
+mod roots;
 mod seeding;
 mod snapshot;
 mod spikes;

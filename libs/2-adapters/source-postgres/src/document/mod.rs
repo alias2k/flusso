@@ -1608,6 +1608,13 @@ impl DocumentBuilder for PgDocumentBuilder {
         self.spec.indexes().map(|(name, _)| name.clone()).collect()
     }
 
+    fn root_tables(&self) -> Vec<(IndexName, TableName)> {
+        self.spec
+            .indexes()
+            .map(|(name, schema)| (name.clone(), schema.table.clone()))
+            .collect()
+    }
+
     #[tracing::instrument(name = "pg.last_key", level = "debug", skip_all, fields(%index))]
     async fn last_key(&self, index: &IndexName) -> Result<Option<RowKey>> {
         self.greatest_key(index).await

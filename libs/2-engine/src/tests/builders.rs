@@ -23,7 +23,7 @@ fn orders() -> IndexName {
     IndexName::try_new("orders").unwrap()
 }
 
-fn row(id: i64) -> RowKey {
+pub(super) fn row(id: i64) -> RowKey {
     RowKey(vec![(
         ColumnName::try_new("id").unwrap(),
         GenericValue::BigInt(id),
@@ -31,7 +31,7 @@ fn row(id: i64) -> RowKey {
 }
 
 /// A change to `table` (`users`, `orders`, or `both`) of row `id`.
-fn change(table: &str, id: i64) -> ChangeEvent {
+pub(super) fn change(table: &str, id: i64) -> ChangeEvent {
     ChangeEvent::Upsert {
         table: TableName::try_new(table).unwrap(),
         key: row(id),
@@ -40,7 +40,7 @@ fn change(table: &str, id: i64) -> ChangeEvent {
     }
 }
 
-fn index_mapping(index: IndexName) -> IndexMapping {
+pub(super) fn index_mapping(index: IndexName) -> IndexMapping {
     IndexMapping {
         index,
         hash: kernel::ContentHash::new(1),
@@ -166,7 +166,7 @@ impl DocumentBuilder for Fanning {
 /// A sink holding every write that carries a held index's document, or a
 /// held document, until released; records what it wrote.
 #[derive(Debug, Default)]
-struct Gated {
+pub(super) struct Gated {
     held_index: Mutex<Option<IndexName>>,
     held_id: Mutex<Option<String>>,
     released: Notify,
@@ -180,7 +180,7 @@ impl Gated {
         Arc::new(gated)
     }
 
-    fn holding_id(id: &str) -> Arc<Self> {
+    pub(super) fn holding_id(id: &str) -> Arc<Self> {
         let gated = Self::default();
         *gated.held_id.lock().unwrap() = Some(id.to_owned());
         Arc::new(gated)
@@ -200,7 +200,7 @@ impl Gated {
         })
     }
 
-    fn written(&self, index: &str) -> Vec<String> {
+    pub(super) fn written(&self, index: &str) -> Vec<String> {
         self.written
             .lock()
             .unwrap()
@@ -237,12 +237,14 @@ impl Sink for Gated {
 }
 
 /// The ingest engine over `indexes`, `documents` and one sink, with a stop.
-struct Running {
-    progress: Arc<crate::Progress>,
+pub(super) struct Running {
+    pub(super) progress: Arc<crate::Progress>,
+    /// What the source was told is confirmed.
+    pub(super) confirmed: Arc<Mutex<Vec<Position>>>,
     /// The live stream stays open while it is held: the run ends at the stop.
-    _feed: mpsc::Sender<ChangeEvent>,
-    run: tokio::task::JoinHandle<crate::Result<()>>,
-    sink: tokio::task::JoinHandle<crate::Result<()>>,
+    pub(super) feed: mpsc::Sender<ChangeEvent>,
+    pub(super) run: tokio::task::JoinHandle<crate::Result<()>>,
+    pub(super) sink: tokio::task::JoinHandle<crate::Result<()>>,
 }
 
 async fn start(
@@ -267,7 +269,7 @@ async fn start(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn start_observed(
+pub(super) async fn start_observed(
     indexes: Vec<IndexName>,
     changes: Vec<ChangeEvent>,
     max_changes: usize,
@@ -298,6 +300,7 @@ async fn start_observed(
         engine.run(&mut control).await
     });
     let (source, feed) = MockSource::fed();
+    let confirmed = Arc::clone(&source.confirmed);
     for change in changes {
         feed.send(change).await.unwrap();
     }
@@ -319,13 +322,14 @@ async fn start_observed(
     let run = tokio::spawn(async move { ingest.run().await });
     Running {
         progress,
-        _feed: feed,
+        confirmed,
+        feed,
         run,
         sink,
     }
 }
 
-fn primary() -> kernel::SinkName {
+pub(super) fn primary() -> kernel::SinkName {
     sink_name("primary")
 }
 
