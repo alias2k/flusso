@@ -64,7 +64,7 @@ use futures::task::AtomicWaker;
 use futures::{FutureExt, StreamExt};
 use kernel::{IndexName, Position, TableName};
 use source::cdc::{ChangeEvent, LiveChange};
-use source::document::{DocumentBuilder, DocumentId};
+use source::document::{DocumentBuilder, DocumentId, ResolveScope};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Duration, Instant};
 
@@ -572,16 +572,26 @@ pub(super) struct Reader {
 /// read and never marked, so their replay is waited for (§3.9 D2).
 struct Reading<'a> {
     progress: &'a Progress,
+    /// With one builder, the run's documents.
     marks: Vec<(DocumentId, Position, u64)>,
     changes: Vec<(Position, Instant, u64)>,
-    /// With several builders, each one's slice of the run: the changes that
-    /// touched its index, with their read numbers.
+    /// With several builders, each one's slice of the run not yet handed
+    /// over: the changes that touched its index, with their read numbers.
     slices: Vec<Vec<(Position, Instant, u64)>>,
+    /// Per slice, its index's documents not yet marked: an index's marks
+    /// and its slice go together, the marks first.
+    pending: Vec<Vec<(DocumentId, Position, u64)>>,
     /// Per slice, the read number of its newest change on its index's own
     /// root table.
     own: Vec<Option<u64>>,
-    /// Each builder's fold count when the run's documents were marked.
+    /// Each builder's fold count when the run's last documents were marked.
     folds: Vec<u64>,
+    /// A root index's slice was handed over ahead in this run.
+    ahead: bool,
+    /// When the run's first change was read, and how much of the time since
+    /// went out with a slice handed over ahead.
+    started: Instant,
+    reported: Duration,
     counted: u64,
     uncounted: usize,
     deadline: Instant,
@@ -609,8 +619,12 @@ impl Reader {
             counted: self.progress.changes_read(),
             changes: Vec::new(),
             slices: vec![Vec::new(); builders],
+            pending: vec![Vec::new(); builders],
             own: vec![None; builders],
             folds: vec![0; builders],
+            ahead: false,
+            started: Instant::now(),
+            reported: Duration::ZERO,
             uncounted: 0,
             deadline: Instant::now(),
         };
@@ -625,11 +639,12 @@ impl Reader {
                 Next::Change(Some(Ok(change))) => change,
             };
             let started = Instant::now();
+            reading.started = started;
             reading.deadline = started + self.batch.max_delay;
             reading.changes = Vec::with_capacity(self.batch.max_changes.min(64));
             self.resolve(&mut reading, position, event, started).await?;
             let ended = self.drain_ready(&mut live, &mut reading).await?;
-            self.hand_over(&mut reading, started).await;
+            self.hand_over(&mut reading).await;
             if ended {
                 return Ok(self.end(live, true, false));
             }
@@ -746,6 +761,12 @@ impl Reader {
 
     /// Resolve one change into the run: the documents it touches, each with
     /// its position.
+    ///
+    /// With several builders, a change to some index's root table is
+    /// resolved in two steps (issue #547): the documents of the indexes
+    /// rooted there first, marked and handed to their builders at once
+    /// ([`hand_roots`](Self::hand_roots)), then every other index's, whose
+    /// reverse lookups the row's own document no longer waits for.
     async fn resolve(
         &self,
         reading: &mut Reading<'_>,
@@ -756,57 +777,154 @@ impl Reader {
         self.observer.on_change_captured();
         reading.uncounted += 1;
         let read = reading.counted + reading.uncounted as u64;
-        let affected = self
-            .resolver
-            .resolve(event.table(), event.key(), event.before(), event.after())
-            .await?;
-        tracing::trace!(documents = affected.len(), "change resolved to documents");
-        if !reading.slices.is_empty() {
-            // A change's documents come grouped by index: the builder is
-            // looked up once per group, not per document.
-            let mut previous: Option<&IndexName> = None;
-            for id in &affected {
-                if previous == Some(&id.index) {
-                    continue;
-                }
-                previous = Some(&id.index);
-                let Some(queue) = self.runs.iter().position(|(index, _)| *index == id.index) else {
-                    continue;
-                };
-                if let Some(slice) = reading.slices.get_mut(queue)
-                    && slice.last().is_none_or(|(_, _, last)| *last != read)
-                {
-                    slice.push((position, at, read));
-                }
-                if let Some(own) = reading.own.get_mut(queue)
-                    && self.roots.get(queue).and_then(Option::as_ref) == Some(event.table())
-                {
-                    *own = Some(read);
+        let table = event.table();
+        let change = (position, at, read);
+        if reading.slices.is_empty() {
+            let affected = self
+                .resolver
+                .resolve(table, event.key(), event.before(), event.after())
+                .await?;
+            tracing::trace!(documents = affected.len(), "change resolved to documents");
+            reading
+                .marks
+                .extend(affected.into_iter().map(|id| (id, position, read)));
+        } else if self.roots.iter().flatten().any(|root| root == table) {
+            for scope in [ResolveScope::Roots, ResolveScope::Rest] {
+                let affected = self
+                    .resolver
+                    .resolve_scope(scope, table, event.key(), event.before(), event.after())
+                    .await?;
+                tracing::trace!(
+                    documents = affected.len(),
+                    ?scope,
+                    "change resolved to documents"
+                );
+                self.route(reading, affected, change, table);
+                if scope == ResolveScope::Roots {
+                    self.hand_roots(reading, read);
                 }
             }
+        } else {
+            let affected = self
+                .resolver
+                .resolve(table, event.key(), event.before(), event.after())
+                .await?;
+            tracing::trace!(documents = affected.len(), "change resolved to documents");
+            self.route(reading, affected, change, table);
         }
-        reading
-            .marks
-            .extend(affected.into_iter().map(|id| (id, position, read)));
-        reading.changes.push((position, at, read));
+        reading.changes.push(change);
         Ok(())
     }
 
-    /// Mark the run's documents, count its changes, route its last, then
-    /// hand it over (R1; routed after the marks, §3.9 D1): the slices of
-    /// the indexes whose own root table changed first, the rest once their
-    /// builders had a poll (see the module docs).
-    async fn hand_over(&self, reading: &mut Reading<'_>, started: Instant) {
+    /// Put a change's documents with their builders' slices: each index's
+    /// documents to mark, and the change on its slice. A document of an
+    /// index with no builder has no lane, and nothing would publish it.
+    fn route(
+        &self,
+        reading: &mut Reading<'_>,
+        affected: Vec<DocumentId>,
+        (position, at, read): (Position, Instant, u64),
+        table: &TableName,
+    ) {
+        // A change's documents come grouped by index: the builder is looked
+        // up once per group, not per document.
+        let mut current: Option<(IndexName, Option<usize>)> = None;
+        for id in affected {
+            let queue = match &current {
+                Some((index, queue)) if *index == id.index => *queue,
+                _ => {
+                    let queue = self.runs.iter().position(|(index, _)| *index == id.index);
+                    if let Some(queue) = queue {
+                        if let Some(slice) = reading.slices.get_mut(queue)
+                            && slice.last().is_none_or(|(_, _, last)| *last != read)
+                        {
+                            slice.push((position, at, read));
+                        }
+                        if let Some(own) = reading.own.get_mut(queue)
+                            && self.roots.get(queue).and_then(Option::as_ref) == Some(table)
+                        {
+                            *own = Some(read);
+                        }
+                    }
+                    current = Some((id.index.clone(), queue));
+                    queue
+                }
+            };
+            if let Some(pending) = queue.and_then(|queue| reading.pending.get_mut(queue)) {
+                pending.push((id, position, read));
+            }
+        }
+    }
+
+    /// Mark and hand over, ahead of the run, the slice of each index whose
+    /// own root table the change read `read`th changed.
+    ///
+    /// The slice holds every change of the run so far that touched the
+    /// index, and all their documents are marked with it, in read order:
+    /// every earlier change is resolved whole by now, so nothing of the
+    /// index at or before this change is still unmarked, which is what a
+    /// lane's newest position and the index's frontier are read from. No
+    /// other index's documents are marked here; the read count and `routed`
+    /// wait for the run's end, so no frontier, catch-up or quiet lane
+    /// answers for a change whose other documents are not marked yet.
+    fn hand_roots(&self, reading: &mut Reading<'_>, read: u64) {
+        for at in 0..reading.slices.len() {
+            if reading.own.get(at).copied().flatten() != Some(read) {
+                continue;
+            }
+            if let Some(pending) = reading.pending.get_mut(at) {
+                self.progress.mark_reads(pending.drain(..));
+            }
+            let changes = reading
+                .slices
+                .get_mut(at)
+                .map(std::mem::take)
+                .unwrap_or_default();
+            if let Some(own) = reading.own.get_mut(at) {
+                *own = None;
+            }
+            // A folding builder takes them with its backlog.
+            if changes.is_empty() || self.lead.folds(at) {
+                continue;
+            }
+            let elapsed = reading.started.elapsed();
+            let resolved = elapsed.saturating_sub(reading.reported);
+            reading.reported = elapsed;
+            reading.ahead = true;
+            self.hand(
+                at,
+                Run {
+                    changes,
+                    read,
+                    resolved,
+                    own: Some(read),
+                },
+            );
+        }
+    }
+
+    /// Mark the run's documents not yet marked, count its changes, route
+    /// its last, then hand over what was not handed ahead (R1; routed after
+    /// the marks, §3.9 D1). When a root index's slice went ahead in this
+    /// run, the rest goes once their builders had a poll (see the module
+    /// docs).
+    async fn hand_over(&self, reading: &mut Reading<'_>) {
         let Some(&(last, _, _)) = reading.changes.last() else {
             return;
         };
         self.progress.mark_reads(reading.marks.drain(..));
+        for pending in &mut reading.pending {
+            self.progress.mark_reads(pending.drain(..));
+        }
         let read = self
             .progress
             .read_changes(std::mem::take(&mut reading.uncounted) as u64);
         reading.counted = read;
         self.progress.routed(last);
-        let resolved = started.elapsed();
+        let resolved = reading
+            .started
+            .elapsed()
+            .saturating_sub(std::mem::take(&mut reading.reported));
         let changes = std::mem::take(&mut reading.changes);
         // One builder is handed the whole run, changes that touched nothing
         // included: its batches are 6b-1b's (§3.9, 6b-1c against the code).
@@ -820,10 +938,12 @@ impl Reader {
             self.hand(0, run);
             return;
         }
-        // The run's `Resolve` goes with its first slice; a run that touched
-        // no index reports its own.
+        // What is left of the run's `Resolve` goes with its first slice; a
+        // run with none left reports its own.
         let mut resolved = Some(resolved);
-        let mut ahead = false;
+        // A source that names its root tables and answers nothing for the
+        // root scope has its root slices here: they still go first.
+        let mut ahead = std::mem::take(&mut reading.ahead);
         let mut yielded = false;
         for first in [true, false] {
             for at in 0..reading.slices.len() {
