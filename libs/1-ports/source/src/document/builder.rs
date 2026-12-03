@@ -100,6 +100,16 @@ impl std::fmt::Display for BuildFailure {
 /// Note that `resolve` takes the table, key, and row images as plain values
 /// rather than a capture event: document construction is independent of how the change was
 /// captured.
+/// Which indexes' documents a [`DocumentBuilder::resolve_scope`] call answers
+/// for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ResolveScope {
+    /// The indexes whose root table is the changed table.
+    Roots,
+    /// Every other index.
+    Rest,
+}
+
 #[async_trait]
 pub trait DocumentBuilder: std::fmt::Debug + Send + Sync {
     /// The documents the changed row affects. Empty if it touches nothing any
@@ -119,6 +129,35 @@ pub trait DocumentBuilder: std::fmt::Debug + Send + Sync {
         before: Option<&RowImage>,
         after: Option<&RowImage>,
     ) -> Result<Vec<DocumentId>>;
+
+    /// One part of [`resolve`](Self::resolve)'s answer, so the documents a
+    /// writer reads back can be known before the rest are looked up.
+    ///
+    /// [`Roots`](ResolveScope::Roots) is every document of the indexes whose
+    /// root table is `table`: complete for those indexes, the row's own
+    /// document and any other document of theirs that reads the row.
+    /// [`Rest`](ResolveScope::Rest) is every document of every other index.
+    /// The two never name the same index, and together they are what
+    /// `resolve` answers, under the same rules for `before` and `after`.
+    ///
+    /// The default answers nothing for `Roots` and everything for `Rest`,
+    /// so a source that doesn't split behaves as one `resolve`. A source
+    /// that does split must name the tables in
+    /// [`root_tables`](Self::root_tables): the engine asks for `Roots` only
+    /// on a change to one of them. A decorator forwards it.
+    async fn resolve_scope(
+        &self,
+        scope: ResolveScope,
+        table: &TableName,
+        key: &RowKey,
+        before: Option<&RowImage>,
+        after: Option<&RowImage>,
+    ) -> Result<Vec<DocumentId>> {
+        match scope {
+            ResolveScope::Roots => Ok(Vec::new()),
+            ResolveScope::Rest => self.resolve(table, key, before, after).await,
+        }
+    }
 
     /// Assemble one document, or report it deleted if its root row is absent.
     async fn build(&self, id: &DocumentId) -> Result<Document>;

@@ -1776,3 +1776,354 @@ async fn a_batch_survives_its_key_column_changing_from_text_to_name() {
         .collect();
     assert_eq!(kinds, [true, false]);
 }
+
+/// The two scopes of a change's resolution are its single resolution, cut
+/// by index (issue #547): `Roots` answers exactly for the indexes whose root
+/// table changed, `Rest` for every other index, neither names a document
+/// twice, and together they are what `resolve` answers. Every table of a
+/// store whose tables are roots of some indexes and relations of others
+/// (one table the root of two, a self-referencing `has_many`, a junction, a
+/// two-level nesting), with every shape of row images: none, an old row
+/// that named another parent, an update of a column no document reads, an
+/// update of a read column, a key with a null.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn the_two_scopes_of_a_resolve_are_the_whole_resolve() {
+    use source::document::ResolveScope;
+
+    let container = test_postgres::image().start().await.unwrap();
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    for statement in [
+        "CREATE TABLE teams (id bigint PRIMARY KEY, name text, motto text)",
+        "CREATE TABLE users (id bigint PRIMARY KEY, email text, last_seen bigint, team_id bigint)",
+        "CREATE TABLE orders (id bigint PRIMARY KEY, user_id bigint, total bigint, note text)",
+        "CREATE TABLE items (id bigint PRIMARY KEY, order_id bigint, parent_id bigint, sku text, \
+         shelf text)",
+        "CREATE TABLE tags (id bigint PRIMARY KEY, label text, colour text)",
+        "CREATE TABLE user_tags (user_id bigint, tag_id bigint, PRIMARY KEY (user_id, tag_id))",
+        "INSERT INTO teams VALUES (1, 'red', 'a'), (2, 'blue', 'b')",
+        "INSERT INTO users VALUES (1, 'a@x.io', 0, 1), (2, 'b@x.io', 0, 1), (3, 'c@x.io', 0, 2), \
+         (4, 'd@x.io', 0, NULL)",
+        "INSERT INTO orders VALUES (1, 1, 10, 'n'), (2, 1, 20, 'n'), (3, 2, 30, 'n'), \
+         (4, NULL, 40, 'n')",
+        "INSERT INTO items VALUES (1, 1, NULL, 's1', 'x'), (2, 1, 1, 's2', 'x'), \
+         (3, 2, 2, 's3', 'x'), (4, 3, NULL, 's4', 'x')",
+        "INSERT INTO tags VALUES (1, 'new', 'r'), (2, 'vip', 'g')",
+        "INSERT INTO user_tags VALUES (1, 1), (1, 2), (2, 1), (3, 2)",
+    ] {
+        sqlx::query(statement).execute(&pool).await.unwrap();
+    }
+
+    let users = "
+version: 1
+table: users
+primary_key: id
+fields:
+  - keyword: email
+  - belongs_to: team
+    table: teams
+    column: team_id
+    primary_key: id
+    fields:
+      - keyword: name
+  - has_many: orders
+    table: orders
+    foreign_key: user_id
+    primary_key: id
+    fields:
+      - long: total
+      - has_many: items
+        table: items
+        foreign_key: order_id
+        primary_key: id
+        fields:
+          - keyword: sku
+  - many_to_many: tags
+    table: tags
+    through:
+      table: user_tags
+      left_key: user_id
+      right_key: tag_id
+    primary_key: id
+    fields:
+      - keyword: label
+  - count: orderCount
+    table: orders
+    foreign_key: user_id
+";
+    let people = "
+version: 1
+table: users
+primary_key: id
+fields:
+  - keyword: email
+";
+    let orders = "
+version: 1
+table: orders
+primary_key: id
+fields:
+  - long: total
+  - belongs_to: user
+    table: users
+    column: user_id
+    primary_key: id
+    fields:
+      - keyword: email
+  - has_many: items
+    table: items
+    foreign_key: order_id
+    primary_key: id
+    fields:
+      - keyword: sku
+";
+    let items = "
+version: 1
+table: items
+primary_key: id
+fields:
+  - keyword: sku
+  - has_many: children
+    table: items
+    foreign_key: parent_id
+    primary_key: id
+    fields:
+      - keyword: sku
+  - belongs_to: order
+    table: orders
+    column: order_id
+    primary_key: id
+    fields:
+      - long: total
+";
+    let teams = "
+version: 1
+table: teams
+primary_key: id
+fields:
+  - keyword: name
+  - has_many: members
+    table: users
+    foreign_key: team_id
+    primary_key: id
+    fields:
+      - keyword: email
+";
+    let tags = "
+version: 1
+table: tags
+primary_key: id
+fields:
+  - keyword: label
+  - many_to_many: users
+    table: users
+    through:
+      table: user_tags
+      left_key: tag_id
+      right_key: user_id
+    primary_key: id
+    fields:
+      - keyword: email
+";
+    let roots: BTreeMap<IndexName, TableName> = [
+        ("users", "users"),
+        ("people", "users"),
+        ("orders", "orders"),
+        ("items", "items"),
+        ("teams", "teams"),
+        ("tags", "tags"),
+    ]
+    .into_iter()
+    .map(|(index, root)| (index_name(index), table(root)))
+    .collect();
+    let spec = SourceSpec::new(BTreeMap::from([
+        (index_name("users"), schema_from(users)),
+        (index_name("people"), schema_from(people)),
+        (index_name("orders"), schema_from(orders)),
+        (index_name("items"), schema_from(items)),
+        (index_name("teams"), schema_from(teams)),
+        (index_name("tags"), schema_from(tags)),
+    ]));
+    let builder = PgDocumentBuilder::connect(&url, Arc::new(spec))
+        .await
+        .unwrap();
+    assert_eq!(
+        builder.root_tables().into_iter().collect::<BTreeMap<_, _>>(),
+        roots
+    );
+
+    let big = GenericValue::BigInt;
+    let text = |value: &str| GenericValue::String(value.into());
+    let row = |cells: &[(&str, GenericValue)]| {
+        RowImage(
+            cells
+                .iter()
+                .map(|(name, value)| (column(name), value.clone()))
+                .collect(),
+        )
+    };
+    // Per table: its rows' keys, and for row 1 the old row that named
+    // another parent, the row as stored, the row with an unread column
+    // changed and with a read column changed.
+    let single = |id: i64| RowKey(vec![(column("id"), big(id))]);
+    let null = || RowKey(vec![(column("id"), GenericValue::Null)]);
+    let pair = |user: i64, tag: i64| {
+        RowKey(vec![
+            (column("user_id"), big(user)),
+            (column("tag_id"), big(tag)),
+        ])
+    };
+    type Images = Vec<(Option<RowImage>, Option<RowImage>)>;
+    let shapes = |stored: RowImage, moved: RowImage, unread: RowImage, read: RowImage| -> Images {
+        vec![
+            (None, None),
+            (Some(moved.clone()), None),
+            (Some(moved), Some(stored.clone())),
+            (Some(stored.clone()), Some(unread)),
+            (Some(stored.clone()), Some(read)),
+            (None, Some(stored)),
+        ]
+    };
+    let cases: Vec<(&str, Vec<RowKey>, Images)> = vec![
+        (
+            "teams",
+            vec![single(1), single(2), single(9), null()],
+            shapes(
+                row(&[("id", big(1)), ("name", text("red")), ("motto", text("a"))]),
+                row(&[("id", big(1)), ("name", text("red")), ("motto", text("a"))]),
+                row(&[("id", big(1)), ("name", text("red")), ("motto", text("z"))]),
+                row(&[("id", big(1)), ("name", text("ruby")), ("motto", text("a"))]),
+            ),
+        ),
+        (
+            "users",
+            vec![single(1), single(2), single(3), single(4), single(9), null()],
+            {
+                let user = |email: &str, seen: i64, team: i64| {
+                    row(&[
+                        ("id", big(1)),
+                        ("email", text(email)),
+                        ("last_seen", big(seen)),
+                        ("team_id", big(team)),
+                    ])
+                };
+                shapes(
+                    user("a@x.io", 0, 1),
+                    user("a@x.io", 0, 2),
+                    user("a@x.io", 7, 1),
+                    user("z@x.io", 0, 1),
+                )
+            },
+        ),
+        (
+            "orders",
+            vec![single(1), single(2), single(3), single(4), single(9), null()],
+            {
+                let order = |user: i64, total: i64, note: &str| {
+                    row(&[
+                        ("id", big(1)),
+                        ("user_id", big(user)),
+                        ("total", big(total)),
+                        ("note", text(note)),
+                    ])
+                };
+                shapes(
+                    order(1, 10, "n"),
+                    order(3, 10, "n"),
+                    order(1, 10, "m"),
+                    order(1, 11, "n"),
+                )
+            },
+        ),
+        (
+            "items",
+            vec![single(1), single(2), single(3), single(4), single(9), null()],
+            {
+                let item = |order: i64, parent: GenericValue, sku: &str, shelf: &str| {
+                    row(&[
+                        ("id", big(2)),
+                        ("order_id", big(order)),
+                        ("parent_id", parent),
+                        ("sku", text(sku)),
+                        ("shelf", text(shelf)),
+                    ])
+                };
+                shapes(
+                    item(1, big(1), "s2", "x"),
+                    item(3, big(4), "s2", "x"),
+                    item(1, big(1), "s2", "y"),
+                    item(1, big(1), "s9", "x"),
+                )
+            },
+        ),
+        (
+            "tags",
+            vec![single(1), single(2), single(9), null()],
+            shapes(
+                row(&[("id", big(1)), ("label", text("new")), ("colour", text("r"))]),
+                row(&[("id", big(1)), ("label", text("new")), ("colour", text("r"))]),
+                row(&[("id", big(1)), ("label", text("new")), ("colour", text("b"))]),
+                row(&[("id", big(1)), ("label", text("old")), ("colour", text("r"))]),
+            ),
+        ),
+        (
+            "user_tags",
+            vec![pair(1, 1), pair(1, 2), pair(3, 2), pair(4, 1), pair(9, 9)],
+            {
+                let link = |user: i64, tag: i64| row(&[("user_id", big(user)), ("tag_id", big(tag))]);
+                shapes(link(1, 1), link(2, 2), link(1, 1), link(1, 1))
+            },
+        ),
+        // A table no index reads.
+        ("audit", vec![single(1)], vec![(None, None)]),
+    ];
+
+    let sorted = |mut ids: Vec<DocumentId>| {
+        ids.sort_by_key(|id| format!("{}/{:?}", id.index, id.key));
+        ids
+    };
+    let mut compared = 0;
+    let mut both_scopes = 0;
+    for (name, keys, images) in &cases {
+        let changed = table(name);
+        for key in keys {
+            for (before, after) in images {
+                let case = format!("{name} {key:?} before {before:?} after {after:?}");
+                let whole = builder
+                    .resolve(&changed, key, before.as_ref(), after.as_ref())
+                    .await
+                    .unwrap();
+                let mut parts = Vec::new();
+                for scope in [ResolveScope::Roots, ResolveScope::Rest] {
+                    let part = builder
+                        .resolve_scope(scope, &changed, key, before.as_ref(), after.as_ref())
+                        .await
+                        .unwrap();
+                    for id in &part {
+                        let own = roots.get(&id.index) == Some(&changed);
+                        assert_eq!(
+                            own,
+                            scope == ResolveScope::Roots,
+                            "{case}: {scope:?} named {id:?}"
+                        );
+                    }
+                    parts.push(part);
+                }
+                both_scopes += usize::from(parts.iter().all(|part| !part.is_empty()));
+                let union = sorted(parts.concat());
+                let mut distinct = union.clone();
+                distinct.dedup();
+                assert_eq!(distinct.len(), union.len(), "{case}: a document named twice");
+                assert_eq!(union, sorted(whole), "{case}");
+                compared += 1;
+            }
+        }
+    }
+    assert!(compared > 150, "only {compared} changes compared");
+    assert!(
+        both_scopes > 30,
+        "only {both_scopes} changes had documents in both scopes"
+    );
+}
