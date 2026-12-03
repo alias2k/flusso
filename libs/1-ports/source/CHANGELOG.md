@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.2](https://github.com/alias2k/flusso/compare/flusso-source-v0.19.1...flusso-source-v0.19.2) - 2026-12-03
+
+### Fixed
+
+- *(engine)* a changed row's own index is resolved and handed on first ([#557](https://github.com/alias2k/flusso/issues/557)) ([#563](https://github.com/alias2k/flusso/pull/563), cherry-picked from e52ce105c19b)
+- *(engine)* a changed row's own index builds first ([#553](https://github.com/alias2k/flusso/issues/553)) ([#556](https://github.com/alias2k/flusso/pull/556), cherry-picked from 3316a40cf782)
+
 ## [0.19.1](https://github.com/alias2k/flusso/compare/flusso-source-v0.19.0...flusso-source-v0.19.1) - 2026-12-02
 
 ### Fixed
