@@ -1193,6 +1193,37 @@ mod frontier {
         key
     }
 
+    /// Whether a document waits at or before a change is read off the
+    /// waiting documents alone (review of #557, E): a root document marked
+    /// ahead of its change's count waits through it, and no longer once it
+    /// is taken, although the frontier, capped by the read count, still
+    /// stands below the change.
+    #[test]
+    fn a_document_marked_ahead_of_its_count_waits_only_until_it_is_taken() {
+        let users = lane("users", "a");
+        let progress = Progress::new([users.clone()]);
+        mark(&progress, "users", 1, 1);
+        mark(&progress, "users", 2, 3);
+        assert!(progress.waits_at_or_before(&index("users"), 1));
+        assert!(
+            !progress.waits_at_or_before(&index("orders"), 1),
+            "no such index"
+        );
+
+        grant(&progress, &[&users], "users", 1, 1).unwrap();
+        assert!(
+            !progress.waits_at_or_before(&index("users"), 1),
+            "the document of the first change is taken"
+        );
+        assert!(!progress.waits_at_or_before(&index("users"), 2));
+        assert!(progress.waits_at_or_before(&index("users"), 3));
+        assert_eq!(progress.changes_read(), 0);
+        assert!(
+            progress.frontier(&index("users")) < 1,
+            "the frontier waits for the count, and would have said it waits"
+        );
+    }
+
     /// A take that leaves documents waiting commits only through the change
     /// before the oldest one left: what it took doesn't cover the reads of
     /// what it left (6b's capped takes and backlog; until 6b-1c the one
