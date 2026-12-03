@@ -100,6 +100,10 @@ impl DocumentBuilder for ScriptedBuilder {
         self.inner.backfill_indexes()
     }
 
+    fn root_tables(&self) -> Vec<(IndexName, TableName)> {
+        self.inner.root_tables()
+    }
+
     async fn last_key(&self, index: &IndexName) -> Result<Option<RowKey>> {
         self.inner.last_key(index).await
     }

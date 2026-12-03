@@ -934,3 +934,180 @@ fn a_waiter_that_grows_keeps_its_refusal_and_one_that_shrinks_drops_it() {
         "shrunk below the room left, its refusal is gone and it is granted"
     );
 }
+
+/// G4′ (issue #547): a live waiter whose batch holds a change of its
+/// index's root table is offered the permit ahead of older live waiters.
+#[test]
+fn a_root_waiter_goes_ahead_of_older_live_waiters() {
+    let gate = Gate::new(1, unlimited());
+    let held = take(&gate, Work::Live).unwrap();
+    let mut older = gate.join(Work::Live, Vec::new());
+    let mut root = gate.join(Work::Live, Vec::new());
+    root.set_first(true);
+    drop(held);
+    assert!(matches!(older.try_grant(), Asked::NotNow(_)));
+    let Asked::Granted(permit, _) = root.try_grant() else {
+        panic!("the root waiter is offered the permit");
+    };
+    drop(permit);
+    assert!(matches!(older.try_grant(), Asked::Granted(..)));
+}
+
+/// G4′: a waiter that is no longer a root waiter stands where it joined.
+#[test]
+fn a_waiter_no_longer_holding_a_root_change_keeps_its_place() {
+    let gate = Gate::new(1, unlimited());
+    let mut older = gate.join(Work::Live, Vec::new());
+    let mut younger = gate.join(Work::Live, Vec::new());
+    younger.set_first(true);
+    younger.set_first(false);
+    assert!(matches!(younger.try_grant(), Asked::NotNow(_)));
+    assert!(matches!(older.try_grant(), Asked::Granted(..)));
+}
+
+/// G4′: every fourth grant made while a root waiter stands behind an older
+/// one goes to the oldest, so root changes can't starve the rest; a root
+/// waiter with no one ahead moves no count.
+#[test]
+fn every_fourth_grant_past_an_older_waiter_goes_to_the_oldest() {
+    let gate = Gate::new(1, unlimited());
+    let root = |gate: &Arc<Gate>| {
+        let mut waiter = gate.join(Work::Live, Vec::new());
+        waiter.set_first(true);
+        waiter
+    };
+    for _ in 0..5 {
+        assert!(
+            matches!(root(&gate).try_grant(), Asked::Granted(..)),
+            "alone in the line"
+        );
+    }
+    let mut older = gate.join(Work::Live, Vec::new());
+    for _ in 0..3 {
+        let mut passing = root(&gate);
+        assert!(matches!(older.try_grant(), Asked::NotNow(_)));
+        assert!(matches!(passing.try_grant(), Asked::Granted(..)));
+    }
+    let mut fourth = root(&gate);
+    assert!(
+        matches!(fourth.try_grant(), Asked::NotNow(_)),
+        "the fourth is the oldest waiter's"
+    );
+    let Asked::Granted(permit, _) = older.try_grant() else {
+        panic!("the oldest waiter is offered the fourth permit");
+    };
+    drop(permit);
+    assert!(matches!(fourth.try_grant(), Asked::Granted(..)));
+}
+
+/// G4′ beside G6: a root waiter never takes room an older waiter the
+/// limit refused is waiting for. After a release too small for the older
+/// one, the root waiter is offered nothing until the older one was asked
+/// again, and then only what G6 leaves a waiter behind.
+#[test]
+fn a_root_waiter_takes_no_room_an_older_refused_waiter_waits_for() {
+    let budget = Arc::new(Budget::new(64 * KIB));
+    let _users = held(&budget, "users", 36);
+    let _orders = held(&budget, "orders", 8);
+    let other = held(&budget, "items", 4);
+    let gate = Gate::new(2, Arc::clone(&budget));
+    let mut older = gate.join(Work::Live, vec![(index("users"), 24 * KIB)]);
+    assert!(matches!(older.try_grant(), Asked::Refused(_)));
+    let mut root = gate.join(Work::Live, vec![(index("orders"), 8 * KIB)]);
+    root.set_first(true);
+    assert!(
+        matches!(root.try_grant(), Asked::Refused(_)),
+        "behind users: no room by the limit"
+    );
+
+    drop(other);
+    assert!(
+        matches!(root.try_grant(), Asked::NotNow(_)),
+        "4 KiB came back, short of users' 24: orders is not offered them first"
+    );
+    assert!(matches!(older.try_grant(), Asked::Refused(_)));
+    assert!(
+        matches!(root.try_grant(), Asked::Refused(_)),
+        "users was asked again and still waits: orders reserves behind it"
+    );
+}
+
+/// The older waiter's estimate moves between asks, as it does on every
+/// settle: a batch a byte smaller is still its claim on the room a release
+/// brought, until it is asked again. A shrink clears the refusal (G6: a
+/// stale one holds no one behind), not the claim.
+#[test]
+fn a_root_waiter_takes_no_room_an_older_waiter_whose_batch_shrank_waits_for() {
+    let budget = Arc::new(Budget::new(64 * KIB));
+    let _users = held(&budget, "users", 36);
+    let _orders = held(&budget, "orders", 8);
+    let other = held(&budget, "items", 4);
+    let gate = Gate::new(2, Arc::clone(&budget));
+    let mut older = gate.join(Work::Live, vec![(index("users"), 24 * KIB)]);
+    assert!(matches!(older.try_grant(), Asked::Refused(_)));
+    let mut root = gate.join(Work::Live, vec![(index("orders"), 8 * KIB)]);
+    root.set_first(true);
+    assert!(matches!(root.try_grant(), Asked::Refused(_)));
+
+    drop(other);
+    older.set_parts(vec![(index("users"), 24 * KIB - 1)]);
+    assert!(
+        matches!(older.try_grant(), Asked::Refused(_)),
+        "users is asked first for the room that came back, and is still too large"
+    );
+    assert!(
+        matches!(root.try_grant(), Asked::Refused(_)),
+        "orders reserves behind users: no room by the limit"
+    );
+    assert_eq!(budget.held().total, 44 * KIB, "nobody took the 4 KiB");
+}
+
+/// The claim lasts only until the waiter is asked again: a shrunk batch
+/// that now fits is granted, and the root waiter is then judged on its own.
+#[test]
+fn a_shrunk_waiters_claim_ends_when_it_is_asked_again() {
+    let budget = Arc::new(Budget::new(64 * KIB));
+    let _users = held(&budget, "users", 44);
+    let _orders = held(&budget, "orders", 8);
+    let gate = Gate::new(2, Arc::clone(&budget));
+    let mut older = gate.join(Work::Live, vec![(index("users"), 24 * KIB)]);
+    assert!(matches!(older.try_grant(), Asked::Refused(_)));
+    let mut root = gate.join(Work::Live, vec![(index("orders"), 8 * KIB)]);
+    root.set_first(true);
+    assert!(matches!(root.try_grant(), Asked::Refused(_)));
+
+    older.set_parts(vec![(index("users"), 4 * KIB)]);
+    assert!(
+        matches!(root.try_grant(), Asked::NotNow(_)),
+        "users shrank and was not asked yet: the room is its to be asked for first"
+    );
+    assert!(matches!(older.try_grant(), Asked::Granted(..)));
+    assert!(
+        matches!(root.try_grant(), Asked::Granted(..)),
+        "orders is asked now, with nobody ahead, and the 8 KiB left are its"
+    );
+}
+
+/// G4′ beside G4: the kinds are decided first, so every fourth contested
+/// grant is still the backfill waiter's, whatever the live line holds.
+#[test]
+fn a_root_waiter_takes_no_turn_from_backfill() {
+    let gate = Gate::new(1, unlimited());
+    let mut backfill = gate.join(Work::Backfill, Vec::new());
+    let mut granted = Vec::new();
+    for _ in 0..4 {
+        let mut root = gate.join(Work::Live, Vec::new());
+        root.set_first(true);
+        match root.try_grant() {
+            Asked::Granted(..) => granted.push(Work::Live),
+            _ => {
+                assert!(matches!(backfill.try_grant(), Asked::Granted(..)));
+                granted.push(Work::Backfill);
+            }
+        }
+    }
+    assert_eq!(
+        granted,
+        [Work::Live, Work::Live, Work::Live, Work::Backfill]
+    );
+}

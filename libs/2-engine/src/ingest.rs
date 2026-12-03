@@ -616,6 +616,18 @@ impl IngestEngine {
                 stop: self.stop.clone(),
                 batch: self.batch,
                 lead,
+                roots: {
+                    let roots = self.resolver.root_tables();
+                    senders
+                        .iter()
+                        .map(|(index, _)| {
+                            roots
+                                .iter()
+                                .find(|(of, _)| of == index)
+                                .map(|(_, table)| table.clone())
+                        })
+                        .collect()
+                },
                 runs: senders,
                 states: Some(Arc::clone(&self.index_states)),
                 #[cfg(test)]

@@ -227,6 +227,9 @@ pub(super) struct LiveCandidate<L> {
     pub(super) documents: Vec<(IndexName, usize)>,
     /// The live run is full: a build may start beside a running live one.
     pub(super) full: bool,
+    /// It holds a change of the index's own root table: its build goes
+    /// ahead of other builders' live builds at the gate (G4′).
+    pub(super) first: bool,
 }
 
 /// Which kind of batch a free slot goes to; a live grant carries back what
@@ -609,9 +612,10 @@ impl Builds {
         &mut self,
         live: Option<Vec<(IndexName, usize)>>,
         backfill: Option<Vec<(IndexName, usize)>>,
+        first: bool,
     ) -> Option<Work> {
         if self.several {
-            return self.ask_in_lines(live, backfill);
+            return self.ask_in_lines(live, backfill, first);
         }
         let passed = self.gate.pass(live, backfill);
         for (work, refusal) in passed.refused {
@@ -626,11 +630,13 @@ impl Builds {
     /// [`ask`](Self::ask) beside other builders (G9′): each kind ready keeps
     /// its waiter, joined at the back of its line the first time and asked
     /// with its current parts after; a kind not ready leaves its line. A
-    /// granted waiter has left its line already.
+    /// granted waiter has left its line already. `first`: the live batch
+    /// holds a change of the index's root table (G4′).
     fn ask_in_lines(
         &mut self,
         live: Option<Vec<(IndexName, usize)>>,
         backfill: Option<Vec<(IndexName, usize)>>,
+        first: bool,
     ) -> Option<Work> {
         self.asked_at = self.gate.generation();
         for (work, parts) in [(Work::Live, live), (Work::Backfill, backfill)] {
@@ -650,6 +656,13 @@ impl Builds {
                 }
                 (None, None) => {}
             }
+        }
+        if let Some((_, waiter)) = self
+            .waiters
+            .iter_mut()
+            .find(|(kind, _)| *kind == Work::Live)
+        {
+            waiter.set_first(first);
         }
         for work in [Work::Live, Work::Backfill, Work::Live] {
             let Some(at) = self.waiters.iter().position(|(kind, _)| *kind == work) else {
@@ -769,7 +782,7 @@ impl Builds {
             .filter(|candidate| self.live_running.is_empty() || candidate.full)
             .and_then(|candidate| {
                 let taken = self.live_part(&candidate.documents)?;
-                Some((candidate.live, taken))
+                Some((candidate.live, taken, candidate.first))
             });
         let backfill = backfill.and_then(|ids| {
             let documents = per_index(ids);
@@ -786,17 +799,18 @@ impl Builds {
             Some(Vec::new())
         } else {
             live.as_ref()
-                .map(|(_, taken)| self.reserving(Work::Live, taken))
+                .map(|(_, taken, _)| self.reserving(Work::Live, taken))
         };
+        let first = !rebuild && live.as_ref().is_some_and(|(_, _, first)| *first);
         let backfill_parts = backfill
             .as_ref()
             .map(|documents| self.reserving(Work::Backfill, documents));
-        match (self.ask(live_parts, backfill_parts)?, live) {
+        match (self.ask(live_parts, backfill_parts, first)?, live) {
             (Work::Live, _) if rebuild => self
                 .rebuilds
                 .pop_front()
                 .map(|(ids, rebuild)| Grant::Rebuild(ids, rebuild)),
-            (Work::Live, Some((live, taken))) => Some(Grant::Live(
+            (Work::Live, Some((live, taken, _))) => Some(Grant::Live(
                 live,
                 taken.into_iter().map(|(index, _)| index).collect(),
             )),
@@ -820,7 +834,7 @@ impl Builds {
         }
         let taken = self.live_part(documents)?;
         let parts = self.reserving(Work::Live, &taken);
-        self.ask(Some(parts), None)?;
+        self.ask(Some(parts), None, false)?;
         Some(taken.into_iter().map(|(index, _)| index).collect())
     }
 
@@ -1394,6 +1408,7 @@ mod tests {
             live: (),
             documents: vec![(index("users"), 1)],
             full: true,
+            first: false,
         }
     }
 
@@ -1421,6 +1436,7 @@ mod tests {
             live: (),
             documents: vec![(index("orders"), 2)],
             full: true,
+            first: false,
         };
         assert!(
             orders.choose(Some(two_orders), None).is_none(),
@@ -1459,6 +1475,7 @@ mod tests {
             live: (),
             documents: vec![(index("orders"), 1)],
             full: true,
+            first: false,
         };
         let ids = [DocumentId {
             index: index("users"),
