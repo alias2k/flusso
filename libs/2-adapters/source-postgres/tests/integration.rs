@@ -1822,24 +1822,28 @@ table: users
 primary_key: id
 fields:
   - keyword: email
+    required: false
   - belongs_to: team
     table: teams
     column: team_id
     primary_key: id
     fields:
       - keyword: name
+        required: false
   - has_many: orders
     table: orders
     foreign_key: user_id
     primary_key: id
     fields:
       - long: total
+        required: false
       - has_many: items
         table: items
         foreign_key: order_id
         primary_key: id
         fields:
           - keyword: sku
+            required: false
   - many_to_many: tags
     table: tags
     through:
@@ -1849,6 +1853,7 @@ fields:
     primary_key: id
     fields:
       - keyword: label
+        required: false
   - count: orderCount
     table: orders
     foreign_key: user_id
@@ -1859,6 +1864,7 @@ table: users
 primary_key: id
 fields:
   - keyword: email
+    required: false
 ";
     let orders = "
 version: 1
@@ -1866,18 +1872,21 @@ table: orders
 primary_key: id
 fields:
   - long: total
+    required: false
   - belongs_to: user
     table: users
     column: user_id
     primary_key: id
     fields:
       - keyword: email
+        required: false
   - has_many: items
     table: items
     foreign_key: order_id
     primary_key: id
     fields:
       - keyword: sku
+        required: false
 ";
     let items = "
 version: 1
@@ -1885,18 +1894,21 @@ table: items
 primary_key: id
 fields:
   - keyword: sku
+    required: false
   - has_many: children
     table: items
     foreign_key: parent_id
     primary_key: id
     fields:
       - keyword: sku
+        required: false
   - belongs_to: order
     table: orders
     column: order_id
     primary_key: id
     fields:
       - long: total
+        required: false
 ";
     let teams = "
 version: 1
@@ -1904,12 +1916,14 @@ table: teams
 primary_key: id
 fields:
   - keyword: name
+    required: false
   - has_many: members
     table: users
     foreign_key: team_id
     primary_key: id
     fields:
       - keyword: email
+        required: false
 ";
     let tags = "
 version: 1
@@ -1917,6 +1931,7 @@ table: tags
 primary_key: id
 fields:
   - keyword: label
+    required: false
   - many_to_many: users
     table: users
     through:
@@ -1926,6 +1941,7 @@ fields:
     primary_key: id
     fields:
       - keyword: email
+        required: false
 ";
     let roots: BTreeMap<IndexName, TableName> = [
         ("users", "users"),
@@ -1950,7 +1966,10 @@ fields:
         .await
         .unwrap();
     assert_eq!(
-        builder.root_tables().into_iter().collect::<BTreeMap<_, _>>(),
+        builder
+            .root_tables()
+            .into_iter()
+            .collect::<BTreeMap<_, _>>(),
         roots
     );
 
@@ -1999,7 +2018,14 @@ fields:
         ),
         (
             "users",
-            vec![single(1), single(2), single(3), single(4), single(9), null()],
+            vec![
+                single(1),
+                single(2),
+                single(3),
+                single(4),
+                single(9),
+                null(),
+            ],
             {
                 let user = |email: &str, seen: i64, team: i64| {
                     row(&[
@@ -2019,7 +2045,14 @@ fields:
         ),
         (
             "orders",
-            vec![single(1), single(2), single(3), single(4), single(9), null()],
+            vec![
+                single(1),
+                single(2),
+                single(3),
+                single(4),
+                single(9),
+                null(),
+            ],
             {
                 let order = |user: i64, total: i64, note: &str| {
                     row(&[
@@ -2039,7 +2072,14 @@ fields:
         ),
         (
             "items",
-            vec![single(1), single(2), single(3), single(4), single(9), null()],
+            vec![
+                single(1),
+                single(2),
+                single(3),
+                single(4),
+                single(9),
+                null(),
+            ],
             {
                 let item = |order: i64, parent: GenericValue, sku: &str, shelf: &str| {
                     row(&[
@@ -2062,17 +2102,34 @@ fields:
             "tags",
             vec![single(1), single(2), single(9), null()],
             shapes(
-                row(&[("id", big(1)), ("label", text("new")), ("colour", text("r"))]),
-                row(&[("id", big(1)), ("label", text("new")), ("colour", text("r"))]),
-                row(&[("id", big(1)), ("label", text("new")), ("colour", text("b"))]),
-                row(&[("id", big(1)), ("label", text("old")), ("colour", text("r"))]),
+                row(&[
+                    ("id", big(1)),
+                    ("label", text("new")),
+                    ("colour", text("r")),
+                ]),
+                row(&[
+                    ("id", big(1)),
+                    ("label", text("new")),
+                    ("colour", text("r")),
+                ]),
+                row(&[
+                    ("id", big(1)),
+                    ("label", text("new")),
+                    ("colour", text("b")),
+                ]),
+                row(&[
+                    ("id", big(1)),
+                    ("label", text("old")),
+                    ("colour", text("r")),
+                ]),
             ),
         ),
         (
             "user_tags",
             vec![pair(1, 1), pair(1, 2), pair(3, 2), pair(4, 1), pair(9, 9)],
             {
-                let link = |user: i64, tag: i64| row(&[("user_id", big(user)), ("tag_id", big(tag))]);
+                let link =
+                    |user: i64, tag: i64| row(&[("user_id", big(user)), ("tag_id", big(tag))]);
                 shapes(link(1, 1), link(2, 2), link(1, 1), link(1, 1))
             },
         ),
@@ -2115,7 +2172,11 @@ fields:
                 let union = sorted(parts.concat());
                 let mut distinct = union.clone();
                 distinct.dedup();
-                assert_eq!(distinct.len(), union.len(), "{case}: a document named twice");
+                assert_eq!(
+                    distinct.len(),
+                    union.len(),
+                    "{case}: a document named twice"
+                );
                 assert_eq!(union, sorted(whole), "{case}");
                 compared += 1;
             }
