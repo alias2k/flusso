@@ -1000,16 +1000,22 @@ is the one concrete piece.
   holds one item per lane while every slot is busy, plus what the lane's writes out hold, so a lane
   with a bulk out is large and its next item goes out when the bulk returns; no counter, since a
   superseded build shrinks a waiting item). Of the starts a small and a large lane both wanted
-  (`preferred`, one count per run), three go to a small lane and every fourth (`LARGE_EVERY`) to the
+  (`preferred_live`, `preferred_backfill`: one count per run for each kind, since one shared count
+  let the backfill grants take every large turn), three go to a small lane and every fourth (`LARGE_EVERY`) to the
   large lane in turn (`turn` moves only on a large pick), so each of `G` large lanes with an
   admissible item starts within `4·G` such starts, and a lone small item meeting the fourth waits for
   that large write. Among small lanes `pick` takes the oldest front item that has waited the merge
-  wait (no fresher front then starts a small write ahead of it), else the front of the lane with the
+  wait since the sink engine took it into its window (`Queued.ready_at`, not since it was published; no fresher front then starts a small write ahead of it), else the front of the lane with the
   fewest documents unwritten. A write holds one class only: small lanes merge with small lanes, oldest item first,
   large with large as before, so a small lane's write never returns with another index's bulk, and a
   burst's small lanes still share one request. `merge_holds` holds each class only for writes of its
   own (`Flight.small`): with a slot free, a small item never waits for a bulk and a large one never
-  for a small write. Nothing reads who waits on a fence. Slots, the lane cap, admission, caught-up
+  for a small write; and each lane for its own writes out, whatever class they went out as
+  (`Holds.own`: a lane changes class with what it has unwritten), so a lane's item goes out when its
+  write returns, never beside it, which holds no other lane. A class's deadline is taken from its own
+  oldest waiting item, so while a large write is out a large item can start up to one merge wait
+  later than under one hold over every lane; an item still waits at most the merge wait from when it
+  was taken. Nothing reads who waits on a fence. Slots, the lane cap, admission, caught-up
   and `on_error` are unchanged. Guards: `tests::small`.
 
 - **At-least-once via write-then-ack and `Progress` (ADR 0012 stage 6).** A position describes

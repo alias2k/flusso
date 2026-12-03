@@ -81,7 +81,7 @@ Several writes run at once, but never two holding the same document, so each doc
 **An index with little to write goes first, in a request of its own kind.** On each sink an index is *small* while it has at most 16 documents unwritten there (waiting, or in a write still out) and at most half of what one write may hold (`[batch] max_changes`, or the sink's write limit when that is lower); otherwise it is *large*. After a change that fans out to many indexes, the index with one or two documents, often the changed row's own, isn't written with, or queued behind, the others' bulks.
 
 - **Small and large indexes never share a request.** Small indexes ready together share one, so a burst costs at most one more request, not one per index.
-- **A free write slot goes to a small index first**: the one with the fewest documents unwritten, or, once one has waited [`[batch] max_delay_ms`](#batch), that one, oldest first.
+- **A free write slot goes to a small index first**: the one with the fewest documents unwritten, or, once one has waited [`[batch] max_delay_ms`](#batch) since the sink took it, that one, oldest first.
 - **Every fourth write slot both wanted goes to a large index**, the large ones taking turns, so a stream of small writes can't starve a backlog. A small write that meets that fourth slot waits for one large write.
 - **Each kind is held only for its own.** The `max_delay_ms` hold that merges ready batches waits for writes of the same kind: with a slot free, a small index never waits for a bulk, nor a large one for a small write.
 - **An index with a bulk still out is large.** Its next documents go when the bulk returns, not beside it.

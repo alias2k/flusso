@@ -4,9 +4,10 @@
 //! many: its items go out with other small lanes' only, and three write
 //! starts in four that both wanted go to a small lane, the fourth to a large
 //! one, so a backlog keeps draining under a steady stream of small items.
-//! Each class is held only for writes of its own, a lane with a bulk out is
-//! not small, and a small item that waited the merge wait goes before
-//! fresher ones.
+//! Each class is held only for writes of its own and a lane for its own
+//! writes whatever their class, a lane with a bulk out is not small, a small
+//! item that waited the merge wait goes before fresher ones, and live and
+//! backfill count the large lanes' turns apart.
 //!
 //! Each test drives one engine over real channel lanes on paused time.
 
@@ -617,39 +618,44 @@ async fn a_lane_with_its_own_bulk_out_is_not_small() {
     assert_eq!(rig.applied.of("orders"), [1, 2]);
 }
 
-/// A small lane keeps four writes out and has a new one-document item
-/// waiting whenever one of them returns; another lane's sixteen-document item
-/// waits for a slot. Fewest documents first would give every freed slot to
-/// the first lane. Once the item has waited the merge wait it goes before
-/// every fresher small item: it takes a slot the moment the writes return.
+/// A slow sink: every write takes twice the merge wait. A small lane has a
+/// new one-document item at every write, each held for the lane's own write
+/// until the merge wait ends, so the lane keeps two writes out; with a write
+/// that never returns they fill the three slots. Another lane's
+/// sixteen-document item waits for a slot. Fewest documents first would give
+/// every freed slot to the first lane. Once the item has waited the merge
+/// wait it goes before every fresher small item.
 ///
-/// A fifth slot is held by a write that never returns, and an item rebuilding
-/// its document waits behind it for good: with an item that old waiting, no
-/// small item is held for a merge, which is what lets a lane have several
-/// writes out.
+/// An item rebuilding the stuck write's document waits behind it for good:
+/// with an item that old waiting, the small lanes are not held as a class.
 #[tokio::test(start_paused = true)]
 async fn a_small_item_that_waited_the_merge_wait_goes_before_fresher_ones() {
     let lanes = ["queue", "tags", "zones"];
-    let mut rig = Rig::new(Recorder::taking(ms(100)), 5, &lanes).feeding(&["tags"], 40);
+    let mut rig = Rig::new(Recorder::taking(ms(100)), 3, &lanes).feeding(&["tags"], 40);
     rig.publish(item("queue", "stuck", 0..1, 1)).await;
     rig.publish(item("queue", "stuck", 0..1, 2)).await;
     rig.start();
     tokio::time::sleep(ms(60)).await;
     rig.publish(item("tags", "t", 0..1, 3)).await;
-    tokio::time::sleep(ms(10)).await;
+    tokio::time::sleep(ms(60)).await;
     rig.publish(item("zones", "z", 0..16, 4)).await;
-    tokio::time::sleep(ms(30)).await;
+    tokio::time::sleep(ms(120)).await;
+
     let writes = rig.sink.writes();
     assert_eq!(
-        writes.iter().map(Write::indexes).collect::<Vec<_>>(),
-        [["queue"], ["tags"], ["tags"], ["tags"], ["tags"]],
-        "every slot is taken, four by the one lane"
+        writes
+            .iter()
+            .map(|write| (write.started, write.indexes()))
+            .collect::<Vec<_>>(),
+        [
+            (ms(0), vec!["queue"]),
+            (ms(60), vec!["tags"]),
+            (ms(110), vec!["tags"]),
+            (ms(160), vec!["tags"]),
+            (ms(210), vec!["zones"]),
+        ],
+        "{writes:?}"
     );
-    tokio::time::sleep(ms(300)).await;
-
-    let zones = rig.sink.first_of("zones").expect("zones was written");
-    assert_eq!(zones.started, ms(160), "{:?}", rig.sink.writes());
-    assert_eq!(zones.indexes(), ["zones"]);
 }
 
 /// Two slots, a backlog on two large lanes, and two small lanes with a new
@@ -839,4 +845,181 @@ async fn a_parked_small_lane_is_probed_alone_and_holds_no_other_small_lane() {
         [("users".to_owned(), vec!["u-0".to_owned()])]
     );
     assert_eq!(rig.applied.of("users"), [1, 2]);
+}
+
+/// A lane's next item goes out when its write returns, not beside it, also
+/// when the lane changed class meanwhile. Ten documents go out as a small
+/// lane's write; ten more arrive, the lane now has twenty unwritten and is
+/// large, and no large write is out to hold it: its own write does.
+#[tokio::test(start_paused = true)]
+async fn a_lane_grown_large_waits_for_its_own_small_write() {
+    let mut rig = Rig::new(Recorder::default(), 4, &["orders", "users"]);
+    rig.start();
+    rig.publish(item("orders", "slow", 0..10, 1)).await;
+    tokio::time::sleep(ms(5)).await;
+    rig.publish(item("orders", "o", 0..10, 2)).await;
+    tokio::time::sleep(ms(300)).await;
+
+    assert!(rig.stream.is_idle());
+    let orders = rig.sink.of("orders");
+    assert_eq!(
+        orders.iter().map(|write| write.started).collect::<Vec<_>>(),
+        [ms(0), ms(30)],
+        "{orders:?}"
+    );
+    assert_eq!(rig.applied.of("orders"), [1, 2]);
+}
+
+/// The other way round: a lane's ten-document write went out while 250 more
+/// of its documents were out, so as a large lane's. Those land, one document
+/// arrives, the lane has eleven unwritten and is small, no small write is
+/// out, and its item still waits for its own write.
+#[tokio::test(start_paused = true)]
+async fn a_lane_grown_small_waits_for_its_own_large_write() {
+    let mut rig = Rig::new(Recorder::taking(ms(60)), 4, &["orders", "users"]);
+    rig.publish(item("orders", "a", 0..250, 1)).await;
+    rig.publish(item("orders", "slow", 0..10, 2)).await;
+    rig.start();
+    tokio::time::sleep(ms(70)).await;
+    rig.publish(item("orders", "o", 0..1, 3)).await;
+    tokio::time::sleep(ms(300)).await;
+
+    assert!(rig.stream.is_idle());
+    let orders = rig.sink.of("orders");
+    assert_eq!(
+        orders
+            .iter()
+            .map(|write| (write.started, write.documents()))
+            .collect::<Vec<_>>(),
+        [(ms(0), 250), (ms(50), 10), (ms(80), 1)],
+        "{orders:?}"
+    );
+    assert_eq!(rig.applied.of("orders"), [1, 2, 3]);
+}
+
+/// A lane held for its own write holds no other lane, and is held no longer
+/// than the merge wait: its write never returns, its next item starts when
+/// the wait ends, and another lane's item arriving meanwhile starts at once.
+#[tokio::test(start_paused = true)]
+async fn a_lane_held_for_its_own_write_holds_no_other_lane_and_ends_on_its_timer() {
+    let mut rig = Rig::new(Recorder::default(), 4, &["invoices", "orders"]);
+    rig.start();
+    rig.publish(item("orders", "stuck", 0..10, 1)).await;
+    tokio::time::sleep(ms(5)).await;
+    rig.publish(item("orders", "o", 0..10, 2)).await;
+    tokio::time::sleep(ms(1)).await;
+    rig.publish(item("invoices", "i", 0..100, 3)).await;
+    tokio::time::sleep(ms(300)).await;
+
+    assert_eq!(rig.sink.first_of("invoices").unwrap().started, ms(6));
+    let orders = rig.sink.of("orders");
+    assert_eq!(
+        orders.iter().map(|write| write.started).collect::<Vec<_>>(),
+        [ms(0), ms(50)],
+        "{orders:?}"
+    );
+    assert_eq!(rig.applied.of("invoices"), [3]);
+}
+
+/// Live and backfill each keep their own count of the starts a small and a
+/// large lane both wanted. One write at a time; live: a backlog on a large
+/// lane and a small lane with a new item at every write; backfill: pages on
+/// a large lane and on a small one. Every fourth contested grant is a
+/// backfill page, and within each kind every fourth start is the large
+/// lane's: with one count for both, the backfill grants would take every
+/// large turn and the live backlog would not move.
+#[tokio::test(start_paused = true)]
+async fn the_large_lanes_turn_is_counted_apart_for_live_and_backfill() {
+    let lanes = ["archive", "notes", "orders", "tags"];
+    let mut rig = Rig::new(Recorder::taking(ms(10)), 1, &lanes).feeding(&["tags"], 80);
+    for slice in 0..8u64 {
+        rig.publish(item("orders", &format!("s{slice}"), 0..256, slice))
+            .await;
+    }
+    for slice in 0..3 {
+        rig.publish(page("archive", &format!("p{slice}"), 0..256))
+            .await;
+    }
+    for _ in 0..12 {
+        rig.publish(page("notes", "n", 0..1)).await;
+    }
+    rig.publish(item("tags", "t", 0..1, 100)).await;
+    rig.start();
+    tokio::time::sleep(ms(5_000)).await;
+
+    assert!(rig.stream.is_idle());
+    let writes = rig.sink.writes();
+    let backfill = |write: &Write| write.holds("archive") || write.holds("notes");
+    let turns = |large: &str, of_backfill: bool| -> Vec<usize> {
+        writes
+            .iter()
+            .filter(|write| backfill(write) == of_backfill)
+            .enumerate()
+            .filter(|(_, write)| write.holds(large))
+            .map(|(at, _)| at)
+            .collect()
+    };
+    let live = turns("orders", false);
+    assert_eq!(live.len(), 8, "every slice was written");
+    for (slice, at) in live.iter().enumerate() {
+        assert!(
+            *at < 4 * (slice + 1),
+            "slice {slice} was live write {at}: {live:?}"
+        );
+    }
+    let pages = turns("archive", true);
+    assert_eq!(pages.len(), 3, "every page was written");
+    for (page, at) in pages.iter().enumerate() {
+        assert!(
+            *at < 4 * (page + 1),
+            "page {page} was backfill write {at}: {pages:?}"
+        );
+    }
+    assert_eq!(rig.applied.of("orders"), (0..8).collect::<Vec<u64>>());
+}
+
+/// An aged small item and the large lane's turn at one grant. Writes take
+/// three merge waits, so the small lane with a new item at every write keeps
+/// three out and, with a write that never returns, fills the four slots; a
+/// large lane has a backlog. The fourth start both classes wanted is the
+/// large lane's, although a small item has waited the merge wait; the aged
+/// item takes the next start, before the fresher small item with fewer
+/// documents, whose lane has writes out and so can't share its write.
+#[tokio::test(start_paused = true)]
+async fn an_aged_small_item_leaves_the_large_lane_its_turn_then_goes_first() {
+    let lanes = ["orders", "queue", "tags", "zones"];
+    let mut rig = Rig::new(Recorder::taking(ms(150)), 4, &lanes).feeding(&["tags"], 40);
+    rig.publish(item("queue", "stuck", 0..1, 1)).await;
+    rig.publish(item("queue", "stuck", 0..1, 2)).await;
+    rig.start();
+    tokio::time::sleep(ms(60)).await;
+    rig.publish(item("tags", "t", 0..1, 3)).await;
+    tokio::time::sleep(ms(110)).await;
+    for slice in 0..2u64 {
+        rig.publish(item("orders", &format!("s{slice}"), 0..256, 10 + slice))
+            .await;
+    }
+    tokio::time::sleep(ms(100)).await;
+    rig.publish(item("zones", "z", 0..16, 20)).await;
+    tokio::time::sleep(ms(160)).await;
+
+    let writes = rig.sink.writes();
+    assert_eq!(
+        writes
+            .iter()
+            .map(|write| (write.started, write.indexes()))
+            .collect::<Vec<_>>(),
+        [
+            (ms(0), vec!["queue"]),
+            (ms(60), vec!["tags"]),
+            (ms(110), vec!["tags"]),
+            (ms(160), vec!["tags"]),
+            (ms(210), vec!["tags"]),
+            (ms(260), vec!["tags"]),
+            (ms(310), vec!["tags"]),
+            (ms(360), vec!["orders"]),
+            (ms(410), vec!["zones"]),
+        ],
+        "{writes:?}"
+    );
 }

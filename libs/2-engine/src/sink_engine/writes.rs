@@ -32,14 +32,17 @@
 //! most half a write), counting what waits in the window and what its writes
 //! out hold, so a lane with a bulk out is not small. So a one-document index
 //! is not queued behind another index's backlog. Among small lanes, a front
-//! item that has waited the merge wait goes first, the oldest such, so
+//! item that has waited the merge wait since the sink engine took it into
+//! its window (not since it was published) goes first, the oldest such, so
 //! fresher items never keep passing it; with none that old, the lane with
 //! the fewest documents unwritten. The other lanes take turns, so a busy
 //! index never starves another, and every fourth write start a small and a
 //! large lane both wanted goes to the large lane whose turn it is: with `G`
 //! large lanes holding an admissible item, each starts a write within `4·G`
-//! such starts. The count is the run's, not a lane's, so a lone small item
-//! that meets the fourth such start waits for that large write.
+//! such starts. The count is the run's, not a lane's, one for live grants
+//! and one for backfill grants (a shared one let the backfill grants take
+//! every large turn), so a lone small item that meets the fourth such start
+//! waits for that large write.
 //! Within a lane, its earliest admissible item. A `SnapshotComplete` is a barrier on its lane: once
 //! everything before it on the lane is written, it seeds its index
 //! ([`mark_seeded`](sink::Sink::mark_seeded)) as a flight holding one write
@@ -77,7 +80,14 @@
 //! other index's writes past it. Each class waits only for writes of its own
 //! (#548): a small lane's item that becomes ready while a bulk is out starts
 //! at once, and so does a large lane's while a small write is out, when a
-//! slot is free. Backfill is never held (with a backfill
+//! slot is free. A lane's item also waits for that lane's own writes out,
+//! whatever class they went out as (a lane changes class with what it has
+//! unwritten), so it goes out when its write returns, not beside it; that
+//! holds no other lane. The class's deadline is taken from its own oldest
+//! waiting item, where one hold over every lane took it from the oldest of
+//! all: while a large write is out a large item can start up to one merge
+//! wait later than it did then. An item still waits at most the merge wait
+//! from when the sink engine took it. Backfill is never held (with a backfill
 //! item waiting nothing is), nor is anything on an ordered sink, one lane, or
 //! without merging. The slot cap and a quiet lane's one item still apply.
 //!
@@ -199,21 +209,29 @@ const SMALL_LANE: usize = 16;
 /// one goes to a large lane.
 const LARGE_EVERY: u64 = 4;
 
-/// When the merge wait of each class of lane ends, if it is held.
-#[derive(Clone, Copy, Default)]
+/// When the merge wait of each class of lane ends, if it is held, and of
+/// each lane held for a write of its own.
+#[derive(Default)]
 struct Holds {
     small: Option<Instant>,
     large: Option<Instant>,
+    /// Per lane: held for its own writes out, whatever class they went out as.
+    own: Vec<Option<Instant>>,
     /// Every waiting item the wait applies to is held.
     all: bool,
 }
 
 impl Holds {
-    fn soonest(self) -> Option<Instant> {
-        match (self.small, self.large) {
-            (Some(small), Some(large)) => Some(small.min(large)),
-            (small, large) => small.or(large),
-        }
+    fn soonest(&self) -> Option<Instant> {
+        [self.small, self.large]
+            .into_iter()
+            .chain(self.own.iter().copied())
+            .flatten()
+            .min()
+    }
+
+    fn own(&self, lane: usize) -> bool {
+        self.own.get(lane).is_some_and(Option::is_some)
     }
 }
 
@@ -561,9 +579,12 @@ pub(super) struct Run<'a> {
     next_seq: u64,
     /// Grants both kinds could take; every fourth goes to backfill.
     contested: u64,
-    /// Grants a small and a large lane could both take; every fourth goes to
-    /// the large one.
-    preferred: u64,
+    /// Live grants a small and a large lane could both take; every fourth
+    /// goes to the large one.
+    preferred_live: u64,
+    /// The same count for backfill grants, so neither kind takes the other's
+    /// large turns.
+    preferred_backfill: u64,
     /// The lane whose turn is next among large lanes with a candidate.
     turn: usize,
     failure: Option<EngineError>,
@@ -685,7 +706,8 @@ impl<'a> Run<'a> {
             next_flight: 0,
             next_seq: 0,
             contested: 0,
-            preferred: 0,
+            preferred_live: 0,
+            preferred_backfill: 0,
             turn: 0,
             failure: None,
             failed_lanes: Vec::new(),
@@ -1799,7 +1821,8 @@ impl<'a> Run<'a> {
     /// sink with several lanes, and only for a write out shorter than the
     /// merge wait: a stalled or slow write is not waited for. A small lane's
     /// items are held only for a write of small lanes, the others only for
-    /// the other writes. A hold ends when its oldest waiting item has waited the merge
+    /// the other writes, and any lane's for its own writes out, whatever
+    /// class they went out as. A hold ends when its oldest waiting item has waited the merge
     /// wait, or when every write it waits for reaches that age, whichever
     /// comes first; a write returning ends it sooner, when nothing younger
     /// is out.
@@ -1827,6 +1850,7 @@ impl<'a> Run<'a> {
         let small = self.small_lanes();
         let mut oldest_small: Option<Instant> = None;
         let mut oldest_large: Option<Instant> = None;
+        let mut oldest_of: Vec<Option<Instant>> = vec![None; self.lanes.len()];
         for queued in &self.window {
             if self.unhealthy > 0 && !self.lane_open(queued.lane) {
                 continue;
@@ -1840,31 +1864,60 @@ impl<'a> Run<'a> {
                         &mut oldest_large
                     };
                     *oldest = Some(oldest.map_or(queued.ready_at, |at| at.min(queued.ready_at)));
+                    if let Some(oldest) = oldest_of.get_mut(queued.lane) {
+                        *oldest =
+                            Some(oldest.map_or(queued.ready_at, |at| at.min(queued.ready_at)));
+                    }
                 }
                 Queue::Complete { .. } => {}
             }
         }
+        let within = |oldest_ready: Option<Instant>, youngest_write: Option<Instant>| {
+            let until = oldest_ready?.min(youngest_write?) + bound;
+            (now < until).then_some(until)
+        };
         let until = |oldest_ready: Option<Instant>, small: bool| {
             let youngest_write = self
                 .flying
                 .iter()
                 .filter(|(_, flight)| flight.small == small)
                 .map(|(_, flight)| flight.started)
-                .max()?;
-            let until = oldest_ready?.min(youngest_write) + bound;
-            (now < until).then_some(until)
+                .max();
+            within(oldest_ready, youngest_write)
         };
+        let own: Vec<Option<Instant>> = oldest_of
+            .iter()
+            .enumerate()
+            .map(|(lane, oldest_ready)| {
+                let youngest_write = self
+                    .flying
+                    .iter()
+                    .filter(|(_, flight)| flight.lanes().any(|at| at == lane))
+                    .map(|(_, flight)| flight.started)
+                    .max();
+                within(*oldest_ready, youngest_write)
+            })
+            .collect();
         let holds = Holds {
             small: until(oldest_small, true),
             large: until(oldest_large, false),
+            own,
             all: false,
         };
-        Holds {
-            all: (oldest_small.is_some() || oldest_large.is_some())
-                && (oldest_small.is_none() || holds.small.is_some())
-                && (oldest_large.is_none() || holds.large.is_some()),
-            ..holds
-        }
+        let held = |lane: usize| {
+            holds.own(lane)
+                || if small.get(lane).copied().unwrap_or(false) {
+                    holds.small.is_some()
+                } else {
+                    holds.large.is_some()
+                }
+        };
+        let all = oldest_of.iter().any(Option::is_some)
+            && oldest_of
+                .iter()
+                .enumerate()
+                .all(|(lane, oldest)| oldest.is_none() || held(lane));
+        Holds { all, ..holds }
     }
 
     /// The documents each lane has unwritten: waiting in the window, and in
@@ -2032,19 +2085,16 @@ impl<'a> Run<'a> {
         }
         let any_live = live.iter().any(|list| !list.is_empty());
         let any_backfill = backfill.iter().any(|list| !list.is_empty());
-        let candidates = match (any_live, any_backfill) {
+        let of_backfill = match (any_live, any_backfill) {
             (true, true) => {
                 self.contested += 1;
-                if self.contested.is_multiple_of(4) {
-                    &backfill
-                } else {
-                    &live
-                }
+                self.contested.is_multiple_of(4)
             }
-            (true, false) => &live,
-            (false, true) => &backfill,
+            (true, false) => false,
+            (false, true) => true,
             (false, false) => return Pick::default(),
         };
+        let candidates = if of_backfill { &backfill } else { &live };
         let unwritten = self.unwritten_documents();
         let most = self.small_most();
         let is_small = |lane: usize| {
@@ -2053,11 +2103,12 @@ impl<'a> Run<'a> {
                 .is_some_and(|documents| *documents <= most)
         };
         let free = |lane: usize| {
-            if is_small(lane) {
-                holds.small.is_none()
-            } else {
-                holds.large.is_none()
-            }
+            !holds.own(lane)
+                && if is_small(lane) {
+                    holds.small.is_none()
+                } else {
+                    holds.large.is_none()
+                }
         };
         let front = |lane: usize| {
             candidates
@@ -2112,8 +2163,13 @@ impl<'a> Run<'a> {
                 .find_map(front);
             match (small, large) {
                 (Some(small), Some(large)) => {
-                    self.preferred += 1;
-                    if self.preferred.is_multiple_of(LARGE_EVERY) {
+                    let preferred = if of_backfill {
+                        &mut self.preferred_backfill
+                    } else {
+                        &mut self.preferred_live
+                    };
+                    *preferred += 1;
+                    if preferred.is_multiple_of(LARGE_EVERY) {
                         Some(large)
                     } else {
                         Some(small)
