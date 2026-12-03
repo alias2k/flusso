@@ -22,13 +22,18 @@
 //! **Root indexes first** (issue #547). With several builders, a slice
 //! holding a change of its index's own root table ([`Run::own`]) is handed
 //! over first, and the reader then lets the task's woken futures be polled
-//! once before it hands over the rest: that index's builder asks the gate
-//! for its permit before any builder of an index that only embeds the row
-//! has its slice. What a writer reads back is built first, however large the
-//! change's fan-out. Every mark, the count and `routed` come before the
-//! first slice, as for any run. (Past 60 indexes builders share wake-up
-//! groups, so one that shares the root builder's may be polled beside it;
-//! the gate's G4′ still puts the root build ahead in the line.)
+//! once before it hands over the rest, so that index's builder can ask the
+//! gate for its permit before a builder of an index that only embeds the row
+//! has its slice. Every mark, the count and `routed` come before the first
+//! slice, as for any run.
+//!
+//! The yield is best effort, not the guarantee. A builder of an embedding
+//! index woken for another reason (a build landing, a budget release, a
+//! shared wake-up group past 60 indexes) is polled in the same pass and may
+//! already hold a waiter with older documents; the gate's G4′ is what puts
+//! the root build ahead of it in the line. The documents were marked before
+//! the yield, so a builder that enters or leaves the fold during it has them
+//! in its backlog and is handed no slice of the run.
 //!
 //! **The lead** (R2). Before reading a run the reader waits while one index
 //! has [`MaxWaiting::per_index`] documents waiting (marked, not taken), every
@@ -841,8 +846,8 @@ impl Reader {
                 // A builder that folded during the yield took the run's
                 // documents with its backlog, or will: they were marked
                 // before it. Still folding or not, it gets no slice.
-                let folded = yielded
-                    && reading.folds.get(at).copied() != Some(self.lead.folds_counted(at));
+                let folded =
+                    yielded && reading.folds.get(at).copied() != Some(self.lead.folds_counted(at));
                 if folded || self.lead.folds(at) {
                     continue;
                 }

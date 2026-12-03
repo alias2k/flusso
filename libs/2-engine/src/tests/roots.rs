@@ -95,7 +95,11 @@ impl DocumentBuilder for Embedding {
             return Ok(Vec::new());
         };
         let mut ids = Vec::new();
-        if let Some(root) = self.roots.iter().find(|root| root.as_ref() == table.as_ref()) {
+        if let Some(root) = self
+            .roots
+            .iter()
+            .find(|root| root.as_ref() == table.as_ref())
+        {
             ids.push(DocumentId {
                 index: root.clone(),
                 key: row(*k),
@@ -511,7 +515,11 @@ async fn the_fourth_permit_past_an_older_waiter_is_the_older_waiters() {
     };
 
     for (at, root) in roots.iter().enumerate() {
-        running.feed.send(change(root, 2 + at as i64)).await.unwrap();
+        running
+            .feed
+            .send(change(root, 2 + at as i64))
+            .await
+            .unwrap();
     }
     wait_for(|| running.progress.changes_read() == 5).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
