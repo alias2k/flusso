@@ -148,6 +148,17 @@ pub trait DocumentBuilder: std::fmt::Debug + Send + Sync {
     /// index with nothing.
     fn backfill_indexes(&self) -> Vec<IndexName>;
 
+    /// Each index's root table: the table whose rows are its documents.
+    ///
+    /// The engine reads it once per run. A change to an index's root table
+    /// is what a writer reads back from that index, so its documents are
+    /// built ahead of the documents of the indexes that only embed the row.
+    /// The default names none, and nothing is built ahead; a decorator
+    /// forwards it.
+    fn root_tables(&self) -> Vec<(IndexName, TableName)> {
+        Vec::new()
+    }
+
     /// The greatest of `index`'s root keys now, in the order the pages walk;
     /// `None` when it has none, or the source can't walk it.
     ///
