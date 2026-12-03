@@ -939,15 +939,23 @@ is the one concrete piece.
   rebuilt a repeated row each time): before the first `Rest` lookup, and again before each one
   after it, `gather` takes every change the stream has ready (`now_or_never`, never awaited) on
   the **same table**, resolves its root scope (`resolve_roots`) and `hand_roots` hands the root
-  indexes one slice for all of them. The changes owed their lookup wait in `Reading.rest`, oldest
+  indexes one slice for all of them. **Only a reader that has caught up hands a slice ahead**
+  (`gather`'s `caught_up`: the stream would block or ended, or the reader holds `max_changes`):
+  when it stops at a change to another table ready behind the group, or at a stop, nothing is
+  marked or handed ahead and the root documents leave with the run, as on `main`. Handing ahead
+  behind a backlog of changes to several tables was one build, lane item and write per root
+  change (`reference`/`ci`'s burst: 5,581 builds and a 30.8 s drain against `main`'s 1,044 and
+  18.6 s in the same session; with the rule 476 and 7.9 s against 547 and 9.0 s). The changes owed their lookup wait in `Reading.rest`, oldest
   first, at most `max_changes` with the run's resolved changes; a change to another table waits in
   `Reading.peeked`, unresolved, until every lookup before it answered (the rest of an owed change
   names no index rooted at its own table, and may name any other). `read_run` makes one lookup per
   turn (`resolve_rest`) and still cuts the run at its deadline or `max_changes`: `hand_over`
   counts only the changes resolved whole (`Reading.changes`), routes the last of them and hands
   their slices, and the owed ones go on in the next run, so the embedding indexes wait no longer
-  than a run. A lone change is a group of one: its root slice goes out at once (#135). Changes to
-  different root tables in turn are still one slice each. **What keeps it safe, each
+  than a run. A lone change is a group of one with nothing ready behind it: its root slice goes out at once
+  (#135). A paced stream the reader keeps up with (changes arriving one by one, each in its own
+  transaction) still hands each arrival ahead, and the builder joins what queued while its build
+  ran: 500 such changes were 68 to 88 root builds in the fan-out harness, 19 to 21 on `main`. **What keeps it safe, each
   load-bearing**: (1) *an index's documents are marked in read order*: a slice handed ahead holds
   every change read so far that touched the index and all their documents (`Reading.pending`, per
   builder) are marked with it; every change before the owed ones is resolved whole by then, and
@@ -1014,7 +1022,8 @@ is the one concrete piece.
   `a_lane_that_landed_the_last_emitted_change_moves_no_other_lanes_answer` and
   `a_root_change_landed_mid_transaction_fences_nothing_of_its_commit`; `progress::tests::frontier`'s
   `a_document_marked_ahead_of_its_count_waits_only_until_it_is_taken`; `reader::tests`'
-  `a_burst_on_a_root_table_reaches_its_index_in_one_slice`, `a_change_to_another_table_ends_the_group`,
+  `a_burst_on_a_root_table_reaches_its_index_in_one_slice`, `a_change_to_another_table_waits_for_the_lookups_before_it`,
+  `a_backlog_of_changes_to_several_tables_is_handed_over_as_a_run`,
   `a_run_cut_inside_a_group_counts_what_is_resolved_whole`,
   `changes_arriving_during_a_groups_lookups_reach_their_index_before_the_next_lookup`,
   `a_group_is_no_larger_than_a_run`, `a_stream_ending_inside_a_group_finishes_the_group`,
