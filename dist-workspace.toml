@@ -27,8 +27,8 @@ create-release = false
 # upload). release.yml is edited by hand: the trigger narrowed to the stable
 # flusso-cli tag, a workflow_call for nightlies and candidates and a
 # workflow_dispatch to attach binaries to an existing release, setup-python for
-# the release scripts, `--latest` on the host step, and the `binaries uploaded`
-# job. dist must skip its "release.yml is out of date" self-check, which
+# the release scripts, `--latest` on the host step, the `binaries uploaded` job,
+# and both `Install dist` steps retried (issue #540). dist must skip its "release.yml is out of date" self-check, which
 # otherwise rejects those edits at `dist host`; nothing in CI runs
 # `dist generate --check`, so re-apply the edits by hand after a `dist generate`.
 allow-dirty = ["ci"]
