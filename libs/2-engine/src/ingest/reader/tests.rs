@@ -2129,3 +2129,71 @@ async fn a_stream_ending_inside_a_group_finishes_the_group() {
     assert_eq!(progress.changes_read(), 2);
     assert_eq!(reads(&received(&mut orders_runs)), [vec![1, 2]]);
 }
+
+/// A root index whose builder folds when its root slice would go ahead: the
+/// documents are marked all the same, for its backlog take, and it is
+/// handed no slice, then or at the run's end. The other index is served as
+/// before.
+#[tokio::test(start_paused = true)]
+async fn a_folding_root_builder_has_its_documents_marked_and_no_slice() {
+    let split = Split::new(0);
+    let (reader, mut orders_runs, mut users_runs) = reader_of_split(&split, plenty());
+    let progress = Arc::clone(&reader.progress);
+    reader.lead.fold(1, true);
+    let mut reading = std::pin::pin!(reader.run(open_stream(vec![
+        change_on("users", 1),
+        change_on("users", 2),
+    ])));
+
+    assert!(futures::poll!(reading.as_mut()).is_pending());
+    assert!(received(&mut users_runs).is_empty(), "it folds");
+    assert_eq!(
+        progress.waiting_on(&users()),
+        2,
+        "marked before the lookups, for the backlog take"
+    );
+    assert_eq!(progress.oldest_unbuilt(&users()), Some(1));
+    assert_eq!(progress.changes_read(), 0);
+    assert_eq!(progress.frontier(&users()), 0);
+
+    split.rest.add_permits(2);
+    assert!(futures::poll!(reading.as_mut()).is_pending());
+    assert!(futures::poll!(reading.as_mut()).is_pending());
+    assert_eq!(progress.changes_read(), 2);
+    assert_eq!(reads(&received(&mut orders_runs)), [vec![1, 2]]);
+    assert!(received(&mut users_runs).is_empty());
+}
+
+/// A root builder that enters the fold after its root slice went ahead:
+/// what the rest of the run touches of its index is marked at the run's
+/// end and not handed over, since its backlog takes it.
+#[tokio::test(start_paused = true)]
+async fn a_root_builder_folding_after_its_slice_went_ahead_is_handed_nothing_more() {
+    let split = Split::new(0);
+    let (reader, mut orders_runs, mut users_runs) = reader_of_split(&split, plenty());
+    let progress = Arc::clone(&reader.progress);
+    let lead = Arc::clone(&reader.lead);
+    let mut reading = std::pin::pin!(reader.run(open_stream(vec![
+        change_on("users", 1),
+        change_on("orders", 2),
+    ])));
+
+    assert!(futures::poll!(reading.as_mut()).is_pending());
+    assert_eq!(reads(&received(&mut users_runs)), [vec![1]]);
+    lead.fold(1, true);
+
+    split.rest.add_permits(2);
+    assert!(futures::poll!(reading.as_mut()).is_pending());
+    assert!(futures::poll!(reading.as_mut()).is_pending());
+    assert_eq!(progress.changes_read(), 2);
+    assert_eq!(
+        progress.waiting_on(&users()),
+        2,
+        "the document orders' change touched of users is marked"
+    );
+    assert!(
+        received(&mut users_runs).is_empty(),
+        "a folding builder is handed nothing"
+    );
+    assert_eq!(reads(&received(&mut orders_runs)), [vec![1, 2]]);
+}

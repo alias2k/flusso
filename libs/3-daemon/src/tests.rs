@@ -1396,6 +1396,7 @@ mod backoff;
 mod budget;
 mod committed;
 mod lanes;
+mod roots;
 mod seed_blocked;
 mod staging;
 mod stop;
