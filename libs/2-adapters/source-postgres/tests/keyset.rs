@@ -582,6 +582,10 @@ fn names(range: std::ops::RangeInclusive<i64>) -> Vec<String> {
     names
 }
 
+/// Longer than the 500 ms a backend before Postgres 15 leaves between two
+/// reports of its table counters.
+const REPORT_INTERVAL: Duration = Duration::from_millis(750);
+
 /// The walk reads a key whose operators sit off the search path through its
 /// primary key index, page after page: no page scans the table.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -599,9 +603,11 @@ async fn a_key_whose_operators_are_off_the_search_path_is_walked_through_its_ind
     ] {
         execute(&pool, statement).await.unwrap();
     }
-    let builder = PgDocumentBuilder::connect(&url, Arc::new(spec(&["scanned"])))
-        .await
-        .unwrap();
+    // One session, so one more read on it reports every page's counters.
+    let builder =
+        PgDocumentBuilder::connect_with_max_connections(&url, Arc::new(spec(&["scanned"])), 1)
+            .await
+            .unwrap();
     let scans = async || -> (i64, i64) {
         sqlx::query_as(
             "SELECT coalesce(seq_scan, 0), coalesce(idx_scan, 0) FROM pg_stat_user_tables \
@@ -633,18 +639,28 @@ async fn a_key_whose_operators_are_off_the_search_path_is_walked_through_its_ind
     let (seq_before, idx_before) = scans().await;
     let keys = walk(&builder, "scanned", 100).await;
     assert_eq!(keys.len(), 5000);
-    // A backend reports its table counters at the latest once idle for ten
-    // seconds; the walk's index scans showing up means its seq scans would.
+    // Before Postgres 15 a backend reports its table counters only as a
+    // transaction ends, at most every 500 ms, and never while idle: a walk
+    // shorter than that leaves them unsent. One more read on the walk's
+    // session, past that interval, sends them all, seq scans included; its
+    // own may wait for the report after, so it isn't counted.
+    tokio::time::sleep(REPORT_INTERVAL).await;
+    builder
+        .last_key(&index_name("scanned"))
+        .await
+        .unwrap()
+        .unwrap();
+    let index_reads = 1 + 51;
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     let (seq_after, idx_after) = loop {
         let (seq, idx) = scans().await;
-        if idx >= idx_before + 51 || std::time::Instant::now() > deadline {
+        if idx >= idx_before + index_reads || std::time::Instant::now() > deadline {
             break (seq, idx);
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     };
     assert!(
-        idx_after >= idx_before + 51,
+        idx_after >= idx_before + index_reads,
         "the bound and every page read the index: {idx_before} → {idx_after}"
     );
     assert_eq!(
