@@ -1923,6 +1923,7 @@ mod refresh;
 mod resume;
 mod roots;
 mod seeding;
+mod small;
 mod snapshot;
 mod spikes;
 mod staging;
