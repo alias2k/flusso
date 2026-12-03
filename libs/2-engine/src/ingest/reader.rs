@@ -27,25 +27,42 @@
 //! index's documents are marked and its slice ([`Run::own`]) handed to its
 //! builder, so the row's own document is built, and its lane's fence
 //! passes, while the reverse lookups for the indexes that only embed the
-//! row are still out. What keeps that safe:
+//! row are still out.
 //!
-//! - **An index's documents are marked in read order.** The slice handed
-//!   ahead holds every change of the run so far that touched the index, and
-//!   all their documents are marked with it: every earlier change is
-//!   resolved whole by then. So a lane's newest position, and the index's
-//!   frontier, never name a change before one still unmarked.
+//! **A burst is one slice.** Before the first of those lookups, and again
+//! before each one after it, the reader takes every change the stream has
+//! ready on the same table, resolves its root scope and hands the root
+//! indexes one slice for all of them: their builder takes a burst as one
+//! batch, and a row changed twice is built once. The changes whose lookups
+//! are owed wait in order, at most a run's worth of them, and a change to
+//! another table waits behind them unresolved. The lookups go one per turn
+//! of the run; a run cut at its deadline or `max_changes` counts, routes and
+//! hands over the changes resolved whole and leaves the rest to the next
+//! run, so the embedding indexes wait no longer than a run for theirs.
+//!
+//! What keeps that safe:
+//!
+//! - **An index's documents are marked in read order.** A slice handed
+//!   ahead holds every change read so far that touched the index, and all
+//!   their documents are marked with it. Every change before the ones owed
+//!   their lookups is resolved whole by then, and the lookup owed to a
+//!   change names no index rooted at its own table, which is why only
+//!   changes to that one table are resolved ahead: the rest of an owed
+//!   change may name any other index. So a lane's newest position, and the
+//!   index's frontier, never name a change before one still unmarked.
 //! - **Only that index's documents are marked ahead.** Every other index's
-//!   wait for the run's end, with the count and `routed`. Until then no
-//!   frontier or catch-up covers the change (the count is still before it)
-//!   and no quiet lane answers through it (`routed` is), so confirmation, a
-//!   sink's committed count and a fence on any other index, or on every
-//!   index, wait for the change's last document.
-//! - **A run cut between the two steps** (a lookup failed) counts the
-//!   change read and never marked, like any cut run: nothing passes it
-//!   until its replay, which resolves it whole and builds the root document
-//!   again.
-//! - **A stop** is read between changes, never between a change's two
-//!   steps: the lookup ends and the run is handed over whole.
+//!   wait until the change is resolved whole, with the count and `routed`.
+//!   Until then no frontier or catch-up covers the change (the count is
+//!   still before it) and no quiet lane answers through it (`routed` is), so
+//!   confirmation, a sink's committed count and a fence on any other index,
+//!   or on every index, wait for the change's last document.
+//! - **A run cut between the two steps** (a lookup failed) counts every
+//!   change it read as read and never marked, like any cut run: nothing
+//!   passes them until their replay, which resolves each whole and builds
+//!   the root documents again.
+//! - **A stop** reads nothing more and ends no change between its two
+//!   steps: every lookup owed is made, and the change read past them
+//!   resolved, before the reader ends.
 //!
 //! At the run's end, when a root slice went ahead and the lookups never
 //! pended, the reader lets the task's woken futures be polled once before it

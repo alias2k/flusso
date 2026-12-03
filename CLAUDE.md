@@ -934,19 +934,38 @@ is the one concrete piece.
   forwards it; a table no index is rooted at, and one builder, take the one `resolve`). Between the
   two (`reader.rs`'s `hand_roots`) each root index's documents are marked and its slice (`Run.own`)
   handed over, so the row's own document is built, and a fence on its index passes, while the
-  reverse lookups for the embedding indexes are out. **What keeps it safe, each load-bearing**:
-  (1) *an index's documents are marked in read order*: the slice handed ahead holds every change
-  of the run so far that touched the index and all their documents (`Reading.pending`, per
-  builder) are marked with it, every earlier change being resolved whole by then; the split is
-  per change, never per run, or a root document would be marked before an earlier change's
-  document of the same index and the lane's `newest` and the frontier would pass it; (2) *only
-  that index's documents are marked ahead*; the read count and `routed` wait for the run's end, so
-  no frontier or catch-up covers the change, no quiet lane answers through it, and confirmation,
+  reverse lookups for the embedding indexes are out. **A burst on a root table is one slice**
+  (review of #557; handing a slice per change made one build, lane item and write per change and
+  rebuilt a repeated row each time): before the first `Rest` lookup, and again before each one
+  after it, `gather` takes every change the stream has ready (`now_or_never`, never awaited) on
+  the **same table**, resolves its root scope (`resolve_roots`) and `hand_roots` hands the root
+  indexes one slice for all of them. The changes owed their lookup wait in `Reading.rest`, oldest
+  first, at most `max_changes` with the run's resolved changes; a change to another table waits in
+  `Reading.peeked`, unresolved, until every lookup before it answered (the rest of an owed change
+  names no index rooted at its own table, and may name any other). `read_run` makes one lookup per
+  turn (`resolve_rest`) and still cuts the run at its deadline or `max_changes`: `hand_over`
+  counts only the changes resolved whole (`Reading.changes`), routes the last of them and hands
+  their slices, and the owed ones go on in the next run, so the embedding indexes wait no longer
+  than a run. A lone change is a group of one: its root slice goes out at once (#135). Changes to
+  different root tables in turn are still one slice each. **What keeps it safe, each
+  load-bearing**: (1) *an index's documents are marked in read order*: a slice handed ahead holds
+  every change read so far that touched the index and all their documents (`Reading.pending`, per
+  builder) are marked with it; every change before the owed ones is resolved whole by then, and
+  an owed change's rest names no index rooted at its table, which is why only one table's changes
+  are resolved ahead, or a root document would be marked before an earlier change's document of
+  the same index and the lane's `newest` and the frontier would pass it; a root scope is routed
+  only to indexes rooted at the table (`route`'s `roots_only`); (2) *only that index's documents
+  are marked ahead*; the read count and `routed` wait until the change is resolved whole, so no
+  frontier or catch-up covers the change, no quiet lane answers through it, and confirmation,
   `committed` and a fence on any other index or on every index wait for its last document;
-  (3) *a run cut between the two steps* (a lookup failed) counts the change read and unmarked
-  (`read_unmarked`: the count is still before it), `forget_all` caps every lane below it, and the
-  replay resolves it whole, building the root document again; (4) *a stop* is read between
-  changes, never between a change's steps. At the run's end the remaining marks, the count and
+  (3) *a run cut between the two steps* (a lookup failed) counts every change read as read and
+  unmarked (`read_unmarked`: the count is still before them), `forget_all` caps every lane below
+  them, and the replay resolves each whole, building the root documents again; while a `Rest`
+  lookup keeps failing, every restart writes the root document again, the root index shows the
+  new row, the embedding indexes stay stale and confirmation is held (the lookup's failure is the
+  run's, with its backoff and `last_error`); (4) *a stop* reads nothing more and ends no change
+  between its steps: every owed lookup is made and the peeked change resolved before the reader
+  ends, so a stop waits for at most `max_changes` lookups. At the run's end the remaining marks, the count and
   `routed` come before the remaining slices; when a root slice went ahead the reader yields one
   poll first (`polled_once`), and a source that names root tables but answers nothing for `Roots`
   keeps #553's order (root slices first, at the run's end). **The yield is best effort**: a builder
@@ -955,9 +974,10 @@ is the one concrete piece.
   its backlog took the documents, marked before the yield. **The priority reaches the root change
   and no further**: `Runs.own` keeps the newest root change handed over, and a batch is
   `LiveCandidate.first` (→ `Waiter::set_first`) only while a document of the index waits at or
-  before it (`commit.rs`'s `reaches_root_change`: `Progress::frontier(index) < read`; takes are
-  oldest first, so those are the takes that reach the root row's document, at most `max_changes`
-  documents each); what a capped take leaves past the root change, and later runs, go in line
+  before it (`commit.rs`'s `reaches_root_change`: `Progress::waits_at_or_before(index, read)`, read
+  off the waiting documents alone, so the priority ends when the root document is taken, not when
+  the count reaches its change; takes are oldest first, so those are the takes that reach the root
+  row's document, at most `max_changes` documents each); what a capped take leaves past the root change, and later runs, go in line
   order. Entering the fold forgets it (`Runs::clear`): a folding builder's backlog takes and a
   rebuild are never first. A builder whose own live build is running asks for nothing but a full
   batch, as before, so a root change read meanwhile joins the line when that build lands, behind
@@ -977,10 +997,29 @@ is the one concrete piece.
   same change may already have landed; the change stays unconfirmed until the failed index's part
   lands. A root table's change costs two resolve calls; the lookups of the second step still run
   one after another on the resolver's one connection (concurrent or batched lookups are a
-  possible follow-up). One index pays nothing (no slices, no line, one `resolve`). Guards:
+  possible follow-up), and nothing is read from the stream while one is out, so a root change
+  that arrives during a lookup waits for that one lookup. One index pays nothing (no slices, no line, one `resolve`). Guards:
   `tests::roots`' `a_root_tables_document_lands_before_the_rest_of_its_change_is_resolved`,
   `a_stop_between_the_two_steps_publishes_the_rest_before_it_confirms`,
-  `a_lookup_failing_after_the_root_document_landed_replays_the_whole_change`; `reader::tests`'
+  `a_lookup_failing_after_the_root_document_landed_replays_the_whole_change`,
+  `a_burst_on_a_root_table_is_one_build_of_its_index_each_row_once`,
+  `root_changes_after_a_landed_change_move_only_their_own_lane` (the production state: every
+  other lane answers `Through` an earlier change), `under_stop_…`/`under_skip_a_failing_embedding_document_…`
+  (`on_error` per index after the root document landed), and `tests::roots::schedule`'s
+  `random_schedules_over_the_two_resolve_steps_confirm_and_fence_nothing_early` (seeded,
+  `FLUSSO_ROOTS_SEED` replays: failing lookups, builds and writes, stops; versioned documents, so
+  nothing is confirmed or fenced before it is written); the daemon's `tests::roots`
+  `only_a_fence_on_the_changed_rows_own_index_passes_before_the_rest_is_looked_up` (the real
+  `Fence`, both levels); `source-postgres`'s `ack::tests`
+  `a_lane_that_landed_the_last_emitted_change_moves_no_other_lanes_answer` and
+  `a_root_change_landed_mid_transaction_fences_nothing_of_its_commit`; `progress::tests::frontier`'s
+  `a_document_marked_ahead_of_its_count_waits_only_until_it_is_taken`; `reader::tests`'
+  `a_burst_on_a_root_table_reaches_its_index_in_one_slice`, `a_change_to_another_table_ends_the_group`,
+  `a_run_cut_inside_a_group_counts_what_is_resolved_whole`,
+  `changes_arriving_during_a_groups_lookups_reach_their_index_before_the_next_lookup`,
+  `a_group_is_no_larger_than_a_run`, `a_stream_ending_inside_a_group_finishes_the_group`,
+  `a_folding_root_builder_has_its_documents_marked_and_no_slice`,
+  `a_root_builder_folding_after_its_slice_went_ahead_is_handed_nothing_more`,
   `a_root_tables_document_is_handed_over_before_the_rest_is_resolved`,
   `an_earlier_change_of_the_index_is_marked_with_its_root_document`,
   `a_run_cut_between_the_two_steps_counts_its_change_unmarked`,
@@ -988,7 +1027,7 @@ is the one concrete piece.
   `a_stop_between_the_two_steps_hands_over_the_whole_change`,
   `one_builder_resolves_each_change_in_one_call`; `source-postgres`'s `integration`
   `the_two_scopes_of_a_resolve_are_the_whole_resolve` (Docker: 187 changes over six indexes, a
-  table rooting two of them, every image shape) and `document::tests`'
+  table rooting two of them, a `via` hop, a partitioned root, every image shape) and `document::tests`'
   `each_scope_applies_the_skip_the_pre_image_and_the_null_key_as_one_resolve_does`; and
   `tests::roots`
   (`a_root_tables_document_lands_while_the_documents_embedding_it_still_build`,
