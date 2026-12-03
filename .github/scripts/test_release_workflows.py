@@ -603,6 +603,49 @@ exit 0'''
                 self.assertEqual(self.cargo(calls), [])
 
 
+class InstallsDist(Yaml):
+    """`release.yml`'s two `Install dist` steps retry a failed installer download (issue #540).
+
+    They are hand edits a `dist generate` drops; this is what notices."""
+
+    JOBS = ("plan", "build-local-artifacts")
+    # A download that fails until its `fetch.left` count runs out, piped as dist's installer is.
+    FETCH = 'left=$(cat fetch.left); echo $((left - 1)) > fetch.left; [ "$left" -le 0 ]'
+
+    def install(self, job: str, failures: int, shell: str = "sh") -> tuple[int, list[str], str]:
+        each = step("release.yml", job, "Install dist")
+        self.assertEqual(each.get("shell"), "bash")
+        with tempfile.TemporaryDirectory() as base:
+            root = pathlib.Path(base)
+            (root / "fetch.left").write_text(str(failures))
+            env = {"INSTALL": "fetch | cat", "INSTALL_SHELL": shell}
+            stubs = {"fetch": self.FETCH, "sleep": "exit 0", "pwsh": "fetch"}
+            code, calls, said = run_step(each["run"], env, stubs, root)
+            return code, calls.splitlines(), said
+
+    def test_a_download_that_fails_then_answers_installs(self) -> None:
+        for job in self.JOBS:
+            with self.subTest(job=job):
+                code, calls, said = self.install(job, failures=2)
+                self.assertEqual(code, 0, said)
+                self.assertEqual(calls.count("fetch "), 3)
+                self.assertEqual([call for call in calls if call.startswith("sleep")], ["sleep 5", "sleep 10"])
+
+    def test_a_download_that_keeps_failing_fails_the_step(self) -> None:
+        for job in self.JOBS:
+            with self.subTest(job=job):
+                code, calls, said = self.install(job, failures=99)
+                self.assertEqual(code, 1, said)
+                self.assertEqual(calls.count("fetch "), 5)
+                self.assertIn("::error::dist was not installed", said)
+
+    def test_the_windows_command_runs_in_powershell_and_is_retried(self) -> None:
+        code, calls, said = self.install("build-local-artifacts", failures=1, shell="pwsh")
+        self.assertEqual(code, 0, said)
+        self.assertEqual([call for call in calls if call.startswith("pwsh")],
+                         ["pwsh -NoProfile -Command $ErrorActionPreference = 'Stop'; fetch | cat"] * 2)
+
+
 class Button(Yaml):
     def test_the_line_is_read_from_the_ref_before_anything_else(self) -> None:
         find = workflows()["release-line.yml"]["jobs"]["find"]

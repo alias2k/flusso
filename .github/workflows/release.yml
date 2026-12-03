@@ -126,10 +126,25 @@ jobs:
           PYTHON: ${{ steps.python.outputs.python-path }}
         run: '"$PYTHON" .github/scripts/release_groups.py set-version flusso-cli "$VERSION" --root .'
       - name: Install dist
-        # we specify bash to get pipefail; it guards against the `curl` command
-        # failing. otherwise `sh` won't catch that `curl` returned non-0
+        # Hand-edited (issue #540): the download host answers a transient error now
+        # and then, so the install is tried five times. Each attempt runs under
+        # `pipefail`, so a failed download fails here and not later as
+        # `dist: command not found`. Re-apply after a `dist generate`.
         shell: bash
-        run: "curl --proto '=https' --tlsv1.2 -LsSf https://github.com/axodotdev/cargo-dist/releases/download/v0.32.0/cargo-dist-installer.sh | sh"
+        env:
+          INSTALL: "curl --proto '=https' --tlsv1.2 -LsSf https://github.com/axodotdev/cargo-dist/releases/download/v0.32.0/cargo-dist-installer.sh | sh"
+        run: |
+          for attempt in 1 2 3 4 5; do
+            if bash -o pipefail -c "$INSTALL"; then
+              exit 0
+            fi
+            echo "::warning::installing dist failed (attempt $attempt of 5)"
+            if [ "$attempt" -lt 5 ]; then
+              sleep $((attempt * 5))
+            fi
+          done
+          echo "::error::dist was not installed: its installer failed 5 times in a row"
+          exit 1
       - name: Cache dist
         uses: actions/upload-artifact@v7
         with:
@@ -207,7 +222,34 @@ jobs:
             echo "$HOME/.cargo/bin" >> $GITHUB_PATH
           fi
       - name: Install dist
-        run: ${{ matrix.install_dist.run }}
+        # Hand-edited (issue #540): the download host answers a transient error now
+        # and then, so the install is tried five times. Each attempt runs under
+        # `pipefail`, so a failed download fails here and not later as
+        # `dist: command not found`. dist plans the command and its shell per
+        # target (`pwsh` on Windows). Re-apply after a `dist generate`.
+        shell: bash
+        env:
+          INSTALL: ${{ matrix.install_dist.run }}
+          INSTALL_SHELL: ${{ matrix.install_dist.shell }}
+        run: |
+          install() {
+            if [ "$INSTALL_SHELL" = pwsh ]; then
+              pwsh -NoProfile -Command "\$ErrorActionPreference = 'Stop'; $INSTALL"
+            else
+              bash -o pipefail -c "$INSTALL"
+            fi
+          }
+          for attempt in 1 2 3 4 5; do
+            if install; then
+              exit 0
+            fi
+            echo "::warning::installing dist failed (attempt $attempt of 5)"
+            if [ "$attempt" -lt 5 ]; then
+              sleep $((attempt * 5))
+            fi
+          done
+          echo "::error::dist was not installed: its installer failed 5 times in a row"
+          exit 1
       # Get the dist-manifest
       - name: Fetch local artifacts
         uses: actions/download-artifact@v8
