@@ -26,9 +26,15 @@
 //!
 //! **Selection.** Live items (they carry a position) go before backfill items,
 //! on every lane, except every fourth grant both could take, which goes to
-//! backfill. Among the lanes with a candidate of the chosen kind, lanes take
-//! turns, so a busy index never starves another; within a lane, its earliest
-//! admissible item. A `SnapshotComplete` is a barrier on its lane: once
+//! backfill. Among the lanes with a candidate of the chosen kind, a **small
+//! lane** goes first (#548): one with at most [`SMALL_LANE`] documents
+//! waiting in the window (and at most half a write), the one with the fewest,
+//! then the oldest item. So a one-document index is not queued behind
+//! another index's backlog. The other lanes take turns, so a busy index never
+//! starves another, and every fourth write start a small and a large lane
+//! both wanted goes to the large lane whose turn it is: with `G` large lanes
+//! holding an admissible item, each starts a write within `4·G` such starts.
+//! Within a lane, its earliest admissible item. A `SnapshotComplete` is a barrier on its lane: once
 //! everything before it on the lane is written, it seeds its index
 //! ([`mark_seeded`](sink::Sink::mark_seeded)) as a flight holding one write
 //! slot, and nothing after it on the lane starts until the seed returned;
@@ -40,13 +46,19 @@
 //! then is staged.
 //!
 //! **Merging.** A write holds every admissible item of the chosen kind that
-//! is ready, live with live and backfill with backfill, the first item as
-//! above, then the others a lane at a time from its lane on, up to the merge
-//! limit in documents (`[batch] max_changes`, and the sink's
-//! [`write_limit`](sink::Sink::write_limit)), never splitting an item. So a
-//! burst over many indexes goes out in writes of about a batch, as with one
-//! lane per sink, and several small items of one lane go out together
-//! (#397). A lone item on a quiet engine is written at once.
+//! is ready, live with live and backfill with backfill, small lanes with
+//! small lanes and the others with the others: the first item as above, then
+//! the others of its class, up to the merge limit in documents (`[batch]
+//! max_changes`, and the sink's [`write_limit`](sink::Sink::write_limit)),
+//! never splitting an item. A write of large lanes takes them a lane at a
+//! time from the first's lane on; a write of small lanes takes the oldest
+//! item first, and two small items always fit, so the oldest small item
+//! waiting is in the next small write its lane may join. So a burst over
+//! many indexes goes out in writes of about a batch, as with one lane per
+//! sink, and several small items of one lane go out together (#397); and a
+//! small lane's write, which returns only when its slowest part does, never
+//! carries another index's bulk (#548): the small lanes of a burst share one
+//! request, not one each. A lone item on a quiet engine is written at once.
 //!
 //! **The merge wait.** With several lanes, a live item ready while a write
 //! is out waits for the writes out to return, so it goes out in one write
@@ -56,7 +68,9 @@
 //! default), counted from when the item became ready and from when the
 //! youngest write out was sent, whichever ends first: a write out longer
 //! than the bound is not waited for, so a stalled or slow lane holds no
-//! other index's writes past it. Backfill is never held (with a backfill
+//! other index's writes past it. A small lane's item waits only for a write
+//! of small lanes: one that becomes ready while a bulk is out starts at once
+//! (#548). Backfill is never held (with a backfill
 //! item waiting nothing is), nor is anything on an ordered sink, one lane, or
 //! without merging. The slot cap and a quiet lane's one item still apply.
 //!
@@ -164,6 +178,44 @@ use crate::policy::FailurePolicy;
 /// The most items the window holds waiting per lane, to find admissible
 /// items behind blocked ones and live items behind backfill.
 const LOOKAHEAD: usize = 32;
+
+/// The most documents a lane may have waiting in the window and still be a
+/// small lane, written apart from the others and before them (#548). On a
+/// single-node OpenSearch a caught-up write of one index took the same 9 to
+/// 10 ms from 1 to 32 documents, 12 ms at 64 and 16 ms at 256, and a write
+/// of 13 indexes 34 to 38 ms whatever it held; at 16 a lane is a sixteenth of
+/// a default write, and sixteen such lanes still fill one.
+const SMALL_LANE: usize = 16;
+
+/// Of the write starts a small and a large lane both wanted, how many until
+/// one goes to a large lane.
+const LARGE_EVERY: u64 = 4;
+
+/// When the merge wait of each class of lane ends, if it is held.
+#[derive(Clone, Copy, Default)]
+struct Holds {
+    small: Option<Instant>,
+    large: Option<Instant>,
+    /// Every waiting item the wait applies to is held.
+    all: bool,
+}
+
+impl Holds {
+    fn soonest(self) -> Option<Instant> {
+        match (self.small, self.large) {
+            (Some(small), Some(large)) => Some(small.min(large)),
+            (small, large) => small.or(large),
+        }
+    }
+}
+
+/// The window indexes of the next write, and whether it is a write of small
+/// lanes.
+#[derive(Default)]
+struct Pick {
+    items: Vec<usize>,
+    small: bool,
+}
 
 /// A delivered item waiting in the window.
 struct Queued {
@@ -275,6 +327,9 @@ struct Flight {
     probe: Option<usize>,
     /// The fresh build the probe writes in its item's place (F5).
     substitute: Option<Box<Substituted>>,
+    /// Every part came from a small lane: the writes a small lane's item is
+    /// held for.
+    small: bool,
 }
 
 /// Why a lane parked on a seed the sink refused because the generation it
@@ -299,6 +354,14 @@ fn retire_blocked_reason(new: &str, old: &str, block: &str, deletable: bool) -> 
 
 /// A held item to acknowledge: its handle, lane, receive order and build.
 type HeldAck = (Box<dyn AckHandle>, usize, u64, Option<u64>);
+
+/// What a write is, beside its parts: see [`Flight`]'s fields.
+struct Role {
+    work: Work,
+    probe: Option<usize>,
+    substitute: Option<Box<Substituted>>,
+    small: bool,
+}
 
 /// A fresh build written in a parked item's place: its delivery, its build
 /// number and its documents' ids (what it supersedes once it lands, F9).
@@ -490,7 +553,10 @@ pub(super) struct Run<'a> {
     next_seq: u64,
     /// Grants both kinds could take; every fourth goes to backfill.
     contested: u64,
-    /// The lane whose turn is next among lanes with a candidate.
+    /// Grants a small and a large lane could both take; every fourth goes to
+    /// the large one.
+    preferred: u64,
+    /// The lane whose turn is next among large lanes with a candidate.
     turn: usize,
     failure: Option<EngineError>,
     /// The lanes the failure is blamed on, none for one no lane caused.
@@ -611,6 +677,7 @@ impl<'a> Run<'a> {
             next_flight: 0,
             next_seq: 0,
             contested: 0,
+            preferred: 0,
             turn: 0,
             failure: None,
             failed_lanes: Vec::new(),
@@ -1631,10 +1698,15 @@ impl<'a> Run<'a> {
                 }
                 continue;
             }
-            if self.holds_for_merge() {
+            let holds = self.merge_holds(Instant::now());
+            self.hold_until = holds.soonest();
+            if holds.all {
                 return Ok(());
             }
-            let mut picked = self.pick();
+            let Pick {
+                items: mut picked,
+                small,
+            } = self.pick(holds);
             if picked.is_empty() {
                 return Ok(());
             }
@@ -1700,66 +1772,119 @@ impl<'a> Run<'a> {
                 })
                 .collect();
             caught_up.dedup();
-            if let Some(landed) = self.launch(parts, envelopes, work, caught_up, probe, None) {
+            let role = Role {
+                work,
+                probe,
+                substitute: None,
+                small,
+            };
+            if let Some(landed) = self.launch(parts, envelopes, caught_up, role) {
                 self.landed(landed).await?;
             }
         }
         Ok(())
     }
 
-    /// Whether the live items waiting are held for the writes out, so they go
+    /// How long the live items waiting are held for the writes out, so they go
     /// out merged with what else is ready once those return. Only while every
     /// waiting item is live (backfill is never held), on a merging, unordered
     /// sink with several lanes, and only for a write out shorter than the
-    /// merge wait: a stalled or slow write is not waited for. The hold ends
-    /// when the oldest waiting item has waited the merge wait, or when every
-    /// write out reaches that age, whichever comes first; a write returning
-    /// ends it sooner, when nothing younger is out.
-    fn holds_for_merge(&mut self) -> bool {
-        self.hold_until = self.merge_hold(Instant::now());
-        self.hold_until.is_some()
-    }
-
-    fn merge_hold(&self, now: Instant) -> Option<Instant> {
+    /// merge wait: a stalled or slow write is not waited for. A small lane's
+    /// items are held only for a write of small lanes, the others for any
+    /// write. A hold ends when its oldest waiting item has waited the merge
+    /// wait, or when every write it waits for reaches that age, whichever
+    /// comes first; a write returning ends it sooner, when nothing younger
+    /// is out.
+    fn merge_holds(&self, now: Instant) -> Holds {
         let bound = self.engine.merge_wait;
-        if bound.is_zero() || self.lanes.len() < 2 || self.ordered() || self.merge_limit() < 2 {
-            return None;
+        if bound.is_zero()
+            || self.lanes.len() < 2
+            || self.flying.is_empty()
+            || self.ordered()
+            || self.merge_limit() < 2
+        {
+            return Holds::default();
         }
-        let oldest_ready = if self.unhealthy == 0 {
+        if self.unhealthy == 0 {
             if self.backfill_waiting > 0 || self.live_waiting == 0 {
-                return None;
+                return Holds::default();
             }
-            self.window
-                .iter()
-                .filter(|queued| matches!(queued.item, Queue::Batch { .. }))
-                .map(|queued| queued.ready_at)
-                .min()?
-        } else {
+        } else if (0..self.lanes.len())
+            .any(|lane| !self.lane_open(lane) && self.grantable(lane, now))
+        {
             // A parked lane's items wait for its probe, not for a merge: they
             // neither hold nor end a hold, and a due probe is never held.
-            if (0..self.lanes.len()).any(|lane| !self.lane_open(lane) && self.grantable(lane, now))
-            {
-                return None;
+            return Holds::default();
+        }
+        let small = self.small_lanes();
+        let mut oldest_small: Option<Instant> = None;
+        let mut oldest_large: Option<Instant> = None;
+        for queued in &self.window {
+            if self.unhealthy > 0 && !self.lane_open(queued.lane) {
+                continue;
             }
-            let mut oldest: Option<Instant> = None;
-            for queued in self
-                .window
-                .iter()
-                .filter(|queued| self.lane_open(queued.lane))
-            {
-                match &queued.item {
-                    Queue::Batch { batch, .. } if batch.position.is_none() => return None,
-                    Queue::Batch { .. } => {
-                        oldest = Some(oldest.map_or(queued.ready_at, |at| at.min(queued.ready_at)));
-                    }
-                    Queue::Complete { .. } => {}
+            match &queued.item {
+                Queue::Batch { batch, .. } if batch.position.is_none() => return Holds::default(),
+                Queue::Batch { .. } => {
+                    let oldest = if small.get(queued.lane).copied().unwrap_or(false) {
+                        &mut oldest_small
+                    } else {
+                        &mut oldest_large
+                    };
+                    *oldest = Some(oldest.map_or(queued.ready_at, |at| at.min(queued.ready_at)));
                 }
+                Queue::Complete { .. } => {}
             }
-            oldest?
+        }
+        let until = |oldest_ready: Option<Instant>, only_small: bool| {
+            let youngest_write = self
+                .flying
+                .iter()
+                .filter(|(_, flight)| flight.small || !only_small)
+                .map(|(_, flight)| flight.started)
+                .max()?;
+            let until = oldest_ready?.min(youngest_write) + bound;
+            (now < until).then_some(until)
         };
-        let youngest_write = self.flying.iter().map(|(_, flight)| flight.started).max()?;
-        let until = oldest_ready.min(youngest_write) + bound;
-        (now < until).then_some(until)
+        let holds = Holds {
+            small: until(oldest_small, true),
+            large: until(oldest_large, false),
+            all: false,
+        };
+        Holds {
+            all: (oldest_small.is_some() || oldest_large.is_some())
+                && (oldest_small.is_none() || holds.small.is_some())
+                && (oldest_large.is_none() || holds.large.is_some()),
+            ..holds
+        }
+    }
+
+    /// The documents each lane has waiting in the window.
+    fn waiting_documents(&self) -> Vec<usize> {
+        let mut waiting = vec![0usize; self.lanes.len()];
+        for queued in &self.window {
+            if let (Queue::Batch { batch, .. }, Some(documents)) =
+                (&queued.item, waiting.get_mut(queued.lane))
+            {
+                *documents += batch.envelopes.len();
+            }
+        }
+        waiting
+    }
+
+    /// The most documents a small lane has waiting: [`SMALL_LANE`], and half
+    /// a write, so two small items always fit in one.
+    fn small_most(&self) -> usize {
+        SMALL_LANE.min(self.merge_limit() / 2)
+    }
+
+    /// Which lanes are small: few documents waiting in the window.
+    fn small_lanes(&self) -> Vec<bool> {
+        let most = self.small_most();
+        self.waiting_documents()
+            .into_iter()
+            .map(|documents| documents <= most)
+            .collect()
     }
 
     /// The window index of a `SnapshotComplete` with nothing before it on its
@@ -1792,10 +1917,11 @@ impl<'a> Run<'a> {
     /// The window indexes of the next write, in window order, if one item is
     /// admissible: the item lanes' turns and live-first choose, then every
     /// other admissible item of the same kind that fits, lanes in turn, up to
-    /// the merge limit in documents. Merging takes what is ready; the merge
-    /// wait, if any, has already been decided. An ordered sink, and a lane
-    /// behind a failed run's barrier, write one item alone.
-    fn pick(&mut self) -> Vec<usize> {
+    /// the merge limit in documents: a small lane first and only with small
+    /// lanes, the others in turn and only with each other. Merging takes what
+    /// is ready and not held by `holds`. An ordered sink, and a lane behind a
+    /// failed run's barrier, write one item alone.
+    fn pick(&mut self, holds: Holds) -> Pick {
         // One lane, nothing in flight, one kind waiting: no contest, no turn
         // to take, so the front is the pick. Unless another item could join it
         // in the write, nothing needs hashing, as with one item per write.
@@ -1815,7 +1941,10 @@ impl<'a> Run<'a> {
             )
             && !self.could_join_the_front()
         {
-            return vec![0];
+            return Pick {
+                items: vec![0],
+                small: false,
+            };
         }
         // Every admissible live and backfill item of each lane, in window
         // order. Two lanes never share a document, so only a lane's own earlier
@@ -1898,7 +2027,28 @@ impl<'a> Run<'a> {
             }
             (true, false) => &live,
             (false, true) => &backfill,
-            (false, false) => return Vec::new(),
+            (false, false) => return Pick::default(),
+        };
+        let waiting = self.waiting_documents();
+        let most = self.small_most();
+        let is_small = |lane: usize| {
+            waiting
+                .get(lane)
+                .is_some_and(|documents| *documents <= most)
+        };
+        let free = |lane: usize| {
+            if is_small(lane) {
+                holds.small.is_none()
+            } else {
+                holds.large.is_none()
+            }
+        };
+        let front = |lane: usize| {
+            candidates
+                .get(lane)
+                .and_then(|list| list.first())
+                .copied()
+                .filter(|_| free(lane))
         };
         let first = if ordered {
             // The live front with the lowest position; a backfill front in
@@ -1916,21 +2066,48 @@ impl<'a> Run<'a> {
                     _ => (None, u64::MAX),
                 })
         } else {
-            // Lanes take turns: the first lane with a candidate at or after
-            // the one whose turn it is.
-            (0..lanes)
-                .map(|offset| (self.turn + offset) % lanes)
-                .find_map(|lane| candidates.get(lane).and_then(|list| list.first()).copied())
+            // The small lane with the fewest documents waiting, its oldest
+            // item; among the others lanes take turns: the first with a
+            // candidate at or after the one whose turn it is.
+            let small = (0..lanes)
+                .filter(|lane| is_small(*lane))
+                .filter_map(|lane| {
+                    front(lane).map(|at| (waiting.get(lane).copied().unwrap_or(0), at))
+                })
+                .min()
+                .map(|(_, at)| at);
+            let turn = self.turn;
+            let large = (0..lanes)
+                .map(|offset| (turn + offset) % lanes)
+                .filter(|lane| !is_small(*lane))
+                .find_map(front);
+            match (small, large) {
+                (Some(small), Some(large)) => {
+                    self.preferred += 1;
+                    if self.preferred.is_multiple_of(LARGE_EVERY) {
+                        Some(large)
+                    } else {
+                        Some(small)
+                    }
+                }
+                (small, large) => small.or(large),
+            }
         };
         let Some(first) = first else {
-            return Vec::new();
+            return Pick::default();
         };
         let Some(first_lane) = self.window.get(first).map(|queued| queued.lane) else {
-            return Vec::new();
+            return Pick::default();
         };
-        self.turn = (first_lane + 1) % lanes.max(1);
+        let small = is_small(first_lane);
+        if !small {
+            self.turn = (first_lane + 1) % lanes.max(1);
+        }
         if ordered || self.in_lane_order(first_lane) {
-            return vec![first];
+            return Pick {
+                items: vec![first],
+                small,
+            };
         }
         let limit = self.merge_limit();
         let size = |at: usize| match self.window.get(at) {
@@ -1942,15 +2119,23 @@ impl<'a> Run<'a> {
         };
         let mut picked = vec![first];
         let mut documents = size(first);
-        // The other candidates, a lane at a time from the first's lane on,
-        // one item per lane per round, each lane in window order. A write is
-        // as slow as its slowest part, so lanes merge only while none of them
-        // has a write out (it may be stuck): a lane with one writes alone,
-        // several of its own items at most.
+        // The other candidates of the first's class, one item per lane per
+        // round, each lane in window order: large lanes a lane at a time from
+        // the first's on, small lanes the one with the oldest item first. A
+        // write is as slow as its slowest part, so lanes merge only while
+        // none of them has a write out (it may be stuck): a lane with one
+        // writes alone, several of its own items at most.
         let alone = self.lane_writes(first_lane) > 0;
-        let mut queues: Vec<std::collections::VecDeque<usize>> = (0..lanes)
+        let mut others: Vec<usize> = (1..lanes)
             .map(|offset| (first_lane + offset) % lanes)
-            .filter(|lane| *lane == first_lane || (!alone && self.lane_writes(*lane) == 0))
+            .filter(|lane| !alone && is_small(*lane) == small && free(*lane))
+            .filter(|lane| self.lane_writes(*lane) == 0)
+            .collect();
+        if small {
+            others.sort_by_key(|lane| front(*lane));
+        }
+        let mut queues: Vec<std::collections::VecDeque<usize>> = std::iter::once(first_lane)
+            .chain(others)
             .filter(|lane| !self.in_lane_order(*lane))
             .filter_map(|lane| candidates.get(lane))
             .map(|list| list.iter().copied().filter(|at| *at != first).collect())
@@ -1967,7 +2152,10 @@ impl<'a> Run<'a> {
                 }
             }
         }
-        picked
+        Pick {
+            items: picked,
+            small,
+        }
     }
 
     /// Whether another waiting item could join the front item in one write:
@@ -2002,10 +2190,8 @@ impl<'a> Run<'a> {
         &mut self,
         parts: Vec<Part>,
         envelopes: Vec<Arc<[Envelope]>>,
-        work: Work,
         caught_up: Vec<usize>,
-        probe: Option<usize>,
-        substitute: Option<Box<Substituted>>,
+        role: Role,
     ) -> Option<Landed> {
         let flight = self.next_flight;
         self.next_flight += 1;
@@ -2021,11 +2207,12 @@ impl<'a> Run<'a> {
             flight,
             Flight {
                 parts,
-                work,
+                work: role.work,
                 started: Instant::now(),
                 caught_up: covers_below,
-                probe,
-                substitute,
+                probe: role.probe,
+                substitute: role.substitute,
+                small: role.small,
             },
         ));
         let sink = &self.engine.sink;
@@ -3004,14 +3191,13 @@ impl<'a> Run<'a> {
                 .get(lane)
                 .is_some_and(|run| run.consumer.is_empty());
         let caught_up = if quiet { vec![lane] } else { Vec::new() };
-        if let Some(landed) = self.launch(
-            vec![part],
-            vec![envelopes],
+        let role = Role {
             work,
-            caught_up,
-            Some(lane),
-            Some(substituted),
-        ) {
+            probe: Some(lane),
+            substitute: Some(substituted),
+            small: false,
+        };
+        if let Some(landed) = self.launch(vec![part], vec![envelopes], caught_up, role) {
             self.landed(landed).await?;
         }
         Ok(())

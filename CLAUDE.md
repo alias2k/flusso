@@ -953,7 +953,7 @@ is the one concrete piece.
   `(index, s)` of each requesting sink; requests are one per index and coalesce by sink set. The sink
   engine (`writes.rs`'s `Run`) keeps per lane a consumer, its window, counts and barrier; admission is per
   lane (two lanes never share a document); `pick` takes live first, every fourth contested grant to
-  backfill, lanes taking turns (`turn`); an ordered sink writes the live front with the lowest position;
+  backfill, a small lane before the others (#548, below), the others taking turns (`turn`); an ordered sink writes the live front with the lowest position;
   `SnapshotComplete` is a barrier on its own lane only, and its `mark_seeded` runs as a flight holding a
   write slot (seeds of several lanes at once, beside other lanes' writes; the lane blocked until it
   returns; a failed seed fails the run like a write; guards: `tests::seeding`); after a failed run only the failed lanes
@@ -988,12 +988,25 @@ is the one concrete piece.
   has nothing else waiting. A barrier lane and an ordered sink write one item alone. Guards:
   `tests::merge`, and `tests::concurrent`'s seeded schedule run with merging off and on (its other
   tests keep one item per write: `Rig::new` sets `with_write_documents(1)`).
-  **The merge wait** (`merge_hold`): with several lanes, a live item ready while a write is out waits
+  **The merge wait** (`merge_holds`): with several lanes, a live item ready while a write is out waits
   for the writes out, then goes out merged; bounded hard by `SinkEngine::with_merge_wait` (the daemon
   passes `[batch] max_delay`, 50 ms) from the earlier of the oldest waiting item's ready time and the
   youngest write out's send time, so a stalled or slow lane holds no other index past it. Nothing is
   held while a backfill item waits, nor on an ordered sink, one lane, or without merging; the slot cap
   and a quiet lane's one item are unchanged (stage-7 §14; guards: `tests::wait`).
+  **A small lane is written apart and first (#548).** A lane with at most `SMALL_LANE` (16)
+  documents waiting in the window, and at most half a write (`small_most`, so two small items always
+  fit), is small, judged at each grant from the window (`waiting_documents`; no counter, since a
+  superseded build shrinks a waiting item). `pick` takes the small lane with the fewest documents
+  waiting, its oldest item, before any large lane; large lanes keep taking turns (`turn` moves only on
+  a large pick), and every fourth start a small and a large lane both wanted (`preferred`,
+  `LARGE_EVERY`) goes to the large lane in turn, so each of `G` large lanes with an admissible item
+  starts within `4·G` such starts. A write holds one class only: small lanes merge with small lanes,
+  oldest item first, large with large as before, so a small lane's write never returns with another
+  index's bulk, and a burst's small lanes still share one request. `merge_holds` holds a small lane's
+  item only for a write of small lanes (`Flight.small`), the others for any write. Nothing reads who
+  waits on a fence. Slots, the lane cap, admission, caught-up and `on_error` are unchanged. Guards:
+  `tests::small`.
 
 - **At-least-once via write-then-ack and `Progress` (ADR 0012 stage 6).** A position describes
   itself: `kernel::Position { seq, fence_before, confirm_before, confirm_through }`, the stamps the
@@ -1803,7 +1816,7 @@ is the one concrete piece.
   receive order, unacknowledged (`writes.rs`'s `put_back`), so the lane's marks, fences and the slot
   stay where they are (`Progress::pinned_by` names it); the other parts land. A **parked** lane
   (refused, blocked) is not granted, takes nothing more from its lane, and its items neither hold
-  nor end a merge wait (`merge_hold`); when its backoff is due (`health.rs`'s `LaneState` on the
+  nor end a merge wait (`merge_holds`); when its backoff is due (`health.rs`'s `LaneState` on the
   engine's `Backoff`, `SinkEngine::with_backoff`, the daemon's `[backoff]`; reset only by that lane's
   probe landing) its front item is written alone (a **probe**, `Flight.probe`):
   landed, the lane opens; held again, the backoff doubles; a write `Err` fails the run as before. A
