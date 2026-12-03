@@ -1000,6 +1000,38 @@ fn every_fourth_grant_past_an_older_waiter_goes_to_the_oldest() {
     assert!(matches!(fourth.try_grant(), Asked::Granted(..)));
 }
 
+/// G4′ beside G6: a root waiter never takes room an older waiter the
+/// limit refused is waiting for. After a release too small for the older
+/// one, the root waiter is offered nothing until the older one was asked
+/// again, and then only what G6 leaves a waiter behind.
+#[test]
+fn a_root_waiter_takes_no_room_an_older_refused_waiter_waits_for() {
+    let budget = Arc::new(Budget::new(64 * KIB));
+    let _users = held(&budget, "users", 36);
+    let _orders = held(&budget, "orders", 8);
+    let other = held(&budget, "items", 4);
+    let gate = Gate::new(2, Arc::clone(&budget));
+    let mut older = gate.join(Work::Live, vec![(index("users"), 24 * KIB)]);
+    assert!(matches!(older.try_grant(), Asked::Refused(_)));
+    let mut root = gate.join(Work::Live, vec![(index("orders"), 8 * KIB)]);
+    root.set_first(true);
+    assert!(
+        matches!(root.try_grant(), Asked::Refused(_)),
+        "behind users: no room by the limit"
+    );
+
+    drop(other);
+    assert!(
+        matches!(root.try_grant(), Asked::NotNow(_)),
+        "4 KiB came back, short of users' 24: orders is not offered them first"
+    );
+    assert!(matches!(older.try_grant(), Asked::Refused(_)));
+    assert!(
+        matches!(root.try_grant(), Asked::Refused(_)),
+        "users was asked again and still waits: orders reserves behind it"
+    );
+}
+
 /// G4′ beside G4: the kinds are decided first, so every fourth contested
 /// grant is still the backfill waiter's, whatever the live line holds.
 #[test]

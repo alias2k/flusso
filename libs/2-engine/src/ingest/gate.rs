@@ -29,8 +29,12 @@
 //!   the builds of the indexes that embed the row. Every fourth time such a
 //!   waiter stands behind an older eligible one, the permit goes to the
 //!   oldest instead, so a steady stream of root changes can't starve the
-//!   rest. Only eligible waiters are passed: G5 and G6 are read in line
-//!   order, as before.
+//!   rest. Budget standing stays in line order: a waiter is "behind" (G6)
+//!   by its place in the line whichever waiter is asked first, and a root
+//!   waiter passes neither an ineligible waiter's claim (it is behind it) nor
+//!   an older waiter still holding a refusal by the limit, of any generation,
+//!   until that one was asked again: room a release brought is offered to
+//!   the waiter that waited for it first.
 //! - **G5.** The gate's own budget is asked at grant, under the gate's lock
 //!   (gate, then budget): refused, the waiter keeps its place, becomes
 //!   ineligible, and the permit goes on. The gate makes every refusal itself,
@@ -207,12 +211,17 @@ impl State {
                     eligible,
                     behind,
                     first: waiting.first,
+                    claims: waiting.refused.is_some_and(|refusal| refusal.by_limit),
                 })
             })
     }
 
     /// The oldest eligible waiter of `work`'s line, and the oldest eligible
-    /// one whose batch holds a root change when that is another (G4′).
+    /// one whose batch holds a root change when that is another (G4′). No
+    /// waiter is passed while it holds a refusal by the limit, of any
+    /// generation: the room a release brought is its to be asked for first
+    /// (G6), and once asked it is granted, refused again (the root waiter is
+    /// then behind it) or refused by its share (passed).
     fn fronts(&self, work: Work, now: u64) -> (Option<u64>, Option<u64>) {
         let mut oldest = None;
         let mut first = None;
@@ -225,6 +234,9 @@ impl State {
                 break;
             }
             oldest.get_or_insert(standing.id);
+            if standing.claims {
+                break;
+            }
         }
         match oldest {
             None => (first, None),
@@ -300,6 +312,8 @@ struct Standing {
     eligible: bool,
     behind: bool,
     first: bool,
+    /// It holds a refusal by the limit, current or not.
+    claims: bool,
 }
 
 /// A waiter in a line ([`Gate::join`]): dropped before its grant, it leaves
