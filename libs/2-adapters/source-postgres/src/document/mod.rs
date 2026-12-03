@@ -1224,25 +1224,6 @@ impl PgDocumentBuilder {
         Ok(ids)
     }
 
-    /// [`resolve_change`](Self::resolve_change) with its links read back.
-    async fn resolve_within(
-        &self,
-        scope: Option<ResolveScope>,
-        table: &TableName,
-        key: &RowKey,
-        before: Option<&RowImage>,
-        after: Option<&RowImage>,
-    ) -> Result<Vec<DocumentId>> {
-        let mut links = RootLinks::default();
-        let ids = self
-            .resolve_change(table, key, before, after, scope, &mut links)
-            .await?;
-        if links.is_empty() {
-            return Ok(ids);
-        }
-        self.with_root_keys(ids, links).await
-    }
-
     /// `ids` plus the documents `links` name, read back as the root rows' own
     /// keys, deduplicated. Only for a change with links: `ids` alone are
     /// already unique, one set per index.
@@ -1499,7 +1480,14 @@ impl DocumentBuilder for PgDocumentBuilder {
         before: Option<&RowImage>,
         after: Option<&RowImage>,
     ) -> Result<Vec<DocumentId>> {
-        self.resolve_within(None, table, key, before, after).await
+        let mut links = RootLinks::default();
+        let ids = self
+            .resolve_change(table, key, before, after, None, &mut links)
+            .await?;
+        if links.is_empty() {
+            return Ok(ids);
+        }
+        self.with_root_keys(ids, links).await
     }
 
     async fn resolve_scope(
@@ -1510,8 +1498,14 @@ impl DocumentBuilder for PgDocumentBuilder {
         before: Option<&RowImage>,
         after: Option<&RowImage>,
     ) -> Result<Vec<DocumentId>> {
-        self.resolve_within(Some(scope), table, key, before, after)
-            .await
+        let mut links = RootLinks::default();
+        let ids = self
+            .resolve_change(table, key, before, after, Some(scope), &mut links)
+            .await?;
+        if links.is_empty() {
+            return Ok(ids);
+        }
+        self.with_root_keys(ids, links).await
     }
 
     #[tracing::instrument(
