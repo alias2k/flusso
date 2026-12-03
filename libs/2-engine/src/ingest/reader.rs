@@ -88,10 +88,11 @@ pub(super) struct Run {
     /// [`Stage::Resolve`](crate::Stage::Resolve) once it closed the idle
     /// wait before it, so the two are reported in the order they happened.
     pub(super) resolved: Duration,
-    /// One of its changes is to the builder's index's own root table: its
-    /// documents are what a writer reads back, so its build goes ahead of
-    /// other indexes' at the gate (G4′). Never set with one builder.
-    pub(super) own: bool,
+    /// The read number of its newest change on the builder's index's own
+    /// root table: that row's document is what a writer reads back, so the
+    /// builds that take the index's documents through it go ahead of other
+    /// indexes' at the gate (G4′). Never set with one builder.
+    pub(super) own: Option<u64>,
 }
 
 impl Run {
@@ -559,8 +560,9 @@ struct Reading<'a> {
     /// With several builders, each one's slice of the run: the changes that
     /// touched its index, with their read numbers.
     slices: Vec<Vec<(Position, Instant, u64)>>,
-    /// Which slices hold a change of their index's own root table.
-    own: Vec<bool>,
+    /// Per slice, the read number of its newest change on its index's own
+    /// root table.
+    own: Vec<Option<u64>>,
     counted: u64,
     uncounted: usize,
     deadline: Instant,
@@ -588,7 +590,7 @@ impl Reader {
             counted: self.progress.changes_read(),
             changes: Vec::new(),
             slices: vec![Vec::new(); builders],
-            own: vec![false; builders],
+            own: vec![None; builders],
             uncounted: 0,
             deadline: Instant::now(),
         };
@@ -759,7 +761,7 @@ impl Reader {
                 if let Some(own) = reading.own.get_mut(queue)
                     && self.roots.get(queue).and_then(Option::as_ref) == Some(event.table())
                 {
-                    *own = true;
+                    *own = Some(read);
                 }
             }
         }
@@ -793,7 +795,7 @@ impl Reader {
                 changes,
                 read,
                 resolved,
-                own: false,
+                own: None,
             };
             self.hand(0, run);
             return;
@@ -802,16 +804,17 @@ impl Reader {
         // no index reports its own.
         let mut resolved = Some(resolved);
         let mut ahead = false;
-        for own in [true, false] {
+        for first in [true, false] {
             for at in 0..reading.slices.len() {
-                if reading.own.get(at).copied().unwrap_or(false) != own {
+                let own = reading.own.get(at).copied().flatten();
+                if own.is_some() != first {
                     continue;
                 }
                 let Some(slice) = reading.slices.get_mut(at).filter(|slice| !slice.is_empty())
                 else {
                     continue;
                 };
-                if !own && std::mem::take(&mut ahead) {
+                if !first && std::mem::take(&mut ahead) {
                     polled_once().await;
                 }
                 let changes = std::mem::take(slice);
@@ -825,10 +828,10 @@ impl Reader {
                     own,
                 };
                 self.hand(at, run);
-                ahead |= own;
+                ahead |= first;
             }
         }
-        reading.own.fill(false);
+        reading.own.fill(None);
         if let Some(resolved) = resolved {
             self.observer.on_stage(
                 crate::observer::StageTiming::new(crate::observer::Stage::Resolve, resolved)

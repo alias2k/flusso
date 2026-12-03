@@ -2,10 +2,10 @@
 //! embed the row (issue #547): a writer reads its own row back from the
 //! root index, and that read must not wait for the fan-out.
 //!
-//! `users` is the root index; every other index embeds a `users` row. Builds
-//! of the embedding indexes wait on a semaphore the test feeds, so "the
-//! fan-out is still building" is a state the test holds for as long as it
-//! likes. Every wait is bounded.
+//! `users` is the root index (a test may name more); every other index embeds
+//! a root row. Builds of the embedding indexes wait on a semaphore the test
+//! feeds, so "the fan-out is still building" is a state the test holds for
+//! as long as it likes. Every wait is bounded.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -31,12 +31,14 @@ fn index(name: &str) -> IndexName {
     IndexName::try_new(name).unwrap()
 }
 
-/// A change to `users` row `k` resolves to the `users` document `k` and to
-/// [`FAN`] documents of every embedding index; one to `embedded` to the
-/// embedding indexes' documents alone. A build of an embedding index waits
-/// for one permit of `fan_out`.
+/// A change to row `k` of a root index's table resolves to that index's
+/// document `k` and to [`FAN`] documents of every embedding index; one to
+/// `only_<index>` to that embedding index's documents alone; one to any
+/// other table to every embedding index's. A build of an embedding index
+/// waits for one permit of `fan_out`.
 #[derive(Debug)]
 struct Embedding {
+    roots: Vec<IndexName>,
     embedding: Vec<IndexName>,
     fan_out: Semaphore,
     events: Mutex<Vec<String>>,
@@ -44,7 +46,12 @@ struct Embedding {
 
 impl Embedding {
     fn new(embedding: &[&str]) -> Arc<Self> {
+        Self::with_roots(&["users"], embedding)
+    }
+
+    fn with_roots(roots: &[&str], embedding: &[&str]) -> Arc<Self> {
         Arc::new(Self {
+            roots: roots.iter().map(|name| index(name)).collect(),
             embedding: embedding.iter().map(|name| index(name)).collect(),
             fan_out: Semaphore::new(0),
             events: Mutex::default(),
@@ -53,9 +60,13 @@ impl Embedding {
 
     fn indexes(&self) -> Vec<IndexName> {
         let mut indexes = self.embedding.clone();
-        indexes.push(users());
+        indexes.extend(self.roots.iter().cloned());
         indexes.sort();
         indexes
+    }
+
+    fn events(&self) -> Vec<String> {
+        self.events.lock().unwrap().clone()
     }
 
     /// How many builds of an embedding index started, and how many ended.
@@ -84,13 +95,17 @@ impl DocumentBuilder for Embedding {
             return Ok(Vec::new());
         };
         let mut ids = Vec::new();
-        if table.as_ref() == "users" {
+        if let Some(root) = self.roots.iter().find(|root| root.as_ref() == table.as_ref()) {
             ids.push(DocumentId {
-                index: users(),
+                index: root.clone(),
                 key: row(*k),
             });
         }
+        let only = table.as_ref().strip_prefix("only_");
         for index in &self.embedding {
+            if only.is_some_and(|only| only != index.as_ref()) {
+                continue;
+            }
             ids.extend((0..FAN).map(|i| DocumentId {
                 index: index.clone(),
                 key: row(k * 100 + i),
@@ -107,7 +122,7 @@ impl DocumentBuilder for Embedding {
     }
 
     async fn build_many(&self, ids: &[DocumentId]) -> source::Result<Vec<Document>> {
-        let embedding = ids.first().filter(|id| id.index != users());
+        let embedding = ids.first().filter(|id| self.embedding.contains(&id.index));
         if let Some(id) = embedding {
             self.events
                 .lock()
@@ -401,4 +416,122 @@ async fn a_run_that_dies_between_two_parts_redelivers_every_part() {
         .unwrap()
         .unwrap();
     sink_task.abort();
+}
+
+/// The priority reaches the root change and no further. `max_changes` caps a
+/// build at [`FAN`] documents, so a run holding a change of `orders`' own
+/// table and a later change that only fans out is taken in two builds: the
+/// first, the root change's documents, goes ahead of `zones`, which waited
+/// longer; what it left, the later change's documents, waits behind `zones`.
+#[tokio::test(start_paused = true)]
+async fn what_a_take_leaves_past_the_root_change_waits_its_turn() {
+    let documents = Embedding::new(&["accounts", "orders", "zones"]);
+    let sink = Gated::holding_id("none");
+    let stop = Stop::new();
+    let running = start_observed(
+        documents.indexes(),
+        vec![change("only_accounts", 1)],
+        FAN as usize,
+        Arc::clone(&documents) as Arc<dyn DocumentBuilder>,
+        Arc::clone(&sink) as Arc<dyn Sink>,
+        &stop,
+        Arc::new(crate::NoopObserver),
+        1,
+    )
+    .await;
+    wait_for(|| documents.fan_out_builds() == (1, 0)).await;
+    running.feed.send(change("only_zones", 2)).await.unwrap();
+    wait_for(|| running.progress.changes_read() == 2).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    running.feed.send(change("orders", 3)).await.unwrap();
+    running.feed.send(change("embedded", 4)).await.unwrap();
+    wait_for(|| running.progress.changes_read() == 4).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    documents.fan_out.add_permits(1);
+    wait_for(|| documents.fan_out_builds() == (2, 1)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    documents.fan_out.add_permits(1);
+    wait_for(|| documents.fan_out_builds() == (3, 2)).await;
+    assert_eq!(
+        documents.events(),
+        [
+            "start accounts",
+            "built accounts",
+            "start orders",
+            "built orders",
+            "start zones"
+        ],
+        "orders' root change passes zones; what its build left does not"
+    );
+
+    documents.fan_out.add_permits(64);
+    wait_for(|| running.progress.committed(&primary()) == 4).await;
+    stop.request();
+    tokio::time::timeout(Duration::from_secs(5), running.run)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    running.sink.abort();
+}
+
+/// Four root indexes change while an embedding index's build holds the one
+/// permit and the other embedding index waits in the line: three root builds
+/// go ahead of it, the fourth permit is the older waiter's, and the last root
+/// index's document lands only after that build.
+#[tokio::test(start_paused = true)]
+async fn the_fourth_permit_past_an_older_waiter_is_the_older_waiters() {
+    let roots = ["users", "vendors", "wallets", "zones"];
+    let documents = Embedding::with_roots(&roots, &["accounts", "orders"]);
+    let sink = Gated::holding_id("none");
+    let stop = Stop::new();
+    let running = start_observed(
+        documents.indexes(),
+        vec![change("embedded", 1)],
+        256,
+        Arc::clone(&documents) as Arc<dyn DocumentBuilder>,
+        Arc::clone(&sink) as Arc<dyn Sink>,
+        &stop,
+        Arc::new(crate::NoopObserver),
+        1,
+    )
+    .await;
+    wait_for(|| documents.fan_out_builds() == (1, 0)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let written = || {
+        roots
+            .iter()
+            .filter(|root| !sink.written(root).is_empty())
+            .count()
+    };
+
+    for (at, root) in roots.iter().enumerate() {
+        running.feed.send(change(root, 2 + at as i64)).await.unwrap();
+    }
+    wait_for(|| running.progress.changes_read() == 5).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(written(), 0, "the one permit is out");
+
+    documents.fan_out.add_permits(1);
+    wait_for(|| documents.fan_out_builds() == (2, 1)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        written(),
+        3,
+        "three root builds passed the older waiter, the fourth permit was its: {:?}",
+        documents.events()
+    );
+
+    documents.fan_out.add_permits(64);
+    wait_for(|| written() == 4).await;
+    wait_for(|| running.progress.committed(&primary()) == 5).await;
+    stop.request();
+    tokio::time::timeout(Duration::from_secs(5), running.run)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    running.sink.abort();
 }

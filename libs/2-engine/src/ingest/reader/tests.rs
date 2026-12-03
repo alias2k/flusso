@@ -1340,7 +1340,7 @@ async fn the_index_whose_root_table_changed_is_handed_its_slice_a_poll_ahead() {
     assert!(futures::poll!(reading.as_mut()).is_pending());
     let to_users = received(&mut users_runs);
     assert_eq!(to_users.len(), 1);
-    assert!(to_users.iter().all(|run| run.own));
+    assert!(to_users.iter().all(|run| run.own == Some(2)));
     assert!(
         received(&mut orders_runs).is_empty(),
         "orders only embeds the row: its slice waits a poll"
@@ -1351,7 +1351,7 @@ async fn the_index_whose_root_table_changed_is_handed_its_slice_a_poll_ahead() {
     assert!(futures::poll!(reading.as_mut()).is_pending());
     let to_orders = received(&mut orders_runs);
     assert_eq!(to_orders.len(), 1);
-    assert!(to_orders.iter().all(|run| !run.own));
+    assert!(to_orders.iter().all(|run| run.own.is_none()));
     assert!(received(&mut users_runs).is_empty());
 }
 
@@ -1367,5 +1367,5 @@ async fn a_run_touching_no_root_table_is_handed_over_at_once() {
         .chain(received(&mut users_runs))
         .collect();
     assert_eq!(handed.len(), 2);
-    assert!(handed.iter().all(|run| !run.own));
+    assert!(handed.iter().all(|run| run.own.is_none()));
 }

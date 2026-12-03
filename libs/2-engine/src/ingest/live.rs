@@ -36,6 +36,10 @@ pub(super) struct Runs {
     /// candidate never carries an older one, so its lanes' positions never
     /// go down (§3.10).
     floor: Option<Position>,
+    /// The read number of the newest change handed over that is on the
+    /// index's own root table ([`Run::own`]), until every document marked
+    /// through it is taken (G4′).
+    own: Option<u64>,
     max_changes: usize,
     max_delay: Duration,
     lead: Arc<Lead>,
@@ -60,9 +64,6 @@ pub(super) struct Candidate {
     /// It holds `max_changes` changes: a live build may start beside a
     /// running one.
     pub(super) full: bool,
-    /// A run it takes from holds a change of the index's own root table
-    /// ([`Run::own`]): its build goes ahead at the gate (G4′).
-    pub(super) own: bool,
     /// The queue position just past its last change: (run, change in run).
     end: Option<(usize, usize)>,
 }
@@ -81,7 +82,6 @@ impl Candidate {
             read: 0,
             changes: 0,
             full,
-            own: false,
             end: None,
         }
     }
@@ -103,6 +103,7 @@ impl Runs {
             last_grant: None,
             kept: None,
             floor: None,
+            own: None,
             max_changes: max_changes.max(1),
             max_delay,
             lead,
@@ -152,6 +153,22 @@ impl Runs {
         self.queued = 0;
         self.short = false;
         self.kept = None;
+        self.own = None;
+    }
+
+    /// The read number of the newest change of the index's own root table
+    /// among the runs handed over, while a batch may still go first for it
+    /// (G4′): takes are oldest first, so every document marked through that
+    /// change is taken before or with the root row's own.
+    pub(super) fn own(&mut self) -> Option<u64> {
+        self.drain();
+        self.own
+    }
+
+    /// Every document marked through the root change is taken: no batch
+    /// goes first for it any more.
+    pub(super) fn passed_own(&mut self) {
+        self.own = None;
     }
 
     /// The reader's next run, `None` once it ended. Not queued yet: the
@@ -166,6 +183,7 @@ impl Runs {
         self.observer
             .on_stage(StageTiming::new(Stage::Resolve, run.resolved).work(Work::Live));
         self.queued += run.changes.len();
+        self.own = self.own.max(run.own);
         self.queue.push_back(run);
     }
 
@@ -234,7 +252,6 @@ impl Runs {
         let closes = self.last_grant.map_or(first, |grant| grant.max(first)) + self.max_delay;
         let mut candidate: Option<Candidate> = None;
         let mut count = 0;
-        let mut own = false;
         'runs: for (at_run, run) in self.queue.iter().enumerate() {
             let skip = if at_run == 0 { self.taken } else { 0 };
             for (at_change, (position, read_at, read)) in run.changes.iter().enumerate().skip(skip)
@@ -243,13 +260,11 @@ impl Runs {
                     break 'runs;
                 }
                 count += 1;
-                own |= run.own;
                 candidate = Some(Candidate {
                     position: *position,
                     read: *read,
                     changes: count,
                     full: count == self.max_changes,
-                    own,
                     end: Some((at_run, at_change + 1)),
                 });
             }
@@ -353,7 +368,7 @@ mod tests {
             changes: vec![(Position::new(seq), Instant::now(), read)],
             read,
             resolved: Duration::ZERO,
-            own: false,
+            own: None,
         }
     }
 
@@ -395,10 +410,11 @@ mod tests {
         );
     }
 
-    /// G4′: a batch taking from a run that holds a change of the index's own
-    /// root table is `own`; the next batch, from other runs, isn't.
+    /// G4′: the newest root change handed over is what a batch may go first
+    /// for, until the builder took every document through it; entering the
+    /// fold forgets it with the runs.
     #[tokio::test(start_paused = true)]
-    async fn a_batch_is_own_while_it_takes_from_a_run_holding_a_root_change() {
+    async fn the_newest_root_change_handed_over_is_kept_until_passed() {
         let (sender, handed) = mpsc::unbounded_channel();
         let lead = Lead::new(
             MaxWaiting {
@@ -415,19 +431,31 @@ mod tests {
             Arc::new(NoopObserver),
         );
         sender.send(run(0, 1)).unwrap();
+        assert_eq!(runs.own(), None);
+        for (seq, read) in [(1, 2), (2, 3)] {
+            sender
+                .send(Run {
+                    own: Some(read),
+                    ..run(seq, read)
+                })
+                .unwrap();
+        }
+        sender.send(run(3, 4)).unwrap();
+        assert_eq!(runs.own(), Some(3));
+        let candidate = runs.candidate(true).unwrap();
+        runs.granted(candidate, false);
+        assert_eq!(runs.own(), Some(3), "a grant alone doesn't pass it");
+        runs.passed_own();
+        assert_eq!(runs.own(), None);
+
         sender
             .send(Run {
-                own: true,
-                ..run(1, 2)
+                own: Some(5),
+                ..run(4, 5)
             })
             .unwrap();
-        sender.send(run(2, 3)).unwrap();
-        let candidate = runs.candidate(true).unwrap();
-        assert_eq!(candidate.changes, 2);
-        assert!(candidate.own);
-        runs.granted(candidate, false);
-        let candidate = runs.candidate(true).unwrap();
-        assert_eq!(candidate.position, Position::new(2));
-        assert!(!candidate.own);
+        assert_eq!(runs.own(), Some(5));
+        runs.clear();
+        assert_eq!(runs.own(), None);
     }
 }
