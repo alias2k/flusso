@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use kernel::{IndexMapping, IndexName, TableName};
-use source::document::{Document, DocumentBuilder, DocumentId};
+use source::document::{Document, DocumentBuilder, DocumentId, ResolveScope};
 use source::{Result, RowImage, RowKey};
 
 use crate::Scripts;
@@ -85,6 +85,19 @@ impl DocumentBuilder for ScriptedBuilder {
         after: Option<&RowImage>,
     ) -> Result<Vec<DocumentId>> {
         self.inner.resolve(table, key, before, after).await
+    }
+
+    async fn resolve_scope(
+        &self,
+        scope: ResolveScope,
+        table: &TableName,
+        key: &RowKey,
+        before: Option<&RowImage>,
+        after: Option<&RowImage>,
+    ) -> Result<Vec<DocumentId>> {
+        self.inner
+            .resolve_scope(scope, table, key, before, after)
+            .await
     }
 
     async fn build(&self, id: &DocumentId) -> Result<Document> {

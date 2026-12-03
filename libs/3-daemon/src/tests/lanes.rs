@@ -30,7 +30,7 @@ impl Sink for Stalled {
 
 /// [`ScriptedSource`] whose position `n` covers source position `n + 1`.
 #[derive(Debug)]
-struct Placed(ScriptedSource);
+pub(super) struct Placed(pub(super) ScriptedSource);
 
 #[async_trait]
 impl ChangeCapture for Placed {
