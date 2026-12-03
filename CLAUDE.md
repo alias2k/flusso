@@ -919,6 +919,40 @@ is the one concrete piece.
   two-index seeds restart builders at random build failures and, in half of them, fail one whole run
   (a resolve) too.
 
+- **The index whose root table changed is built first (issue #547).** A change to one row fans out
+  to every index that embeds it, and each index's builder asks the shared gate for a permit; with
+  the permits taken by the embedding indexes, the row's own document (the one its writer reads
+  back, and fences on) waited in the live line behind them. `DocumentBuilder::root_tables` (default:
+  none, nothing goes first; Postgres: each index's `schema.table`; a decorator forwards it) names
+  each index's root table, read once per run. The reader marks a slice `Run.own` when one of its
+  changes is on its index's root table and, with two or more builders, hands those slices first,
+  then yields one poll (`reader.rs`'s `polled_once`) before handing the others; the marks, the read
+  count and `routed` still precede the first hand-over, so `Progress` (confirmation, fences, steps)
+  is unchanged. A batch taking from an own run is `Candidate.own` → `LiveCandidate.first` →
+  `Waiter::set_first`, and the gate's rule **G4′** offers a live permit to the first such waiter
+  ahead of older eligible live waiters, every fourth grant made past an older waiter
+  (`OLDEST_EVERY`, counted in `State.passed` only while one is passed) going to the oldest; G4
+  (live or backfill) is decided first, G5/G6's budget standing is still read in line order, and a
+  rebuild or a backlog take is never first. Order per lane and per document is untouched: only
+  which index's build starts first moves. Parts of one change still land per index: a position is
+  confirmed, and a fence on every index passes, only once every index's part landed, and a run
+  that dies between two parts rebuilds what its `Progress` holds unbuilt from the replay. Under
+  `on_error = "stop"` a failed build of one index publishes nothing of that index (it restarts
+  alone, slice 8) while other indexes' parts of the same change may already have landed; the
+  change stays unconfirmed until the failed index's part lands. Not done: the reader still resolves
+  a whole change for every index before handing any slice, so the root index waits for the
+  change's reverse lookups. One index pays nothing (no slices, no line). Guards: `tests::roots`
+  (`a_root_tables_document_lands_while_the_documents_embedding_it_still_build`,
+  `a_freed_permit_goes_to_the_root_tables_build_ahead_of_older_waiters`,
+  `a_run_that_dies_between_two_parts_redelivers_every_part`), `gate::tests`'
+  `a_root_waiter_goes_ahead_of_older_live_waiters`,
+  `a_waiter_no_longer_holding_a_root_change_keeps_its_place`,
+  `every_fourth_grant_past_an_older_waiter_goes_to_the_oldest`,
+  `a_root_waiter_takes_no_turn_from_backfill`, `reader::tests`'
+  `the_index_whose_root_table_changed_is_handed_its_slice_a_poll_ahead` and
+  `a_run_touching_no_root_table_is_handed_over_at_once`, `live::tests`'
+  `a_batch_is_own_while_it_takes_from_a_run_holding_a_root_change`.
+
 - **One lane per `(index, sink)` (ADR 0012 stage 7).** `stream::LaneKey { index, sink }`; the daemon
   builds every enabled index × every sink (`Backends::stream(config, &[LaneKey])`), `Stream::lanes(sink)`
   is a sink engine's set. Publish (`ingest/commit.rs`) groups a built batch by index (`group_by_index`, one
