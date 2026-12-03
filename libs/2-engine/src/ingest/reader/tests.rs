@@ -14,6 +14,7 @@ use source::document::Document;
 use stream::LaneKey;
 
 use super::*;
+use crate::Level;
 use crate::ingest::together::together;
 use crate::observer::ReaderBound;
 use crate::observer::{NoopObserver, Observer};
@@ -1396,4 +1397,455 @@ async fn a_builder_that_folded_during_the_yield_is_handed_no_slice() {
             "orders folded since the marks (still folding: {stays}): its backlog holds them"
         );
     }
+}
+
+/// A source that splits a resolve by scope (issue #547): a change touches
+/// its key's document in `orders` and in `users`; the root scope is the
+/// index named after the changed table, the rest is the other. Each `Rest`
+/// lookup waits for a permit of `rest`; the one for `fail_at` fails.
+#[derive(Debug)]
+struct Split {
+    rest: Arc<tokio::sync::Semaphore>,
+    fail_at: Option<i64>,
+    scoped: AtomicUsize,
+    whole: AtomicUsize,
+}
+
+impl Split {
+    fn new(permits: usize) -> Arc<Self> {
+        Arc::new(Self {
+            rest: Arc::new(tokio::sync::Semaphore::new(permits)),
+            fail_at: None,
+            scoped: AtomicUsize::new(0),
+            whole: AtomicUsize::new(0),
+        })
+    }
+
+    fn document(index: IndexName, key: &RowKey) -> DocumentId {
+        DocumentId {
+            index,
+            key: key.clone(),
+        }
+    }
+}
+
+#[async_trait]
+impl DocumentBuilder for Split {
+    async fn resolve(
+        &self,
+        _: &TableName,
+        key: &RowKey,
+        _: Option<&source::RowImage>,
+        _: Option<&source::RowImage>,
+    ) -> source::Result<Vec<DocumentId>> {
+        self.whole.fetch_add(1, Ordering::Relaxed);
+        Ok(vec![
+            Self::document(orders(), key),
+            Self::document(users(), key),
+        ])
+    }
+
+    async fn resolve_scope(
+        &self,
+        scope: ResolveScope,
+        table: &TableName,
+        key: &RowKey,
+        _: Option<&source::RowImage>,
+        _: Option<&source::RowImage>,
+    ) -> source::Result<Vec<DocumentId>> {
+        self.scoped.fetch_add(1, Ordering::Relaxed);
+        let root = IndexName::try_new(table.as_ref()).unwrap();
+        let other = if root == users() { orders() } else { users() };
+        match scope {
+            ResolveScope::Roots => Ok(vec![Self::document(root, key)]),
+            ResolveScope::Rest => {
+                self.rest.acquire().await.unwrap().forget();
+                if self.fail_at == Some(id_of(key)) {
+                    return Err(source::SourceError::Query("the lookup failed".into()));
+                }
+                Ok(vec![Self::document(other, key)])
+            }
+        }
+    }
+
+    async fn build(&self, id: &DocumentId) -> source::Result<Document> {
+        Ok(Document::Delete { id: id.clone() })
+    }
+
+    fn backfill_indexes(&self) -> Vec<IndexName> {
+        Vec::new()
+    }
+
+    async fn last_key(&self, _: &IndexName) -> source::Result<Option<RowKey>> {
+        Ok(None)
+    }
+
+    async fn keys(
+        &self,
+        _: &IndexName,
+        _: Option<&RowKey>,
+        _: &RowKey,
+        _: usize,
+    ) -> source::Result<Vec<RowKey>> {
+        Ok(Vec::new())
+    }
+}
+
+fn change_on(table: &str, id: i64) -> source::Result<LiveChange> {
+    Ok((
+        Position::new(id as u64),
+        ChangeEvent::Upsert {
+            table: TableName::try_new(table).unwrap(),
+            key: key(id),
+            before: None,
+            after: None,
+        },
+    ))
+}
+
+fn open_stream(changes: Vec<source::Result<LiveChange>>) -> LiveStream {
+    Box::pin(futures::stream::iter(changes).chain(futures::stream::pending()))
+}
+
+/// A reader over `orders` (queue 0) and `users` (queue 1), each index
+/// rooted at the table of its name, resolving through `split`.
+#[allow(clippy::type_complexity)]
+fn reader_of_split(
+    split: &Arc<Split>,
+    max: MaxWaiting,
+) -> (
+    Reader,
+    mpsc::UnboundedReceiver<Run>,
+    mpsc::UnboundedReceiver<Run>,
+) {
+    let table = |name: &str| Some(TableName::try_new(name).unwrap());
+    let (mut reader, orders_runs, users_runs) =
+        reader_of_both(vec![table("orders"), table("users")]);
+    reader.resolver = Arc::clone(split) as Arc<dyn DocumentBuilder>;
+    reader.lead = Lead::over(max, 0, 2);
+    (reader, orders_runs, users_runs)
+}
+
+fn primary() -> SinkName {
+    SinkName::try_new("primary").unwrap()
+}
+
+/// Issue #547: the changed row's own document is marked and its slice
+/// handed over before the lookups for the indexes that embed the row have
+/// answered. Nothing else of the run exists yet: the other index's
+/// documents are not marked, the change is not counted and not routed, so
+/// no frontier and no quiet lane answers for it.
+#[tokio::test(start_paused = true)]
+async fn a_root_tables_document_is_handed_over_before_the_rest_is_resolved() {
+    let split = Split::new(0);
+    let (reader, mut orders_runs, mut users_runs) = reader_of_split(&split, plenty());
+    let progress = Arc::clone(&reader.progress);
+    let mut reading = std::pin::pin!(reader.run(open_stream(vec![change_on("users", 5)])));
+
+    assert!(futures::poll!(reading.as_mut()).is_pending());
+    let to_users = received(&mut users_runs);
+    assert_eq!(to_users.len(), 1, "the row's own index has its slice");
+    assert_eq!(to_users[0].own, Some(1));
+    assert_eq!(to_users[0].changes.len(), 1);
+    assert_eq!(progress.waiting_on(&users()), 1);
+    assert!(received(&mut orders_runs).is_empty());
+    assert_eq!(progress.waiting_on(&orders()), 0, "not looked up yet");
+    assert_eq!(
+        progress.changes_read(),
+        0,
+        "counted with the run's last mark"
+    );
+    assert_eq!(progress.frontier(&users()), 0);
+    assert_eq!(progress.frontier(&orders()), 0);
+    assert_eq!(progress.committed(&primary()), 0);
+    assert_eq!(
+        progress.lane(&LaneKey::new(orders(), primary()), Level::Applied),
+        Some(Landed::Idle),
+        "nothing routed: the embedding index's lane answers for no change"
+    );
+
+    split.rest.add_permits(1);
+    assert!(futures::poll!(reading.as_mut()).is_pending());
+    assert_eq!(progress.waiting_on(&orders()), 1);
+    assert_eq!(progress.changes_read(), 1);
+    assert!(
+        received(&mut orders_runs).is_empty(),
+        "the embedding index's slice waits a poll, as before"
+    );
+    assert!(futures::poll!(reading.as_mut()).is_pending());
+    let to_orders = received(&mut orders_runs);
+    assert_eq!(to_orders.len(), 1);
+    assert_eq!(to_orders[0].own, None);
+    assert!(received(&mut users_runs).is_empty(), "handed once");
+    assert_eq!(split.whole.load(Ordering::Relaxed), 0);
+    assert_eq!(split.scoped.load(Ordering::Relaxed), 2);
+}
+
+/// A table that is the root of one index and a relation of the other. An
+/// earlier change of the run reached `users` through a relation; when a
+/// later change is to the `users` table itself, the earlier document is
+/// marked with, and handed in the same slice as, the root document: an
+/// index's documents are marked in read order, so its lane's newest
+/// position and its frontier never name a change before one still unmarked.
+#[tokio::test(start_paused = true)]
+async fn an_earlier_change_of_the_index_is_marked_with_its_root_document() {
+    let split = Split::new(0);
+    let (reader, mut orders_runs, mut users_runs) = reader_of_split(&split, plenty());
+    let progress = Arc::clone(&reader.progress);
+    let mut reading = std::pin::pin!(reader.run(open_stream(vec![
+        change_on("orders", 1),
+        change_on("users", 2),
+        change_on("orders", 3),
+    ])));
+
+    assert!(futures::poll!(reading.as_mut()).is_pending());
+    let to_orders = received(&mut orders_runs);
+    assert_eq!(to_orders.len(), 1);
+    assert_eq!(to_orders[0].own, Some(1));
+    assert!(received(&mut users_runs).is_empty());
+    assert_eq!(progress.waiting_on(&users()), 0);
+
+    split.rest.add_permits(1);
+    assert!(futures::poll!(reading.as_mut()).is_pending());
+    let to_users = received(&mut users_runs);
+    assert_eq!(to_users.len(), 1);
+    assert_eq!(to_users[0].own, Some(2));
+    assert_eq!(
+        to_users[0]
+            .changes
+            .iter()
+            .map(|(_, _, read)| *read)
+            .collect::<Vec<_>>(),
+        [1, 2],
+        "the earlier change that reached users rides the root change's slice"
+    );
+    assert_eq!(
+        progress.waiting_on(&users()),
+        2,
+        "both marked, oldest first"
+    );
+    assert_eq!(
+        progress.oldest_unbuilt(&users()),
+        Some(1),
+        "the earlier change's document is not left behind the root document"
+    );
+    assert_eq!(progress.changes_read(), 0);
+
+    split.rest.add_permits(2);
+    assert!(futures::poll!(reading.as_mut()).is_pending());
+    assert_eq!(progress.changes_read(), 3);
+    assert!(futures::poll!(reading.as_mut()).is_pending());
+    let runs: Vec<Run> = received(&mut orders_runs);
+    let reads: Vec<Vec<u64>> = runs
+        .iter()
+        .map(|run| run.changes.iter().map(|(_, _, read)| *read).collect())
+        .collect();
+    assert_eq!(
+        reads,
+        [vec![2, 3]],
+        "what users' change touched of orders rides orders' own next change, in read order"
+    );
+    assert_eq!(runs[0].own, Some(3));
+    let last: Vec<Vec<u64>> = received(&mut users_runs)
+        .iter()
+        .map(|run| run.changes.iter().map(|(_, _, read)| *read).collect())
+        .collect();
+    assert_eq!(last, [vec![3]]);
+    assert_eq!(progress.waiting_on(&orders()), 3);
+    assert_eq!(progress.waiting_on(&users()), 3);
+}
+
+/// A run cut between the two steps: the root document is marked and its
+/// slice handed, then the lookup for the embedding index fails. The change
+/// counts read and never marked, so no frontier and no catch-up passes it
+/// (`read_unmarked`), and the next run's `forget_all` caps every lane below
+/// it until the replay registers a step: nothing is committed past it.
+#[tokio::test(start_paused = true)]
+async fn a_run_cut_between_the_two_steps_counts_its_change_unmarked() {
+    let split = Arc::new(Split {
+        rest: Arc::new(tokio::sync::Semaphore::new(8)),
+        fail_at: Some(2),
+        scoped: AtomicUsize::new(0),
+        whole: AtomicUsize::new(0),
+    });
+    let (reader, mut orders_runs, mut users_runs) = reader_of_split(&split, plenty());
+    let progress = Arc::clone(&reader.progress);
+    let outcome = tokio::time::timeout(
+        LIMIT,
+        reader.run(open_stream(vec![
+            change_on("orders", 1),
+            change_on("users", 2),
+            change_on("users", 3),
+        ])),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(outcome, Err(EngineError::Source(_))));
+
+    assert_eq!(
+        received(&mut users_runs).len(),
+        1,
+        "the root slice went out"
+    );
+    assert_eq!(received(&mut orders_runs).len(), 1);
+    assert_eq!(progress.waiting_on(&users()), 2);
+    assert_eq!(progress.waiting_on(&orders()), 1);
+    assert_eq!(
+        progress.changes_read(),
+        2,
+        "both changes read count as read"
+    );
+    assert_eq!(progress.frontier(&users()), 0);
+    assert_eq!(progress.frontier(&orders()), 0);
+
+    // The root documents are built and land all the same.
+    for index in [users(), orders()] {
+        let lane = LaneKey::new(index.clone(), primary());
+        let taken = progress
+            .take_through(&index, Position::new(2), &|_| false)
+            .unwrap();
+        let steps = progress.close_steps([(index.clone(), taken.frontier)]);
+        let key = progress.next_key(&index).unwrap();
+        progress.published_build(
+            &lane,
+            key,
+            taken.oldest,
+            Position::new(2),
+            taken.token,
+            steps[&index],
+        );
+        progress.release(&index, taken.token);
+        progress.applied(&lane, key);
+    }
+    assert_eq!(
+        progress.committed(&primary()),
+        0,
+        "the cut change is unbuilt for the index whose lookup failed"
+    );
+
+    progress.forget_all();
+    assert_eq!(progress.committed(&primary()), 0);
+    assert_eq!(progress.waiting(), 0, "the replay marks them again");
+}
+
+/// The lead counts a half-marked run as what it is: the root document
+/// waits, so its index reaches its cap; the change is not counted yet, and
+/// a queue whose oldest change is past the count is ahead by none.
+#[tokio::test(start_paused = true)]
+async fn the_lead_counts_a_root_document_marked_ahead_of_its_run() {
+    let split = Split::new(0);
+    let max = MaxWaiting {
+        per_index: 1,
+        total: 1000,
+    };
+    let (reader, _orders_runs, _users_runs) = reader_of_split(&split, max);
+    let progress = Arc::clone(&reader.progress);
+    let lead = Arc::clone(&reader.lead);
+    let mut reading = std::pin::pin!(reader.run(open_stream(vec![change_on("users", 5)])));
+    assert!(futures::poll!(reading.as_mut()).is_pending());
+
+    assert_eq!(
+        lead.reached_by(&progress),
+        Some((ReaderBound::PerIndex, None)),
+        "users has a document waiting, at its cap of one"
+    );
+    let roomy = Lead::over(
+        MaxWaiting {
+            per_index: 1000,
+            total: 1,
+        },
+        0,
+        2,
+    );
+    roomy.routed(1, 1, 1);
+    assert_eq!(
+        roomy.reached_by(&progress).map(|(bound, _)| bound),
+        Some(ReaderBound::Total),
+        "one document waits in all"
+    );
+    let changes = Lead::over(
+        MaxWaiting {
+            per_index: 1000,
+            total: 1000,
+        },
+        0,
+        2,
+    );
+    changes.routed(1, 1, 1);
+    assert_eq!(
+        changes.reached_by(&progress),
+        None,
+        "a slice past the read count is no change read ahead"
+    );
+}
+
+/// A stop while the rest of a change is being looked up: the lookup ends,
+/// the run is marked, counted and handed over whole, and the reader ends
+/// (#371). No change is ever left with only its root scope resolved.
+#[tokio::test(start_paused = true)]
+async fn a_stop_between_the_two_steps_hands_over_the_whole_change() {
+    let split = Split::new(0);
+    let (reader, mut orders_runs, mut users_runs) = reader_of_split(&split, plenty());
+    let progress = Arc::clone(&reader.progress);
+    let stop = reader.stop.clone();
+    let mut task = ReaderTask::spawn(
+        reader,
+        open_stream(vec![change_on("users", 5), change_on("users", 6)]),
+    );
+    settle().await;
+    assert_eq!(received(&mut users_runs).len(), 1);
+    assert_eq!(progress.changes_read(), 0);
+
+    stop.request();
+    settle().await;
+    assert_eq!(
+        progress.changes_read(),
+        0,
+        "the lookup is not cut by the stop"
+    );
+    split.rest.add_permits(8);
+    let ended = tokio::time::timeout(LIMIT, task.join())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!ended.stream_ended);
+    assert_eq!(progress.changes_read(), 1, "nothing read after the stop");
+    assert_eq!(progress.waiting_on(&users()), 1);
+    assert_eq!(progress.waiting_on(&orders()), 1);
+    assert_eq!(received(&mut orders_runs).len(), 1);
+    assert_eq!(
+        progress.lane(&LaneKey::new(orders(), primary()), Level::Applied),
+        Some(Landed::Before(Position::new(5)))
+    );
+}
+
+/// One builder is handed every change and resolves each in one call: the
+/// split is never asked for.
+#[tokio::test(start_paused = true)]
+async fn one_builder_resolves_each_change_in_one_call() {
+    let split = Split::new(0);
+    let stop = Stop::new();
+    let progress = progress();
+    let (sender, mut runs) = mpsc::unbounded_channel();
+    let reader = Reader {
+        resolver: Arc::clone(&split) as Arc<dyn DocumentBuilder>,
+        progress: Arc::clone(&progress),
+        observer: Arc::new(NoopObserver),
+        stop,
+        batch: BatchPolicy {
+            max_changes: 10,
+            max_delay: Duration::from_secs(60),
+        },
+        lead: Lead::new(plenty(), 0),
+        runs: vec![(users(), sender)],
+        states: None,
+        roots: vec![Some(TableName::try_new("users").unwrap())],
+        handing: None,
+        checked: None,
+    };
+    let mut reading = std::pin::pin!(reader.run(open_stream(vec![change_on("users", 5)])));
+    assert!(futures::poll!(reading.as_mut()).is_pending());
+    assert_eq!(received(&mut runs).len(), 1);
+    assert_eq!(split.whole.load(Ordering::Relaxed), 1);
+    assert_eq!(split.scoped.load(Ordering::Relaxed), 0);
 }

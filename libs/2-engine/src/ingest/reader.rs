@@ -828,29 +828,27 @@ impl Reader {
     ) {
         // A change's documents come grouped by index: the builder is looked
         // up once per group, not per document.
-        let mut current: Option<(IndexName, Option<usize>)> = None;
+        let mut current: Option<usize> = None;
         for id in affected {
-            let queue = match &current {
-                Some((index, queue)) if *index == id.index => *queue,
-                _ => {
-                    let queue = self.runs.iter().position(|(index, _)| *index == id.index);
-                    if let Some(queue) = queue {
-                        if let Some(slice) = reading.slices.get_mut(queue)
-                            && slice.last().is_none_or(|(_, _, last)| *last != read)
-                        {
-                            slice.push((position, at, read));
-                        }
-                        if let Some(own) = reading.own.get_mut(queue)
-                            && self.roots.get(queue).and_then(Option::as_ref) == Some(table)
-                        {
-                            *own = Some(read);
-                        }
+            let same = current
+                .and_then(|queue| self.runs.get(queue))
+                .is_some_and(|(index, _)| *index == id.index);
+            if !same {
+                current = self.runs.iter().position(|(index, _)| *index == id.index);
+                if let Some(queue) = current {
+                    if let Some(slice) = reading.slices.get_mut(queue)
+                        && slice.last().is_none_or(|(_, _, last)| *last != read)
+                    {
+                        slice.push((position, at, read));
                     }
-                    current = Some((id.index.clone(), queue));
-                    queue
+                    if let Some(own) = reading.own.get_mut(queue)
+                        && self.roots.get(queue).and_then(Option::as_ref) == Some(table)
+                    {
+                        *own = Some(read);
+                    }
                 }
-            };
-            if let Some(pending) = queue.and_then(|queue| reading.pending.get_mut(queue)) {
+            }
+            if let Some(pending) = current.and_then(|queue| reading.pending.get_mut(queue)) {
                 pending.push((id, position, read));
             }
         }

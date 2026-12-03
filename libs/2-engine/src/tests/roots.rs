@@ -7,6 +7,7 @@
 //! feeds, so "the fan-out is still building" is a state the test holds for
 //! as long as it likes. Every wait is bounded.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -15,7 +16,7 @@ use kernel::{IndexName, Position, TableName};
 use sink::Sink;
 use source::RowKey;
 use source::cdc::{ChangeCapture, Landed};
-use source::document::{Document, DocumentBuilder, DocumentId};
+use source::document::{Document, DocumentBuilder, DocumentId, ResolveScope};
 use stream::{LaneKey, Stream};
 use stream_channel::ChannelStream;
 use tokio::sync::{Semaphore, mpsc};
@@ -36,11 +37,18 @@ fn index(name: &str) -> IndexName {
 /// `only_<index>` to that embedding index's documents alone; one to any
 /// other table to every embedding index's. A build of an embedding index
 /// waits for one permit of `fan_out`.
+///
+/// It resolves by scope: the root scope is the document of the index named
+/// after the changed table, the rest every other document. A lookup of the
+/// rest of a root table's change waits for one permit of `lookups` (plenty
+/// unless a test holds them), and fails while `failing` counts down.
 #[derive(Debug)]
 struct Embedding {
     roots: Vec<IndexName>,
     embedding: Vec<IndexName>,
     fan_out: Semaphore,
+    lookups: Semaphore,
+    failing: AtomicUsize,
     events: Mutex<Vec<String>>,
 }
 
@@ -54,8 +62,17 @@ impl Embedding {
             roots: roots.iter().map(|name| index(name)).collect(),
             embedding: embedding.iter().map(|name| index(name)).collect(),
             fan_out: Semaphore::new(0),
+            lookups: Semaphore::new(1 << 20),
+            failing: AtomicUsize::new(0),
             events: Mutex::default(),
         })
+    }
+
+    /// Hold every lookup of the rest of a root table's change until the
+    /// test adds permits.
+    fn holding_lookups(self: Arc<Self>) -> Arc<Self> {
+        self.lookups.forget_permits(1 << 20);
+        self
     }
 
     fn indexes(&self) -> Vec<IndexName> {
@@ -114,6 +131,39 @@ impl DocumentBuilder for Embedding {
                 index: index.clone(),
                 key: row(k * 100 + i),
             }));
+        }
+        Ok(ids)
+    }
+
+    async fn resolve_scope(
+        &self,
+        scope: ResolveScope,
+        table: &TableName,
+        key: &RowKey,
+        before: Option<&source::RowImage>,
+        after: Option<&source::RowImage>,
+    ) -> source::Result<Vec<DocumentId>> {
+        let is_root = |id: &DocumentId| id.index.as_ref() == table.as_ref();
+        let mut ids = self.resolve(table, key, before, after).await?;
+        match scope {
+            ResolveScope::Roots => ids.retain(is_root),
+            ResolveScope::Rest => {
+                self.lookups
+                    .acquire()
+                    .await
+                    .map_err(|_| source::SourceError::Connection("closed".to_owned()))?
+                    .forget();
+                let fails = self
+                    .failing
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                        left.checked_sub(1)
+                    })
+                    .is_ok();
+                if fails {
+                    return Err(source::SourceError::Query("the lookup failed".to_owned()));
+                }
+                ids.retain(|id| !is_root(id));
+            }
         }
         Ok(ids)
     }
@@ -545,4 +595,232 @@ async fn the_fourth_permit_past_an_older_waiter_is_the_older_waiters() {
         .unwrap()
         .unwrap();
     running.sink.abort();
+}
+
+/// The changed row's own document is written before the indexes that embed
+/// the row are even looked up (issue #547): the lookups are held, every
+/// build has a permit. Only a fence on the root index passes the change;
+/// it is not counted read, not committed, not confirmed, and a fence on
+/// every index waits. Once the lookups answer, the rest is built and the
+/// change is confirmed.
+#[tokio::test(start_paused = true)]
+async fn a_root_tables_document_lands_before_the_rest_of_its_change_is_resolved() {
+    let documents = Embedding::new(&["accounts", "orders"]).holding_lookups();
+    documents.fan_out.add_permits(64);
+    let sink = Gated::holding_id("none");
+    let stop = Stop::new();
+    let running = start_observed(
+        documents.indexes(),
+        vec![change("users", 1)],
+        256,
+        Arc::clone(&documents) as Arc<dyn DocumentBuilder>,
+        Arc::clone(&sink) as Arc<dyn Sink>,
+        &stop,
+        Arc::new(crate::NoopObserver),
+        4,
+    )
+    .await;
+    wait_for(|| sink.written("users").len() == 1).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    assert_eq!(documents.fan_out_builds().0, 0, "nothing else is known yet");
+    assert_eq!(
+        running.progress.lane(&lane(users()), Level::Applied),
+        Some(Landed::Through(Position::new(0))),
+        "a fence on the root index passes the change"
+    );
+    let embedding = [index("accounts"), index("orders")];
+    for index in &embedding {
+        assert!(
+            !matches!(
+                running.progress.lane(&lane(index.clone()), Level::Applied),
+                Some(Landed::Through(_))
+            ),
+            "a fence on {index} passes a change not looked up for it"
+        );
+    }
+    let every: Vec<LaneKey> = documents.indexes().into_iter().map(lane).collect();
+    assert!(
+        !matches!(
+            running.progress.over(&every, Level::Applied),
+            Some(Landed::Through(_))
+        ),
+        "a fence on every index waits for the rest"
+    );
+    assert!(!matches!(running.progress.landed(), Landed::Through(_)));
+    assert_eq!(running.progress.changes_read(), 0);
+    assert_eq!(running.progress.committed(&primary()), 0);
+    assert_eq!(*running.confirmed.lock().unwrap(), Vec::<Position>::new());
+
+    documents.lookups.add_permits(8);
+    wait_for(|| running.progress.committed(&primary()) == 1).await;
+    assert_eq!(running.progress.landed(), Landed::Through(Position::new(0)));
+    wait_for(|| running.confirmed.lock().unwrap().last() == Some(&Position::new(0))).await;
+    assert_eq!(sink.written("users"), ["1"], "built once");
+    for name in ["accounts", "orders"] {
+        assert_eq!(sink.written(name).len(), FAN as usize, "{name}");
+    }
+    stop.request();
+    tokio::time::timeout(Duration::from_secs(5), running.run)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    running.sink.abort();
+}
+
+/// A stop while the rest of a change is still being looked up, its root
+/// document already written (#371): the lookup ends, the rest is built and
+/// published, every lane is drained, and only then is the change confirmed
+/// and the run over. Nothing is confirmed while the lookup is out.
+#[tokio::test(start_paused = true)]
+async fn a_stop_between_the_two_steps_publishes_the_rest_before_it_confirms() {
+    let documents = Embedding::new(&["accounts", "orders"]).holding_lookups();
+    documents.fan_out.add_permits(64);
+    let sink = Gated::holding_id("none");
+    let stop = Stop::new();
+    let mut running = start_observed(
+        documents.indexes(),
+        vec![change("users", 1)],
+        256,
+        Arc::clone(&documents) as Arc<dyn DocumentBuilder>,
+        Arc::clone(&sink) as Arc<dyn Sink>,
+        &stop,
+        Arc::new(crate::NoopObserver),
+        4,
+    )
+    .await;
+    wait_for(|| sink.written("users").len() == 1).await;
+    stop.request();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        futures::poll!(&mut running.run).is_pending(),
+        "the run ends only once the change is whole"
+    );
+    assert_eq!(*running.confirmed.lock().unwrap(), Vec::<Position>::new());
+
+    documents.lookups.add_permits(8);
+    tokio::time::timeout(Duration::from_secs(5), &mut running.run)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    for name in ["accounts", "orders"] {
+        assert_eq!(sink.written(name).len(), FAN as usize, "{name}");
+    }
+    assert_eq!(
+        running.confirmed.lock().unwrap().last(),
+        Some(&Position::new(0))
+    );
+    running.sink.abort();
+}
+
+/// The lookup for the embedding indexes fails after the root document was
+/// written. The run ends with the error; nothing was confirmed, and after
+/// the restart no fence on an embedding index, no fence on every index and
+/// no confirmation passes the change until it is read again. The replay
+/// resolves it whole: every part is built, the root document a second time,
+/// and only then is the change confirmed.
+#[tokio::test(start_paused = true)]
+async fn a_lookup_failing_after_the_root_document_landed_replays_the_whole_change() {
+    let documents = Embedding::new(&["accounts", "orders"]).holding_lookups();
+    documents.fan_out.add_permits(64);
+    documents.failing.store(1, Ordering::Relaxed);
+    let indexes = documents.indexes();
+    let primary = primary();
+    let stream = Arc::new(ChannelStream::over(64, indexes.clone(), [primary.clone()]));
+    let progress = Arc::new(crate::Progress::of(indexes.clone(), [primary.clone()]));
+    let sink = Gated::holding_id("none");
+    let engine = SinkEngine::new(
+        primary.clone(),
+        Arc::clone(&sink) as Arc<dyn Sink>,
+        Arc::clone(&stream) as Arc<dyn Stream>,
+        indexes.iter().cloned().map(index_mapping).collect(),
+        Arc::clone(&progress),
+    )
+    .with_writes(4);
+    engine
+        .stage(source::cdc::Continuity::Resumed)
+        .await
+        .unwrap();
+    let sink_task = tokio::spawn(async move {
+        let (_keep, mut control) = mpsc::channel::<SinkControl>(1);
+        engine.run(&mut control).await
+    });
+    let engine_over = |source: MockSource, stop: &Stop| {
+        IngestEngine::new(
+            Arc::new(source) as Arc<dyn ChangeCapture>,
+            Arc::clone(&documents) as Arc<dyn DocumentBuilder>,
+            Arc::clone(&stream) as Arc<dyn Stream>,
+            vec![primary.clone()],
+            Arc::clone(&progress),
+        )
+        .with_batch(BatchPolicy {
+            max_changes: 256,
+            max_delay: Duration::from_millis(10),
+        })
+        .with_builds(3)
+        .with_stop(stop.clone())
+    };
+
+    let (first, feed) = MockSource::fed();
+    let confirmed = Arc::clone(&first.confirmed);
+    feed.send(change("users", 1)).await.unwrap();
+    let first = engine_over(first, &Stop::new());
+    let run = tokio::spawn(async move { first.run().await });
+    wait_for(|| sink.written("users").len() == 1).await;
+    documents.lookups.add_permits(1 << 10);
+    let failed = tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(failed, Err(crate::EngineError::Source(_))),
+        "{failed:?}"
+    );
+    assert_eq!(*confirmed.lock().unwrap(), Vec::<Position>::new());
+    assert_eq!(progress.changes_read(), 1, "read, and never marked whole");
+    assert_eq!(progress.committed(&primary), 0);
+
+    let (second, replay) = MockSource::fed();
+    let confirmed = Arc::clone(&second.confirmed);
+    let stop = Stop::new();
+    let second = engine_over(second, &stop);
+    let run = tokio::spawn(async move { second.run().await });
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        *confirmed.lock().unwrap(),
+        Vec::<Position>::new(),
+        "the change was confirmed with the embedding indexes' documents never written"
+    );
+    assert_eq!(progress.committed(&primary), 0);
+    for name in ["accounts", "orders"] {
+        assert!(sink.written(name).is_empty(), "{name}");
+        for level in [Level::Applied, Level::Searchable] {
+            assert!(
+                !matches!(
+                    progress.lane(&lane(index(name)), level),
+                    Some(Landed::Through(_))
+                ),
+                "a {level:?} fence on {name} passes the change before its replay"
+            );
+        }
+    }
+    assert!(!matches!(progress.landed(), Landed::Through(_)));
+
+    replay.send(change("users", 1)).await.unwrap();
+    wait_for(|| confirmed.lock().unwrap().last() == Some(&Position::new(0))).await;
+    assert_eq!(sink.written("users"), ["1", "1"], "delivered again");
+    for name in ["accounts", "orders"] {
+        assert_eq!(sink.written(name).len(), FAN as usize, "{name}");
+    }
+    assert_eq!(progress.landed(), Landed::Through(Position::new(0)));
+    wait_for(|| progress.committed(&primary) == 2).await;
+    stop.request();
+    tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    sink_task.abort();
 }
