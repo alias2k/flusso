@@ -919,6 +919,62 @@ is the one concrete piece.
   two-index seeds restart builders at random build failures and, in half of them, fail one whole run
   (a resolve) too.
 
+- **The index whose root table changed is built first (issue #547; a part of it, see "Not done").**
+  A change to one row fans out to every index that embeds it, and each index's builder asks the
+  shared gate for a permit; with the permits taken by the embedding indexes, the row's own document
+  (the one its writer reads back, and fences on) waited in the live line behind them.
+  `DocumentBuilder::root_tables` (default: none, nothing goes first; Postgres: each index's
+  `IndexSchema.table`, the bare table name `resolve_change` compares a change's table with; a
+  decorator forwards it) names each index's root table, read once per run. The reader records per
+  slice the read number of its newest change on its index's root table (`Run.own`) and, with two or
+  more builders, hands those slices first, then yields one poll (`reader.rs`'s `polled_once`) before
+  handing the others; the marks, the read count and `routed` still precede the first hand-over, so
+  `Progress` (confirmation, fences, steps) is unchanged. **The yield is best effort**: a builder
+  woken for another reason is polled in the same pass, and the gate is what orders the builds. A
+  builder that entered or left the fold during the yield (`Lead::folds_counted`) is handed no slice:
+  its backlog took the documents, marked before the yield. **The priority reaches the root change
+  and no further**: `Runs.own` keeps the newest root change handed over, and a batch is
+  `LiveCandidate.first` (→ `Waiter::set_first`) only while a document of the index waits at or
+  before it (`commit.rs`'s `reaches_root_change`: `Progress::frontier(index) < read`; takes are
+  oldest first, so those are the takes that reach the root row's document, at most `max_changes`
+  documents each); what a capped take leaves past the root change, and later runs, go in line
+  order. Entering the fold forgets it (`Runs::clear`): a folding builder's backlog takes and a
+  rebuild are never first. A builder whose own live build is running asks for nothing but a full
+  batch, as before, so a root change read meanwhile joins the line when that build lands, behind
+  whoever the freed permit went to. The gate's rule **G4′** offers a live permit to the first such
+  waiter ahead of older eligible live waiters, every fourth grant made past an older waiter
+  (`OLDEST_EVERY`, counted in `State.passed` only while one is passed) going to the oldest; G4 (live
+  or backfill) is decided first. **Budget standing stays in line order**: a waiter is behind (G6) by
+  its place whichever is asked first, and a root waiter passes no older waiter the limit refused
+  the last time it was asked, whatever the generation and whatever its batch is now (a shrinking
+  estimate clears the refusal, not the claim), until that one was asked again (`gate.rs`'s `fronts`,
+  `Waiting.claims`), so room a release brought is offered first to the waiter that waited for it.
+  Order per lane and per document is untouched: only which index's build starts first moves. Parts
+  of one change still land per index: a position is confirmed, and a fence on every index passes,
+  only once every index's part landed, and a run that dies between two parts rebuilds what its
+  `Progress` holds unbuilt from the replay. Under `on_error = "stop"` a failed build of one index
+  publishes nothing of that index (it restarts alone, slice 8) while other indexes' parts of the
+  same change may already have landed; the change stays unconfirmed until the failed index's part
+  lands. **Not done**: the reader still resolves every change of a run for every index before it
+  hands any slice, so the root index waits for the run's reverse lookups. One index pays nothing
+  (no slices, no line). Guards: `tests::roots`
+  (`a_root_tables_document_lands_while_the_documents_embedding_it_still_build`,
+  `a_freed_permit_goes_to_the_root_tables_build_ahead_of_older_waiters`,
+  `what_a_take_leaves_past_the_root_change_waits_its_turn`,
+  `the_fourth_permit_past_an_older_waiter_is_the_older_waiters`,
+  `a_run_that_dies_between_two_parts_redelivers_every_part`: a permit per index, so it holds
+  before #547 too), `gate::tests`' `a_root_waiter_goes_ahead_of_older_live_waiters`,
+  `a_root_waiter_takes_no_room_an_older_refused_waiter_waits_for`,
+  `a_root_waiter_takes_no_room_an_older_waiter_whose_batch_shrank_waits_for`,
+  `a_shrunk_waiters_claim_ends_when_it_is_asked_again`,
+  `a_waiter_no_longer_holding_a_root_change_keeps_its_place`,
+  `every_fourth_grant_past_an_older_waiter_goes_to_the_oldest`,
+  `a_root_waiter_takes_no_turn_from_backfill`, `reader::tests`'
+  `the_index_whose_root_table_changed_is_handed_its_slice_a_poll_ahead`,
+  `a_run_touching_no_root_table_is_handed_over_at_once` and
+  `a_builder_that_folded_during_the_yield_is_handed_no_slice`, `live::tests`'
+  `the_newest_root_change_handed_over_is_kept_until_passed`.
+
 - **One lane per `(index, sink)` (ADR 0012 stage 7).** `stream::LaneKey { index, sink }`; the daemon
   builds every enabled index × every sink (`Backends::stream(config, &[LaneKey])`), `Stream::lanes(sink)`
   is a sink engine's set. Publish (`ingest/commit.rs`) groups a built batch by index (`group_by_index`, one

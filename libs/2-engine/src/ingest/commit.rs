@@ -63,7 +63,8 @@ impl IngestEngine {
             // taken. Its estimate counts distinct documents.
             // Beside a running live build only a full batch may start, so a
             // hand-over that can't fill one costs no walk.
-            let candidate = if builds.folding() {
+            let folding = builds.folding();
+            let candidate = if folding {
                 self.backlog(runs, builds)
             } else if builds.live_running() {
                 runs.full_candidate()
@@ -71,11 +72,13 @@ impl IngestEngine {
             } else {
                 runs.candidate(true)
             };
+            let first = candidate.is_some() && !folding && self.reaches_root_change(runs, builds);
             let live = candidate.and_then(|candidate| {
                 Some(LiveCandidate {
                     live: candidate,
                     documents: self.waiting(builds, candidate.position)?,
                     full: candidate.full,
+                    first,
                 })
             });
             let backfill = snapshot
@@ -240,6 +243,23 @@ impl IngestEngine {
         } else {
             usize::MAX
         }
+    }
+
+    /// Whether a document of the builder's index still waits at or before
+    /// the newest change of its own root table handed over (G4′). Takes are
+    /// oldest first, so those are the documents a build must take to reach
+    /// the root row's own; what waits past that change goes in line order.
+    fn reaches_root_change(&self, runs: &mut Runs, builds: &Builds) -> bool {
+        let Some(read) = runs.own() else {
+            return false;
+        };
+        let reaches = builds
+            .index()
+            .is_some_and(|index| self.progress.frontier(index) < read);
+        if !reaches {
+            runs.passed_own();
+        }
+        reaches
     }
 
     /// What the last grant's cap left waiting, as a full candidate while

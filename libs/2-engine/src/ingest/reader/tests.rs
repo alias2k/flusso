@@ -230,6 +230,7 @@ fn reader(
         lead: Arc::clone(&lead),
         runs: vec![(IndexName::try_new("users").unwrap(), sender)],
         states: None,
+        roots: Vec::new(),
         handing,
         checked: None,
     };
@@ -625,6 +626,7 @@ async fn a_take_at(point: Check) -> Vec<ReaderBound> {
             lead,
             runs: vec![(IndexName::try_new("users").unwrap(), sender)],
             states: None,
+            roots: Vec::new(),
             handing: None,
             checked: Some(checked),
         },
@@ -762,6 +764,7 @@ async fn an_untouched_index_is_handed_nothing() {
             lead: Lead::over(plenty(), 0, 2),
             runs: vec![(users(), to_users), (orders(), to_orders)],
             states: None,
+            roots: Vec::new(),
             handing: None,
             checked: None,
         },
@@ -1244,4 +1247,153 @@ fn the_lead_names_the_pending_cap_and_a_cap_per_index() {
         Some(ReaderBound::Pending),
         "four exempt documents: the pending cap"
     );
+}
+
+/// Resolves every change to one `orders` and one `users` document.
+#[derive(Debug)]
+struct Both;
+
+#[async_trait]
+impl DocumentBuilder for Both {
+    async fn resolve(
+        &self,
+        _: &TableName,
+        key: &RowKey,
+        _: Option<&source::RowImage>,
+        _: Option<&source::RowImage>,
+    ) -> source::Result<Vec<DocumentId>> {
+        Ok([orders(), users()]
+            .into_iter()
+            .map(|index| DocumentId {
+                index,
+                key: key.clone(),
+            })
+            .collect())
+    }
+
+    async fn build(&self, id: &DocumentId) -> source::Result<Document> {
+        Ok(Document::Delete { id: id.clone() })
+    }
+
+    fn backfill_indexes(&self) -> Vec<IndexName> {
+        Vec::new()
+    }
+
+    async fn last_key(&self, _: &IndexName) -> source::Result<Option<RowKey>> {
+        Ok(None)
+    }
+
+    async fn keys(
+        &self,
+        _: &IndexName,
+        _: Option<&RowKey>,
+        _: &RowKey,
+        _: usize,
+    ) -> source::Result<Vec<RowKey>> {
+        Ok(Vec::new())
+    }
+}
+
+/// A reader over `orders` (queue 0) and `users` (queue 1), every change (to
+/// the `users` table) touching both, with each index's root table `roots`.
+#[allow(clippy::type_complexity)]
+fn reader_of_both(
+    roots: Vec<Option<TableName>>,
+) -> (
+    Reader,
+    mpsc::UnboundedReceiver<Run>,
+    mpsc::UnboundedReceiver<Run>,
+) {
+    let (to_orders, orders_runs) = mpsc::unbounded_channel();
+    let (to_users, users_runs) = mpsc::unbounded_channel();
+    let reader = Reader {
+        resolver: Arc::new(Both),
+        progress: progress(),
+        observer: Arc::new(NoopObserver),
+        stop: Stop::new(),
+        batch: BatchPolicy {
+            max_changes: 10,
+            max_delay: Duration::from_secs(60),
+        },
+        lead: Lead::over(plenty(), 0, 2),
+        runs: vec![(orders(), to_orders), (users(), to_users)],
+        states: None,
+        roots,
+        handing: None,
+        checked: None,
+    };
+    (reader, orders_runs, users_runs)
+}
+
+/// Issue #547: the slice of the index whose own root table changed is
+/// handed over first, marked `own`, and the other index's only once the
+/// task's woken futures were polled: its builder asks the gate first. Every
+/// document of the run is marked before either.
+#[tokio::test(start_paused = true)]
+async fn the_index_whose_root_table_changed_is_handed_its_slice_a_poll_ahead() {
+    let table = |name: &str| Some(TableName::try_new(name).unwrap());
+    let (reader, mut orders_runs, mut users_runs) =
+        reader_of_both(vec![table("orders"), table("users")]);
+    let progress = Arc::clone(&reader.progress);
+    let mut reading = std::pin::pin!(reader.run(stream_of(&[0, 1], true)));
+
+    assert!(futures::poll!(reading.as_mut()).is_pending());
+    let to_users = received(&mut users_runs);
+    assert_eq!(to_users.len(), 1);
+    assert!(to_users.iter().all(|run| run.own == Some(2)));
+    assert!(
+        received(&mut orders_runs).is_empty(),
+        "orders only embeds the row: its slice waits a poll"
+    );
+    assert_eq!(progress.waiting_on(&orders()), 2, "marked all the same");
+    assert_eq!(progress.changes_read(), 2);
+
+    assert!(futures::poll!(reading.as_mut()).is_pending());
+    let to_orders = received(&mut orders_runs);
+    assert_eq!(to_orders.len(), 1);
+    assert!(to_orders.iter().all(|run| run.own.is_none()));
+    assert!(received(&mut users_runs).is_empty());
+}
+
+/// A run that changed no index's own root table (none known here) is handed
+/// over in one poll, as before.
+#[tokio::test(start_paused = true)]
+async fn a_run_touching_no_root_table_is_handed_over_at_once() {
+    let (reader, mut orders_runs, mut users_runs) = reader_of_both(Vec::new());
+    let mut reading = std::pin::pin!(reader.run(stream_of(&[0], true)));
+    assert!(futures::poll!(reading.as_mut()).is_pending());
+    let handed: Vec<Run> = received(&mut orders_runs)
+        .into_iter()
+        .chain(received(&mut users_runs))
+        .collect();
+    assert_eq!(handed.len(), 2);
+    assert!(handed.iter().all(|run| run.own.is_none()));
+}
+
+/// The yield before the other slices lets a folding builder run: it takes
+/// its backlog, the run's documents (marked before the yield) with it, and
+/// leaves the fold. Its slice is then not handed: every document of it is
+/// taken, and a slice would only queue changes with nothing left to build.
+#[tokio::test(start_paused = true)]
+async fn a_builder_that_folded_during_the_yield_is_handed_no_slice() {
+    let table = |name: &str| Some(TableName::try_new(name).unwrap());
+    for stays in [false, true] {
+        let (reader, mut orders_runs, mut users_runs) =
+            reader_of_both(vec![table("orders"), table("users")]);
+        let lead = Arc::clone(&reader.lead);
+        let mut reading = std::pin::pin!(reader.run(stream_of(&[0, 1], true)));
+
+        assert!(futures::poll!(reading.as_mut()).is_pending());
+        assert_eq!(received(&mut users_runs).len(), 1);
+        lead.fold(0, true);
+        if !stays {
+            lead.fold(0, false);
+        }
+
+        assert!(futures::poll!(reading.as_mut()).is_pending());
+        assert!(
+            received(&mut orders_runs).is_empty(),
+            "orders folded since the marks (still folding: {stays}): its backlog holds them"
+        );
+    }
 }
