@@ -112,6 +112,9 @@ struct World {
     faults: AtomicBool,
     /// How many lookups, builds and writes failed.
     failed: [AtomicUsize; 3],
+    /// How many changes a stop gave up with their own document already
+    /// written.
+    given_up_ahead: AtomicUsize,
     /// Per document, the newest change emitted that touches it, from one.
     stored: Arc<Mutex<HashMap<DocumentId, u64>>>,
     /// The stream being read, and the progress of the process reading it.
@@ -137,6 +140,9 @@ struct Reading {
     /// The run reading it was cut (a failed lookup, a stop): the changes it
     /// read count as read and never marked from then on.
     cut: bool,
+    /// The changes whose own document was written before they were resolved
+    /// whole.
+    ahead: Vec<u64>,
 }
 
 impl World {
@@ -421,6 +427,7 @@ impl Sink for Written {
             return Err(sink::SinkError::Write("the write failed".to_owned()));
         }
         let mut written = self.0.written.lock().unwrap();
+        let mut own_documents = Vec::new();
         for envelope in envelopes {
             let version = match &envelope.document {
                 Some(GenericValue::BigInt(version)) => *version as u64,
@@ -436,6 +443,18 @@ impl Sink for Written {
                 ));
             }
             *before = version;
+            let own = version
+                .checked_sub(1)
+                .and_then(|at| Some((at, self.0.script.get(at as usize)?)))
+                .filter(|(_, (event, _))| event.table().as_ref() == envelope.index.as_ref());
+            own_documents.extend(own.map(|(at, _)| at));
+        }
+        drop(written);
+        let mut reading = self.0.reading.lock().unwrap();
+        for at in own_documents {
+            if at >= reading.start + reading.whole && !reading.ahead.contains(&at) {
+                reading.ahead.push(at);
+            }
         }
         Ok(WriteReport::clean())
     }
@@ -469,6 +488,7 @@ fn world(seed: u64) -> Arc<World> {
         rng: Mutex::new(rng),
         faults: AtomicBool::new(true),
         failed: Default::default(),
+        given_up_ahead: AtomicUsize::new(0),
         stored: Arc::default(),
         reading: Arc::default(),
         progress: Mutex::new(None),
@@ -561,14 +581,21 @@ async fn process(world: &Arc<World>, stop: Stop, until: impl Future<Output = ()>
         .unwrap_or_else(|_| panic!("seed {}: the stop did not end", world.seed))
         .unwrap();
     world.check_lanes(&progress);
+    {
+        let reading = world.reading.lock().unwrap();
+        let whole = reading.start + reading.whole;
+        let given_up = reading.ahead.iter().filter(|at| **at >= whole).count();
+        world.given_up_ahead.fetch_add(given_up, Ordering::Relaxed);
+    }
     watch.abort();
     sink.abort();
     clean
 }
 
-/// One schedule; how many lookups, builds and writes failed in it, and how
-/// many processes were stopped before the last.
-async fn one_schedule(seed: u64) -> [usize; 4] {
+/// One schedule; how many lookups, builds and writes failed in it, how many
+/// processes were stopped before the last, and how many changes a stop gave
+/// up with their own document already written.
+async fn one_schedule(seed: u64) -> [usize; 5] {
     let world = world(seed);
     let last = world.script.len() as u64 - 1;
     let processes = world.draw(3);
@@ -631,6 +658,7 @@ async fn one_schedule(seed: u64) -> [usize; 4] {
         failed(BUILD),
         failed(WRITE),
         processes as usize,
+        world.given_up_ahead.load(Ordering::Relaxed),
     ]
 }
 
@@ -645,7 +673,7 @@ fn seeds() -> Vec<u64> {
 #[test]
 fn random_schedules_over_the_two_resolve_steps_confirm_and_fence_nothing_early() {
     let seeds = seeds();
-    let mut happened = [0; 4];
+    let mut happened = [0; 5];
     for seed in &seeds {
         let counts = super::super::paused_runtime().block_on(one_schedule(*seed));
         for (total, count) in happened.iter_mut().zip(counts) {
@@ -655,7 +683,8 @@ fn random_schedules_over_the_two_resolve_steps_confirm_and_fence_nothing_early()
     if seeds.len() > 1 {
         assert!(
             happened.iter().all(|count| *count > 0),
-            "failed lookups, builds, writes and stops: {happened:?}"
+            "failed lookups, builds, writes, stops, and changes a stop gave up with their own \
+             document written: {happened:?}"
         );
     }
 }

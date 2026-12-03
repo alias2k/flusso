@@ -977,13 +977,18 @@ is the one concrete piece.
   unmarked (`read_unmarked`: the count is still before them), `forget_all` caps every lane below
   them, and the replay resolves each whole, building the root documents again; while a `Rest`
   lookup keeps failing, every restart writes again the root documents of the changes read with
-  it (up to `max_changes` of them), the root index shows the new rows, the embedding indexes stay stale and confirmation is held (the lookup's failure is the
+  it (those of up to `max_changes` changes; one change names one per index rooted at its table), the root index shows the new rows, the embedding indexes stay stale and confirmation is held (the lookup's failure is the
   run's, with its backoff and `last_error`); (4) *a stop* costs at most the lookup in flight, as on
-  `main` (`read_run`'s stop check, `Reading::abandon`): the changes still owed theirs and the
+  `main` (`read_run` reads the stop before every lookup, of either scope, and gives a change taken past a group up with none; `Reading::abandon`): the changes still owed theirs and the
   peeked one are given up like a cut run's (read and unmarked, what was not marked dropped;
   the peeked one never captured), nothing is confirmed past them and the next start replays
   them, writing again the root documents that had gone ahead (so after a stop a restart can
-  rewrite up to `max_changes` root documents, where `main` rewrote none). At the run's end the remaining marks, the count and
+  rewrite the root documents of up to `max_changes` changes, where `main` rewrote none when the stop fell
+  between two transactions; when the last change resolved whole shares its transaction with a given-up
+  one, confirmation stays before that commit (`Positions`: `confirm_through` of a change that is not its
+  commit's last) and the whole transaction replays, embedding documents included, as on `main` for a
+  transaction a stop split). A wait at the lead before a run that keeps the last one's start is not
+  `Resolve` time. At the run's end the remaining marks, the count and
   `routed` come before the remaining slices; when a root slice went ahead the reader yields one
   poll first (`polled_once`), and a source that names root tables but answers nothing for `Roots`
   keeps #553's order (root slices first, at the run's end). **The yield is best effort**: a builder
@@ -1020,6 +1025,7 @@ is the one concrete piece.
   `tests::roots`' `a_root_tables_document_lands_before_the_rest_of_its_change_is_resolved`,
   `a_stop_between_the_two_steps_publishes_the_rest_before_it_confirms`,
   `a_stop_gives_up_the_changes_still_owed_a_lookup`,
+  `a_restart_after_a_stop_replays_the_changes_it_gave_up`,
   `a_lookup_failing_after_the_root_document_landed_replays_the_whole_change`,
   `a_burst_on_a_root_table_is_one_build_of_its_index_each_row_once`,
   `root_changes_after_a_landed_change_move_only_their_own_lane` (the production state: every
@@ -1029,11 +1035,14 @@ is the one concrete piece.
   `FLUSSO_ROOTS_SEED` replays: failing lookups, builds and writes, stops; each document carries the
   newest change emitted when it was built, stamped as the stream emits it, so nothing is confirmed,
   fenced or counted committed before it is written, at any change of a document and not only its
-  first; and the read count covers only changes resolved whole while a stream is read); the daemon's `tests::roots`
+  first; and the read count covers only changes resolved whole while a stream is read; the seeds together must
+  hold a stop that gave up a change whose own document was already written); the daemon's `tests::roots`
   `only_a_fence_on_the_changed_rows_own_index_passes_before_the_rest_is_looked_up` (the real
   `Fence`, both levels); `source-postgres`'s `ack::tests`
   `a_lane_that_landed_the_last_emitted_change_moves_no_other_lanes_answer` and
-  `a_root_change_landed_mid_transaction_fences_nothing_of_its_commit`; `progress::tests::frontier`'s
+  `a_root_change_landed_mid_transaction_fences_nothing_of_its_commit`,
+  `a_change_given_up_after_the_last_whole_one_keeps_confirmation_at_its_commit` and
+  `a_change_given_up_inside_a_transaction_keeps_confirmation_before_its_commit`; `progress::tests::frontier`'s
   `a_document_marked_ahead_of_its_count_waits_only_until_it_is_taken`; `reader::tests`'
   `a_burst_on_a_root_table_reaches_its_index_in_one_slice`, `a_change_to_another_table_waits_for_the_lookups_before_it`,
   `a_backlog_of_changes_to_several_tables_is_handed_over_as_a_run`,
@@ -1047,6 +1056,9 @@ is the one concrete piece.
   `a_run_cut_between_the_two_steps_counts_its_change_unmarked`,
   `the_lead_counts_a_root_document_marked_ahead_of_its_run`,
   `a_stop_finishes_the_lookup_in_flight_and_gives_up_the_owed_changes`,
+  `a_stop_during_a_root_lookup_starts_no_lookup_after_it`,
+  `a_stop_between_runs_looks_nothing_up_for_the_change_taken_past_a_group`,
+  `a_wait_at_the_lead_between_two_runs_of_one_change_is_no_resolve_time`,
   `a_stop_while_behind_marks_nothing_of_the_changes_it_gives_up`,
   `a_run_cut_while_behind_hands_its_owed_root_documents_with_the_run`,
   `a_run_that_resolved_no_change_whole_keeps_its_time_for_the_next`,

@@ -1897,6 +1897,120 @@ async fn a_stop_finishes_the_lookup_in_flight_and_gives_up_the_owed_changes() {
     }
 }
 
+/// A stop that arrives while a root scope is being looked up for a change
+/// just taken into the group starts no lookup after it: the lookup in
+/// flight is the last one.
+#[tokio::test(start_paused = true)]
+async fn a_stop_during_a_root_lookup_starts_no_lookup_after_it() {
+    let split = Arc::new(Split {
+        rest: Arc::new(tokio::sync::Semaphore::new(0)),
+        fail_at: None,
+        takes: Duration::ZERO,
+        roots_take: Duration::from_millis(30),
+        scoped: AtomicUsize::new(0),
+        whole: AtomicUsize::new(0),
+    });
+    let (reader, mut orders_runs, mut users_runs) = reader_of_split(&split, plenty());
+    let progress = Arc::clone(&reader.progress);
+    let stop = reader.stop.clone();
+    let (feed, stream) = fed_stream();
+    feed.send(change_on("users", 5)).unwrap();
+    feed.send(change_on("users", 6)).unwrap();
+    let mut task = ReaderTask::spawn(reader, stream);
+    tokio::time::sleep(Duration::from_millis(70)).await;
+    assert_eq!(reads(&received(&mut users_runs)), [vec![1, 2]]);
+    assert_eq!(split.scoped.load(Ordering::Relaxed), 3);
+
+    feed.send(change_on("users", 7)).unwrap();
+    split.rest.add_permits(1);
+    settle().await;
+    assert_eq!(
+        split.scoped.load(Ordering::Relaxed),
+        4,
+        "the third change's root scope is being looked up, the second still owed its rest"
+    );
+    stop.request();
+    split.rest.add_permits(8);
+    let ended = tokio::time::timeout(LIMIT, task.join())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!ended.stream_ended);
+    assert_eq!(
+        split.scoped.load(Ordering::Relaxed),
+        4,
+        "no lookup is started once the stop is requested"
+    );
+    assert_eq!(reads(&received(&mut orders_runs)), [vec![1]]);
+    assert!(
+        received(&mut users_runs).is_empty(),
+        "the given-up change's root document is neither marked nor handed over"
+    );
+    assert_eq!(progress.waiting_on(&users()), 2);
+    assert_eq!(progress.waiting_on(&orders()), 1);
+    assert_eq!(
+        progress.changes_read(),
+        3,
+        "the changes given up count read"
+    );
+    assert_eq!(progress.frontier(&users()), 0);
+}
+
+/// A stop that finds the reader between two runs, holding a change to a
+/// root table it took past a group: the change is given up with no lookup,
+/// not looked up and then abandoned.
+#[tokio::test(start_paused = true)]
+async fn a_stop_between_runs_looks_nothing_up_for_the_change_taken_past_a_group() {
+    let split = Arc::new(Split {
+        rest: Arc::new(tokio::sync::Semaphore::new(64)),
+        fail_at: None,
+        takes: Duration::from_millis(30),
+        roots_take: Duration::ZERO,
+        scoped: AtomicUsize::new(0),
+        whole: AtomicUsize::new(0),
+    });
+    let at_the_lead = MaxWaiting {
+        per_index: 1,
+        total: 1000,
+    };
+    let (mut reader, mut orders_runs, mut users_runs) = reader_of_split(&split, at_the_lead);
+    reader.batch.max_delay = Duration::from_millis(20);
+    let progress = Arc::clone(&reader.progress);
+    let stop = reader.stop.clone();
+    let (feed, stream) = fed_stream();
+    feed.send(change_on("users", 5)).unwrap();
+    feed.send(change_on("orders", 8)).unwrap();
+    let mut task = ReaderTask::spawn(reader, stream);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        progress.changes_read(),
+        1,
+        "the run was cut after its one lookup, and the reader waits at the lead"
+    );
+    assert_eq!(split.scoped.load(Ordering::Relaxed), 2);
+
+    stop.request();
+    let ended = tokio::time::timeout(LIMIT, task.join())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!ended.stream_ended);
+    assert_eq!(
+        split.scoped.load(Ordering::Relaxed),
+        2,
+        "no lookup is started once the stop is requested"
+    );
+    assert_eq!(split.whole.load(Ordering::Relaxed), 0);
+    assert_eq!(reads(&received(&mut users_runs)), [vec![1]]);
+    assert_eq!(reads(&received(&mut orders_runs)), [vec![1]]);
+    assert_eq!(
+        progress.changes_read(),
+        1,
+        "the change taken past the group was never captured"
+    );
+    assert_eq!(progress.waiting(), 2);
+}
+
 /// A stop while the reader is behind: the changes given up had nothing
 /// handed ahead, and nothing of them is marked or handed over, their own
 /// index's documents included.
@@ -2255,6 +2369,52 @@ async fn a_run_that_resolved_no_change_whole_keeps_its_time_for_the_next() {
         rest[0].resolved,
         Duration::from_millis(30),
         "the lookup's own time, counted from the first run's start"
+    );
+}
+
+/// A run that resolved no change whole keeps its start for the next one,
+/// but not the reader's wait at the lead in between: waiting for room is
+/// no time spent resolving.
+#[tokio::test(start_paused = true)]
+async fn a_wait_at_the_lead_between_two_runs_of_one_change_is_no_resolve_time() {
+    let split = Arc::new(Split {
+        rest: Arc::new(tokio::sync::Semaphore::new(64)),
+        fail_at: None,
+        takes: Duration::from_millis(30),
+        roots_take: Duration::from_millis(30),
+        scoped: AtomicUsize::new(0),
+        whole: AtomicUsize::new(0),
+    });
+    let at_the_lead = MaxWaiting {
+        per_index: 1,
+        total: 1000,
+    };
+    let (mut reader, mut orders_runs, mut users_runs) = reader_of_split(&split, at_the_lead);
+    reader.batch.max_delay = Duration::from_millis(20);
+    let progress = Arc::clone(&reader.progress);
+    let lead = Arc::clone(&reader.lead);
+    let _task = ReaderTask::spawn(reader, open_stream(vec![change_on("users", 1)]));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let ahead = received(&mut users_runs);
+    assert_eq!(reads(&ahead), [vec![1]]);
+    assert_eq!(
+        split.scoped.load(Ordering::Relaxed),
+        1,
+        "the reader waits at the lead with the change owed its lookup"
+    );
+
+    progress
+        .take_through(&users(), last(&ahead[0]), &|_| false)
+        .unwrap();
+    lead.wake();
+    tokio::time::sleep(Duration::from_millis(45)).await;
+    assert_eq!(progress.changes_read(), 1);
+    let rest = received(&mut orders_runs);
+    assert_eq!(reads(&rest), [vec![1]]);
+    assert_eq!(
+        rest[0].resolved,
+        Duration::from_millis(30),
+        "the lookup's own time, without the 70 ms at the lead"
     );
 }
 

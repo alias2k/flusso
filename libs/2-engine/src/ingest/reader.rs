@@ -76,12 +76,16 @@
 //!   passes them until their replay, which resolves each whole and builds
 //!   the root documents again.
 //! - **A stop** costs at most the lookup in flight, as when each change was
-//!   resolved in one call. The changes still owed theirs, and the one taken
+//!   resolved in one call: it is read before every lookup, of either scope,
+//!   and a change taken past a group is given up with none. The changes still owed theirs, and the one taken
 //!   from the stream past them, are given up like a cut run's: read and
 //!   never marked, so nothing is confirmed past them and the next start
 //!   replays them. What was handed over of them (their root documents,
 //!   when they went ahead) is built and written, and written again by the
-//!   replay.
+//!   replay: the root documents of up to `max_changes` changes. When the
+//!   last change resolved whole shares its transaction with a given-up one,
+//!   the source confirms nothing of that commit and the whole transaction
+//!   replays, as it does for any transaction a stop splits.
 //!
 //! At the run's end, when a root slice went ahead and the lookups never
 //! pended, the reader lets the task's woken futures be polled once before it
@@ -679,6 +683,12 @@ impl Reading<'_> {
     /// yet is dropped. They stay read and uncounted, so the guard counts
     /// them read and never marked, as a run cut by an error leaves them:
     /// nothing passes them until their replay.
+    ///
+    /// An index whose newest root change is given up loses the mark of it
+    /// ([`Reading::own`]) even when an earlier root change stays on its
+    /// slice. That slice then waits its turn in the gate's line, which
+    /// costs nothing here: the builders build everything handed over
+    /// before the stop ends.
     fn abandon(&mut self) {
         self.peeked = None;
         let Some(&(_, _, from, _)) = self.rest.front() else {
@@ -735,6 +745,9 @@ impl Reader {
         };
         let mut handed = true;
         loop {
+            // A wait before a run that keeps the last one's start is no
+            // time spent resolving.
+            let waiting = (!handed).then(Instant::now);
             // A stop reads nothing more: `read_run` gives up what is owed.
             let room = self.room().await;
             if reading.rest.is_empty() && reading.peeked.is_none() {
@@ -751,8 +764,9 @@ impl Reader {
             let started = Instant::now();
             // A run that resolved no change whole reported nothing: its
             // time goes with the next one's.
-            if handed {
-                reading.started = started;
+            match waiting {
+                None => reading.started = started,
+                Some(since) => reading.started += started.duration_since(since),
             }
             reading.deadline = started + self.batch.max_delay;
             reading.changes = Vec::with_capacity(self.batch.max_changes.min(64));
@@ -855,14 +869,15 @@ impl Reader {
     /// anything more is read, one per turn, and a run cut before them
     /// leaves them to the next.
     ///
-    /// A stop costs at most the lookup in flight: the changes still owed
+    /// A stop costs at most the lookup in flight, whichever scope it is
+    /// for: it is read before every lookup, and the changes still owed
     /// theirs, and the one taken past them, are given up
     /// ([`Reading::abandon`]) and replayed on the next start.
     async fn read_run(&self, live: &mut LiveStream, reading: &mut Reading<'_>) -> Result<()> {
         let mut first = true;
         loop {
             let first = std::mem::take(&mut first);
-            if self.stop.is_requested() && !(first && reading.rest.is_empty()) {
+            if self.stop.is_requested() {
                 reading.abandon();
                 return Ok(());
             }
@@ -876,6 +891,11 @@ impl Reader {
             }
             if !reading.rest.is_empty() {
                 self.gather(live, reading, now, None).await?;
+                // The stop may have come while a root scope was looked up.
+                if self.stop.is_requested() {
+                    reading.abandon();
+                    return Ok(());
+                }
                 if let Some((position, at, read, event)) = reading.rest.pop_front() {
                     self.resolve_rest(reading, (position, at, read), &event)
                         .await?;
@@ -884,7 +904,7 @@ impl Reader {
             }
             let (position, event) = match reading.peeked.take() {
                 Some(change) => change,
-                None if reading.ended || self.stop.is_requested() => return Ok(()),
+                None if reading.ended => return Ok(()),
                 None => match live.next().now_or_never() {
                     None => return Ok(()),
                     Some(None) => {

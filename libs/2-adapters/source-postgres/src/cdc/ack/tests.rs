@@ -402,3 +402,50 @@ fn a_root_change_landed_mid_transaction_fences_nothing_of_its_commit() {
     assert_eq!(p.confirmed_lsn(), 10);
     assert_eq!(p.reached(Through(last)), 20);
 }
+
+/// Issue #547, a stop: the engine gives up a change emitted after the last
+/// one it resolved whole, so that whole change is routed and no longer the
+/// last emitted. Each in its own transaction, confirmation stops at the
+/// whole change's commit, whatever the horizon read since, and the next
+/// start replays only what was given up.
+#[test]
+fn a_change_given_up_after_the_last_whole_one_keeps_confirmation_at_its_commit() {
+    let p = positions(0, 0);
+    let whole = emit(&p, 10);
+    let given_up = emit(&p, 20);
+    p.read_through(50);
+
+    p.confirm(Through(whole));
+    assert_eq!(p.confirmed_lsn(), 10);
+    assert_eq!(p.reached(Through(whole)), 10);
+    p.confirm(Before(given_up));
+    assert_eq!(
+        p.confirmed_lsn(),
+        10,
+        "a lane still holding the given-up change's own document says the same"
+    );
+}
+
+/// The same with both changes in one transaction: the whole change is not
+/// its commit's last, so confirmation stays before the commit and the next
+/// start replays the whole transaction, the change resolved whole included.
+#[test]
+fn a_change_given_up_inside_a_transaction_keeps_confirmation_before_its_commit() {
+    let p = positions(0, 0);
+    emit(&p, 10);
+    let whole = p.emit(20, false);
+    let given_up = p.emit(20, true);
+    p.read_through(50);
+
+    p.confirm(Through(whole));
+    assert_eq!(p.confirmed_lsn(), 10);
+    assert_eq!(p.reached(Through(whole)), 10);
+    p.confirm(Before(given_up));
+    assert_eq!(p.confirmed_lsn(), 10);
+    p.confirm(Through(given_up));
+    assert_eq!(
+        p.confirmed_lsn(),
+        50,
+        "only its last change releases the commit"
+    );
+}

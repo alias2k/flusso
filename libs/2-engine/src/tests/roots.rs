@@ -777,6 +777,140 @@ async fn a_stop_gives_up_the_changes_still_owed_a_lookup() {
     running.sink.abort();
 }
 
+/// The restart after such a stop. The changes given up had their root
+/// documents written ahead; nothing is confirmed past the last change
+/// resolved whole, no embedding index's lane answers through them while
+/// they are unread, and the replay resolves each whole: every index ends holding every row's
+/// documents, the root documents written a second time.
+#[tokio::test(start_paused = true)]
+async fn a_restart_after_a_stop_replays_the_changes_it_gave_up() {
+    let documents = Embedding::new(&["accounts", "orders"]).holding_lookups();
+    documents.fan_out.add_permits(64);
+    let indexes = documents.indexes();
+    let primary = primary();
+    let stream = Arc::new(ChannelStream::over(64, indexes.clone(), [primary.clone()]));
+    let progress = Arc::new(crate::Progress::of(indexes.clone(), [primary.clone()]));
+    let sink = Gated::holding_id("none");
+    let engine = SinkEngine::new(
+        primary.clone(),
+        Arc::clone(&sink) as Arc<dyn Sink>,
+        Arc::clone(&stream) as Arc<dyn Stream>,
+        indexes.iter().cloned().map(index_mapping).collect(),
+        Arc::clone(&progress),
+    )
+    .with_writes(4);
+    engine
+        .stage(source::cdc::Continuity::Resumed)
+        .await
+        .unwrap();
+    let sink_task = tokio::spawn(async move {
+        let (_keep, mut control) = mpsc::channel::<SinkControl>(1);
+        engine.run(&mut control).await
+    });
+    let engine_over = |source: MockSource, stop: &Stop| {
+        IngestEngine::new(
+            Arc::new(source) as Arc<dyn ChangeCapture>,
+            Arc::clone(&documents) as Arc<dyn DocumentBuilder>,
+            Arc::clone(&stream) as Arc<dyn Stream>,
+            vec![primary.clone()],
+            Arc::clone(&progress),
+        )
+        .with_batch(BatchPolicy {
+            max_changes: 256,
+            max_delay: Duration::from_millis(10),
+        })
+        .with_builds(3)
+        .with_stop(stop.clone())
+    };
+    let embedded = |rows: &[i64]| -> Vec<String> {
+        rows.iter()
+            .flat_map(|k| (0..FAN).map(move |i| (k * 100 + i).to_string()))
+            .collect()
+    };
+    let sorted = |mut ids: Vec<String>| {
+        ids.sort();
+        ids
+    };
+
+    let (first, feed) = MockSource::fed();
+    let confirmed = Arc::clone(&first.confirmed);
+    for k in 1..=3 {
+        feed.send(change("users", k)).await.unwrap();
+    }
+    let stop = Stop::new();
+    let first = engine_over(first, &stop);
+    let run = tokio::spawn(async move { first.run().await });
+    wait_for(|| sink.written("users").len() == 3).await;
+    stop.request();
+    documents.lookups.add_permits(1 << 10);
+    tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        confirmed.lock().unwrap().last(),
+        Some(&Position::new(0)),
+        "the stop confirmed the change resolved whole, and nothing past it"
+    );
+    for name in ["accounts", "orders"] {
+        assert_eq!(sink.written(name), embedded(&[1]), "{name}");
+    }
+
+    let (second, replay) = MockSource::fed();
+    let confirmed = Arc::clone(&second.confirmed);
+    let stop = Stop::new();
+    let second = engine_over(second, &stop);
+    let run = tokio::spawn(async move { second.run().await });
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        confirmed
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|position| position.seq == 0),
+        "a given-up change was confirmed before its replay"
+    );
+    for name in ["accounts", "orders"] {
+        for level in [Level::Applied, Level::Searchable] {
+            assert!(
+                !matches!(
+                    progress.lane(&lane(index(name)), level),
+                    Some(Landed::Through(position)) if position.seq > 0
+                ),
+                "a {level:?} fence on {name} passes a given-up change before its replay"
+            );
+        }
+    }
+    assert!(
+        !matches!(progress.landed(), Landed::Through(position) if position.seq > 0),
+        "the root index's own lane holds its documents; the deployment does not"
+    );
+
+    for k in 1..=3 {
+        replay.send(change("users", k)).await.unwrap();
+    }
+    wait_for(|| confirmed.lock().unwrap().last() == Some(&Position::new(2))).await;
+    assert_eq!(
+        sorted(sink.written("users")),
+        ["1", "1", "2", "2", "3", "3"],
+        "the root documents that had gone ahead are written again"
+    );
+    for name in ["accounts", "orders"] {
+        let mut expected = embedded(&[1]);
+        expected.extend(embedded(&[1, 2, 3]));
+        assert_eq!(sorted(sink.written(name)), sorted(expected), "{name}");
+    }
+    assert_eq!(progress.landed(), Landed::Through(Position::new(2)));
+    stop.request();
+    tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    sink_task.abort();
+}
+
 /// The lookup for the embedding indexes fails after the root document was
 /// written. The run ends with the error; nothing was confirmed, and after
 /// the restart no fence on an embedding index, no fence on every index and
