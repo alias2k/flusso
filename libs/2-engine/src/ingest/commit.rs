@@ -255,7 +255,7 @@ impl IngestEngine {
         };
         let reaches = builds
             .index()
-            .is_some_and(|index| self.progress.frontier(index) < read);
+            .is_some_and(|index| self.progress.waits_at_or_before(index, read));
         if !reaches {
             runs.passed_own();
         }

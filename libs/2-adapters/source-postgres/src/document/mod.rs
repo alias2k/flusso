@@ -77,7 +77,7 @@ use kernel::{
     ColumnName, DatabaseSchema, Filter, IndexMapping, IndexName, IndexSchema, SoftDelete,
     TableName, Transform,
 };
-use source::document::{BuildFailure, Document, DocumentBuilder, DocumentId};
+use source::document::{BuildFailure, Document, DocumentBuilder, DocumentId, ResolveScope};
 use source::{Catalog, ColumnInfo, Result, RowDiff, RowImage, RowKey, SourceError, SourceSpec};
 use sqlx::{PgPool, Row};
 
@@ -1106,9 +1106,13 @@ impl PgDocumentBuilder {
 }
 
 impl PgDocumentBuilder {
-    /// One change's documents. A path that ends on a link's value, which may
-    /// spell the root key differently, adds it to `links` instead (see
+    /// One change's documents, of every index or of one `scope`'s. A path
+    /// that ends on a link's value, which may spell the root key
+    /// differently, adds it to `links` instead (see
     /// [`reads_root_from_a_link`](Self::reads_root_from_a_link)).
+    ///
+    /// An index is resolved whole or not at all, by the one loop body, so
+    /// the two scopes together are the unscoped answer.
     #[tracing::instrument(
         name = "pg.resolve",
         level = "debug",
@@ -1122,18 +1126,23 @@ impl PgDocumentBuilder {
         key: &RowKey,
         before: Option<&RowImage>,
         after: Option<&RowImage>,
+        scope: Option<ResolveScope>,
         links: &mut RootLinks,
     ) -> Result<Vec<DocumentId>> {
         let mut ids = Vec::new();
-        let mut read = false;
+        // Only `Roots` leaves indexes that may read the table unlooked at.
+        let mut read = scope == Some(ResolveScope::Roots);
         let mut skipped = 0_usize;
         let mut unaddressed = 0_usize;
         let diff = RowDiff::new(key, before, after);
         for (name, schema) in self.spec.indexes() {
             let is_root = schema.table == *table;
+            read |= is_root;
+            if scope.is_some_and(|scope| (scope == ResolveScope::Roots) != is_root) {
+                continue;
+            }
             let mut own = None;
             if is_root {
-                read = true;
                 if key.has_null() {
                     unaddressed += 1;
                     self.warn_keyless_root(schema, table, key);
@@ -1473,7 +1482,25 @@ impl DocumentBuilder for PgDocumentBuilder {
     ) -> Result<Vec<DocumentId>> {
         let mut links = RootLinks::default();
         let ids = self
-            .resolve_change(table, key, before, after, &mut links)
+            .resolve_change(table, key, before, after, None, &mut links)
+            .await?;
+        if links.is_empty() {
+            return Ok(ids);
+        }
+        self.with_root_keys(ids, links).await
+    }
+
+    async fn resolve_scope(
+        &self,
+        scope: ResolveScope,
+        table: &TableName,
+        key: &RowKey,
+        before: Option<&RowImage>,
+        after: Option<&RowImage>,
+    ) -> Result<Vec<DocumentId>> {
+        let mut links = RootLinks::default();
+        let ids = self
+            .resolve_change(table, key, before, after, Some(scope), &mut links)
             .await?;
         if links.is_empty() {
             return Ok(ids);

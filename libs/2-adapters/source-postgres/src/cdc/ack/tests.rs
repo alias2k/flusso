@@ -354,3 +354,98 @@ fn idle_is_never_answered_below_the_streams_start() {
     emit(&p, 110);
     assert!(p.reached(Idle) >= 100);
 }
+
+/// Issue #547: the index whose root table changed lands a change before the
+/// other indexes are looked up for it. Its lane answers through the change,
+/// the last one emitted, and a fence on it follows the horizon. The other
+/// lanes still answer through the change before, which is not the last
+/// emitted: a fence on them, and confirmation (their least), stay at that
+/// change's commit, whatever a keepalive adds to the horizon.
+#[test]
+fn a_lane_that_landed_the_last_emitted_change_moves_no_other_lanes_answer() {
+    let p = positions(0, 0);
+    let earlier = emit(&p, 10);
+    let root = emit(&p, 20);
+
+    assert_eq!(p.reached(Through(root)), 20, "the root index's lane");
+    assert_eq!(p.reached(Through(earlier)), 10, "every other lane");
+    p.confirm(Through(earlier));
+    assert_eq!(p.confirmed_lsn(), 10);
+
+    p.read_through(50);
+    assert_eq!(p.reached(Through(root)), 50);
+    assert_eq!(p.reached(Through(earlier)), 10);
+    p.confirm(Through(earlier));
+    assert_eq!(p.confirmed_lsn(), 10, "idle WAL is not released past it");
+}
+
+/// The same inside a transaction: the root change is the last emitted, and
+/// not its commit's last. The lane that landed it claims nothing of the
+/// commit, before and after the commit's other change is emitted.
+#[test]
+fn a_root_change_landed_mid_transaction_fences_nothing_of_its_commit() {
+    let p = positions(0, 0);
+    emit(&p, 10);
+    let root = p.emit(20, false);
+
+    assert_eq!(
+        p.reached(Through(root)),
+        10,
+        "last emitted: the horizon, which the open commit has not moved"
+    );
+    p.confirm(Through(root));
+    assert_eq!(p.confirmed_lsn(), 10);
+
+    let last = p.emit(20, true);
+    assert_eq!(p.reached(Through(root)), 10, "no longer the last emitted");
+    p.confirm(Through(root));
+    assert_eq!(p.confirmed_lsn(), 10);
+    assert_eq!(p.reached(Through(last)), 20);
+}
+
+/// Issue #547, a stop: the engine gives up a change emitted after the last
+/// one it resolved whole, so that whole change is routed and no longer the
+/// last emitted. Each in its own transaction, confirmation stops at the
+/// whole change's commit, whatever the horizon read since, and the next
+/// start replays only what was given up.
+#[test]
+fn a_change_given_up_after_the_last_whole_one_keeps_confirmation_at_its_commit() {
+    let p = positions(0, 0);
+    let whole = emit(&p, 10);
+    let given_up = emit(&p, 20);
+    p.read_through(50);
+
+    p.confirm(Through(whole));
+    assert_eq!(p.confirmed_lsn(), 10);
+    assert_eq!(p.reached(Through(whole)), 10);
+    p.confirm(Before(given_up));
+    assert_eq!(
+        p.confirmed_lsn(),
+        10,
+        "a lane still holding the given-up change's own document says the same"
+    );
+}
+
+/// The same with both changes in one transaction: the whole change is not
+/// its commit's last, so confirmation stays before the commit and the next
+/// start replays the whole transaction, the change resolved whole included.
+#[test]
+fn a_change_given_up_inside_a_transaction_keeps_confirmation_before_its_commit() {
+    let p = positions(0, 0);
+    emit(&p, 10);
+    let whole = p.emit(20, false);
+    let given_up = p.emit(20, true);
+    p.read_through(50);
+
+    p.confirm(Through(whole));
+    assert_eq!(p.confirmed_lsn(), 10);
+    assert_eq!(p.reached(Through(whole)), 10);
+    p.confirm(Before(given_up));
+    assert_eq!(p.confirmed_lsn(), 10);
+    p.confirm(Through(given_up));
+    assert_eq!(
+        p.confirmed_lsn(),
+        50,
+        "only its last change releases the commit"
+    );
+}

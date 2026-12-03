@@ -899,6 +899,18 @@ impl Progress {
         }
     }
 
+    /// Whether a document of `index` waits that was marked at or before
+    /// the change read `read`th. Unlike [`frontier`](Self::frontier), the
+    /// read count is no part of the answer: a change's root documents are
+    /// marked before it counts.
+    pub fn waits_at_or_before(&self, index: &IndexName, read: u64) -> bool {
+        self.pending.get(index).is_some_and(|pending| {
+            lock(pending)
+                .least_waiting_read()
+                .is_some_and(|least| least <= read)
+        })
+    }
+
     fn started_waiting(&self, index: &IndexName, started: usize) {
         if started == 0 {
             return;

@@ -154,6 +154,60 @@ async fn a_root_change_without_both_images_resolves_to_its_own_document() {
     }
 }
 
+/// The two scopes of a change, with no query: the #169 skip, the own
+/// document, the pre-image walk and a null key answer in the scope of the
+/// index they belong to, as one `resolve` answers them (issue #547).
+#[tokio::test]
+async fn each_scope_applies_the_skip_the_pre_image_and_the_null_key_as_one_resolve_does() {
+    let builder = builder_with(vec![orders()]);
+    let orders = TableName::try_new("orders").unwrap();
+    let old_order = RowImage(vec![
+        (column("id"), GenericValue::Null),
+        (column("user_id"), GenericValue::Int(77)),
+    ]);
+    let cases = [
+        (users(), key(), Some(image("a@x", 1)), Some(image("a@x", 2))),
+        (users(), key(), Some(image("a@x", 1)), Some(image("b@x", 1))),
+        (users(), key(), None, None),
+        (users(), null_key(), Some(image("a@x", 1)), None),
+        (orders.clone(), null_key(), Some(old_order), None),
+        (orders, null_key(), None, None),
+    ];
+    for (table, key, before, after) in cases {
+        let whole = builder
+            .resolve(&table, &key, before.as_ref(), after.as_ref())
+            .await
+            .unwrap();
+        let roots = builder
+            .resolve_scope(
+                ResolveScope::Roots,
+                &table,
+                &key,
+                before.as_ref(),
+                after.as_ref(),
+            )
+            .await
+            .unwrap();
+        let rest = builder
+            .resolve_scope(
+                ResolveScope::Rest,
+                &table,
+                &key,
+                before.as_ref(),
+                after.as_ref(),
+            )
+            .await
+            .unwrap();
+        let (own, other) = if table == users() {
+            (whole.clone(), Vec::new())
+        } else {
+            (Vec::new(), whole.clone())
+        };
+        assert_eq!(roots, own, "{table} {key:?}: the root scope");
+        assert_eq!(rest, other, "{table} {key:?}: the rest");
+    }
+}
+
 /// `has_many: orders` on `orders.user_id`.
 fn orders() -> Field {
     Field {
