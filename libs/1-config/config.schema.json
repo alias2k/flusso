@@ -76,13 +76,8 @@
           }
         ]
       },
-      "patternProperties": {
-        "^[a-z_][a-z0-9_]*$": {
-          "$ref": "#/definitions/SinkEntry"
-        }
-      },
-      "description": "Named sink destinations. Each key is the sink name; `type` selects the\nadapter, `backfill` is the one universal key, and the rest of the table\nis the adapter's options. With no sinks, `run` uses a stdout sink.",
       "default": {},
+      "description": "Named sink destinations. Each key is the sink name; `type` selects the\nadapter, `backfill` is the one universal key, and the rest of the table\nis the adapter's options. With no sinks, `run` uses a stdout sink.",
       "propertyNames": {
         "$ref": "#/definitions/SinkName"
       }
@@ -269,23 +264,11 @@
       },
       "description": "Bind addresses for the two operational HTTP surfaces, from a `flusso.toml`\n`[server]` table. Both are optional — the binary layers `FLUSSO_*` env vars\nand CLI flags on top (which win), falling back to built-in defaults when all\nare absent. Each is a `host:port` socket address, parsed and validated at\nconfig-read time by [`SocketAddr`]'s own deserializer."
     },
-    "SinkEntry": {
-      "type": "object",
-      "required": [
-        "type"
-      ],
-      "properties": {
-        "type": {
-          "type": "string",
-          "description": "The adapter that implements this port."
-        },
-        "backfill": {
-          "type": "boolean",
-          "description": "Whether this sink is ever backfilled. `false` makes it receive live\nchanges only, never a snapshot: the opt-out for a stateless sink beside a\nstateful one, which would otherwise be re-seeded on every restart."
-        }
-      },
-      "additionalProperties": true,
-      "description": "One `[sinks.<name>]` table: the adapter's port entry plus the universal\nsink keys every sink engine honors regardless of adapter."
+    "SinkName": {
+      "type": "string",
+      "pattern": "^[a-z_][a-z0-9_]*$",
+      "maxLength": 63,
+      "description": "A sink name: lowercase letters, digits, and underscores, not starting with a digit, at most 63 characters."
     },
     "IndexEntry": {
       "type": "object",
@@ -713,6 +696,10 @@
               "$ref": "#/definitions/sink_opensearch_IndexSettings"
             }
           ]
+        },
+        "backfill": {
+          "type": "boolean",
+          "description": "Whether this sink is ever backfilled. `false` makes it receive live\nchanges only, never a snapshot: the opt-out for a stateless sink beside a\nstateful one, which would otherwise be re-seeded on every restart."
         }
       },
       "required": [
@@ -735,6 +722,10 @@
           "type": "boolean",
           "description": "Pretty-print each envelope over several lines instead of one compact\nJSON line per operation.",
           "default": false
+        },
+        "backfill": {
+          "type": "boolean",
+          "description": "Whether this sink is ever backfilled. `false` makes it receive live\nchanges only, never a snapshot: the opt-out for a stateless sink beside a\nstateful one, which would otherwise be re-seeded on every restart."
         }
       },
       "description": "The `[sinks.<name>]` options for `type = \"stdout\"`.",
