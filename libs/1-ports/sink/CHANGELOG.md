@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.3](https://github.com/alias2k/flusso/compare/flusso-sink-v0.19.2...flusso-sink-v0.19.3) - 2026-12-09
+
+### Fixed
+
+- *(daemon)* /status shows what each sink's staging reported of each index ([#575](https://github.com/alias2k/flusso/issues/575)) ([#576](https://github.com/alias2k/flusso/pull/576), cherry-picked from 6f8b02daf4f2)
+
 ## [0.19.2](https://github.com/alias2k/flusso/compare/flusso-sink-v0.19.1...flusso-sink-v0.19.2) - 2026-12-03
 
 ### Other

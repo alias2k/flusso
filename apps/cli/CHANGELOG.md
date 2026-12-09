@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.4](https://github.com/alias2k/flusso/compare/flusso-cli-v0.19.3...flusso-cli-v0.19.4) - 2026-12-09
+
+### Fixed
+
+- *(daemon)* /status shows what each sink's staging reported of each index ([#575](https://github.com/alias2k/flusso/issues/575)) ([#576](https://github.com/alias2k/flusso/pull/576), cherry-picked from 6f8b02daf4f2)
+- *(cli)* the flusso.toml editor schema defines SinkName and checks each sink's options ([#567](https://github.com/alias2k/flusso/issues/567)) ([#569](https://github.com/alias2k/flusso/pull/569), cherry-picked from 46291fa422da)
+
 ## [0.19.3](https://github.com/alias2k/flusso/compare/flusso-cli-v0.19.2...flusso-cli-v0.19.3) - 2026-12-03
 
 ### Fixed
