@@ -186,28 +186,41 @@ Two schemas give editors completion and errors: `libs/1-config/config.schema.jso
 | `config.schema.json` | `apps/cli/src/commands/schema_cmd/suite.rs` (beside the adapter registry) | `cargo nextest run -p flusso-cli -E 'test(~schema_cmd::suite::)'` |
 | `index.schema.yml` | `libs/1-config/tests/index_schema.rs` | `cargo nextest run -p flusso-config -E 'binary(index_schema)'` |
 
-Both take seconds and need no Docker. Each checks the same things:
+Both need no Docker; the config suite takes about a second, the index suite about half a minute. Each checks the same things:
 
 - **The schema loads.** It is valid draft-07, every `$ref` resolves inside it, and every `default` and example passes the sub-schema it sits in.
-- **It refuses nothing flusso accepts.** The suite walks the repository for every `.toml` (or `.yml`) file and every `toml` (or `yaml`) block in a Markdown file, keeps the ones flusso loads, and requires the schema to pass each. A file flusso refuses is no config and is skipped. The suite prints how many it kept and fails on none.
-- **It refuses what flusso refuses.** Every accepted document is changed in one place at a time: an unknown key at each level, each key removed, each value given another JSON type, an unknown `type` or enum token, a name in capitals or padded with spaces, a key that belongs to another field kind. flusso's verdict on the result is compared with the schema's.
+- **Every file is accounted for.** The suite lists the repository's files with git (tracked and untracked, ignored ones left out, so it needs a git checkout) and takes every `flusso.toml`-shaped `.toml` (or `*.schema.yml`) file and every `toml` (or `yaml`) block in a Markdown file. A file, or a block that is a whole document, must load in flusso; one that doesn't fails the test unless `REFUSED_ON_PURPOSE` names it with a reason (the designer's crash-recovery fixtures, a command template holding `$1`). A block that is only part of a document is completed with the keys it leaves out and counted. The suite prints the counts and fails on an empty corpus.
+- **It refuses nothing flusso accepts.** The schema must pass every document the corpus kept.
+- **It refuses what flusso refuses.** Every accepted document is changed in one place at a time, and flusso's verdict on the result is compared with the schema's. Every mutation of every document is compared; nothing is sampled or capped. The mutations: an unknown key at each level; each key of every other field kind added; each key removed; each value given every other JSON type, `null` included (and each key written empty, for YAML); each enumerated value swapped for every other token the schema knows and for an unknown one; each name in capitals, padded with each kind of whitespace, with a dot, a `$`, a leading digit, a space inside, empty, and at and past its length limit; each number at, just inside and just outside every bound the schema states and each integer width's edge, as a fraction and as a whole float; each list one item shorter and one longer.
+- **The name patterns are the loader's.** The index suite runs the identifier and field-name patterns against the newtypes character by character and length by length.
 - **Every option is in it.** Each field of each adapter's config struct, and of each per-index options struct, is a property of the schema, and a secret passes as a literal and as `{ env = "VAR" }`. (`schema_drift.rs` does the same for the index schema's enumerated sets.)
+
+flusso's verdict is the real loader's: the config suite writes each config beside a stub schema and calls `config::load`, then validates it against the adapters, as `flusso check --offline` does.
 
 A mutation the two disagree on fails the test, with one exception each way, both listed in the suite with a reason:
 
-- `GAPS`: flusso refuses, the schema accepts. For a rule a schema states badly or not at all, such as a comparison between two numbers. An unknown key, a wrong type and a missing key are never listed: fix the schema.
-- `QUIRKS`: flusso loads, the schema refuses, and the schema is right. For input flusso reads by accident of its parser.
+- `GAPS`: flusso refuses, the schema accepts. For a rule a schema states badly or not at all, such as a comparison between two numbers, a sink name that must be declared elsewhere in the file, or the grammar of an aggregate expression. An unknown key, a wrong type and a missing key are never listed: fix the schema.
+- `QUIRKS`: flusso loads, the schema refuses, and the schema is right. For input flusso reads by accident of its parser, such as an unquoted `true` read as a table name.
 
-An entry that matches nothing fails too, so neither list keeps a stale line. A property no accepted document sets has nothing to mutate, and the suite fails naming it: add it to a fixture (`apps/cli/tests/fixtures/schema/every-option.toml` for `flusso.toml`).
+An entry that matches nothing fails too, so neither list keeps a stale line. A property no accepted document sets has nothing to mutate, and the suite fails naming it: add it to a fixture (`apps/cli/tests/fixtures/schema/every-option.toml` for `flusso.toml`, `libs/1-config/tests/fixtures/schema/` for an index schema).
 
 When a suite fails, fix the schema: the generator (`schema_cmd.rs`), the doc comment or attribute on the adapter's struct, a kernel type's `JsonSchema` impl, or `index.schema.yml`. The file formats are frozen, so the loader isn't the thing to change. `SCHEMA_CHECK_SHOW_ALL=1` prints every disagreement instead of the first few.
 
-Two checks sit outside the suites:
+### How `index.schema.yml` is laid out
 
-- **taplo.** The test parts export the accepted configs (`FLUSSO_SCHEMA_CORPUS_DIR`) and `.github/scripts/check-taplo.sh` lints them with a pinned `@taplo/cli` and the committed schema, then requires taplo to refuse a config with a made-up sink option. taplo refuses every file under a schema it can't load, which no Rust validator shows. The index schema has no such step: `yaml-language-server` has no lint command, only the editor protocol.
+A field is one object whose type key (`keyword:`, `has_many:`, …) decides its other keys. The schema's `field` keeps every key in `properties`, so an editor completes them all, and states the rules beside them:
+
+- `dependencies`, one entry per type key: the keys that kind takes (`propertyNames`), the ones it requires, and the ones that may not be `null` for it.
+- `allOf`: the rules across keys (exactly one type key, `default` against `array`, an aggregate's `foreign_key` or `through`, an expression's numeric `value_type`).
+
+Each rule carries an `errorMessage` where `yaml-language-server` shows one. It shows its own wording for a missing required key, a list too short, a repeated item and a value outside an enumeration, and for a field with no type key it names the first kind (`Missing property "text"`): a schema can't change those.
+
+### Outside the suites
+
+- **taplo.** The test parts export the accepted configs (`FLUSSO_SCHEMA_CORPUS_DIR`) and `.github/scripts/check-taplo.sh` lints them with a pinned `@taplo/cli` and the committed schema, then requires taplo to refuse a config with a made-up sink option. It fails on a missing or empty export unless the part's JUnit report shows the test that writes it didn't run. taplo refuses every file under a schema it can't load, which no Rust validator shows. The index schema has no such step: `yaml-language-server` has no lint command, only the editor protocol.
 - **Published copies.** `pages.yml` runs `.github/scripts/check-published-schemas.py` over the schema tree before it deploys: a release whose `config.schema.json` names a definition it doesn't hold fails the deploy. The releases published that way before the check (0.16.0 to 0.19.2) are listed in the script and only warn; they stay as their tags have them.
 
-A docs-only change doesn't run the suites, so a snippet the schema refuses is caught by the next change that builds `flusso-cli` or `flusso-config`.
+A change to any `.toml`, `.yml` or Markdown file runs the two suites, since each reads them all: a docs-only pull request runs them and nothing else of the Rust tests, so a snippet the schema refuses fails there.
 
 ## Alert rules and the chart
 

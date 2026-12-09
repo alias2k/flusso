@@ -362,27 +362,46 @@ Postgres wrote: a mapped number field is an item-level rejection `on_error` deci
   (`flusso-schema-check`, unpublished, path-only dev-dependency: `jsonschema` draft-07 checks, the
   repository walk, the mutation engine, the verdict comparison): `apps/cli/src/commands/schema_cmd/suite.rs`
   for `config.schema.json` and `libs/1-config/tests/index_schema.rs` for `index.schema.yml`. Each:
-  the schema is valid draft-07 with every `$ref`, `default` and example in order; every `.toml`/`.yml`
-  file and Markdown block in the repository that flusso loads passes it (count printed, non-empty);
-  every accepted document mutated one place at a time (unknown key per level, key removed, other JSON
-  type, unknown token, a name in capitals or padded, another kind's sibling) gets flusso's verdict from
-  the schema. A disagreement fails unless listed with a reason: `GAPS` (flusso refuses, the schema
-  accepts: only rules a schema can't state, never an unknown key, wrong type or missing key) or
-  `QUIRKS` (flusso loads, the schema rightly refuses); an entry matching nothing fails, and so does a
-  schema property no accepted document sets (add it to `apps/cli/tests/fixtures/schema/every-option.toml`).
-  The config suite also checks every field of every adapter and per-index struct is a schema property
-  and that a secret passes in both forms. **Fix the schema, never the test or the loader**: the
-  generator in `schema_cmd.rs` (it defines `SinkName`, folds `SinkEntry`'s keys into each sink
-  alternative, and leaves no `patternProperties` on `sinks`), the kernel's `JsonSchema` impls
-  (`common/identifier_schema.rs`: a name's pattern takes what the newtype's `trim`/`lowercase`
-  accepts), or `index.schema.yml` (its `field` keeps every key in `properties` for completion and
-  states the rules in `allOf`: exactly one type key, then each kind's siblings and required keys as
-  `if`/`then` with `propertyNames`). Outside the suites: the test parts export the accepted configs
-  (`FLUSSO_SCHEMA_CORPUS_DIR`) and `.github/scripts/check-taplo.sh` lints them with a pinned
-  `@taplo/cli` plus a config taplo must refuse; `pages.yml` runs
+  the schema is valid draft-07 with every `$ref`, `default` and example in order; **every file is
+  accounted for**: the repository's files as git lists them (`corpus.rs`: tracked and untracked,
+  ignored left out, so a git checkout is required), every config (or `*.schema.yml`) file and every
+  Markdown block that is a whole document must load or be named with a reason in the suite's
+  `REFUSED_ON_PURPOSE` (the designer's recovery fixtures, a command template holding `$1`), a block
+  that is a fragment is completed and counted, and the schema passes all of them (counts printed,
+  non-empty); **every mutation of every accepted document is compared** with flusso's verdict, none
+  sampled or capped (`mutate.rs`: an unknown key per level, every other kind's key added, each key
+  removed, every other JSON type and `null`, a key written empty in YAML, every other token the
+  schema knows and an unknown one, a name in capitals, padded with each whitespace, dotted, with `$`,
+  a leading digit, a space, empty, at and past its length limit, each number at and around every
+  stated bound and integer width, as a fraction and as a whole float, each list one shorter and one
+  longer; about 9,000 for the config schema, 128,000 for the index schema, which takes half a
+  minute). flusso's verdict is the real loader's (the config suite writes each config beside a stub
+  schema and calls `config::load`, then `adapters::validate`). The index suite also holds the two
+  hand-written name patterns to the newtypes character by character. A disagreement fails unless
+  listed with a reason: `GAPS` (flusso refuses, the schema accepts: only rules a schema can't state,
+  never an unknown key, wrong type or missing key) or `QUIRKS` (flusso loads, the schema rightly
+  refuses); an entry matching nothing fails, and so does a schema property no accepted document sets
+  (add it to `apps/cli/tests/fixtures/schema/every-option.toml` or
+  `libs/1-config/tests/fixtures/schema/`). The config suite also checks every field of every adapter
+  and per-index struct is a schema property and that a secret passes in both forms. **Fix the schema,
+  never the test or the loader**: the generator in `schema_cmd.rs` (it defines `SinkName`, folds
+  `SinkEntry`'s keys into each sink alternative, leaves no `patternProperties` on `sinks`, and states
+  each `uint8`/`uint16`/`uint32`'s `maximum`: `state_integer_ranges`), the kernel's `JsonSchema`
+  impls (`common/identifier_schema.rs`: a name's pattern takes what the newtype's `trim`/`lowercase`
+  accepts, the whitespace `trim` strips written out, since a regex engine's `\s` is not Rust's), or
+  `index.schema.yml` (its `field` keeps every key in `properties` for completion; `dependencies` has
+  one entry per type key with that kind's keys as `propertyNames`, its required keys, and the keys
+  that may not be `null` for it, as the loader's per-kind struct has them; `allOf` holds the rules
+  across keys; each rule carries an `errorMessage`/`patternErrorMessage` where `yaml-language-server`
+  shows one, never a `not` or `oneOf`, whose messages it doesn't). Outside the suites: the test parts
+  export the accepted configs (`FLUSSO_SCHEMA_CORPUS_DIR`) and `.github/scripts/check-taplo.sh` lints
+  them with a pinned `@taplo/cli` plus a config taplo must refuse, failing on a missing or empty
+  export unless the part's JUnit report shows the writer test didn't run; `pages.yml` runs
   `.github/scripts/check-published-schemas.py` (tests: `test_check_published_schemas.py`) so a release
   whose config schema has an unresolved `$ref` fails the deploy, the releases already published that
-  way (`PUBLISHED_BROKEN`, 0.16.0 to 0.19.2) only warning. A docs-only change does not run the suites.
+  way (`PUBLISHED_BROKEN`, 0.16.0 to 0.19.2) only warning. **A change to any `.toml`, `.yml` or
+  Markdown file runs the two suites** (`change_class.py`'s two `RustRead`s, each filtered to its
+  suite), so a docs-only pull request runs them and no other Rust test.
 - **Every Postgres start goes through `dev/test-postgres`** (`flusso-test-postgres`, issue #342):
   `test_postgres::image()` for the run's image, `test_postgres::pinned(Pinned::…)` for a test that
   needs one version (it prints why), `test_postgres::Container` as the type. The version, the
