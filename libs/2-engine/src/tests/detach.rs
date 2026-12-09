@@ -807,6 +807,11 @@ struct Heard {
     /// How many probes were heard. A run that probes without yielding never
     /// lets a paused-time test go on: past [`PROBES_WITHOUT_END`] it fails.
     probes: Mutex<u64>,
+    /// What each whole staging reported of every index.
+    stagings: Mutex<Vec<crate::SinkStaging>>,
+    /// Each lane health and each index staged on its own, in the order
+    /// heard: `health users restaging`, `staged users Backfilling`.
+    log: Mutex<Vec<String>>,
 }
 
 /// More probes than any test makes, but for one that spins.
@@ -820,6 +825,23 @@ impl Heard {
             .iter()
             .filter(|(at, _)| at == of)
             .map(|(_, health)| health.kind())
+            .collect()
+    }
+
+    /// What the last whole staging reported of `index`.
+    fn staged(&self, index: &IndexName) -> Option<crate::IndexStaging> {
+        self.stagings.lock().unwrap().last()?.get(index)
+    }
+
+    /// The health and own-staging reports heard of `index`, in order.
+    fn log_of(&self, index: &IndexName) -> Vec<String> {
+        let of = format!(" {index} ");
+        self.log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line.contains(&of))
+            .cloned()
             .collect()
     }
 }
@@ -858,7 +880,22 @@ impl Observer for Heard {
             .push((lane.clone(), gaps.to_vec(), heard));
     }
 
+    fn on_sink_started(&self, _: &kernel::SinkName, staging: &crate::SinkStaging) {
+        self.stagings.lock().unwrap().push(staging.clone());
+    }
+
+    fn on_index_staged(&self, _: &kernel::SinkName, index: &IndexName, found: crate::IndexStaging) {
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("staged {index} {found:?}"));
+    }
+
     fn on_lane_health(&self, lane: &LaneKey, health: &LaneHealth) {
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("health {} {}", lane.index, health.kind()));
         if health.is_detached()
             && let Some(progress) = self.progress.get()
         {
@@ -7945,4 +7982,275 @@ async fn an_unheld_read_is_read_again_at_the_next_opening() {
         "nothing of users written unread: {unread:?}"
     );
     task.abort();
+}
+
+/// The review of #575, 7: a whole staging reports an index its records say
+/// is detached as detached, beside what it found of the other.
+#[tokio::test(start_paused = true)]
+async fn a_staging_reports_an_index_its_records_say_is_detached() {
+    let rig = Rig::new(64);
+    rig.sink
+        .kept
+        .lock()
+        .unwrap()
+        .insert("users".to_owned(), detached_record());
+    let engine = rig.engine();
+    engine.stage(Continuity::Resumed).await.unwrap();
+    assert_eq!(
+        rig.heard.staged(&users()),
+        Some(crate::IndexStaging::Detached)
+    );
+    assert_eq!(
+        rig.heard.staged(&orders()),
+        Some(crate::IndexStaging::Seeded)
+    );
+    assert!(engine.lane_health(&lane(users())).is_detached());
+}
+
+/// A staging with no slot held takes a lane whose records ask for a write
+/// it may not make yet as detached, and reports it so: its lane's health
+/// says the same.
+#[tokio::test(start_paused = true)]
+async fn a_staging_reports_a_lane_that_waits_for_the_slot_as_detached() {
+    let rig = Rig::new(64);
+    rig.rereads.will_open();
+    let mut record = Detachment::recorded(
+        DetachRecord::Rebuilding { live_only: true },
+        Some(MarkerAt::Newer { seeded: false }),
+        version(),
+    );
+    record.attempts = Some(1);
+    rig.sink
+        .kept
+        .lock()
+        .unwrap()
+        .insert("users".to_owned(), record);
+    let engine = rig.live_only_engine();
+    engine.stage(Continuity::Resumed).await.unwrap();
+    assert!(engine.lane_health(&lane(users())).is_detached());
+    assert_eq!(
+        rig.heard.staged(&users()),
+        Some(crate::IndexStaging::Detached)
+    );
+    assert_eq!(
+        rig.heard.staged(&orders()),
+        Some(crate::IndexStaging::LiveOnly)
+    );
+}
+
+/// An unseeded index that keeps a gap is not backfilled in place: its
+/// rebuild is owed. The staging reports it unseeded with no backfill asked,
+/// and once the run finds the rebuild can't begin without the slot its lane
+/// reports `restaging` on every retry, with nothing staged after: that, not
+/// `unseeded`, is what a reader is left with while the rebuild waits.
+#[tokio::test(start_paused = true)]
+async fn a_rebuild_over_a_gap_that_waits_reads_restaging_past_its_staging() {
+    let rig = Rig::new(64);
+    rig.rereads.will_open();
+    rig.sink.unseeded.lock().unwrap().insert("users".to_owned());
+    rig.sink.marker_gaps.lock().unwrap().insert(
+        "users".to_owned(),
+        vec![sink::Gap {
+            from: Some("1".to_owned()),
+            to: Some("2".to_owned()),
+        }],
+    );
+    let engine = rig.engine();
+    engine.stage(Continuity::Resumed).await.unwrap();
+    assert_eq!(
+        rig.heard.staged(&users()),
+        Some(crate::IndexStaging::Unseeded)
+    );
+    assert_eq!(
+        rig.heard.staged(&orders()),
+        Some(crate::IndexStaging::Seeded)
+    );
+
+    assert!(rig.heard.log_of(&users()).is_empty());
+    let engine = Arc::new(engine);
+    let (task, _control) = spawn(&engine);
+    eventually("the owed rebuild waits", || {
+        engine.lane_health(&lane(users())).kind() == "restaging"
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    let log = rig.heard.log_of(&users());
+    assert!(
+        log.iter().all(|line| line == "health users restaging"),
+        "past its staging the index is only ever heard restaging: {log:?}"
+    );
+    assert!(
+        log.len() > 1,
+        "each retry that can't begin reports the lane again: {log:?}"
+    );
+    task.abort();
+}
+
+/// A reattach on a sink that takes no backfill reports its index live only
+/// once the lane opens.
+#[tokio::test(start_paused = true)]
+async fn a_reattached_lane_reports_its_index_live_only() {
+    let rig = Rig::new(64);
+    let (engine, task, control) = detached_live_only(&rig).await;
+    control.send(reattach(users())).await.unwrap();
+    let stream::Request::Attach { attempt, .. } = next_request(&rig).await else {
+        panic!("the reattach asks for its attach");
+    };
+    rig.progress.routed(Position::new(3));
+    assert_eq!(
+        rig.progress.attach(&lane(users()), attempt),
+        crate::Attach::Attached
+    );
+    publish(&rig, LaneItem::Attached { attempt }).await;
+    eventually("the lane opens", || {
+        engine.lane_health(&lane(users())).is_open()
+    })
+    .await;
+    eventually("the index is reported", || {
+        rig.heard.log_of(&users()).last().map(String::as_str) == Some("staged users LiveOnly")
+    })
+    .await;
+    task.abort();
+}
+
+/// The review of #575, 3: a plain attach on a sink that can be backfilled
+/// asks for no backfill, so nothing the index read before its detach is
+/// known to hold. The engine asks the sink whether it is seeded and reports
+/// that: seeded, or unseeded with no backfill asked.
+#[tokio::test(start_paused = true)]
+async fn a_plain_attach_reports_what_the_sink_says_of_its_index() {
+    for (unseeded, found) in [(false, "Seeded"), (true, "Unseeded")] {
+        let rig = Rig::new(64);
+        let (engine, task, _control, attempt) = attaching(&rig).await;
+        if unseeded {
+            rig.sink.unseeded.lock().unwrap().insert("users".to_owned());
+        }
+        publish(&rig, LaneItem::Attached { attempt }).await;
+        eventually("the lane opens", || {
+            engine.lane_health(&lane(users())).is_open()
+        })
+        .await;
+        let expected = format!("staged users {found}");
+        eventually("the index is reported", || {
+            rig.heard.log_of(&users()).last() == Some(&expected)
+        })
+        .await;
+        task.abort();
+    }
+}
+
+/// The review of #575, 2: a lane whose target goes missing during a run
+/// says so (its health reads `restaging`) before its own staging reports
+/// what it found. Its backfill, asked for the target that is gone, is cut
+/// and asked again, and only then is the index reported backfilling.
+#[tokio::test(start_paused = true)]
+async fn a_target_gone_mid_run_is_heard_restaging_before_its_staging_reports() {
+    let rig = Rig::new(64);
+    rig.sink.unseeded.lock().unwrap().insert("users".to_owned());
+    let engine = rig.engine();
+    engine.stage(Continuity::Resumed).await.unwrap();
+    assert_eq!(
+        rig.heard.staged(&users()),
+        Some(crate::IndexStaging::Backfilling)
+    );
+    let stream::Request::Backfill { index, .. } = next_request(&rig).await else {
+        panic!("the first staging asks for the backfill");
+    };
+    assert_eq!(index, users());
+
+    let held = Arc::new(tokio::sync::Semaphore::new(0));
+    *rig.sink.ensure_gate.lock().unwrap() = Some(Arc::clone(&held));
+    rig.sink.missing.lock().unwrap().insert("users".to_owned());
+    let (task, _control) = spawn(&engine);
+    rig.live(&users(), 1, 1).await;
+    eventually("the lane is staged again", || {
+        matches!(
+            engine.lane_health(&lane(users())),
+            LaneHealth::Restaging { .. }
+        )
+    })
+    .await;
+    assert_eq!(
+        rig.heard.log_of(&users()),
+        ["health users restaging"],
+        "nothing is reported of the index until its own staging"
+    );
+
+    rig.sink.missing.lock().unwrap().clear();
+    *rig.sink.ensure_gate.lock().unwrap() = None;
+    held.add_permits(1);
+    let stream::Request::Backfill { index, .. } = next_request(&rig).await else {
+        panic!("the cut backfill is asked again");
+    };
+    assert_eq!(index, users());
+    eventually("the lane opens", || {
+        engine.lane_health(&lane(users())).is_open()
+    })
+    .await;
+    assert_eq!(
+        rig.heard.log_of(&users()),
+        [
+            "health users restaging",
+            "health users open",
+            "staged users Backfilling"
+        ],
+        "the index is reported once its lane is open again"
+    );
+    task.abort();
+}
+
+/// A staging already out when the stop is asked returns and leaves its lane
+/// `restaging` (X19): what it reports of the index is that it is set aside,
+/// whatever the sink answered, so nothing reads the index as staged while
+/// its lane says it is not.
+#[tokio::test(start_paused = true)]
+async fn a_restage_returning_under_the_stop_reports_its_index_set_aside() {
+    for seeded in [true, false] {
+        let rig = Rig::new(64);
+        if !seeded {
+            rig.sink.unseeded.lock().unwrap().insert("users".to_owned());
+        }
+        let stop = crate::Stop::new();
+        let engine = Arc::new(
+            rig.built("primary", Arc::clone(&rig.sink))
+                .with_stop(stop.clone()),
+        );
+        engine.stage(Continuity::Resumed).await.unwrap();
+
+        let held = Arc::new(tokio::sync::Semaphore::new(0));
+        *rig.sink.ensure_gate.lock().unwrap() = Some(Arc::clone(&held));
+        rig.sink.missing.lock().unwrap().insert("users".to_owned());
+        let (task, _control) = spawn(&engine);
+        rig.live(&users(), 1, 1).await;
+        eventually("the lane is staged again", || {
+            matches!(
+                engine.lane_health(&lane(users())),
+                LaneHealth::Restaging { .. }
+            )
+        })
+        .await;
+
+        stop.request();
+        rig.sink.missing.lock().unwrap().clear();
+        *rig.sink.ensure_gate.lock().unwrap() = None;
+        held.add_permits(1);
+        eventually("the staging reports", || {
+            rig.heard.log_of(&users()).len() > 1
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(
+            matches!(
+                engine.lane_health(&lane(users())),
+                LaneHealth::Restaging { .. }
+            ),
+            "seeded {seeded}: once stopping the lane stays restaging"
+        );
+        assert_eq!(
+            rig.heard.log_of(&users()),
+            ["health users restaging", "staged users SetAside"],
+            "seeded {seeded}"
+        );
+        task.abort();
+    }
 }

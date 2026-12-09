@@ -28,9 +28,9 @@ The live status document as JSON: the deployment, then one block per sink.
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `pid` | int | The flusso process's id, to stop it by. |
-| `phase` | `starting` \| `backfilling` \| `live` \| `stopping` \| `stopped` | Where the deployment is: `starting` until the ingest engine follows the source and every sink has staged (and again while a failed ingest engine restarts), `backfilling` while any sink still seeds, `stopping` from a [stop](cli.md#stopping) until its drain ends, `stopped` once the source stream ended. |
+| `phase` | `starting` \| `backfilling` \| `live` \| `stopping` \| `stopped` | Where the deployment is: `starting` until the ingest engine follows the source and every sink has staged (and again while a failed ingest engine restarts), `backfilling` while any sink has a backfill in flight, `stopping` from a [stop](cli.md#stopping) until its drain ends, `stopped` once the source stream ended. |
 | `uptime_seconds` | int | Since the daemon started. A reindex does not restart anything. |
-| `indexes` | map of name to `pending` \| `backfilling` \| `rebuilding` \| `seeded` | Per-index state across sinks: `backfilling` if any sink backfills it, else `rebuilding` if any sink rebuilds it, else `seeded` once every sink has, else `pending`. **`rebuilding`**: the sink writes a new generation reads don't see yet, and no backfill of it runs: a reindex whose [staging is retried](#when-the-reindex-cant-stage) after it created that generation, or a rebuild left by a start with [`--skip-backfill`](cli.md#run). A reindex that couldn't create it keeps the index's state, and a `backfilling` index stays `backfilling`. A backfill asked turns it `backfilling`, its seed `seeded`; a rebuild [put back](../operate/detached-index.md#a-rebuild-a-backfill--false-sink-cant-seed) leaves it reading what it read before. It holds neither `phase` nor `/readyz`. Disabled indexes are listed too. |
+| `indexes` | map of name to an [index state](#index-states) | Each index's state across sinks. A disabled index is listed too, as `disabled`. |
 | `ingest.indexes.<index>` | object | What the ingest side knows of each enabled index: is it behind, stuck or down, and why. See [Per-index ingest state](#per-index-ingest-state). |
 | `changes_captured` | int | Changes the ingest engine pulled from the source. |
 | `changes_in_flight` | int | Captured minus the slowest sink's `changes_committed`. `0` means every sink has written everything read. |
@@ -48,8 +48,8 @@ The live status document as JSON: the deployment, then one block per sink.
 | `last_error` | string or null | The latest engine error. |
 | `script_failures.<index>.count` | int | Documents of that index that failed to build: a [script failed](scripts.md#failures), or an [`array: true`](field-types.md#array) column held an object. Under either `on_error` policy (a `stop` index counts each retry). The key is absent until one fails. |
 | `script_failures.<index>.last` | object | The most recent: `id`, `field` (path, e.g. `variants[2].gross`), `message`, `line` and `column` in the script (null without a position), `at` (RFC 3339). |
-| `sinks.<name>.phase` | `starting` \| `backfilling` \| `live` \| `failed` \| `stopped` | `failed` while the daemon waits to restart that sink engine; the others keep running. |
-| `sinks.<name>.indexes` | map of name to state | That sink's own view of each index, in the same words as `indexes`. |
+| `sinks.<name>.phase` | `starting` \| `backfilling` \| `live` \| `failed` \| `stopped` | `starting` until the sink has staged. Then `backfilling` while a backfill of one of its indexes is in flight on an attached lane, else `live`, whatever its other [index states](#index-states) are. `failed` while the daemon waits to restart that sink engine; the others keep running. |
+| `sinks.<name>.indexes` | map of name to an [index state](#index-states) | What that sink found of each index it maintains: the enabled ones. A disabled index has no entry. |
 | `sinks.<name>.changes_committed` | int | Live changes this sink has written, counted in read order. A change counts once **every lane** of the sink (one per index) has written it, or had nothing to write for it, and every change read before it counts. A change that gives no document for the sink (an update of a column no document reads) counts as soon as it is read and everything read before it is written. A redelivered batch that had already landed counts once, so it never passes `changes_captured`. Never goes down, also across an ingest engine restart. A sink with no index counts every change read. A [detached](#lane-health) lane doesn't count: the sink's other lanes decide. |
 | `sinks.<name>.changes_in_flight` | int | Captured minus this sink's committed. Above `0` while any lane of the sink is behind: one stalled or [parked](#lane-health) index holds the count for all the sink's indexes. `0` means everything read is written on this sink. When the ingest engine fails and restarts, changes it had read but not yet written stay in flight from the moment it fails until the restarted engine builds their index again. |
 | `sinks.<name>.envelopes_applied` | int | Documents written to this sink. |
@@ -120,6 +120,32 @@ A source position is in the source's own text form: for Postgres, a WAL LSN such
   }
 }
 ```
+
+### Index states
+
+`sinks.<name>.indexes` shows what each sink **found** of each index when it staged it, and what happened to it since. Nothing is concluded from another index or from what wasn't reported: an index reads `seeded` only when its sink said so, and `pending` whenever its sink hasn't said what it is.
+
+| State | Meaning on one sink |
+| --- | --- |
+| `pending` | The sink hasn't said what the index is. Three cases: the sink is still `starting`; the index's [lane](#lane-health) reads `restaging`, so the index is staged again on its own and that staging hasn't finished; or its rebuild was put back and its lane is about to read `detached`. A lane is `restaging` when a start [set it aside](#when-a-restart-cant-ensure-an-index), when its target went missing while running, when a [reindex couldn't stage](#when-the-reindex-cant-stage) and is retried, and when a [rebuild over a gap](../operate/detached-index.md#ending-a-gap) waits for the slot; the lane's `reason` says which. What the index read before no longer counts: a `backfilling` index whose target is gone reads `pending`, not `backfilling`, until its staging asks the backfill again, and it stays `pending` through every retry and through a restart of its sink engine. |
+| `seeded` | The sink says it holds a complete snapshot: found at the start, or seeded by a backfill since. One exception: on a new replication slot under [`--skip-backfill`](cli.md#run) the staging warns and rebuilds nothing, so an index the sink holds as seeded still reads `seeded`, although that seed predates the slot and may miss changes. |
+| `backfilling` | A backfill of it is asked for and hasn't seeded yet. |
+| `rebuilding` | The sink writes a new generation reads don't see yet, and no backfill of it runs: a reindex whose [staging is retried](#when-the-reindex-cant-stage) after it created that generation, or a rebuild left by a start with [`--skip-backfill`](cli.md#run). A reindex that couldn't create it reads `pending`, its lane `restaging` with why. A reindex of a `backfilling` index is ignored while its lane is `open` and its backfill outstanding, so the index stays `backfilling`; on a lane that isn't `open`, a reindex of it that fails to stage reads `pending`. Once `rebuilding`, it stays so while its lane is `restaging`. A backfill asked turns it `backfilling`, its seed `seeded`. A rebuild [put back](../operate/detached-index.md#a-rebuild-a-backfill--false-sink-cant-seed) ends it without a seed: the lane is detached, so the index reads `detached`, and nothing it read before the rebuild comes back. |
+| `unseeded` | The sink holds no complete snapshot and no backfill is asked. Two cases stay on screen: a start with [`--skip-backfill`](cli.md#run), where it stays `unseeded` until a start without the flag, or a reindex, backfills it; and an index a start's staging reached while flusso was [stopping](cli.md#stopping). A third passes in a moment: an unseeded index that [keeps a gap](../operate/detached-index.md#ending-a-gap) reads `unseeded` from its staging until its rebuild begins (`rebuilding`, then `backfilling`) or is found to wait for the slot (`pending`, its lane `restaging`). The index holds what was written to it so far. |
+| `live_only` | The sink has [`backfill = false`](config-toml.md): flusso never backfills it and never asks it whether it holds a snapshot. It gets the changes from the start on. |
+| `detached` | The index's [lane](#lane-health) on the sink is detached: nothing of it is written there until it is rebuilt or reattached. Once attached again it reads what the sink then finds: `backfilling` for a rebuild, `live_only` after a reattach. |
+| `disabled` | Only in the top-level `indexes`: the config sets `enabled = false`, so no sink maintains the index. |
+
+**A sink engine that restarts** stages again and reports every index again: a backfill still outstanding stays `backfilling`, and an index whose lane that staging leaves `restaging` stays `pending`. While the sink is `failed` and waits for that restart, its indexes show the states it last reported.
+
+**During a [stop](cli.md#stopping)** no backfill is asked. A staging the stop interrupts reports what it had found: `seeded` for an index the sink holds complete, `unseeded` for one it doesn't (`backfilling` if its backfill was asked earlier and is still outstanding), `pending` for one it didn't reach. On a new replication slot every seed is stale and the interrupted staging rebuilds none, so it says nothing of an index the sink holds complete: that one keeps the state it had. A staging that begins after the stop only ensures the indexes and asks the sink nothing, so each index keeps the state it had. A `restaging` lane whose own staging returns during the stop is not opened, so its index stays `pending`, whatever that staging found: the next start stages it. Two exceptions: an index already `rebuilding` stays `rebuilding`, and one whose staging asked its backfill just before the stop reads `backfilling` for a moment, then `pending`.
+
+**Across sinks**, `indexes` shows the first of these that any sink reports: `backfilling`, `rebuilding`, `detached`, `unseeded`, `pending`, `seeded`, `live_only`. So an index is `seeded` once no sink reports anything before it and at least one seeded it, and `live_only` when only sinks with `backfill = false` take it. A disabled index reads `disabled`.
+
+Only `backfilling` moves a phase, and only once the sink follows its lanes: a sink is `backfilling` while an index on an attached lane reads `backfilling`, else `live`. A `rebuilding`, `unseeded`, `live_only`, `detached` or `pending` index leaves its sink `live` and `/readyz` ready: the sink follows its lanes, and the state says what the index holds. Two consequences:
+
+- **A `backfilling` sink can read `live` before the backfill seeds.** When the target of its only `backfilling` index goes missing, that backfill is cut: the index reads `pending`, no backfill is in flight, and the sink reads `live` until the lane's staging asks the backfill again.
+- **A `failed` sink stays `failed`**, and `/readyz` `503`, until its staging ends, also when that staging asks a backfill on the way.
 
 ### Per-index ingest state
 
@@ -319,7 +345,7 @@ curl -s localhost:9464/indexes/users/status
 
 ## GET /indexes
 
-Every sink's `indexes` map from `/status`: `{"primary": {"users": "seeded", …}, "audit": {…}}`. Basic auth required.
+Every sink's `indexes` map from `/status`: `{"primary": {"users": "seeded", …}, "audit": {…}}`. Enabled indexes only. Basic auth required.
 
 ## POST /indexes/\<name\>/reindex[?sink=\<name\>]
 

@@ -58,8 +58,12 @@ impl Observer for StatusObserver {
         self.status.walk_recorded(&lane.sink, &lane.index);
     }
 
-    fn on_sink_started(&self, sink: &SinkName) {
-        self.status.mark_sink_started(sink);
+    fn on_sink_started(&self, sink: &SinkName, staging: &engine::SinkStaging) {
+        self.status.mark_sink_started(sink, staging);
+    }
+
+    fn on_index_staged(&self, sink: &SinkName, index: &IndexName, found: engine::IndexStaging) {
+        self.status.mark_index_staged(sink, index, found);
     }
 
     fn on_batch_committed(&self, sink: &SinkName, stats: CommitStats) {
