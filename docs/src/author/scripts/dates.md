@@ -4,8 +4,11 @@ A `date`, `time` or `timestamp` value reaches a script as a typed value: read it
 
 ```yaml
 - date: start_date
+  required: true
 - date: end_date
+  required: true
 - integer: days_active
+  required: true
   script: (this.end_date - this.start_date).days
 ```
 

@@ -85,6 +85,7 @@ Without either, no index is rebuilt. A `constant` holding a number, a boolean, o
 
    ```yaml
    - timestamp: placedAt
+     required: true
      options:
        format: "strict_date_optional_time||yyyy-MM-dd HH:mm:ss.SSS||yyyy-MM-dd HH:mm:ss"
    ```

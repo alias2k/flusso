@@ -63,7 +63,8 @@ fn strs(items: &[&str]) -> BTreeSet<String> {
     items.iter().map(|s| (*s).to_owned()).collect()
 }
 
-/// The `enum: [...]` strings at `pointer`.
+/// The `enum: [...]` strings at `pointer`. A `null` beside them is the key
+/// written with nothing after it, which the loader takes for the key left out.
 fn schema_enum(schema: &Value, pointer: &str) -> BTreeSet<String> {
     schema
         .pointer(pointer)
@@ -71,6 +72,7 @@ fn schema_enum(schema: &Value, pointer: &str) -> BTreeSet<String> {
         .as_array()
         .unwrap_or_else(|| panic!("{pointer} is not an array"))
         .iter()
+        .filter(|v| !v.is_null())
         .map(|v| v.as_str().expect("enum entry is a string").to_owned())
         .collect()
 }
@@ -401,7 +403,7 @@ fn index_filter_ops_match_parser() {
             if set.contains("is_null") {
                 null_ops = set;
             } else {
-                value_ops = set;
+                value_ops.extend(set);
             }
         }
     }
@@ -460,14 +462,15 @@ fn index_via_keys_match_parser() {
             foreign_key: _,
             filters: _,
             on: _,
-            // Parsed only to be rejected at conversion; not offered to editors.
+            // Read only to refuse a value: the schema takes them written empty
+            // and does not offer them.
             column: _,
             through: _,
         } = hop;
     }
     assert_eq!(
         schema_keys(&index_schema(), "/definitions/via/items/properties"),
-        strs(&["table", "foreign_key", "filters", "on"]),
+        strs(&["table", "foreign_key", "filters", "on", "column", "through"]),
         "`via` keys drifted",
     );
 }
@@ -487,29 +490,32 @@ fn index_on_keys_match_parser() {
     );
 }
 
-/// An aggregate's `column` may be an arithmetic expression, so the sibling
-/// admits one beside the identifier pattern, and the expression branch carries
-/// no `pattern` (the parser, not a regex, decides what is well formed).
+/// An aggregate's `column` may be an arithmetic expression, so each aggregate
+/// refers its `column` to an expression where a scalar's is a column name, and
+/// an expression carries no `pattern` (the parser, not a regex, decides what
+/// is well formed).
 #[test]
 fn index_column_admits_an_aggregate_expression() {
     let schema = index_schema();
-    let branches: BTreeSet<String> = schema
-        .pointer("/definitions/field/properties/column/anyOf")
-        .and_then(Value::as_array)
-        .expect("`column` is an anyOf")
-        .iter()
-        .filter_map(|branch| branch.get("$ref")?.as_str().map(str::to_owned))
-        .collect();
-    assert_eq!(
-        branches,
-        strs(&[
-            "#/definitions/aggregate_expression",
-            "#/definitions/pg_identifier"
-        ])
-    );
-    let expression = schema
-        .pointer("/definitions/aggregate_expression")
-        .expect("an aggregate_expression definition");
-    assert!(expression.get("pattern").is_none());
+    let column_of = |kind: &str| {
+        schema
+            .pointer(&format!(
+                "/definitions/field/dependencies/{kind}/properties/column/$ref"
+            ))
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| panic!("`{kind}` does not say what its `column` is"))
+            .to_owned()
+    };
+    assert_eq!(column_of("keyword"), "#/definitions/column_name");
+    assert_eq!(column_of("count"), "#/definitions/aggregate_expression");
+    for op in ["avg", "sum", "min", "max"] {
+        assert_eq!(column_of(op), "#/definitions/set_aggregate_expression");
+    }
+    for definition in ["aggregate_expression", "set_aggregate_expression"] {
+        let expression = schema
+            .pointer(&format!("/definitions/{definition}"))
+            .unwrap_or_else(|| panic!("no `{definition}` definition"));
+        assert!(expression.get("pattern").is_none());
+    }
     assert!(kernel::Expression::parse("quantity * (unit_price - 1.5)").is_ok());
 }

@@ -47,6 +47,7 @@ You're standing up flusso against a database and a cluster, or adding a sink or 
    ```toml
    [sinks.primary]
    type = "opensearch"
+   url = { env = "PRIMARY_OPENSEARCH_URL" }
    index_settings = { "mapping.total_fields.limit" = 2000 }
    ```
 

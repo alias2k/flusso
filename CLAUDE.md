@@ -357,6 +357,61 @@ Postgres wrote: a mapped number field is an item-level rejection `on_error` deci
   `flusso schema config` / `flusso schema docs`; a unit test in `apps/cli/src/commands/schema_cmd.rs`
   fails when the committed copies differ. `just schema-gen` refreshes both. The derive's error
   messages are pinned with trybuild in `libs/0-kernel/derive/tests/ui/`.
+- **Both editor schemas agree with the loader** (issue #566; the manual's home is
+  `docs/src/contribute/testing.md`, "The editor schemas"). Two suites over `dev/schema-check`
+  (`flusso-schema-check`, unpublished, path-only dev-dependency: `jsonschema` draft-07 checks, the
+  repository walk, the mutation engine, the verdict comparison): `apps/cli/src/commands/schema_cmd/suite.rs`
+  for `config.schema.json` and `libs/1-config/tests/index_schema.rs` for `index.schema.yml`. Each:
+  the schema is valid draft-07 with every `$ref`, `default` and example in order; **every file is
+  accounted for**: the repository's files as git lists them (`corpus.rs`: tracked and untracked,
+  ignored left out, so a git checkout is required; a `CHANGELOG.md`'s blocks left out, as the
+  classifier runs nothing for one), every config (or `*.schema.yml`) file and every
+  Markdown block that is a whole document must load or be named with a reason in the suite's
+  `REFUSED_ON_PURPOSE` (the designer's recovery fixtures, a command template holding `$1`), a block
+  that is a fragment is completed and counted, and the schema passes all of them (counts printed,
+  non-empty); **every mutation of every accepted document is compared** with flusso's verdict, none
+  sampled or capped (`mutate.rs`: an unknown key per level, every other kind's key added, each key
+  removed, a boolean, an integer, a string, an empty list, an empty table and `null` for each value, each
+  table under the root as the list of its values in the order the loader reads its keys, a key written empty in YAML, every other token the
+  schema knows and an unknown one, a name in capitals, padded with each whitespace, dotted, with `$`,
+  a leading digit, a space, empty, at and past its length limit, each string blank in each kind of
+  whitespace (U+0085 and U+FEFF included) and holding `\r`, `\n` and `=>`, each number at and around
+  every stated bound and integer width, as a fraction and as a whole float, each list one shorter,
+  one longer, longer by its first item in capitals, its first item a list and a `null`; and, from
+  the loader itself (`Extras`), each key its refusal of an unknown key lists and the schema leaves
+  out, as a string and as `null`, every type name it parses wherever a type is enumerated, the key
+  the parser injects (`field`, #571) and the index settings flusso owns; about 12,700 for the config
+  schema, 156,500 for the index schema, which takes about 40 s under nextest). flusso's verdict is the real loader's (the config suite writes each config beside a stub
+  schema and calls `config::load`, then `adapters::validate`). The index suite also holds the three
+  hand-written patterns to the loader character by character (identifier and field name against the
+  newtypes, "not blank" against Rust's `trim`). A disagreement fails unless
+  listed with a reason: `GAPS` (flusso refuses, the schema accepts: only rules a schema can't state,
+  never an unknown key, wrong type or missing key; every entry names a phrase the
+  refusal must hold, `saying`, so a rule the schema does state still fails when it goes) or `QUIRKS` (flusso loads, the schema rightly
+  refuses: an unquoted `true` as a name, a table written as the list of its values); an entry matching nothing or naming no phrase fails, and so does a schema property no accepted document sets
+  (add it to `apps/cli/tests/fixtures/schema/every-option.toml` or
+  `libs/1-config/tests/fixtures/schema/`). The config suite also checks every field of every adapter
+  and per-index struct is a schema property and that a secret passes in both forms. **Fix the schema,
+  never the test or the loader**: the generator in `schema_cmd.rs` (it defines `SinkName`, folds
+  `SinkEntry`'s keys into each sink alternative, leaves no `patternProperties` on `sinks`, and states
+  each `uint8`/`uint16`/`uint32`'s `maximum`: `state_integer_ranges`), the kernel's `JsonSchema`
+  impls (`common/identifier_schema.rs`: a name's pattern takes what the newtype's `trim`/`lowercase`
+  accepts, the whitespace `trim` strips written out, since a regex engine's `\s` is not Rust's), or
+  `index.schema.yml` (its `field` keeps every key in `properties` for completion; `dependencies` has
+  one entry per type key with that kind's keys as `propertyNames`, its required keys, and the keys
+  that may not be `null` for it, as the loader's per-kind struct has them; `allOf` holds the rules
+  across keys; each rule carries an `errorMessage`/`patternErrorMessage` where `yaml-language-server`
+  shows one; a rule across keys is an `if`/`then`, never a `not` or `oneOf`, whose messages it
+  doesn't show (`filter` and `soft_delete` are `oneOf`s of whole shapes, not rules); no regex
+  shorthand (`\s`, `\S`, `\d`, `\w`, `\b`) in either schema: engines disagree on them). Outside the suites: the test parts
+  export the accepted configs (`FLUSSO_SCHEMA_CORPUS_DIR`) and `.github/scripts/check-taplo.sh` lints
+  them with a pinned `@taplo/cli` plus a config taplo must refuse, failing on a missing or empty
+  export unless the part's JUnit report shows the writer test didn't run; `pages.yml` runs
+  `.github/scripts/check-published-schemas.py` (tests: `test_check_published_schemas.py`) so a release
+  whose config schema has an unresolved `$ref` fails the deploy, the releases already published that
+  way (`PUBLISHED_BROKEN`, 0.16.0 to 0.19.2) only warning. **A change to any `.toml`, `.yml` or
+  Markdown file runs the two suites** (`change_class.py`'s two `RustRead`s, each filtered to its
+  suite), so a docs-only pull request runs them and no other Rust test.
 - **Every Postgres start goes through `dev/test-postgres`** (`flusso-test-postgres`, issue #342):
   `test_postgres::image()` for the run's image, `test_postgres::pinned(Pinned::…)` for a test that
   needs one version (it prints why), `test_postgres::Container` as the type. The version, the
@@ -3950,6 +4005,7 @@ Two CI guards in the `designer-frontend` job enforce this and will fail the buil
 | OpenSearch sink (bulk, mappings, seeding; alias-over-generations + reindex) | `libs/2-adapters/sink-opensearch/src/` — `lib.rs` (the `OpensearchSink` type + ctor), `sink_impl.rs` (the `Sink` impl), `transport.rs` (HTTP plumbing + index CRUD), `generations.rs` (aliases, meta doc, generation naming), `mapping.rs` (index body/analysis), `bulk.rs` (wire format + chunking) |
 | Stream port (`Stream`, lanes, `LaneItem`/`Request`, `Producer`/`Consumer`/`AckHandle`) / in-process channel adapter (ticketed in-flight ledger) | `libs/1-ports/stream/src/` (`items.rs`, `queue.rs`), `libs/2-adapters/stream-channel/src/lib.rs` |
 | Editor schema + Reference table generation (`flusso schema config\|docs`, drift test) | `apps/cli/src/commands/schema_cmd.rs`; artifacts at `libs/1-config/config.schema.json`, `docs/src/reference/generated/` |
+| Whether the editor schemas agree with the loader (corpus, mutations, taplo, published copies) | `dev/schema-check/` (shared engine), `apps/cli/src/commands/schema_cmd/suite.rs`, `libs/1-config/tests/index_schema.rs`, `.github/scripts/check-taplo.sh`, `.github/scripts/check-published-schemas.py`; manual: `docs/src/contribute/testing.md` ("The editor schemas") |
 | CLI subcommands (`build`/`run`/`check`/`show`/`schema`/`indexes`/`reindex`/`reattach`) | `apps/cli/src/` — `main.rs` dispatches; `commands/` holds one module per command (`build.rs`, `run.rs` → composition root: installs telemetry, serves the HTTP surfaces, drives `Daemon::start`/`run`, owns signals; `check.rs` (the report: one `Report`, rendered human or JSON), `show.rs` (`show config`/`show mapping`), `schema_cmd.rs`, the `indexes`/`reindex`/`reattach` HTTP-client `admin.rs`, shared `print.rs`); `telemetry/` and `http/` hold the transport (`telemetry/schema_errors.rs`: the schema errors and capture gaps a start goes on with), `gaps.rs` the capture gaps `run` won't close, `lock.rs` which file a command reads and whether the lock is current, `backends.rs` the backend assembly |
 | On-demand reindex (alias-over-generations, per sink, no restart) | sink: `libs/2-adapters/sink-opensearch/src/sink_impl.rs` (`reindex`/`ensure_index`/`mark_seeded`) + `generations.rs` (generation helpers); engine `SinkEngine::reindex` (staged between batches + a `Backfill` request); daemon `DaemonControl::reindex` (`supervise.rs`); CLI `http/mod.rs` (`POST /indexes/{name}/reindex?sink=`), `commands/admin.rs` (client, `--sink`). Deferred write-side zero-downtime follow-on: issue #6 |
 | Query client (`flusso-query`) | `sdk/query/src/` (`cursor.rs`: page cursors; `walk.rs`: streaming a walk; `fence.rs`: fenced reads; `position.rs`: reading the source position; `rules/`: read-time fields — `condition.rs` the two-sided tests, `date.rs`, `handles.rs` the rule handles, `list.rs` `Rules`/`Plan`, `field.rs` `RuleField`, `computation.rs`) |
@@ -4043,9 +4099,10 @@ Two CI guards in the `designer-frontend` job enforce this and will fail the buil
 - **The whole workspace publishes to crates.io** (so `cargo install flusso-cli` works), under a
   `flusso-*` package namespace. Every crate is published **except** `dev/search-api`
   (`flusso-dev-search-api`), `dev/query-e2e` (`flusso-query-e2e`), `dev/query-manual`
-  (`flusso-query-manual`), `dev/bench` (`flusso-bench`), and `dev/test-postgres` (`flusso-test-postgres`)
+  (`flusso-query-manual`), `dev/bench` (`flusso-bench`), `dev/test-postgres` (`flusso-test-postgres`)
+  and `dev/schema-check` (`flusso-schema-check`)
   — all `publish = false` (a runnable example, a live-e2e guard, the query manual's compiled examples,
-  the benchmark harness, and the test Postgres image, not shipping code). The
+  the benchmark harness, the test Postgres image, and what the editor schemas' tests share, not shipping code). The
   catch: a crate's published **package name** (`flusso-engine`, `flusso-kernel`, …) differs
   from the **extern name** code uses (`engine`, `kernel`, `source_postgres`, …). Two mechanisms keep that split
   so the rename needs **no source change**: each lib sets `[lib] name = "<extern>"`, and each
@@ -4184,4 +4241,6 @@ Two CI guards in the `designer-frontend` job enforce this and will fail the buil
   tags, field siblings, enum tokens — against the parser (reading the embedded const), so adding
   a tag/sibling/variant fails CI until the schema matches. It does **not** check descriptions,
   defaults, the permissive `field` union, or the identifier `pattern`s (which can't model the
-  newtypes' trim/lowercase sanitization). The config schema needs no such test: it is generated.
+  newtypes' trim/lowercase sanitization); what both schemas decide, patterns included, is checked by
+  the two suites of "Both editor schemas agree with the loader" above. Generating the config schema
+  does not make it right: it was generated with an unresolved `$ref` from 0.16.0 to 0.19.2.

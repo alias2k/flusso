@@ -32,7 +32,9 @@ these files, a copy that fails, any other event or an unreadable diff runs every
    file this leaves unplaced).
 
 A file `RUST_READS` lists with a `filter` (only tests read it) runs those tests, not its crate's
-dependents. A removal or rename away also runs `agent_docs_paths`, which checks every path the
+dependents. Every TOML, YAML and Markdown file is such a file: the editor-schema suites take each as
+a candidate config or index schema (issue #566), so a change to the manual, a fixture or an example
+runs those two suites and no crate's tests. A removal or rename away also runs `agent_docs_paths`, which checks every path the
 agent docs name exists.
 
 **Affected crates** (`Workspace.affected`): the crates placed, and every member depending on one
@@ -151,6 +153,20 @@ RUST_READS = (
         "flusso-bench",
         ("dev/postgres/init/01_schema.sql", "dev/*.schema.yml"),
         None,
+    ),
+    RustRead(
+        "the `flusso.toml` editor schema takes every config the repository holds: TOML files, and the"
+        " `toml` blocks of its Markdown",
+        "flusso-cli",
+        ("**.toml", "**.md"),
+        "kind(bin) & test(~schema_cmd::suite::)",
+    ),
+    RustRead(
+        "the index editor schema takes every index schema the repository holds: YAML files, and the"
+        " `yaml` blocks of its Markdown",
+        "flusso-config",
+        ("**.yml", "**.yaml", "**.md"),
+        "binary(index_schema)",
     ),
     RustRead(
         "the repository's own lock holds no carriage return",

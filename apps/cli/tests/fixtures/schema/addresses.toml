@@ -1,0 +1,16 @@
+# Bind addresses in the forms the loader's parser takes beside a plain IPv4
+# one: a bracketed IPv6 address, and a port with leading zeros. The
+# editor schema's address pattern must take both (`check-taplo.sh` lints this
+# file too).
+[server]
+public_address = "[2001:db8::8a2e:370:7334]:9464"
+private_address = "127.0.0.1:009465"
+
+[source]
+type = "postgres"
+connection_url = "postgres://localhost/app"
+
+[[index]]
+name = "users"
+schema = "users.schema.yml"
+enabled = true

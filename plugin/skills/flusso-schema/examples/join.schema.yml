@@ -9,6 +9,7 @@ primary_key: id          # required once any relation exists
 
 fields:
   - integer: id
+    required: true
   - keyword: email
     required: true
 
@@ -21,6 +22,7 @@ fields:
       - keyword: email
         required: true
       - text: name
+        required: false
 
   # has_one — the RELATED table points back at me. Key sibling: `foreign_key`.
   # order_by picks which single row becomes the object.
@@ -46,6 +48,7 @@ fields:
       - { column: status, op: in, value: [paid, shipped] }
     fields:
       - integer: id
+        required: true
       - double: total
         required: true
       - keyword: status

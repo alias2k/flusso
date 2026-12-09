@@ -297,10 +297,20 @@ jobs:
       - name: Test
         env:
           FILTER: ${{ matrix.part.filter }}
+          # flusso-cli's schema tests write every config flusso accepts here,
+          # for the taplo step below.
+          FLUSSO_SCHEMA_CORPUS_DIR: ${{ github.workspace }}/target/schema-corpus
         run: |
           cargo nextest run --archive-file "$RUNNER_TEMP/archive/nextest-archive.tar.zst" \
             --extract-to "$GITHUB_WORKSPACE" --extract-overwrite --workspace-remap "$GITHUB_WORKSPACE" \
             --profile ci --run-ignored all --no-tests=warn -E "$FILTER"
+
+      # The editor's own reader over the configs the tests accepted (issue
+      # #566): a schema taplo cannot load refuses every flusso.toml. Seconds.
+      # It fails with nothing to lint, unless this part's report shows the
+      # test that writes the configs was not part of it.
+      - name: taplo reads the flusso.toml schema
+        run: .github/scripts/check-taplo.sh target/schema-corpus target/nextest/ci/junit.xml
 
       - name: Save the boundary test's results
         if: matrix.part.id == 'boundary' && github.ref == 'refs/heads/main' && steps.boundary-cache.outputs.cache-hit != 'true'

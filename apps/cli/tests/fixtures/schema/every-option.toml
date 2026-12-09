@@ -1,0 +1,28 @@
+# Sets the options no other accepted config in the repository sets, so the
+# editor-schema suite (`src/commands/schema_cmd/suite.rs`) mutates every option
+# of every table. The suite names an option missing here when one is added.
+
+[source]
+type = "postgres"
+connection_url = { env = "DATABASE_URL" }
+
+[concurrency]
+index_budget_share = 0.5
+max_waiting_per_index = 20000
+max_waiting = 100000
+max_pending_documents = 50000
+
+[sinks.primary]
+type = "opensearch"
+url = "https://search.example.com:9200"
+ca_file = "/etc/ssl/search-ca.pem"
+backfill = false
+index_settings = { index = { "mapping.total_fields.limit" = 5000 }, "max_result_window" = 20000 }
+
+[[index]]
+name = "users"
+schema = "users.schema.yml"
+enabled = true
+
+[index.sinks.primary]
+index_settings = { index = { number_of_replicas = 0 } }

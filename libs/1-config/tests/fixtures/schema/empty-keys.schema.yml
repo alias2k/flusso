@@ -1,0 +1,57 @@
+# yaml-language-server: $schema=../../../index.schema.yml
+# Keys written with nothing after them, which the loader takes for the key
+# left out: the editor schema must take them too. `index_schema.rs` mutates
+# every accepted schema, this one included.
+version: 1
+table: products
+schema:
+primary_key:
+doc_id:
+soft_delete:
+filters:
+fields:
+  - keyword: sku
+    required: true
+    column:
+    options:
+    transforms:
+    default:
+    subfields:
+    indexed:
+    script:
+    array:
+  - geo: location
+    required: false
+    column: position
+    lat:
+    lon:
+  - count: review_count
+    table: reviews
+    foreign_key: product_id
+    column: stars
+    value_type: integer
+    element_type:
+    through:
+    filters:
+    via:
+    "on":
+  - exists: has_shipped_item
+    table: shipments
+    foreign_key: order_item_id
+    via:
+      - table: order_items
+        foreign_key: product_id
+        filters:
+        "on":
+        column:
+        through:
+  - has_many: reviews
+    table: reviews
+    primary_key: id
+    foreign_key: product_id
+    required:
+    column:
+    through:
+    order_by:
+    limit:
+    fields:

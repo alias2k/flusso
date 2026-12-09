@@ -10,16 +10,21 @@ properties:
   table:
     $ref: "#/definitions/pg_identifier"
   schema:
-    $ref: "#/definitions/pg_identifier"
+    $ref: "#/definitions/optional_pg_identifier"
     default: public
   primary_key:
-    $ref: "#/definitions/pg_identifier"
-  # Not supported yet: setting `doc_id` is a hard error. The document `_id` is
-  # always derived from `primary_key`. Kept here so existing schemas still parse.
+    $ref: "#/definitions/optional_pg_identifier"
+  # Parsed so that a schema written with a null one keeps loading; any value
+  # is refused, so the only thing to write here is nothing.
   doc_id:
-    $ref: "#/definitions/pg_identifier"
+    type: "null"
+    doNotSuggest: true
+    errorMessage: >-
+      `doc_id` is not supported yet: the document `_id` is always derived from
+      `primary_key`. Remove it.
   soft_delete:
     oneOf:
+      - type: "null"
       - type: object
         required: [field]
         additionalProperties: false
@@ -47,27 +52,66 @@ properties:
       $ref: "#/definitions/field"
 
 definitions:
+  # A Postgres identifier as flusso reads it: surrounding whitespace is
+  # trimmed and capitals are lowercased before the name is checked, so the
+  # pattern takes both. The whitespace is spelled out character by character
+  # (Unicode's White_Space set, what the loader trims): `\s` means a different
+  # set in each regular expression engine. `\u212A` is the Kelvin sign, which
+  # lowercases to `k`.
   pg_identifier:
     type: string
-    pattern: "^[a-z_][a-z0-9_]*$"
-    maxLength: 63
+    pattern: "^[\\t\\n\\u000B\\f\\r \\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]*[A-Za-z_\\u212A][A-Za-z0-9_\\u212A]{0,62}[\\t\\n\\u000B\\f\\r \\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]*$"
+    patternErrorMessage: >-
+      A Postgres name: a letter or `_`, then letters, digits and `_`, at most 63
+      characters.
 
-  # The input of a `sum`/`avg`/`min`/`max` aggregate. No `pattern`: the
+  # The same name where the loader takes an empty value (`schema:` with
+  # nothing after it) as the key left out.
+  optional_pg_identifier:
+    type: [string, "null"]
+    pattern: "^[\\t\\n\\u000B\\f\\r \\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]*[A-Za-z_\\u212A][A-Za-z0-9_\\u212A]{0,62}[\\t\\n\\u000B\\f\\r \\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]*$"
+    patternErrorMessage: >-
+      A Postgres name: a letter or `_`, then letters, digits and `_`, at most 63
+      characters.
+
+  # The `column` of a field that reads one column: a `pg_identifier`, stated
+  # per field type because an aggregate's `column` is an expression.
+  column_name:
+    type: [string, "null"]
+    pattern: "^[\\t\\n\\u000B\\f\\r \\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]*[A-Za-z_\\u212A][A-Za-z0-9_\\u212A]{0,62}[\\t\\n\\u000B\\f\\r \\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]*$"
+    doNotSuggest: true
+    patternErrorMessage: >-
+      A column name: a letter or `_`, then letters, digits and `_`, at most 63
+      characters.
+
+  # The input of a `sum`/`avg`/`min`/`max` aggregate: arithmetic over the
+  # columns of the aggregated table, evaluated per row. No `pattern`: the
   # grammar nests, so the loader's parser is the authority and reports the
   # position of a mistake.
   aggregate_expression:
-    type: string
-    minLength: 1
-    description: >-
-      Arithmetic over the columns of the aggregated table, evaluated per row:
-      column names, numbers (`2`, `0.5`), `+ - * /`, unary minus and
-      parentheses, with the usual precedence. No functions. Integer division
-      truncates; a null operand makes that row's value null.
+    type: [string, "null"]
+    doNotSuggest: true
 
+  set_aggregate_expression:
+    type: string
+    doNotSuggest: true
+    errorMessage: >-
+      This aggregate needs a `column`: a column of the aggregated table, or
+      arithmetic over its columns (`quantity * unit_price`).
+
+  # A document key. Surrounding whitespace is trimmed; case is kept.
   field_name:
     type: string
-    pattern: "^[a-zA-Z_][a-zA-Z0-9_]*$"
-    maxLength: 63
+    pattern: "^[\\t\\n\\u000B\\f\\r \\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]*[a-zA-Z_][a-zA-Z0-9_]{0,62}[\\t\\n\\u000B\\f\\r \\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]*$"
+    patternErrorMessage: >-
+      A document key: a letter or `_`, then letters, digits and `_`, at most 63
+      characters.
+
+  # `on` where the relation goes through a junction, which takes no pairs.
+  no_pairs:
+    type: [array, "null"]
+    maxItems: 0
+    doNotSuggest: true
 
   # A field is written **type-first**: exactly one type key (its value is the
   # document key) plus that type's siblings.
@@ -91,13 +135,9 @@ definitions:
   #     table: orders
   #     foreign_key: user_id
   #
-  # This schema lists every legal key for editor assist; the loader enforces the
-  # rules JSON Schema can't state here: exactly one type key per field, and the
-  # per-type sibling set (e.g. `count` takes no `column`; `sum`/`min`/`max`
-  # require `column` + `value_type`; a `geo` needs `lat`+`lon` or a single
-  # `column`; a join takes exactly the key its verb implies — `column` for
-  # `belongs_to`, `foreign_key` for `has_one`/`has_many`, `through` for
-  # `many_to_many`).
+  # `properties` lists every key of every type, with its description, for
+  # editor completion. `allOf` below then states the rules: exactly one type
+  # key per field, and for each type the siblings it takes and requires.
   field:
     type: object
     additionalProperties: false
@@ -144,7 +184,7 @@ definitions:
       # Leaf / scalar (`column` also keys a `belongs_to` join — this table's
       # column pointing at the related row, defaulting to the field name):
       required:
-        type: boolean
+        type: [boolean, "null"]
         description: >-
           Whether the field may be null. Mandatory on a scalar leaf. Optional on
           a to-one join (`belongs_to`/`has_one`): omitted means the object is
@@ -157,11 +197,13 @@ definitions:
           `sum`/`avg`/`min`/`max`: the per-row input, a column of the
           aggregated `table` or arithmetic over its columns
           (`quantity * unit_price`).
-        anyOf:
-          - $ref: "#/definitions/pg_identifier"
-          - $ref: "#/definitions/aggregate_expression"
+          Arithmetic holds column names, numbers (`2`, `0.5`), `+ - * /`,
+          unary minus and parentheses, with the usual precedence and no
+          functions; integer division truncates, and a null operand makes that
+          row's value null.
+        type: [string, "null"]
       options:
-        type: object
+        type: [object, "null"]
         additionalProperties: true
         description: >-
           Extra OpenSearch mapping properties merged beside the derived type
@@ -178,9 +220,15 @@ definitions:
           non-null JSON for `json`). Makes the field non-null.
       # enum (optional declared variant order — drives order-correct sort):
       variants:
-        type: array
+        type: [array, "null"]
+        uniqueItems: true
         items:
           type: string
+          allOf:
+            - pattern: "[^\\t\\n\\u000B\\f\\r \\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]"
+              patternErrorMessage: A variant holds at least one character that is not a space.
+            - pattern: "^([^=\\n]|=+[^=>\\n])*=*$"
+              patternErrorMessage: A variant holds no `=>` and no line feed.
         description: >-
           For an `enum` field, its variants in rank order. Optional: when given,
           the field sorts by this order instead of alphabetically (the rank is
@@ -188,7 +236,7 @@ definitions:
           sorts after the declared ones. Omit for a plain keyword.
       # text / keyword / uuid (rejected on any other type at conversion):
       subfields:
-        type: boolean
+        type: [boolean, "null"]
         default: true
         description: >-
           `false` maps the field without the sink's automatic subfields
@@ -197,7 +245,7 @@ definitions:
           it moves the index to a new physical index (rebuilt once).
       # json / joins (rejected on any other type at conversion):
       indexed:
-        type: boolean
+        type: [boolean, "null"]
         default: true
         description: >-
           `false` keeps the value in the stored document but does not index it:
@@ -207,7 +255,9 @@ definitions:
           `options`. Changing it moves the index to a new physical index.
       # scalar / enum, computed (`column`, `transforms`, `default` are rejected with it):
       script:
-        type: string
+        type: [string, "null"]
+        pattern: "[^\\t\\n\\u000B\\f\\r \\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]"
+        patternErrorMessage: A script holds at least one character that is not a space.
         description: >-
           A Rhai script computing the value from the built document, in place of
           a column. `this` is the object at the field's level (one element inside
@@ -215,7 +265,7 @@ definitions:
           `()` for null. Editing it moves the index to a new physical index.
       # scalar / enum / custom / json (a column holding an array, or a script returning one):
       array:
-        type: boolean
+        type: [boolean, "null"]
         default: false
         description: >-
           `true` declares an array of the field's type: a column holding one
@@ -233,19 +283,19 @@ definitions:
           Changing it moves the index to a new physical index.
       # custom:
       postgres:
-        type: array
+        type: [array, "null"]
         items:
           type: string
       opensearch:
         type: string
       # geo (two-column form):
       lat:
-        $ref: "#/definitions/pg_identifier"
+        $ref: "#/definitions/optional_pg_identifier"
       lon:
-        $ref: "#/definitions/pg_identifier"
+        $ref: "#/definitions/optional_pg_identifier"
       # object / join (nested projection):
       fields:
-        type: array
+        type: [array, "null"]
         items:
           $ref: "#/definitions/field"
       # join / aggregate (related table). `foreign_key` is the related table's
@@ -255,22 +305,28 @@ definitions:
       primary_key:
         $ref: "#/definitions/pg_identifier"
       foreign_key:
-        $ref: "#/definitions/pg_identifier"
+        $ref: "#/definitions/optional_pg_identifier"
       through:
-        $ref: "#/definitions/through"
+        anyOf:
+          - type: "null"
+          - $ref: "#/definitions/through"
       filters:
         $ref: "#/definitions/filters"
       order_by:
         $ref: "#/definitions/order_by"
       limit:
-        type: integer
-        minimum: 1
+        type: [integer, "null"]
+        minimum: 0
       # aggregate (sum/min/max result type):
       value_type:
-        $ref: "#/definitions/flusso_type"
+        anyOf:
+          - type: "null"
+          - $ref: "#/definitions/parsed_type"
       # aggregate (ids element type — the scalar type of each collected key):
       element_type:
-        $ref: "#/definitions/flusso_type"
+        anyOf:
+          - type: "null"
+          - $ref: "#/definitions/flusso_type"
       # aggregate over `through`: count each target row once, not once per
       # junction row:
       distinct:
@@ -284,12 +340,440 @@ definitions:
       # many_to_many, not over `through`): extra column equalities on the hop:
       on:
         $ref: "#/definitions/on"
-      # map (the shared leaf type of every dynamic-key value — must be a leaf
-      # kind: text/keyword or a number/date type, enforced at conversion):
+      # map (the shared leaf type of every dynamic-key value: text/keyword or
+      # a number/date type):
       values:
-        $ref: "#/definitions/flusso_type"
+        $ref: "#/definitions/map_value_type"
       # constant:
       value: {}
+    # What each type takes. A key outside the type's own list is refused, a
+    # second type key with it. A key the loader reads for the type and then
+    # refuses (`limit` on a `belongs_to`) may be written empty, as the loader
+    # takes that for the key left out.
+    dependencies:
+      text:
+        required: [required]
+        propertyNames:
+          enum: [text, column, required, options, transforms, default, subfields, indexed, script, array, emit]
+          errorMessage: "Not a key of a `text` field, which has one type key and takes: column, required, options, transforms, default, subfields, script, array, emit."
+        properties:
+          required: { type: boolean, doNotSuggest: true, errorMessage: "`required` must be `true` or `false` on a `text` field." }
+          column: { $ref: "#/definitions/column_name" }
+          indexed: { type: "null", doNotSuggest: true, errorMessage: "`indexed` does not apply to a `text` field." }
+      identifier:
+        required: [required]
+        propertyNames:
+          enum: [identifier, column, required, options, transforms, default, subfields, indexed, script, array, emit]
+          errorMessage: "Not a key of an `identifier` field, which has one type key and takes: column, required, options, transforms, default, script, array, emit."
+        properties:
+          required: { type: boolean, doNotSuggest: true, errorMessage: "`required` must be `true` or `false` on an `identifier` field." }
+          column: { $ref: "#/definitions/column_name" }
+          subfields: { type: "null", doNotSuggest: true, errorMessage: "`subfields` does not apply to an `identifier` field." }
+          indexed: { type: "null", doNotSuggest: true, errorMessage: "`indexed` does not apply to an `identifier` field." }
+      keyword:
+        required: [required]
+        propertyNames:
+          enum: [keyword, column, required, options, transforms, default, subfields, indexed, script, array, emit]
+          errorMessage: "Not a key of a `keyword` field, which has one type key and takes: column, required, options, transforms, default, subfields, script, array, emit."
+        properties:
+          required: { type: boolean, doNotSuggest: true, errorMessage: "`required` must be `true` or `false` on a `keyword` field." }
+          column: { $ref: "#/definitions/column_name" }
+          indexed: { type: "null", doNotSuggest: true, errorMessage: "`indexed` does not apply to a `keyword` field." }
+      uuid:
+        required: [required]
+        propertyNames:
+          enum: [uuid, column, required, options, transforms, default, subfields, indexed, script, array, emit]
+          errorMessage: "Not a key of a `uuid` field, which has one type key and takes: column, required, options, transforms, default, subfields, script, array, emit."
+        properties:
+          required: { type: boolean, doNotSuggest: true, errorMessage: "`required` must be `true` or `false` on a `uuid` field." }
+          column: { $ref: "#/definitions/column_name" }
+          indexed: { type: "null", doNotSuggest: true, errorMessage: "`indexed` does not apply to a `uuid` field." }
+      boolean:
+        required: [required]
+        propertyNames:
+          enum: [boolean, column, required, options, transforms, default, subfields, indexed, script, array, emit]
+          errorMessage: "Not a key of a `boolean` field, which has one type key and takes: column, required, options, transforms, default, script, array, emit."
+        properties:
+          required: { type: boolean, doNotSuggest: true, errorMessage: "`required` must be `true` or `false` on a `boolean` field." }
+          column: { $ref: "#/definitions/column_name" }
+          subfields: { type: "null", doNotSuggest: true, errorMessage: "`subfields` does not apply to a `boolean` field." }
+          indexed: { type: "null", doNotSuggest: true, errorMessage: "`indexed` does not apply to a `boolean` field." }
+      short:
+        required: [required]
+        propertyNames:
+          enum: [short, column, required, options, transforms, default, subfields, indexed, script, array, emit]
+          errorMessage: "Not a key of a `short` field, which has one type key and takes: column, required, options, transforms, default, script, array, emit."
+        properties:
+          required: { type: boolean, doNotSuggest: true, errorMessage: "`required` must be `true` or `false` on a `short` field." }
+          column: { $ref: "#/definitions/column_name" }
+          subfields: { type: "null", doNotSuggest: true, errorMessage: "`subfields` does not apply to a `short` field." }
+          indexed: { type: "null", doNotSuggest: true, errorMessage: "`indexed` does not apply to a `short` field." }
+      integer:
+        required: [required]
+        propertyNames:
+          enum: [integer, column, required, options, transforms, default, subfields, indexed, script, array, emit]
+          errorMessage: "Not a key of an `integer` field, which has one type key and takes: column, required, options, transforms, default, script, array, emit."
+        properties:
+          required: { type: boolean, doNotSuggest: true, errorMessage: "`required` must be `true` or `false` on an `integer` field." }
+          column: { $ref: "#/definitions/column_name" }
+          subfields: { type: "null", doNotSuggest: true, errorMessage: "`subfields` does not apply to an `integer` field." }
+          indexed: { type: "null", doNotSuggest: true, errorMessage: "`indexed` does not apply to an `integer` field." }
+      long:
+        required: [required]
+        propertyNames:
+          enum: [long, column, required, options, transforms, default, subfields, indexed, script, array, emit]
+          errorMessage: "Not a key of a `long` field, which has one type key and takes: column, required, options, transforms, default, script, array, emit."
+        properties:
+          required: { type: boolean, doNotSuggest: true, errorMessage: "`required` must be `true` or `false` on a `long` field." }
+          column: { $ref: "#/definitions/column_name" }
+          subfields: { type: "null", doNotSuggest: true, errorMessage: "`subfields` does not apply to a `long` field." }
+          indexed: { type: "null", doNotSuggest: true, errorMessage: "`indexed` does not apply to a `long` field." }
+      float:
+        required: [required]
+        propertyNames:
+          enum: [float, column, required, options, transforms, default, subfields, indexed, script, array, emit]
+          errorMessage: "Not a key of a `float` field, which has one type key and takes: column, required, options, transforms, default, script, array, emit."
+        properties:
+          required: { type: boolean, doNotSuggest: true, errorMessage: "`required` must be `true` or `false` on a `float` field." }
+          column: { $ref: "#/definitions/column_name" }
+          subfields: { type: "null", doNotSuggest: true, errorMessage: "`subfields` does not apply to a `float` field." }
+          indexed: { type: "null", doNotSuggest: true, errorMessage: "`indexed` does not apply to a `float` field." }
+      double:
+        required: [required]
+        propertyNames:
+          enum: [double, column, required, options, transforms, default, subfields, indexed, script, array, emit]
+          errorMessage: "Not a key of a `double` field, which has one type key and takes: column, required, options, transforms, default, script, array, emit."
+        properties:
+          required: { type: boolean, doNotSuggest: true, errorMessage: "`required` must be `true` or `false` on a `double` field." }
+          column: { $ref: "#/definitions/column_name" }
+          subfields: { type: "null", doNotSuggest: true, errorMessage: "`subfields` does not apply to a `double` field." }
+          indexed: { type: "null", doNotSuggest: true, errorMessage: "`indexed` does not apply to a `double` field." }
+      decimal:
+        required: [required]
+        propertyNames:
+          enum: [decimal, column, required, options, transforms, default, subfields, indexed, script, array, emit]
+          errorMessage: "Not a key of a `decimal` field, which has one type key and takes: column, required, options, transforms, default, script, array, emit."
+        properties:
+          required: { type: boolean, doNotSuggest: true, errorMessage: "`required` must be `true` or `false` on a `decimal` field." }
+          column: { $ref: "#/definitions/column_name" }
+          subfields: { type: "null", doNotSuggest: true, errorMessage: "`subfields` does not apply to a `decimal` field." }
+          indexed: { type: "null", doNotSuggest: true, errorMessage: "`indexed` does not apply to a `decimal` field." }
+      date:
+        required: [required]
+        propertyNames:
+          enum: [date, column, required, options, transforms, default, subfields, indexed, script, array, emit]
+          errorMessage: "Not a key of a `date` field, which has one type key and takes: column, required, options, transforms, default, script, array, emit."
+        properties:
+          required: { type: boolean, doNotSuggest: true, errorMessage: "`required` must be `true` or `false` on a `date` field." }
+          column: { $ref: "#/definitions/column_name" }
+          subfields: { type: "null", doNotSuggest: true, errorMessage: "`subfields` does not apply to a `date` field." }
+          indexed: { type: "null", doNotSuggest: true, errorMessage: "`indexed` does not apply to a `date` field." }
+      timestamp:
+        required: [required]
+        propertyNames:
+          enum: [timestamp, column, required, options, transforms, default, subfields, indexed, script, array, emit]
+          errorMessage: "Not a key of a `timestamp` field, which has one type key and takes: column, required, options, transforms, default, script, array, emit."
+        properties:
+          required: { type: boolean, doNotSuggest: true, errorMessage: "`required` must be `true` or `false` on a `timestamp` field." }
+          column: { $ref: "#/definitions/column_name" }
+          subfields: { type: "null", doNotSuggest: true, errorMessage: "`subfields` does not apply to a `timestamp` field." }
+          indexed: { type: "null", doNotSuggest: true, errorMessage: "`indexed` does not apply to a `timestamp` field." }
+      binary:
+        required: [required]
+        propertyNames:
+          enum: [binary, column, required, options, transforms, default, subfields, indexed, script, array, emit]
+          errorMessage: "Not a key of a `binary` field, which has one type key and takes: column, required, options, transforms, default, array, emit."
+        properties:
+          required: { type: boolean, doNotSuggest: true, errorMessage: "`required` must be `true` or `false` on a `binary` field." }
+          column: { $ref: "#/definitions/column_name" }
+          subfields: { type: "null", doNotSuggest: true, errorMessage: "`subfields` does not apply to a `binary` field." }
+          indexed: { type: "null", doNotSuggest: true, errorMessage: "`indexed` does not apply to a `binary` field." }
+          script: { type: "null", doNotSuggest: true, errorMessage: "`script` does not apply to a `binary` field." }
+      json:
+        required: [required]
+        propertyNames:
+          enum: [json, column, required, options, transforms, default, subfields, indexed, script, array, emit]
+          errorMessage: "Not a key of a `json` field, which has one type key and takes: column, required, options, transforms, default, indexed, array, emit."
+        properties:
+          required: { type: boolean, doNotSuggest: true, errorMessage: "`required` must be `true` or `false` on a `json` field." }
+          column: { $ref: "#/definitions/column_name" }
+          subfields: { type: "null", doNotSuggest: true, errorMessage: "`subfields` does not apply to a `json` field." }
+          script: { type: "null", doNotSuggest: true, errorMessage: "`script` does not apply to a `json` field." }
+      enum:
+        required: [required]
+        propertyNames:
+          enum: [enum, variants, column, required, options, transforms, default, script, array, emit]
+          errorMessage: "Not a key of an `enum` field, which has one type key and takes: variants, column, required, options, transforms, default, script, array, emit."
+        properties:
+          required: { type: boolean, doNotSuggest: true, errorMessage: "`required` must be `true` or `false` on an `enum` field." }
+          column: { $ref: "#/definitions/column_name" }
+      custom:
+        required: [postgres, opensearch, required]
+        propertyNames:
+          enum: [custom, postgres, opensearch, column, required, options, default, array, emit]
+          errorMessage: "Not a key of a `custom` field, which has one type key and takes: postgres, opensearch, column, required, options, default, array, emit."
+        properties:
+          required: { type: boolean, doNotSuggest: true, errorMessage: "`required` must be `true` or `false` on a `custom` field." }
+          column: { $ref: "#/definitions/column_name" }
+      geo:
+        required: [required]
+        propertyNames:
+          enum: [geo, lat, lon, column, required, options, emit]
+          errorMessage: "Not a key of a `geo` field, which has one type key and takes: lat, lon, column, required, options, emit."
+        properties:
+          required: { type: boolean, doNotSuggest: true, errorMessage: "`required` must be `true` or `false` on a `geo` field." }
+          column: { $ref: "#/definitions/column_name" }
+      map:
+        required: [values, required]
+        propertyNames:
+          enum: [map, values, column, required, options, emit]
+          errorMessage: "Not a key of a `map` field, which has one type key and takes: values, column, required, options, emit."
+        properties:
+          required: { type: boolean, doNotSuggest: true, errorMessage: "`required` must be `true` or `false` on a `map` field." }
+          column: { $ref: "#/definitions/column_name" }
+      object:
+        required: [fields]
+        propertyNames:
+          enum: [object, options, fields, emit]
+          errorMessage: "Not a key of an `object` field, which has one type key and takes: options, fields, emit."
+      belongs_to:
+        required: [table, primary_key, fields]
+        propertyNames:
+          enum: [belongs_to, table, primary_key, required, column, foreign_key, through, filters, order_by, limit, on, fields, options, indexed, emit]
+          errorMessage: "Not a key of a `belongs_to` field, which has one type key and takes: table, primary_key, required, column, filters, on, fields, options, indexed, emit."
+        properties:
+          column: { $ref: "#/definitions/column_name" }
+          foreign_key: { type: "null", doNotSuggest: true, errorMessage: "`foreign_key` does not apply to a `belongs_to` field." }
+          through: { type: "null", doNotSuggest: true, errorMessage: "`through` does not apply to a `belongs_to` field." }
+          order_by: { type: "null", doNotSuggest: true, errorMessage: "`order_by` does not apply to a `belongs_to` field." }
+          limit: { type: "null", doNotSuggest: true, errorMessage: "`limit` does not apply to a `belongs_to` field." }
+      has_one:
+        required: [table, primary_key, foreign_key, fields]
+        propertyNames:
+          enum: [has_one, table, primary_key, required, column, foreign_key, through, filters, order_by, limit, on, fields, options, indexed, emit]
+          errorMessage: "Not a key of a `has_one` field, which has one type key and takes: table, primary_key, required, foreign_key, filters, order_by, on, fields, options, indexed, emit."
+        properties:
+          foreign_key: { type: string, doNotSuggest: true, errorMessage: "`foreign_key` needs a value on a `has_one` field." }
+          column: { type: "null", doNotSuggest: true, errorMessage: "`column` does not apply to a `has_one` field." }
+          through: { type: "null", doNotSuggest: true, errorMessage: "`through` does not apply to a `has_one` field." }
+          limit: { type: "null", doNotSuggest: true, errorMessage: "`limit` does not apply to a `has_one` field." }
+      has_many:
+        required: [table, primary_key, foreign_key, fields]
+        propertyNames:
+          enum: [has_many, table, primary_key, required, column, foreign_key, through, filters, order_by, limit, on, fields, options, indexed, emit]
+          errorMessage: "Not a key of a `has_many` field, which has one type key and takes: table, primary_key, foreign_key, filters, order_by, limit, on, fields, options, indexed, emit."
+        properties:
+          foreign_key: { type: string, doNotSuggest: true, errorMessage: "`foreign_key` needs a value on a `has_many` field." }
+          required: { type: "null", doNotSuggest: true, errorMessage: "`required` does not apply to a `has_many` field." }
+          column: { type: "null", doNotSuggest: true, errorMessage: "`column` does not apply to a `has_many` field." }
+          through: { type: "null", doNotSuggest: true, errorMessage: "`through` does not apply to a `has_many` field." }
+      many_to_many:
+        required: [table, primary_key, through, fields]
+        propertyNames:
+          enum: [many_to_many, table, primary_key, required, column, foreign_key, through, filters, order_by, limit, on, fields, options, indexed, emit]
+          errorMessage: "Not a key of a `many_to_many` field, which has one type key and takes: table, primary_key, through, filters, order_by, limit, on, fields, options, indexed, emit."
+        properties:
+          through: { type: object, doNotSuggest: true, errorMessage: "`through` needs a value on a `many_to_many` field." }
+          on: { $ref: "#/definitions/no_pairs" }
+          required: { type: "null", doNotSuggest: true, errorMessage: "`required` does not apply to a `many_to_many` field." }
+          column: { type: "null", doNotSuggest: true, errorMessage: "`column` does not apply to a `many_to_many` field." }
+          foreign_key: { type: "null", doNotSuggest: true, errorMessage: "`foreign_key` does not apply to a `many_to_many` field." }
+      count:
+        required: [table]
+        propertyNames:
+          enum: [count, table, column, value_type, element_type, foreign_key, through, distinct, filters, via, on, options, emit]
+          errorMessage: "Not a key of a `count` field, which has one type key and takes: table, column, value_type, foreign_key, through, distinct, filters, via, on, options, emit."
+        properties:
+          column: { $ref: "#/definitions/aggregate_expression" }
+          element_type: { type: "null", doNotSuggest: true, errorMessage: "`element_type` does not apply to a `count` field." }
+      avg:
+        required: [table, column]
+        propertyNames:
+          enum: [avg, table, column, value_type, element_type, foreign_key, through, distinct, filters, via, on, options, emit]
+          errorMessage: "Not a key of an `avg` field, which has one type key and takes: table, column, value_type, foreign_key, through, distinct, filters, via, on, options, emit."
+        properties:
+          column: { $ref: "#/definitions/set_aggregate_expression" }
+          element_type: { type: "null", doNotSuggest: true, errorMessage: "`element_type` does not apply to an `avg` field." }
+      sum:
+        required: [table, column, value_type]
+        propertyNames:
+          enum: [sum, table, column, value_type, element_type, foreign_key, through, distinct, filters, via, on, options, emit]
+          errorMessage: "Not a key of a `sum` field, which has one type key and takes: table, column, value_type, foreign_key, through, distinct, filters, via, on, options, emit."
+        properties:
+          column: { $ref: "#/definitions/set_aggregate_expression" }
+          value_type: { allOf: [{ $ref: "#/definitions/flusso_type" }], doNotSuggest: true, errorMessage: "`value_type` names a scalar type on a `sum` field." }
+          element_type: { type: "null", doNotSuggest: true, errorMessage: "`element_type` does not apply to a `sum` field." }
+      min:
+        required: [table, column, value_type]
+        propertyNames:
+          enum: [min, table, column, value_type, element_type, foreign_key, through, distinct, filters, via, on, options, emit]
+          errorMessage: "Not a key of a `min` field, which has one type key and takes: table, column, value_type, foreign_key, through, distinct, filters, via, on, options, emit."
+        properties:
+          column: { $ref: "#/definitions/set_aggregate_expression" }
+          value_type: { allOf: [{ $ref: "#/definitions/flusso_type" }], doNotSuggest: true, errorMessage: "`value_type` names a scalar type on a `min` field." }
+          element_type: { type: "null", doNotSuggest: true, errorMessage: "`element_type` does not apply to a `min` field." }
+      max:
+        required: [table, column, value_type]
+        propertyNames:
+          enum: [max, table, column, value_type, element_type, foreign_key, through, distinct, filters, via, on, options, emit]
+          errorMessage: "Not a key of a `max` field, which has one type key and takes: table, column, value_type, foreign_key, through, distinct, filters, via, on, options, emit."
+        properties:
+          column: { $ref: "#/definitions/set_aggregate_expression" }
+          value_type: { allOf: [{ $ref: "#/definitions/flusso_type" }], doNotSuggest: true, errorMessage: "`value_type` names a scalar type on a `max` field." }
+          element_type: { type: "null", doNotSuggest: true, errorMessage: "`element_type` does not apply to a `max` field." }
+      ids:
+        required: [table, element_type]
+        propertyNames:
+          enum: [ids, table, column, value_type, element_type, foreign_key, through, distinct, filters, via, on, options, emit]
+          errorMessage: "Not a key of an `ids` field, which has one type key and takes: table, element_type, foreign_key, through, distinct, filters, via, on, options, emit."
+        properties:
+          element_type: { type: string, doNotSuggest: true, errorMessage: "`element_type` needs a value on an `ids` field." }
+          column: { type: "null", doNotSuggest: true, errorMessage: "`column` does not apply to an `ids` field." }
+          value_type: { type: "null", doNotSuggest: true, errorMessage: "`value_type` does not apply to an `ids` field." }
+      exists:
+        required: [table]
+        propertyNames:
+          enum: [exists, table, column, value_type, element_type, foreign_key, through, distinct, filters, via, on, options, emit]
+          errorMessage: "Not a key of an `exists` field, which has one type key and takes: table, foreign_key, through, distinct, filters, via, on, options, emit."
+        properties:
+          column: { type: "null", doNotSuggest: true, errorMessage: "`column` does not apply to an `exists` field." }
+          value_type: { type: "null", doNotSuggest: true, errorMessage: "`value_type` does not apply to an `exists` field." }
+          element_type: { type: "null", doNotSuggest: true, errorMessage: "`element_type` does not apply to an `exists` field." }
+      constant:
+        required: [value]
+        propertyNames:
+          enum: [constant, value, emit]
+          errorMessage: "Not a key of a `constant` field, which has one type key and takes: value, emit."
+    allOf:
+      # A field has a type key.
+      - anyOf:
+          - required: [text]
+          - required: [identifier]
+          - required: [keyword]
+          - required: [uuid]
+          - required: [boolean]
+          - required: [short]
+          - required: [integer]
+          - required: [long]
+          - required: [float]
+          - required: [double]
+          - required: [decimal]
+          - required: [date]
+          - required: [timestamp]
+          - required: [binary]
+          - required: [json]
+          - required: [enum]
+          - required: [custom]
+          - required: [geo]
+          - required: [object]
+          - required: [map]
+          - required: [belongs_to]
+          - required: [has_one]
+          - required: [has_many]
+          - required: [many_to_many]
+          - required: [count]
+          - required: [sum]
+          - required: [avg]
+          - required: [min]
+          - required: [max]
+          - required: [ids]
+          - required: [exists]
+          - required: [constant]
+      # An array column's `default` is a list, any other a single value.
+      - if:
+          required: [array]
+          properties:
+            array: { const: true, doNotSuggest: true }
+        then:
+          properties:
+            default: { type: [array, "null"], doNotSuggest: true, errorMessage: "The `default` of an `array: true` field is a list." }
+        else:
+          properties:
+            default: { type: [string, number, boolean, "null"], doNotSuggest: true, errorMessage: "`default` is one value; a list needs `array: true`." }
+      - if:
+          required: [json, array]
+          properties:
+            array: { const: true, doNotSuggest: true }
+        then:
+          properties:
+            transforms: { type: "null", doNotSuggest: true, errorMessage: "`transforms` do not apply to a `json` array." }
+            default:
+              doNotSuggest: true
+              items: { type: [string, number, boolean, object, array], errorMessage: "A `default` list holds no `null`." }
+        else:
+          properties:
+            default:
+              doNotSuggest: true
+              items: { type: [string, number, boolean], errorMessage: "A `default` list holds strings, numbers and booleans." }
+      # A script reads no column.
+      - if:
+          required: [script]
+          properties:
+            script: { type: string, doNotSuggest: true }
+        then:
+          properties:
+            column: { type: "null", doNotSuggest: true, errorMessage: "A `script` field reads no column: remove `column`." }
+            transforms: { type: "null", doNotSuggest: true, errorMessage: "A `script` field reads no column: remove `transforms`." }
+            default: { type: "null", doNotSuggest: true, errorMessage: "A `script` field reads no column: remove `default`." }
+            indexed: { type: "null", doNotSuggest: true, errorMessage: "`indexed` does not apply to a `script` field." }
+      # A field that is not indexed is mapped as one disabled object.
+      - if:
+          required: [indexed]
+          properties:
+            indexed: { const: false, doNotSuggest: true }
+        then:
+          properties:
+            options: { type: [object, "null"], maxProperties: 0, doNotSuggest: true }
+      # `lat` and `lon` together, or one `column` holding the point.
+      - if:
+          required: [lat]
+          properties:
+            lat: { type: string, doNotSuggest: true }
+        then:
+          required: [lon]
+          properties:
+            lon: { type: string, doNotSuggest: true, errorMessage: "`lat` and `lon` go together." }
+            column: { type: "null", doNotSuggest: true, errorMessage: "A `geo` field reads `lat` and `lon`, or one `column`, not both." }
+      - if:
+          required: [lon]
+          properties:
+            lon: { type: string, doNotSuggest: true }
+        then:
+          required: [lat]
+          properties:
+            lat: { type: string, doNotSuggest: true, errorMessage: "`lat` and `lon` go together." }
+      # An aggregate is keyed by `foreign_key` or by `through`, never both.
+      - if: { anyOf: [{ required: [count] }, { required: [avg] }, { required: [sum] }, { required: [min] }, { required: [max] }, { required: [ids] }, { required: [exists] }] }
+        then:
+          anyOf:
+            - required: [foreign_key]
+              properties:
+                foreign_key: { type: string, doNotSuggest: true }
+            - required: [through]
+              properties:
+                through: { type: object, doNotSuggest: true }
+      - if:
+          required: [foreign_key]
+          properties:
+            foreign_key: { type: string, doNotSuggest: true }
+        then:
+          properties:
+            through: { type: "null", doNotSuggest: true, errorMessage: "A relation is keyed by `foreign_key` or by `through`, not both." }
+      - if:
+          required: [through]
+          properties:
+            through: { type: object, doNotSuggest: true }
+        then:
+          properties:
+            "on": { $ref: "#/definitions/no_pairs" }
+      - if:
+          required: [distinct]
+          properties:
+            distinct: { const: true, doNotSuggest: true }
+        then:
+          required: [through]
+          properties:
+            through: { type: object, doNotSuggest: true, errorMessage: "`distinct` counts each row reached over `through` once; it needs `through`." }
 
   flusso_type:
     description: >-
@@ -316,8 +800,20 @@ definitions:
         json,
       ]
 
+  # Every type the loader parses from a name. `count` and `avg` have a fixed
+  # result type and read their `value_type` no further than that.
+  parsed_type:
+    anyOf:
+      - $ref: "#/definitions/flusso_type"
+      - const: geo_point
+
+  # The leaf types a `map`'s `values` takes: `flusso_type` without `boolean`,
+  # `binary` and `json`.
+  map_value_type:
+    enum: [text, identifier, keyword, enum, uuid, short, integer, long, float, double, decimal, date, timestamp]
+
   transforms:
-    type: array
+    type: [array, "null"]
     items:
       type: string
       enum: [lowercase, trim]
@@ -330,7 +826,8 @@ definitions:
         properties:
           raw:
             type: string
-            minLength: 1
+            pattern: "[^\\t\\n\\u000B\\f\\r \\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]"
+            patternErrorMessage: A raw filter holds at least one character that is not a space.
       - type: object
         required: [column, op]
         additionalProperties: false
@@ -341,23 +838,48 @@ definitions:
             type: string
             enum: [is_null, is_not_null]
       - type: object
-        required: [column, op]
+        required: [column, op, value]
         additionalProperties: false
         properties:
           column:
             $ref: "#/definitions/pg_identifier"
           op:
             type: string
-            enum: [eq, neq, lt, lte, gt, gte, in, not_in, like, ilike, between]
-          value: {}
+            enum: [eq, neq, lt, lte, gt, gte, like, ilike]
+          value:
+            type: [string, number, boolean, array, object]
+      - type: object
+        required: [column, op, value]
+        additionalProperties: false
+        properties:
+          column:
+            $ref: "#/definitions/pg_identifier"
+          op:
+            type: string
+            enum: [in, not_in]
+          value:
+            type: array
+      - type: object
+        required: [column, op, value]
+        additionalProperties: false
+        properties:
+          column:
+            $ref: "#/definitions/pg_identifier"
+          op:
+            type: string
+            enum: [between]
+          value:
+            type: array
+            minItems: 2
+            maxItems: 2
 
   filters:
-    type: array
+    type: [array, "null"]
     items:
       $ref: "#/definitions/filter"
 
   order_by:
-    type: array
+    type: [array, "null"]
     items:
       type: object
       required: [column]
@@ -366,8 +888,7 @@ definitions:
         column:
           $ref: "#/definitions/pg_identifier"
         direction:
-          type: string
-          enum: [asc, desc]
+          enum: [asc, desc, null]
 
   through:
     type: object
@@ -392,7 +913,7 @@ definitions:
       from the parent. Each hop's `foreign_key` points at the table before it
       (the first at the parent); the aggregate's own `foreign_key` (or
       `through.left_key`) then points at the last hop.
-    type: array
+    type: [array, "null"]
     items:
       type: object
       required: [table, foreign_key]
@@ -410,6 +931,8 @@ definitions:
             Extra column equalities between the table before this hop (`local`)
             and this hop's table (`related`), ANDed with `foreign_key`.
           $ref: "#/definitions/on"
+        column: { type: "null", doNotSuggest: true, errorMessage: "A hop follows a foreign key on its own table: `foreign_key`, not `column`." }
+        through: { type: "null", doNotSuggest: true, errorMessage: "A hop follows a foreign key on its own table: `foreign_key`, not `through`." }
 
   on:
     description: >-
@@ -419,7 +942,8 @@ definitions:
       previous hop's), `related` a column of the hop's own table. A null on
       either side matches nothing. Not on `many_to_many` or an aggregate over
       `through`.
-    type: array
+    type: [array, "null"]
+    uniqueItems: true
     items:
       type: object
       required: [local, related]
