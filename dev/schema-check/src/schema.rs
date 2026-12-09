@@ -20,7 +20,12 @@ use serde_json::{Value, json};
 pub const DRAFT_07: &str = "http://json-schema.org/draft-07/schema#";
 
 /// Keywords whose value is a map from a name to a sub-schema.
-const NAMED_SUBSCHEMAS: &[&str] = &["properties", "patternProperties", "definitions"];
+const NAMED_SUBSCHEMAS: &[&str] = &[
+    "properties",
+    "patternProperties",
+    "definitions",
+    "dependencies",
+];
 
 /// Keywords whose value is one sub-schema.
 const SINGLE_SUBSCHEMAS: &[&str] = &[

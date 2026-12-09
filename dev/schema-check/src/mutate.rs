@@ -3,10 +3,34 @@
 //! A document is walked beside the schema: every object and list the schema
 //! describes is a [`Site`]. At each site the walk adds an unknown key, adds
 //! each key the schema knows and the document leaves out, removes each key
-//! present, and replaces each value with one of another type, an unknown
-//! token, and other spellings of itself. The mutations are a complete
-//! enumeration, not a sample: a new option is mutated as soon as one accepted
-//! document sets it, and [`Mutations::uncovered`] lists the options none sets.
+//! present, and replaces each value: with one of every other type, with names
+//! no identifier rule takes, with numbers at and past each bound the schema
+//! states and each integer width, with every token another enumeration of the
+//! schema holds, and with other spellings of itself. A list is also shortened
+//! and lengthened. The mutations are a complete enumeration, not a sample:
+//! every mutation of every document is produced, a new option is mutated as
+//! soon as one accepted document sets it, and [`Mutations::uncovered`] lists
+//! the options none sets.
+//!
+//! ```
+//! use schema_check::{Base, Mutations, Schema, Walk};
+//! use serde_json::json;
+//!
+//! let schema = Schema::draft07(json!({
+//!     "$schema": "http://json-schema.org/draft-07/schema#",
+//!     "type": "object",
+//!     "properties": { "size": { "type": "integer", "maximum": 8 } },
+//! }))?;
+//! let walk = Walk::new(&schema, |_| None);
+//! let bases = [Base { origin: "an example".to_owned(), instance: json!({ "size": 3 }) }];
+//!
+//! let mutations = Mutations::of(&walk, &bases);
+//!
+//! let ids: Vec<String> = mutations.cases().map(|case| case.id).collect();
+//! assert!(ids.contains(&"(root) remove:size".to_owned()));
+//! assert!(ids.contains(&"(root) set:size=number:9".to_owned()));
+//! # Ok::<(), String>(())
+//! ```
 //!
 //! # Not here
 //!
@@ -28,7 +52,7 @@ pub const UNKNOWN_TOKEN: &str = "zz_wrong";
 pub const ROOT: &str = "(root)";
 
 /// Sub-schemas that state a condition on a site, not a site of their own.
-const CONDITION_KEYWORDS: &[&str] = &["if", "then", "else", "not", "propertyNames"];
+const CONDITION_KEYWORDS: &[&str] = &["if", "then", "else", "not", "propertyNames", "dependencies"];
 
 /// An accepted document mutations start from.
 #[derive(Debug, Clone)]
@@ -79,6 +103,11 @@ impl<'a> Walk<'a> {
     }
 
     /// Every site of `instance`, a node before the nodes under it.
+    ///
+    /// # Panics
+    ///
+    /// When an alternative of the schema does not compile on its own: a site
+    /// it describes would go unmutated with nothing said.
     #[must_use]
     pub fn sites(&self, instance: &Value) -> Vec<Site> {
         let mut sites = Vec::new();
@@ -142,8 +171,12 @@ impl<'a> Walk<'a> {
             let members = node.get(keyword).and_then(Value::as_array);
             for position in 0..members.map_or(0, Vec::len) {
                 let member = child_pointer(&child_pointer(schema, keyword), &position.to_string());
-                let accepts =
-                    every_member || matches!(self.schema.refusal_at(&member, instance), Ok(None));
+                let accepts = every_member
+                    || self
+                        .schema
+                        .refusal_at(&member, instance)
+                        .unwrap_or_else(|error| panic!("{error}"))
+                        .is_none();
                 if accepts {
                     found.extend(self.applicable(&member, instance));
                 }
@@ -163,20 +196,42 @@ fn member_schema(node: &Value, schema: &str, key: &str) -> Option<String> {
         .then(|| child_pointer(schema, "additionalProperties"))
 }
 
-/// The mutations of a set of accepted documents.
-#[derive(Debug)]
-pub struct Mutations {
-    /// The mutated documents, at most the asked number per [`Case::id`].
-    pub cases: Vec<Case>,
-    /// Every `(schema pointer, key)` an accepted document sets.
-    seen: BTreeSet<(String, String)>,
+/// What a walk mutates beyond what every format can write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Nulls {
+    /// The format has a null (YAML): every value is also replaced with it.
+    Written,
+    /// The format has none (TOML).
+    Absent,
 }
 
-impl Mutations {
-    /// Every mutation of `bases`, keeping the first `per_id` documents of each
-    /// [`Case::id`].
+/// The mutations of a set of accepted documents.
+#[derive(Debug)]
+pub struct Mutations<'a> {
+    walk: &'a Walk<'a>,
+    sited: Vec<(&'a Base, Vec<Site>)>,
+    /// The first value an accepted document gives each `(schema pointer, key)`.
+    samples: BTreeMap<(String, String), Value>,
+    /// Every string an `enum` or a `const` of the schema holds.
+    tokens: BTreeSet<String>,
+    nulls: Nulls,
+}
+
+impl<'a> Mutations<'a> {
+    /// Every mutation of `bases` a format without a null can write.
     #[must_use]
-    pub fn of(walk: &Walk<'_>, bases: &[Base], per_id: usize) -> Self {
+    pub fn of(walk: &'a Walk<'a>, bases: &'a [Base]) -> Self {
+        Self::new(walk, bases, Nulls::Absent)
+    }
+
+    /// Every mutation of `bases`, each value and list item also replaced with
+    /// a null.
+    #[must_use]
+    pub fn with_nulls(walk: &'a Walk<'a>, bases: &'a [Base]) -> Self {
+        Self::new(walk, bases, Nulls::Written)
+    }
+
+    fn new(walk: &'a Walk<'a>, bases: &'a [Base], nulls: Nulls) -> Self {
         let sited: Vec<(&Base, Vec<Site>)> = bases
             .iter()
             .map(|base| (base, walk.sites(&base.instance)))
@@ -195,44 +250,47 @@ impl Mutations {
                 }
             }
         }
-
-        let mut kept: BTreeMap<String, usize> = BTreeMap::new();
-        let mut cases = Vec::new();
-        for (base, sites) in &sited {
-            for site in sites {
-                for (mutation, instance) in mutations_at(walk.schema, base, site, &samples) {
-                    let context = site
-                        .context
-                        .as_ref()
-                        .map(|context| format!("[{context}]"))
-                        .unwrap_or_default();
-                    let schema = match site.schema.as_str() {
-                        "" => ROOT,
-                        pointer => pointer,
-                    };
-                    let id = format!("{schema}{context} {mutation}");
-                    let count = kept.entry(id.clone()).or_default();
-                    if *count < per_id {
-                        *count += 1;
-                        cases.push(Case {
-                            id,
-                            origin: base.origin.clone(),
-                            instance,
-                        });
-                    }
-                }
-            }
-        }
+        let mut tokens = BTreeSet::new();
+        collect_tokens(walk.schema.document(), &mut tokens);
         Self {
-            cases,
-            seen: samples.into_keys().collect(),
+            walk,
+            sited,
+            samples,
+            tokens,
+            nulls,
         }
+    }
+
+    /// Every mutated document, one accepted document after another.
+    pub fn cases(&self) -> impl Iterator<Item = Case> + '_ {
+        self.sited.iter().flat_map(move |(base, sites)| {
+            sites.iter().flat_map(move |site| {
+                let context = site
+                    .context
+                    .as_ref()
+                    .map(|context| format!("[{context}]"))
+                    .unwrap_or_default();
+                let schema = match site.schema.as_str() {
+                    "" => ROOT,
+                    pointer => pointer,
+                };
+                let prefix = format!("{schema}{context}");
+                self.mutations_at(base, site)
+                    .into_iter()
+                    .map(move |(mutation, instance)| Case {
+                        id: format!("{prefix} {mutation}"),
+                        origin: base.origin.clone(),
+                        instance,
+                    })
+            })
+        })
     }
 
     /// Every property the schema declares on a site and no accepted document
     /// sets, as `<schema pointer>: <key>`: an option no mutation reached.
     #[must_use]
-    pub fn uncovered(&self, schema: &Schema) -> Vec<String> {
+    pub fn uncovered(&self) -> Vec<String> {
+        let schema = self.walk.schema;
         let mut uncovered = Vec::new();
         for pointer in schema.subschemas() {
             let is_condition = pointer
@@ -245,91 +303,244 @@ impl Mutations {
                 .and_then(Value::as_object)
                 .filter(|_| !is_condition);
             for key in properties.into_iter().flat_map(Map::keys) {
-                if !self.seen.contains(&(pointer.clone(), key.clone())) {
+                if !self.samples.contains_key(&(pointer.clone(), key.clone())) {
                     uncovered.push(format!("{pointer}: {key}"));
                 }
             }
         }
         uncovered
     }
-}
 
-/// Every mutation of `base` at `site`, as `(mutation, mutated document)`.
-fn mutations_at(
-    schema: &Schema,
-    base: &Base,
-    site: &Site,
-    samples: &BTreeMap<(String, String), Value>,
-) -> Vec<(String, Value)> {
-    let Some(node) = base.instance.pointer(&site.instance) else {
-        return Vec::new();
-    };
-    let mut mutated = Vec::new();
-    let mut mutate = |mutation: String, change: &dyn Fn(&mut Value)| {
-        let mut instance = base.instance.clone();
-        if let Some(target) = instance.pointer_mut(&site.instance) {
-            change(target);
-            mutated.push((mutation, instance));
-        }
-    };
-    match node {
-        Value::Object(object) => {
-            let declared = schema
-                .document()
-                .pointer(&site.schema)
-                .and_then(|node| node.get("properties"))
-                .and_then(Value::as_object);
-            mutate("add:?".to_owned(), &|target| {
-                insert(target, UNKNOWN_KEY, json!(UNKNOWN_TOKEN));
-            });
-            for key in declared.into_iter().flat_map(Map::keys) {
-                let sample = samples.get(&(site.schema.clone(), key.clone()));
-                if let (false, Some(sample)) = (object.contains_key(key), sample) {
-                    mutate(format!("add:{key}"), &|target| {
-                        insert(target, key, sample.clone());
-                    });
-                }
+    /// Every mutation of `base` at `site`, as `(mutation, mutated document)`.
+    fn mutations_at(&self, base: &Base, site: &Site) -> Vec<(String, Value)> {
+        let Some(node) = base.instance.pointer(&site.instance) else {
+            return Vec::new();
+        };
+        let schema = self.walk.schema.document();
+        let site_schema = schema.pointer(&site.schema);
+        let mut mutated = Vec::new();
+        let mut mutate = |mutation: String, change: &dyn Fn(&mut Value)| {
+            let mut instance = base.instance.clone();
+            if let Some(target) = instance.pointer_mut(&site.instance) {
+                change(target);
+                mutated.push((mutation, instance));
             }
-            for (key, value) in object {
-                // A key the schema does not name is the user's own (a sink's
-                // name, an index setting), so its mutations share one label.
-                let is_declared = declared.is_some_and(|declared| declared.contains_key(key));
-                let label = if is_declared { key.as_str() } else { "*" };
-                for (name, renamed) in respellings(key).filter(|_| !is_declared) {
-                    mutate(format!("rename:*={name}"), &|target| {
-                        if let Some(object) = target.as_object_mut()
-                            && let Some(value) = object.remove(key)
-                        {
-                            object.insert(renamed.clone(), value);
+        };
+        match node {
+            Value::Object(object) => {
+                let declared = site_schema
+                    .and_then(|node| node.get("properties"))
+                    .and_then(Value::as_object);
+                mutate("add:?".to_owned(), &|target| {
+                    insert(target, UNKNOWN_KEY, json!(UNKNOWN_TOKEN));
+                });
+                for key in declared.into_iter().flat_map(Map::keys) {
+                    let sample = self.samples.get(&(site.schema.clone(), key.clone()));
+                    if object.contains_key(key) {
+                        continue;
+                    }
+                    if let Some(sample) = sample {
+                        mutate(format!("add:{key}"), &|target| {
+                            insert(target, key, sample.clone());
+                        });
+                    }
+                    if self.nulls == Nulls::Written {
+                        mutate(format!("add:{key}=null"), &|target| {
+                            insert(target, key, Value::Null);
+                        });
+                    }
+                }
+                for (key, value) in object {
+                    // A key the schema does not name is the user's own (a
+                    // sink's name, an index setting), so its mutations share
+                    // one label.
+                    let is_declared = declared.is_some_and(|declared| declared.contains_key(key));
+                    let label = if is_declared { key.as_str() } else { "*" };
+                    for (name, renamed) in key_respellings(key).filter(|_| !is_declared) {
+                        mutate(format!("rename:*={name}"), &|target| {
+                            if let Some(object) = target.as_object_mut()
+                                && let Some(value) = object.remove(key)
+                            {
+                                object.insert(renamed.clone(), value);
+                            }
+                        });
+                    }
+                    mutate(format!("remove:{label}"), &|target| {
+                        if let Some(object) = target.as_object_mut() {
+                            object.remove(key);
                         }
                     });
-                }
-                mutate(format!("remove:{label}"), &|target| {
-                    if let Some(object) = target.as_object_mut() {
-                        object.remove(key);
+                    let described = site_schema
+                        .and_then(|node| member_schema(node, &site.schema, key))
+                        .map(|member| self.described(&member))
+                        .unwrap_or_default();
+                    for (name, replacement) in self.replacements(value, &described) {
+                        mutate(format!("set:{label}={name}"), &|target| {
+                            insert(target, key, replacement.clone());
+                        });
                     }
-                });
-                for (name, replacement) in replacements(value) {
-                    mutate(format!("set:{label}={name}"), &|target| {
-                        insert(target, key, replacement.clone());
-                    });
+                    for (name, resized) in resizings(value) {
+                        mutate(format!("{name}:{label}"), &|target| {
+                            insert(target, key, resized.clone());
+                        });
+                    }
                 }
+            }
+            Value::Array(items) => {
+                let described = self.described(&child_pointer(&site.schema, "items"));
+                for (position, item) in items.iter().enumerate() {
+                    for (name, replacement) in self.replacements(item, &described) {
+                        mutate(format!("set:[]={name}"), &|target| {
+                            if let Some(slot) = target.get_mut(position) {
+                                *slot = replacement.clone();
+                            }
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+        mutated
+    }
+
+    /// What a value is replaced with: one value of each JSON type, an unknown
+    /// token, names no identifier rule takes, the numbers `described` puts a
+    /// bound at, the tokens of the schema's other enumerations, and other
+    /// spellings of the value itself. `current` is left out.
+    fn replacements(&self, current: &Value, described: &Described) -> Vec<(String, Value)> {
+        let mut replacements: Vec<(String, Value)> = [
+            ("boolean", json!(true)),
+            ("integer", json!(12345)),
+            ("string", json!(UNKNOWN_TOKEN)),
+            ("list", json!([])),
+            ("table", json!({})),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), value))
+        .collect();
+        if self.nulls == Nulls::Written {
+            replacements.push(("null".to_owned(), Value::Null));
+        }
+        match current {
+            Value::String(text) => {
+                let spellings = value_respellings(text).map(|(name, text)| (name, json!(text)));
+                replacements.extend(spellings.map(|(name, value)| (name.to_owned(), value)));
+                if described.enumerated {
+                    let tokens = self
+                        .tokens
+                        .iter()
+                        .map(|token| (format!("token:{token}"), json!(token)));
+                    replacements.extend(tokens);
+                }
+            }
+            Value::Number(number) => {
+                let whole = number
+                    .as_i64()
+                    .map(|whole| ("whole".to_owned(), json!(whole as f64)));
+                replacements.extend(whole);
+                replacements.push(("fraction".to_owned(), json!(1.5)));
+                let numbers = [0, -1].into_iter().chain(INTEGER_WIDTHS.iter().copied());
+                let numbers: BTreeSet<i64> =
+                    numbers.chain(described.bounds.iter().copied()).collect();
+                replacements.extend(
+                    numbers
+                        .into_iter()
+                        .map(|number| (format!("number:{number}"), json!(number))),
+                );
+            }
+            _ => {}
+        }
+        replacements.retain(|(_, replacement)| replacement != current);
+        replacements
+    }
+
+    /// What the sub-schema at `pointer` says of a value, through the
+    /// references and combinators it is written in.
+    fn described(&self, pointer: &str) -> Described {
+        let mut described = Described::default();
+        self.describe(pointer, DESCRIBED_DEPTH, &mut described);
+        described
+    }
+
+    fn describe(&self, pointer: &str, depth: usize, described: &mut Described) {
+        let Some(node) = self.walk.schema.document().pointer(pointer) else {
+            return;
+        };
+        if depth == 0 {
+            return;
+        }
+        if let Some(target) = node.get("$ref").and_then(Value::as_str) {
+            self.describe(target.trim_start_matches('#'), depth - 1, described);
+        }
+        described.enumerated |= node.get("enum").is_some() || node.get("const").is_some();
+        for (keyword, outside) in BOUND_KEYWORDS {
+            if let Some(bound) = node.get(*keyword).and_then(Value::as_i64) {
+                described.bounds.insert(bound);
+                described.bounds.insert(bound.saturating_add(*outside));
+            }
+        }
+        for keyword in ["allOf", "anyOf", "oneOf"] {
+            let members = node.get(keyword).and_then(Value::as_array);
+            for position in 0..members.map_or(0, Vec::len) {
+                let member = child_pointer(&child_pointer(pointer, keyword), &position.to_string());
+                self.describe(&member, depth - 1, described);
+            }
+        }
+    }
+}
+
+/// How deep [`Mutations::describe`] follows references: past any chain a
+/// value's schema is written in, and an end to a schema that refers to itself.
+const DESCRIBED_DEPTH: usize = 8;
+
+/// The keywords that put a bound on a number, each with the step that leaves
+/// the range it bounds.
+const BOUND_KEYWORDS: &[(&str, i64)] = &[
+    ("minimum", -1),
+    ("exclusiveMinimum", 1),
+    ("maximum", 1),
+    ("exclusiveMaximum", -1),
+];
+
+/// The largest value of each unsigned integer width a loader reads into, and
+/// the first one past it. The widest is `i64`'s, the most TOML holds.
+const INTEGER_WIDTHS: &[i64] = &[
+    255,
+    256,
+    65_535,
+    65_536,
+    4_294_967_295,
+    4_294_967_296,
+    i64::MAX,
+];
+
+/// What a sub-schema says of the value it describes.
+#[derive(Debug, Default)]
+struct Described {
+    /// Each bound it states, and the first number past it.
+    bounds: BTreeSet<i64>,
+    /// Whether it names the tokens the value may be.
+    enumerated: bool,
+}
+
+/// Every string an `enum` or a `const` anywhere under `node` holds.
+fn collect_tokens(node: &Value, tokens: &mut BTreeSet<String>) {
+    match node {
+        Value::Object(object) => {
+            let listed = object.get("enum").and_then(Value::as_array);
+            let named = listed.into_iter().flatten().chain(object.get("const"));
+            tokens.extend(named.filter_map(Value::as_str).map(str::to_owned));
+            for child in object.values() {
+                collect_tokens(child, tokens);
             }
         }
         Value::Array(items) => {
-            for (position, item) in items.iter().enumerate() {
-                for (name, replacement) in replacements(item) {
-                    mutate(format!("set:[]={name}"), &|target| {
-                        if let Some(slot) = target.get_mut(position) {
-                            *slot = replacement.clone();
-                        }
-                    });
-                }
+            for item in items {
+                collect_tokens(item, tokens);
             }
         }
         _ => {}
     }
-    mutated
 }
 
 fn insert(target: &mut Value, key: &str, value: Value) {
@@ -338,40 +549,62 @@ fn insert(target: &mut Value, key: &str, value: Value) {
     }
 }
 
-/// What a value is replaced with: one value of each JSON type, an unknown
-/// token, and other spellings of the value itself. `current` is left out.
-fn replacements(current: &Value) -> Vec<(&'static str, Value)> {
-    let mut replacements = vec![
-        ("boolean", json!(true)),
-        ("integer", json!(12345)),
-        ("string", json!(UNKNOWN_TOKEN)),
-        ("list", json!([])),
-        ("table", json!({})),
-    ];
-    match current {
-        Value::String(text) => {
-            replacements.extend(respellings(text).map(|(name, text)| (name, json!(text))));
-            replacements.push(("empty", json!("")));
-        }
-        Value::Number(_) => replacements.extend([
-            ("zero", json!(0)),
-            ("negative", json!(-1)),
-            ("fraction", json!(1.5)),
-        ]),
-        _ => {}
-    }
-    replacements.retain(|(_, replacement)| replacement != current);
-    replacements
+/// A list one item shorter and one item longer, the added item a copy of its
+/// first: the lengths a rule on a list's size or on repeated items turns on.
+fn resizings(current: &Value) -> Vec<(&'static str, Value)> {
+    let Some(items) = current.as_array().filter(|items| !items.is_empty()) else {
+        return Vec::new();
+    };
+    let shorter = items.iter().skip(1).cloned().collect();
+    let longer = items.iter().chain(items.first()).cloned().collect();
+    vec![
+        ("shorten", Value::Array(shorter)),
+        ("lengthen", Value::Array(longer)),
+    ]
 }
 
-/// Other spellings of a name: ones a loader that trims and lowercases reads
-/// as the same name.
-fn respellings(text: &str) -> impl Iterator<Item = (&'static str, String)> {
+/// Spaces a loader that trims by Unicode's rule removes and a regular
+/// expression engine's `\s` may not know: an ideographic space and a next-line
+/// control.
+const WIDE_PADDING: (&str, &str) = ("\u{3000}", "\u{85}");
+
+/// Other spellings of a name a loader that trims and lowercases reads as the
+/// same name.
+fn same_name_spellings(text: &str) -> [(&'static str, String); 3] {
+    let (before, after) = WIDE_PADDING;
     [
         ("upper", text.to_uppercase()),
         ("padded", format!(" {text} ")),
+        ("wide", format!("{before}{text}{after}")),
     ]
-    .into_iter()
+}
+
+/// Names no identifier rule takes: a qualified one, one with a character
+/// outside the set, one starting with a digit, one with a space inside, and
+/// one a character too long.
+fn not_identifiers() -> [(&'static str, String); 5] {
+    [
+        ("dotted", "zz.wrong".to_owned()),
+        ("dollar", "zz$wrong".to_owned()),
+        ("digit", "1zz".to_owned()),
+        ("spaced", "zz wrong".to_owned()),
+        ("long", "z".repeat(64)),
+    ]
+}
+
+/// What a key the schema does not name is renamed to.
+fn key_respellings(key: &str) -> impl Iterator<Item = (&'static str, String)> {
+    same_name_spellings(key)
+        .into_iter()
+        .chain(not_identifiers())
+}
+
+/// What a string value is replaced with, beside a value of another type.
+fn value_respellings(text: &str) -> impl Iterator<Item = (&'static str, String)> {
+    same_name_spellings(text)
+        .into_iter()
+        .chain(not_identifiers())
+        .chain([("empty", String::new())])
 }
 
 #[cfg(test)]
@@ -447,13 +680,9 @@ mod tests {
             },
         ];
 
-        let mutations = Mutations::of(&walk, &bases, 1);
+        let mutations = Mutations::of(&walk, &bases);
 
-        let ids: BTreeSet<&str> = mutations
-            .cases
-            .iter()
-            .map(|case| case.id.as_str())
-            .collect();
+        let ids: BTreeSet<String> = mutations.cases().map(|case| case.id).collect();
         for expected in [
             "(root) add:?",
             "(root) remove:port",
@@ -466,7 +695,7 @@ mod tests {
             assert!(ids.contains(expected), "no `{expected}` among {ids:?}");
         }
         assert_eq!(
-            mutations.uncovered(&schema),
+            mutations.uncovered(),
             [
                 "/definitions/a: size",
                 "/definitions/named: name",
@@ -490,11 +719,10 @@ mod tests {
             },
         ];
 
-        let mutations = Mutations::of(&walk, &bases, 2);
+        let mutations = Mutations::of(&walk, &bases);
 
         let added = mutations
-            .cases
-            .iter()
+            .cases()
             .find(|case| case.id == "/definitions/a[a] add:size")
             .unwrap_or_else(|| panic!("no added key"));
         assert_eq!(added.origin, "unset");

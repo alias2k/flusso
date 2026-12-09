@@ -55,6 +55,8 @@ pub struct Comparison {
     pub known_gaps: usize,
     /// Cases flusso accepts and the schema refuses, covered by a quirk.
     pub known_quirks: usize,
+    /// How many cases were compared.
+    pub compared: usize,
     /// What the schema refuses and flusso accepts, by case id.
     false_errors: BTreeMap<String, String>,
     /// What flusso refuses and the schema accepts with no gap, by case id.
@@ -69,7 +71,7 @@ impl Comparison {
     #[must_use]
     pub fn of(
         schema: &Schema,
-        cases: &[Case],
+        cases: impl IntoIterator<Item = Case>,
         flusso: &dyn Fn(&Value) -> Result<(), String>,
         known: Known<'_>,
     ) -> Self {
@@ -77,6 +79,7 @@ impl Comparison {
         let mut used_gaps = BTreeSet::new();
         let mut used_quirks = BTreeSet::new();
         for case in cases {
+            comparison.compared += 1;
             let detail = |reason: &str| format!("from {}: {}", case.origin, one_line(reason));
             match (flusso(&case.instance), schema.refusal(&case.instance)) {
                 (Ok(()), None) => comparison.both_accept += 1,
@@ -141,17 +144,6 @@ impl Comparison {
             ));
         }
         (!report.is_empty()).then_some(report)
-    }
-
-    /// How many cases were compared.
-    #[must_use]
-    pub fn total(&self) -> usize {
-        self.both_accept
-            + self.both_refuse
-            + self.known_gaps
-            + self.known_quirks
-            + self.false_errors.len()
-            + self.missed_errors.len()
     }
 }
 
@@ -238,7 +230,7 @@ mod tests {
             case("missed error", json!({ "a": 1, "b": 1 })),
         ];
 
-        let comparison = Comparison::of(&schema(), &cases, &refuses_b, Known::default());
+        let comparison = Comparison::of(&schema(), cases, &refuses_b, Known::default());
 
         let failure = comparison.failure().unwrap_or_default();
         assert!(
@@ -246,7 +238,7 @@ mod tests {
             "{failure}"
         );
         assert!(failure.contains("no gap names it (1)"), "{failure}");
-        assert_eq!(comparison.total(), 3);
+        assert_eq!(comparison.compared, 3);
     }
 
     #[test]
@@ -269,8 +261,8 @@ mod tests {
             gaps: &[named, stale],
             quirks: &[],
         };
-        let covered = Comparison::of(&schema(), &cases, &refuses_b, covered);
-        let with_stale = Comparison::of(&schema(), &cases, &refuses_b, with_stale);
+        let covered = Comparison::of(&schema(), cases.clone(), &refuses_b, covered);
+        let with_stale = Comparison::of(&schema(), cases, &refuses_b, with_stale);
 
         assert_eq!(covered.failure(), None);
         assert_eq!(covered.known_gaps, 1);
@@ -287,7 +279,7 @@ mod tests {
 
         let comparison = Comparison::of(
             &schema(),
-            &cases,
+            cases,
             &refuses_b,
             Known {
                 gaps: &[],

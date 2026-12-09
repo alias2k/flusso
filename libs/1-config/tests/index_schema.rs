@@ -35,21 +35,38 @@ use kernel::{IndexSchema, ParseFrom};
 use schema_check::{Base, Comparison, Document, Gap, Known, Mutations, Schema, Walk, corpus};
 use serde_json::{Map, Value, json};
 
-/// How many documents each mutation is tried on.
-const DOCUMENTS_PER_MUTATION: usize = 3;
-
 /// Mutations flusso refuses and the schema accepts, each with the reason the
 /// schema does not refuse it. A mutation not listed here that the schema lets
 /// through fails `a_mutated_index_schema_gets_the_verdict_flusso_gives_it`,
 /// and so does an entry that no longer covers anything.
-const GAPS: &[Gap] = &[];
+const GAPS: &[Gap] = &[
+    Gap {
+        pattern: "* set:*=whole",
+        reason: "`version: 1.0` and `limit: 3.0`: to JSON Schema a number with a zero fraction \
+                 is an integer, and the loader reads an integer only from one written without \
+                 a fraction.",
+    },
+    Gap {
+        pattern: "/definitions/field[*] set:column=*",
+        reason: "an aggregate's `column` is an expression: its grammar nests, so the schema \
+                 states only the characters one is written in, and the loader's parser reports \
+                 where a mistake is.",
+    },
+];
 
 /// Mutations flusso loads and the schema refuses, where the schema is right.
-const QUIRKS: &[Gap] = &[Gap {
-    pattern: "(root) set:*=boolean",
-    reason: "the loader reads an unquoted `true` as the name `true` for `table`, `schema` and \
-             `primary_key`; a name is a string",
-}];
+const QUIRKS: &[Gap] = &[
+    Gap {
+        pattern: "(root) set:*=boolean",
+        reason: "the loader reads an unquoted `true` as the name `true` for `table`, `schema` \
+                 and `primary_key`; a name is a string",
+    },
+    Gap {
+        pattern: "(root) set:table=null",
+        reason: "the loader reads `table: null` as the table named `null`; a name is a string, \
+                 and a table is not optional",
+    },
+];
 
 /// Properties the schema declares that no accepted index schema can set.
 const NEVER_SET: &[&str] = &[];
@@ -210,16 +227,17 @@ fn a_mutated_index_schema_gets_the_verdict_flusso_gives_it() {
     let schema = schema();
     let walk = Walk::new(&schema, field_kind);
 
-    let mutations = Mutations::of(&walk, &bases(), DOCUMENTS_PER_MUTATION);
+    let bases = bases();
+    let mutations = Mutations::with_nulls(&walk, &bases);
     let known = Known {
         gaps: GAPS,
         quirks: QUIRKS,
     };
-    let comparison = Comparison::of(&schema, &mutations.cases, &accepts_instance, known);
+    let comparison = Comparison::of(&schema, mutations.cases(), &accepts_instance, known);
 
     println!(
         "{} mutations: {} both refuse, {} both accept, {} known gaps, {} known quirks",
-        comparison.total(),
+        comparison.compared,
         comparison.both_refuse,
         comparison.both_accept,
         comparison.known_gaps,
@@ -229,7 +247,7 @@ fn a_mutated_index_schema_gets_the_verdict_flusso_gives_it() {
         panic!("{failure}");
     }
     let uncovered: Vec<String> = mutations
-        .uncovered(&schema)
+        .uncovered()
         .into_iter()
         .filter(|option| !NEVER_SET.contains(&option.as_str()))
         .collect();

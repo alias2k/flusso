@@ -36,9 +36,6 @@ use crate::adapters;
 /// `flusso.toml` per file, for a TOML tool to lint against the schema.
 const CORPUS_DIR_VAR: &str = "FLUSSO_SCHEMA_CORPUS_DIR";
 
-/// How many documents each mutation is tried on.
-const DOCUMENTS_PER_MUTATION: usize = 3;
-
 /// The source a manual snippet without one is completed with, so a page that
 /// shows only `[sinks.primary]` is still checked.
 const ASSUMED_SOURCE: &str =
@@ -264,16 +261,17 @@ fn a_mutated_config_gets_the_verdict_flusso_gives_it() {
     let schema = schema();
     let walk = Walk::new(&schema, adapter_kind);
 
-    let mutations = Mutations::of(&walk, &bases(), DOCUMENTS_PER_MUTATION);
+    let bases = bases();
+    let mutations = Mutations::of(&walk, &bases);
     let known = Known {
         gaps: GAPS,
         quirks: QUIRKS,
     };
-    let comparison = Comparison::of(&schema, &mutations.cases, &accepts_instance, known);
+    let comparison = Comparison::of(&schema, mutations.cases(), &accepts_instance, known);
 
     println!(
         "{} mutations: {} both refuse, {} both accept, {} known gaps, {} known quirks",
-        comparison.total(),
+        comparison.compared,
         comparison.both_refuse,
         comparison.both_accept,
         comparison.known_gaps,
@@ -282,7 +280,7 @@ fn a_mutated_config_gets_the_verdict_flusso_gives_it() {
     if let Some(failure) = comparison.failure() {
         panic!("{failure}");
     }
-    let uncovered = mutations.uncovered(&schema);
+    let uncovered = mutations.uncovered();
     assert!(
         uncovered.is_empty(),
         "no accepted config sets these options, so nothing mutates them; set them in \
