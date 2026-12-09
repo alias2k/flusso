@@ -16,7 +16,9 @@ use std::path::PathBuf;
 
 use anyhow::Context;
 use clap::{Args, ValueEnum};
+use kernel::common::SinkName;
 use kernel::{AdapterDescription, Port};
+use schemars::JsonSchema;
 use serde_json::{Map, Value, json};
 
 use crate::adapters;
@@ -76,8 +78,9 @@ pub(crate) fn config_schema_json() -> anyhow::Result<String> {
 /// The base schema of the config entities with every port entry replaced by
 /// the registered adapters' alternatives.
 pub(crate) fn assemble_config_schema() -> Value {
-    let mut root = schemars::generate::SchemaSettings::draft07()
-        .into_generator()
+    let mut generator = schemars::generate::SchemaSettings::draft07().into_generator();
+    let sink_name = <SinkName as JsonSchema>::json_schema(&mut generator).to_value();
+    let mut root = generator
         .into_root_schema_for::<config::toml::ConfigToml>()
         .to_value();
     let mut definitions = root
@@ -87,6 +90,11 @@ pub(crate) fn assemble_config_schema() -> Value {
         .unwrap_or_default();
     definitions.remove("PortEntry");
     definitions.remove("Options");
+    definitions.insert(SinkName::schema_name().into_owned(), sink_name);
+    let universal_sink_keys = definitions
+        .remove(config::SinkEntry::schema_name().as_ref())
+        .map(|entry| universal_keys(&entry))
+        .unwrap_or_default();
 
     let alternatives = |port: Port, definitions: &mut Map<String, Value>| -> Value {
         let refs: Vec<Value> = adapters::descriptions()
@@ -105,6 +113,19 @@ pub(crate) fn assemble_config_schema() -> Value {
     let source = alternatives(Port::Source, &mut definitions);
     let stream = alternatives(Port::Stream, &mut definitions);
     let sink = alternatives(Port::Sink, &mut definitions);
+    for description in adapters::descriptions()
+        .iter()
+        .filter(|d| d.port == Port::Sink)
+    {
+        let name = format!("{}_{}", description.port, description.kind);
+        if let Some(properties) = definitions
+            .get_mut(&name)
+            .and_then(|entry| entry.get_mut("properties"))
+            .and_then(Value::as_object_mut)
+        {
+            properties.extend(universal_sink_keys.clone());
+        }
+    }
     let index_sink: Vec<Value> = adapters::descriptions()
         .iter()
         .filter_map(|d| {
@@ -127,10 +148,7 @@ pub(crate) fn assemble_config_schema() -> Value {
             "additionalProperties".to_owned(),
             json!({ "oneOf": index_sink }),
         );
-        sinks.insert(
-            "propertyNames".to_owned(),
-            json!({ "$ref": "#/definitions/SinkName" }),
-        );
+        sinks.insert("propertyNames".to_owned(), sink_name_reference());
     }
 
     if let Some(properties) = root.get_mut("properties").and_then(Value::as_object_mut) {
@@ -144,17 +162,36 @@ pub(crate) fn assemble_config_schema() -> Value {
             }
         }
         if let Some(sinks) = properties.get_mut("sinks").and_then(Value::as_object_mut) {
+            // A `patternProperties` match exempts a key from
+            // `additionalProperties`, so the generic entry would shadow the
+            // adapters' alternatives.
+            sinks.remove("patternProperties");
             sinks.insert("additionalProperties".to_owned(), sink);
-            sinks.insert(
-                "propertyNames".to_owned(),
-                json!({ "$ref": "#/definitions/SinkName" }),
-            );
+            sinks.insert("propertyNames".to_owned(), sink_name_reference());
         }
     }
     if let Some(object) = root.as_object_mut() {
         object.insert("definitions".to_owned(), Value::Object(definitions));
     }
     root
+}
+
+/// A reference to the sink-name definition the assembled schema carries.
+fn sink_name_reference() -> Value {
+    json!({ "$ref": format!("#/definitions/{}", SinkName::schema_name()) })
+}
+
+/// The keys of a `[sinks.<name>]` table every adapter's alternative takes:
+/// the properties of the generic sink entry, without the `type` each
+/// alternative fixes itself.
+fn universal_keys(sink_entry: &Value) -> Map<String, Value> {
+    let mut keys = sink_entry
+        .get("properties")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    keys.remove("type");
+    keys
 }
 
 /// One adapter's entry schema: its option schema with the `type` constant
@@ -497,6 +534,66 @@ mod tests {
             assert_eq!(
                 committed, table,
                 "docs/src/reference/generated/{file} is stale — run `just schema-gen` and commit the result"
+            );
+        }
+    }
+
+    fn references(value: &Value, found: &mut Vec<String>) {
+        match value {
+            Value::Object(object) => {
+                if let Some(Value::String(reference)) = object.get("$ref") {
+                    found.push(reference.clone());
+                }
+                object.values().for_each(|child| references(child, found));
+            }
+            Value::Array(items) => items.iter().for_each(|item| references(item, found)),
+            _ => {}
+        }
+    }
+
+    // Regression: #566.
+    #[test]
+    fn every_reference_in_the_config_schema_resolves_inside_it() {
+        let schema = assemble_config_schema();
+        let mut found = Vec::new();
+
+        references(&schema, &mut found);
+
+        assert!(!found.is_empty());
+        let unresolved: Vec<&String> = found
+            .iter()
+            .filter(|reference| {
+                reference
+                    .strip_prefix('#')
+                    .is_none_or(|pointer| schema.pointer(pointer).is_none())
+            })
+            .collect();
+        assert!(unresolved.is_empty(), "unresolved: {unresolved:?}");
+    }
+
+    // Regression: #566.
+    #[test]
+    fn every_sink_is_checked_against_its_adapter_and_may_set_backfill() {
+        let schema = assemble_config_schema();
+        let sinks = schema.pointer("/properties/sinks").unwrap();
+
+        let alternatives = sinks
+            .pointer("/additionalProperties/oneOf")
+            .and_then(Value::as_array)
+            .unwrap();
+
+        assert!(sinks.get("patternProperties").is_none());
+        for alternative in alternatives {
+            let reference = alternative.get("$ref").and_then(Value::as_str).unwrap();
+            let adapter = schema.pointer(reference.trim_start_matches('#')).unwrap();
+            assert_eq!(
+                adapter.pointer("/properties/backfill/type"),
+                Some(&json!("boolean")),
+                "{reference}"
+            );
+            assert_eq!(
+                adapter.get("additionalProperties"),
+                Some(&Value::Bool(false))
             );
         }
     }
