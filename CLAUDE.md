@@ -2728,7 +2728,7 @@ is the one concrete piece.
   after every index or lane-health change: `backfilling` only while an index on an attached lane
   reads `backfilling`, else `live` (so a `backfilling` sink whose only backfilling lane goes
   `restaging` reads `live` until the backfill is asked again, and a `failed` sink stays `failed` until
-  its staging ends); the indexes are read under the phase's lock. So `/readyz` is as before: unseeded, live-only, detached and
+  its staging ends); the indexes are read under the phase's lock. `/readyz` follows the phase, so it differs from before in those two cases only; unseeded, live-only, detached and
   pending indexes hold neither. Across sinks `indexes` shows the first of `backfilling`,
   `rebuilding`, `detached`, `unseeded`, `pending`, `seeded`, `live_only` any sink reports. The
   metrics observer's `flusso.indexes.seeded` still counts `on_index_seeded` only: seeds by this
