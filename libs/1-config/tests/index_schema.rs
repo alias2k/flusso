@@ -45,7 +45,7 @@ use serde_json::{Map, Value, json};
 const GAPS: &[Gap] = &[
     Gap {
         pattern: "* set:*=whole",
-        saying: "",
+        saying: "invalid type: floating point",
         reason: "`version: 1.0` and `limit: 3.0`: to JSON Schema a number with a zero fraction \
                  is an integer, and the loader reads an integer only from one written without \
                  a fraction.",
@@ -66,7 +66,7 @@ const GAPS: &[Gap] = &[
     },
     Gap {
         pattern: "/definitions/* echo:on",
-        saying: "",
+        saying: "is listed more than once",
         reason: "`{local: a}` beside `{local: A}`: the loader lowercases a name before it \
                  compares the pairs, and `uniqueItems` compares them as written.",
     },
@@ -76,13 +76,13 @@ const GAPS: &[Gap] = &[
 const QUIRKS: &[Gap] = &[
     Gap {
         pattern: "(root) set:*=boolean",
-        saying: "",
+        saying: "true is not of type",
         reason: "the loader reads an unquoted `true` as the name `true` for `table`, `schema` \
                  and `primary_key`; a name is a string",
     },
     Gap {
         pattern: "(root) set:table=null",
-        saying: "",
+        saying: "null is not of type \"string\"",
         reason: "the loader reads `table: null` as the table named `null`; a name is a string, \
                  and a table is not optional",
     },
@@ -93,7 +93,22 @@ const QUIRKS: &[Gap] = &[
                  body, over a `field:` the file wrote there, so the key loads and is dropped \
                  (#571); no field kind has such a key",
     },
+    Gap {
+        pattern: "/definitions/filter/oneOf/* as:list",
+        saying: LIST_FOR_A_TABLE,
+        reason: "`filters: [[status, eq, paid]]` loads: serde reads a struct from a list, field \
+                 by field, so a filter written as the list of its values is the filter. A \
+                 table is the only documented form.",
+    },
+    Gap {
+        pattern: "/properties/soft_delete/oneOf/* as:list",
+        saying: LIST_FOR_A_TABLE,
+        reason: "`soft_delete: [deleted_at]` loads, by the same reading of a list.",
+    },
 ];
+
+/// What the schema says of a list where each shape it knows is a table.
+const LIST_FOR_A_TABLE: &str = "is not valid under any of the schemas listed in the";
 
 /// Properties the schema declares that no accepted index schema can set.
 const NEVER_SET: &[&str] = &[];
@@ -276,12 +291,12 @@ fn extras(mutations: &Mutations<'_>) -> Extras {
     let mut keys = mutations.keys_read_by(&accepts_instance);
     let hop = keys.get("/definitions/via/items");
     assert!(
-        hop.is_some_and(|keys| keys.contains("foreign_key")),
+        hop.is_some_and(|keys| keys.iter().any(|key| key == "foreign_key")),
         "the loader's refusal of an unknown key no longer lists the keys it reads: {keys:#?}"
     );
     for (site, keys) in &mut keys {
         if site.starts_with("/definitions/field[") {
-            keys.insert(INJECTED_KEY.to_owned());
+            keys.push(INJECTED_KEY.to_owned());
         }
     }
 
@@ -382,6 +397,16 @@ fn every_index_schema_flusso_accepts_passes_the_schema() {
         refused.is_empty(),
         "the schema refuses index schemas flusso accepts:\n{refused:#?}"
     );
+}
+
+#[test]
+fn every_listed_disagreement_names_the_refusal_it_is_for() {
+    let known = Known {
+        gaps: GAPS,
+        quirks: QUIRKS,
+    };
+
+    assert_eq!(known.unspoken(), Vec::<&str>::new());
 }
 
 #[test]

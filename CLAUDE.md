@@ -371,7 +371,8 @@ Postgres wrote: a mapped number field is an item-level rejection `on_error` deci
   that is a fragment is completed and counted, and the schema passes all of them (counts printed,
   non-empty); **every mutation of every accepted document is compared** with flusso's verdict, none
   sampled or capped (`mutate.rs`: an unknown key per level, every other kind's key added, each key
-  removed, every other JSON type and `null`, a key written empty in YAML, every other token the
+  removed, a boolean, an integer, a string, an empty list, an empty table and `null` for each value, each
+  table under the root as the list of its values in the order the loader reads its keys, a key written empty in YAML, every other token the
   schema knows and an unknown one, a name in capitals, padded with each whitespace, dotted, with `$`,
   a leading digit, a space, empty, at and past its length limit, each string blank in each kind of
   whitespace (U+0085 and U+FEFF included) and holding `\r`, `\n` and `=>`, each number at and around
@@ -379,14 +380,15 @@ Postgres wrote: a mapped number field is an item-level rejection `on_error` deci
   one longer, longer by its first item in capitals, its first item a list and a `null`; and, from
   the loader itself (`Extras`), each key its refusal of an unknown key lists and the schema leaves
   out, as a string and as `null`, every type name it parses wherever a type is enumerated, the key
-  the parser injects (`field`, #571) and the index settings flusso owns; about 12,500 for the config
-  schema, 155,000 for the index schema, which takes about 40 s under nextest). flusso's verdict is the real loader's (the config suite writes each config beside a stub
-  schema and calls `config::load`, then `adapters::validate`). The index suite also holds the two
-  hand-written name patterns to the newtypes character by character. A disagreement fails unless
+  the parser injects (`field`, #571) and the index settings flusso owns; about 12,700 for the config
+  schema, 156,500 for the index schema, which takes about 40 s under nextest). flusso's verdict is the real loader's (the config suite writes each config beside a stub
+  schema and calls `config::load`, then `adapters::validate`). The index suite also holds the three
+  hand-written patterns to the loader character by character (identifier and field name against the
+  newtypes, "not blank" against Rust's `trim`). A disagreement fails unless
   listed with a reason: `GAPS` (flusso refuses, the schema accepts: only rules a schema can't state,
-  never an unknown key, wrong type or missing key; an entry wider than its rule names a phrase the
-  refusal must hold, `saying`) or `QUIRKS` (flusso loads, the schema rightly
-  refuses); an entry matching nothing fails, and so does a schema property no accepted document sets
+  never an unknown key, wrong type or missing key; every entry names a phrase the
+  refusal must hold, `saying`, so a rule the schema does state still fails when it goes) or `QUIRKS` (flusso loads, the schema rightly
+  refuses: an unquoted `true` as a name, a table written as the list of its values); an entry matching nothing or naming no phrase fails, and so does a schema property no accepted document sets
   (add it to `apps/cli/tests/fixtures/schema/every-option.toml` or
   `libs/1-config/tests/fixtures/schema/`). The config suite also checks every field of every adapter
   and per-index struct is a schema property and that a secret passes in both forms. **Fix the schema,

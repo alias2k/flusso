@@ -47,31 +47,31 @@ const CORPUS_DIR_VAR: &str = "FLUSSO_SCHEMA_CORPUS_DIR";
 const GAPS: &[Gap] = &[
     Gap {
         pattern: "/definitions/Backoff *:initial_ms*",
-        saying: "",
+        saying: "is below initial_ms",
         reason: "`max_ms` must be at least `initial_ms`, set or defaulted: a rule between two \
                  keys, which draft-07 cannot state without `$data`.",
     },
     Gap {
         pattern: "/definitions/Backoff set:max_ms=number:*",
-        saying: "",
+        saying: "is below initial_ms",
         reason: "the same rule from the other key: a `max_ms` below `initial_ms`, or below its \
                  default when it is not set.",
     },
     Gap {
         pattern: "/definitions/Concurrency set:max_waiting*=*",
-        saying: "",
+        saying: "is below max_waiting_per_index",
         reason: "`max_waiting` must be at least `max_waiting_per_index`: a rule between two keys.",
     },
     Gap {
         pattern: "* set:*=whole",
-        saying: "",
+        saying: "invalid type: floating point",
         reason: "`batch_size = 10.0`: to JSON Schema a number with a zero fraction is an \
                  integer, and the loader reads an integer only from one written without a \
                  fraction.",
     },
     Gap {
         pattern: "(root) lengthen:index",
-        saying: "",
+        saying: "duplicate index name",
         reason: "two `[[index]]` entries with one name: `uniqueItems` compares whole entries, \
                  so it would refuse only an entry repeated key for key.",
     },
@@ -89,22 +89,22 @@ const GAPS: &[Gap] = &[
     },
     Gap {
         pattern: "(root) remove:sinks",
-        saying: "",
+        saying: "no sink is named",
         reason: UNDECLARED_SINK,
     },
     Gap {
         pattern: "(root) set:sinks=table",
-        saying: "",
+        saying: "no sink is named",
         reason: UNDECLARED_SINK,
     },
     Gap {
         pattern: "/properties/sinks remove:*",
-        saying: "",
+        saying: "no sink is named",
         reason: UNDECLARED_SINK,
     },
     Gap {
         pattern: "/definitions/IndexEntry add:sinks",
-        saying: "",
+        saying: "no sink is named",
         reason: UNDECLARED_SINK,
     },
 ];
@@ -118,12 +118,24 @@ const UNDECLARED_SINK: &str =
 /// Mutations flusso loads and the schema refuses, where the schema is right:
 /// what the loader should not accept. Changing the loader is its owner's
 /// call, so each stays listed until then.
-const QUIRKS: &[Gap] = &[Gap {
-    pattern: "(root) set:*=list",
-    saying: "",
-    reason: "`batch = []` loads: serde reads a struct from a list, field by field, and every \
-             field of the tuning tables has a default. A table is the only documented form.",
-}];
+const QUIRKS: &[Gap] = &[
+    Gap {
+        pattern: "(root) set:*=list",
+        saying: NOT_A_TABLE,
+        reason: "`batch = []` loads: serde reads a struct from a list, field by field, and every \
+                 field of the tuning tables has a default. A table is the only documented form.",
+    },
+    Gap {
+        pattern: "/definitions/* as:list",
+        saying: NOT_A_TABLE,
+        reason: "`batch = [64, 10]` and `index = [[\"users\", \"users.schema.yml\", true]]` \
+                 load, by the same reading of a list: its values are the struct's fields in \
+                 the order it declares them.",
+    },
+];
+
+/// What the schema says of a list where a table stands.
+const NOT_A_TABLE: &str = "is not of type \"object\"";
 
 /// Configs flusso refuses for a reason no mutation above produces and no
 /// schema can state, as `(what, config, why)`. Each must stay refused by
@@ -150,6 +162,14 @@ const UNSAYABLE: &[(&str, &str, &str)] = &[
          [[index]]\nname = \"users\"\nschema = \"a.yml\"\nenabled = true\n\
          [index.sinks.audit]\n",
         "the options a name takes depend on the `type` of the sink it names, in another table",
+    ),
+    (
+        "an index setting that is both a value and a table",
+        "[source]\ntype = \"postgres\"\n\
+         [sinks.primary]\ntype = \"opensearch\"\nurl = \"http://localhost:9200\"\n\
+         index_settings = { index = { \"a.b\" = 1 }, a = 1 }\n",
+        "`a` at the top is `index.a`, and `\"a.b\"` under `index` makes `index.a` a table: a \
+         rule between a key and a prefix of another key, at different depths",
     ),
     (
         "a bind address with an octet past 255",
@@ -189,8 +209,18 @@ fn loads(text: &str) -> Result<(), String> {
     let mut config: toml::Table = toml::from_str(text).map_err(|error| error.to_string())?;
     let entries = config.get_mut("index").and_then(toml::Value::as_array_mut);
     for entry in entries.into_iter().flatten() {
-        if let Some(entry) = entry.as_table_mut() {
-            entry.insert("schema".to_owned(), STUB_SCHEMA.0.into());
+        match entry {
+            toml::Value::Table(entry) => {
+                entry.insert("schema".to_owned(), STUB_SCHEMA.0.into());
+            }
+            // An entry written as a list is read field by field, and `schema`
+            // is the second field of an index entry.
+            toml::Value::Array(entry) => {
+                if let Some(schema) = entry.get_mut(1) {
+                    *schema = STUB_SCHEMA.0.into();
+                }
+            }
+            _ => {}
         }
     }
     let directory = Scratch::new();
@@ -526,7 +556,7 @@ fn extras(mutations: &Mutations<'_>) -> Extras {
     let mut keys = mutations.keys_read_by(&accepts_instance);
     assert!(
         keys.get("/definitions/Batch")
-            .is_some_and(|keys| keys.contains("max_changes")),
+            .is_some_and(|keys| keys.iter().any(|key| key == "max_changes")),
         "the loader's refusal of an unknown key no longer lists the keys it reads: {keys:#?}"
     );
     let owned = || sink_opensearch::IndexSettings::owned();
@@ -544,6 +574,16 @@ fn extras(mutations: &Mutations<'_>) -> Extras {
         keys,
         values: Vec::new(),
     }
+}
+
+#[test]
+fn every_listed_disagreement_names_the_refusal_it_is_for() {
+    let known = Known {
+        gaps: GAPS,
+        quirks: QUIRKS,
+    };
+
+    assert_eq!(known.unspoken(), Vec::<&str>::new());
 }
 
 #[test]

@@ -7,7 +7,9 @@
 //! no identifier rule takes, with numbers at and past each bound the schema
 //! states and each integer width, with every token another enumeration of the
 //! schema holds, with blank strings of each kind of whitespace, and with other
-//! spellings of itself. A list is also shortened, lengthened by a copy of its
+//! spellings of itself. A table under the root is also rewritten as the list
+//! of its values, in the order the loader reads its keys: serde reads a struct
+//! from a list field by field. A list is also shortened, lengthened by a copy of its
 //! first item and by that item in capitals, and its first
 //! item replaced with a list and with a null. [`Extras`] adds what a schema
 //! cannot say of itself: the keys a loader reads that the schema leaves out,
@@ -230,9 +232,11 @@ enum Nulls {
 /// What a loader knows and the schema may not say.
 #[derive(Debug, Clone, Default)]
 pub struct Extras {
-    /// The keys the loader reads at a site, by [`Site::label`]. Each one the
-    /// schema leaves out is added there, as a string and as a null.
-    pub keys: BTreeMap<String, BTreeSet<String>>,
+    /// The keys the loader reads at a site, by [`Site::label`], in the order
+    /// it reads them. Each one the schema leaves out is added there, as a
+    /// string and as a null, and a table rewritten as a list holds its values
+    /// in this order.
+    pub keys: BTreeMap<String, Vec<String>>,
     /// Named values written wherever the schema enumerates a value, beside
     /// the schema's own tokens.
     pub values: Vec<(String, Value)>,
@@ -296,16 +300,16 @@ impl<'a> Mutations<'a> {
         }
     }
 
-    /// The keys `flusso` reads at each site, by [`Site::label`]: what its
-    /// refusal of an unknown key there lists. A site whose refusal lists none
-    /// (a table of the user's own keys, a loader that tries several shapes)
-    /// has no entry.
+    /// The keys `flusso` reads at each site, by [`Site::label`], in the order
+    /// its refusal of an unknown key there lists them. A site whose refusal
+    /// lists none (a table of the user's own keys, a loader that tries several
+    /// shapes) has no entry.
     #[must_use]
     pub fn keys_read_by(
         &self,
         flusso: &dyn Fn(&Value) -> Result<(), String>,
-    ) -> BTreeMap<String, BTreeSet<String>> {
-        let mut read: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    ) -> BTreeMap<String, Vec<String>> {
+        let mut read: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (base, sites) in &self.sited {
             for site in sites {
                 let mut instance = base.instance.clone();
@@ -319,9 +323,12 @@ impl<'a> Mutations<'a> {
                 let listed = flusso(&instance)
                     .err()
                     .and_then(|refusal| keys_read(&refusal));
-                read.entry(site.label())
-                    .or_default()
-                    .extend(listed.into_iter().flatten());
+                let known = read.entry(site.label()).or_default();
+                for key in listed.into_iter().flatten() {
+                    if !known.contains(&key) {
+                        known.push(key);
+                    }
+                }
             }
         }
         read.retain(|_, keys| !keys.is_empty());
@@ -419,6 +426,14 @@ impl<'a> Mutations<'a> {
                     }
                 }
                 let read_by_loader = self.extras.keys.get(&site.label());
+                let as_list = values_in_order(object, read_by_loader.map(Vec::as_slice));
+                // The root of a file is a table in every format a config is
+                // written in, so only the tables under it have a list form.
+                if !site.instance.is_empty() && !as_list.is_empty() {
+                    mutate("as:list".to_owned(), &|target| {
+                        *target = Value::Array(as_list.clone());
+                    });
+                }
                 let undeclared = read_by_loader.into_iter().flatten().filter(|key| {
                     !object.contains_key(*key)
                         && !declared.is_some_and(|declared| declared.contains_key(*key))
@@ -756,11 +771,31 @@ fn value_respellings(text: &str) -> impl Iterator<Item = (&'static str, String)>
         .chain(fixed.map(|(name, text)| (name, text.to_owned())))
 }
 
+/// The values of `table` as a loader reading a list field by field takes
+/// them: in the order of `read`, up to the first key the table leaves out.
+/// Where that order is not known, or names none of the table's keys first,
+/// the table's keys in sorted order stand in.
+fn values_in_order(table: &Map<String, Value>, read: Option<&[String]>) -> Vec<Value> {
+    let read: Vec<Value> = read
+        .into_iter()
+        .flatten()
+        .map_while(|key| table.get(key))
+        .cloned()
+        .collect();
+    if read.is_empty() {
+        // Sorted, so the list is the same whether or not this build's JSON
+        // maps keep the order a document was written in.
+        let sorted: BTreeMap<&String, &Value> = table.iter().collect();
+        return sorted.into_values().cloned().collect();
+    }
+    read
+}
+
 /// The keys a loader's refusal of [`UNKNOWN_KEY`] says it reads at that
-/// level, when the refusal lists them as serde does: `` unknown field `x`,
-/// expected one of `a`, `b` ``.
+/// level, in the order it lists them, when the refusal lists them as serde
+/// does: `` unknown field `x`, expected one of `a`, `b` ``.
 #[must_use]
-pub fn keys_read(refusal: &str) -> Option<BTreeSet<String>> {
+pub fn keys_read(refusal: &str) -> Option<Vec<String>> {
     let (_, listed) = refusal.split_once(&format!("`{UNKNOWN_KEY}`, expected "))?;
     let listed = listed.lines().next().unwrap_or_default();
     let names = listed.split('`').skip(1).step_by(2);
@@ -860,6 +895,42 @@ mod tests {
                 "/definitions/a: size",
                 "/definitions/named: name",
                 ": names"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_table_under_the_root_is_rewritten_as_the_list_the_loader_reads_field_by_field() {
+        let schema = schema();
+        let walk = Walk::new(&schema, kind);
+        let bases = [Base {
+            origin: "one".to_owned(),
+            instance: json!({ "port": { "type": "a", "size": 3 }, "names": [{ "name": "x" }] }),
+        }];
+        let read = ["size".to_owned(), "type".to_owned()];
+        let extras = Extras {
+            keys: BTreeMap::from([("/definitions/a[a]".to_owned(), read.to_vec())]),
+            values: Vec::new(),
+        };
+
+        let mutations = Mutations::of(&walk, &bases).also_trying(extras);
+
+        let as_lists: BTreeMap<String, Value> = mutations
+            .cases()
+            .filter(|case| case.id.ends_with(" as:list"))
+            .map(|case| (case.id, case.instance))
+            .collect();
+        assert_eq!(
+            as_lists.into_iter().collect::<Vec<_>>(),
+            [
+                (
+                    "/definitions/a[a] as:list".to_owned(),
+                    json!({ "port": [3, "a"], "names": [{ "name": "x" }] })
+                ),
+                (
+                    "/definitions/named as:list".to_owned(),
+                    json!({ "port": { "type": "a", "size": 3 }, "names": [["x"]] })
+                ),
             ]
         );
     }

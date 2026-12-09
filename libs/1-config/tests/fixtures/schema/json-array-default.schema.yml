@@ -1,0 +1,14 @@
+# yaml-language-server: $schema=../../../index.schema.yml
+# A `json` array with a list `default`: its items may be tables and lists,
+# which no other field's default holds, and never a null. `index_schema.rs`
+# mutates every accepted schema, this one included.
+version: 1
+table: products
+fields:
+  - json: attributes
+    required: false
+    array: true
+    default:
+      - { kind: none }
+      - [fallback, 1]
+      - plain

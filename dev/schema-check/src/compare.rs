@@ -64,7 +64,7 @@ pub struct Gap {
     pub pattern: &'static str,
     /// A phrase the one refusal holds (flusso's for a gap, the schema's for a
     /// quirk), so a case refused for another reason is not covered. Empty
-    /// takes any refusal.
+    /// takes any refusal, which [`Known::unspoken`] reports.
     pub saying: &'static str,
     /// Why the verdicts differ, and why that stands.
     pub reason: &'static str,
@@ -77,6 +77,20 @@ pub struct Known<'a> {
     pub gaps: &'a [Gap],
     /// What flusso loads and the schema is right to refuse.
     pub quirks: &'a [Gap],
+}
+
+impl Known<'_> {
+    /// The patterns listed with no phrase: each covers every refusal of the
+    /// mutations it matches, so a rule the schema states beside the listed
+    /// one could go with no test failing.
+    #[must_use]
+    pub fn unspoken(&self) -> Vec<&'static str> {
+        let listed = self.gaps.iter().chain(self.quirks);
+        listed
+            .filter(|gap| gap.saying.is_empty())
+            .map(|gap| gap.pattern)
+            .collect()
+    }
 }
 
 /// What comparing a set of cases found.
@@ -306,6 +320,27 @@ mod tests {
         assert_eq!(covered.failure(), None);
         assert_eq!(covered.known_gaps, 1);
         assert!(with_stale.failure().unwrap_or_default().contains("gone"));
+    }
+
+    #[test]
+    fn an_entry_with_no_phrase_is_reported() {
+        let spoken = Gap {
+            pattern: "(root) set:a=*",
+            saying: "below",
+            reason: "a rule between two keys",
+        };
+        let unspoken = Gap {
+            pattern: "(root) set:b=*",
+            saying: "",
+            reason: "a rule between two keys",
+        };
+
+        let known = Known {
+            gaps: &[spoken],
+            quirks: &[unspoken],
+        };
+
+        assert_eq!(known.unspoken(), ["(root) set:b=*"]);
     }
 
     #[test]
