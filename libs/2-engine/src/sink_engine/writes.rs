@@ -1264,10 +1264,12 @@ impl<'a> Run<'a> {
             }
             _ => {}
         }
+        let restaged = result.as_ref().ok().copied();
         let result = result.map(|_| ());
         if !run.health.unensured {
             run.walked.reset();
         }
+        let key = run.key.clone();
         match result {
             // Once stopping the lane stays restaging, its items released
             // unapplied: the next start stages it (X19).
@@ -1284,6 +1286,10 @@ impl<'a> Run<'a> {
                 tracing::warn!(lane = %run.key, %error, retry_in = ?run.health.due.saturating_duration_since(now), "could not stage the index again; trying again later");
                 self.engine.store_lane(&run.key, &run.health, false);
             }
+        }
+        if let Some(restaged) = restaged {
+            self.engine
+                .report_restaged(&key.index, restaged, &run.health.health);
         }
         None
     }

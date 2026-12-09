@@ -8191,9 +8191,66 @@ async fn a_target_gone_mid_run_is_heard_restaging_before_its_staging_reports() {
         rig.heard.log_of(&users()),
         [
             "health users restaging",
-            "staged users Backfilling",
-            "health users open"
-        ]
+            "health users open",
+            "staged users Backfilling"
+        ],
+        "the index is reported once its lane is open again"
     );
     task.abort();
+}
+
+/// A staging already out when the stop is asked returns and leaves its lane
+/// `restaging` (X19): what it reports of the index is that it is set aside,
+/// whatever the sink answered, so nothing reads the index as staged while
+/// its lane says it is not.
+#[tokio::test(start_paused = true)]
+async fn a_restage_returning_under_the_stop_reports_its_index_set_aside() {
+    for seeded in [true, false] {
+        let rig = Rig::new(64);
+        if !seeded {
+            rig.sink.unseeded.lock().unwrap().insert("users".to_owned());
+        }
+        let stop = crate::Stop::new();
+        let engine = Arc::new(
+            rig.built("primary", Arc::clone(&rig.sink))
+                .with_stop(stop.clone()),
+        );
+        engine.stage(Continuity::Resumed).await.unwrap();
+
+        let held = Arc::new(tokio::sync::Semaphore::new(0));
+        *rig.sink.ensure_gate.lock().unwrap() = Some(Arc::clone(&held));
+        rig.sink.missing.lock().unwrap().insert("users".to_owned());
+        let (task, _control) = spawn(&engine);
+        rig.live(&users(), 1, 1).await;
+        eventually("the lane is staged again", || {
+            matches!(
+                engine.lane_health(&lane(users())),
+                LaneHealth::Restaging { .. }
+            )
+        })
+        .await;
+
+        stop.request();
+        rig.sink.missing.lock().unwrap().clear();
+        *rig.sink.ensure_gate.lock().unwrap() = None;
+        held.add_permits(1);
+        eventually("the staging reports", || {
+            rig.heard.log_of(&users()).len() > 1
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(
+            matches!(
+                engine.lane_health(&lane(users())),
+                LaneHealth::Restaging { .. }
+            ),
+            "seeded {seeded}: once stopping the lane stays restaging"
+        );
+        assert_eq!(
+            rig.heard.log_of(&users()),
+            ["health users restaging", "staged users SetAside"],
+            "seeded {seeded}"
+        );
+        task.abort();
+    }
 }

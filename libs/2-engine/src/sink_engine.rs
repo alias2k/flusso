@@ -1362,14 +1362,10 @@ impl SinkEngine {
     /// then, when it is unseeded, a backfill. One already outstanding is cut
     /// (what it wrote went with the missing target), so a fresh one is asked
     /// for. Runs beside writes of the other indexes, never beside one of
-    /// `index`. What staging found: staged, detached, or awaiting the slot.
+    /// `index`. What staging found: staged, detached, or awaiting the slot;
+    /// the caller reports it ([`report_restaged`](Self::report_restaged))
+    /// once it settled the lane's health.
     pub(super) async fn restage(&self, index: &IndexName) -> Result<Restaged> {
-        let restaged = self.restage_found(index).await?;
-        self.report_restaged(index, restaged);
-        Ok(restaged)
-    }
-
-    async fn restage_found(&self, index: &IndexName) -> Result<Restaged> {
         let Some(mapping) = self.mappings.iter().find(|m| &m.index == index) else {
             return Ok(Restaged::Unknown);
         };
@@ -1406,16 +1402,29 @@ impl SinkEngine {
             .map(|()| unseeded)
     }
 
-    /// Tell the observer what a lane's own staging found of `index`. A lane
-    /// found detached is reported by its health, and one waiting for the slot
-    /// was not staged.
-    fn report_restaged(&self, index: &IndexName, restaged: Restaged) {
+    /// Tell the observer what a lane's own staging found of `index`, once
+    /// the lane's health is settled: `health` is what the staging left it.
+    /// A lane found detached is reported by its health, and one waiting for
+    /// the slot was not staged: its lane stays `restaging`, which says so.
+    pub(super) fn report_restaged(
+        &self,
+        index: &IndexName,
+        restaged: Restaged,
+        health: &LaneHealth,
+    ) {
         let found = match restaged {
             Restaged::Staged { seeded: true } => IndexStaging::Seeded,
             Restaged::Staged { seeded: false } => self.found_unseeded(index),
             Restaged::Detached | Restaged::WaitsForSlot | Restaged::Unknown => return,
         };
-        self.observer.on_index_staged(&self.name, index, found);
+        self.report_staged(index, health, found);
+    }
+
+    /// The one place a single lane's staging is reported: an index whose
+    /// lane is left `restaging` is set aside whatever the staging found.
+    fn report_staged(&self, index: &IndexName, health: &LaneHealth, found: IndexStaging) {
+        self.observer
+            .on_index_staged(&self.name, index, left_as(health, found));
     }
 
     /// What a staging found of `index`, which the sink did not report
@@ -1450,7 +1459,8 @@ impl SinkEngine {
         } else {
             self.found_unseeded(index)
         };
-        self.observer.on_index_staged(&self.name, index, found);
+        let health = self.lane_health(&LaneKey::new(index.clone(), self.name.clone()));
+        self.report_staged(index, &health, found);
         Ok(())
     }
 
@@ -1477,19 +1487,17 @@ impl SinkEngine {
             .map(|(mapping, staged)| (&mapping.index, staged))
             .collect();
         SinkStaging::of(self.mappings.iter().map(|m| &m.index), |index| {
-            let restaging = matches!(
-                self.lane_health(&LaneKey::new(index.clone(), self.name.clone())),
-                LaneHealth::Restaging { .. }
-            );
-            if restaging || unensured.contains(index) {
+            if unensured.contains(index) {
                 return IndexStaging::SetAside;
             }
-            match staged.get(index) {
+            let found = match staged.get(index) {
                 None => IndexStaging::NotStaged,
                 Some(Staged::Seeded) => seeded,
                 Some(Staged::Detached | Staged::Unheld { .. }) => IndexStaging::Detached,
                 Some(Staged::Unseeded { .. }) => unseeded(index),
-            }
+            };
+            let health = self.lane_health(&LaneKey::new(index.clone(), self.name.clone()));
+            left_as(&health, found)
         })
     }
 
@@ -1500,12 +1508,6 @@ impl SinkEngine {
     /// asked for yet is asked for. What staging found, as for
     /// [`restage`](Self::restage).
     pub(super) async fn ensure_again(&self, index: &IndexName) -> Result<Restaged> {
-        let restaged = self.ensure_again_found(index).await?;
-        self.report_restaged(index, restaged);
-        Ok(restaged)
-    }
-
-    async fn ensure_again_found(&self, index: &IndexName) -> Result<Restaged> {
         let Some(mapping) = self.mappings.iter().find(|m| &m.index == index) else {
             return Ok(Restaged::Unknown);
         };
@@ -3250,6 +3252,17 @@ enum Acted {
     Ours,
     /// Another process's rebuild, taken over under its attempts.
     TookOver(u64),
+}
+
+/// What is reported of an index a staging found as `found` and whose lane
+/// it left as `health`: set aside while the lane is `restaging`, whose own
+/// staging reports it.
+fn left_as(health: &LaneHealth, found: IndexStaging) -> IndexStaging {
+    if matches!(health, LaneHealth::Restaging { .. }) {
+        IndexStaging::SetAside
+    } else {
+        found
+    }
 }
 
 /// A staging step of `index` failed with `error`.

@@ -2700,8 +2700,12 @@ is the one concrete piece.
   whatever its step returned, so a sink engine restart never reports `Seeded` for a lane whose next
   retry reports `restaging` again. It rides
   `on_sink_started` rather than an event of its own so no observer hears the start without it. A lane
-  staged on its own later reports `Observer::on_index_staged`: `restage` and `ensure_again`
-  (`report_restaged`, from `Restaged::Staged { seeded }` and `found_unseeded`), and an attach that
+  staged on its own later reports `Observer::on_index_staged`, through one function
+  (`report_staged`, which like `staging` passes what was found through `left_as(health, found)`: a
+  lane left `restaging` is `SetAside`, whatever the sink answered): `restage` and `ensure_again`
+  return what they found and the run reports it once it settled the lane's health
+  (`writes.rs`'s `restage_returned` → `report_restaged`, after `store_lane`, so a lane the stop
+  leaves `restaging` reports `SetAside` and a reopened one is heard open first), and an attach that
   asks no backfill (`attached_without_backfill`: `LiveOnly` on a `backfill = false` sink, a
   reattach; on any other sink, the test-only plain `SinkControl::Attach`, the sink is asked
   `seeding` and the answer reported). **`Status` stores only what was reported and reads the rest
@@ -2738,6 +2742,7 @@ is the one concrete piece.
   `a_fresh_staging_a_stop_cuts_short_reports_no_stale_seed`, `tests::parking`'s
   `an_owed_reindex_outlives_a_failed_run` (the restart's staging reports the owed lane `SetAside`),
   `an_index_staged_on_its_own_reports_what_it_found`, `a_restage_reports_what_it_found_of_its_index`;
+  `tests::detach`'s `a_restage_returning_under_the_stop_reports_its_index_set_aside`,
   `tests::detach`'s `a_staging_reports_an_index_its_records_say_is_detached`,
   `a_staging_reports_a_lane_that_waits_for_the_slot_as_detached`,
   `a_rebuild_over_a_gap_that_waits_reads_restaging_past_its_staging`,

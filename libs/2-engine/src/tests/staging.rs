@@ -20,7 +20,9 @@ use stream_channel::ChannelStream;
 
 use super::sink_name;
 use crate::sink_engine::STAGE_CONCURRENCY;
-use crate::{EngineError, IndexStaging, Observer, SinkControl, SinkEngine, SinkStaging, Stop};
+use crate::{
+    EngineError, IndexStaging, LaneHealth, Observer, SinkControl, SinkEngine, SinkStaging, Stop,
+};
 
 const INDEXES: usize = 24;
 
@@ -882,7 +884,10 @@ async fn an_index_staged_on_its_own_reports_what_it_found() {
     staged.sink.healed.store(true, Ordering::SeqCst);
     for i in [8, 9] {
         let index = IndexName::try_new(name(i)).unwrap();
-        staged.engine.ensure_again(&index).await.unwrap();
+        let found = staged.engine.ensure_again(&index).await.unwrap();
+        staged
+            .engine
+            .report_restaged(&index, found, &LaneHealth::Open);
     }
     assert_eq!(
         stagings.alone(),
@@ -980,9 +985,10 @@ async fn a_fresh_staging_a_stop_cuts_short_reports_no_stale_seed() {
 }
 
 /// The review of #575, 7: a lane whose target went missing is staged again
-/// by `restage`, which reports what it found: still seeded, a backfill
-/// asked for an index found unseeded, a backfill cut and asked again, and
-/// under the stop an unseeded index with nothing asked.
+/// by `restage`, and what it found is reported once the lane is open: still
+/// seeded, a backfill asked for an index found unseeded, a backfill cut and
+/// asked again. Under the stop nothing is asked, and the index is reported
+/// set aside while its lane is left `restaging`.
 #[tokio::test(start_paused = true)]
 async fn a_restage_reports_what_it_found_of_its_index() {
     let (staged, stagings) = observed(staged(
@@ -999,19 +1005,26 @@ async fn a_restage_reports_what_it_found_of_its_index() {
         "the first staging asks for the two unseeded indexes"
     );
 
-    engine.restage(&index(0)).await.unwrap();
+    let reopened = |i: usize, found| engine.report_restaged(&index(i), found, &LaneHealth::Open);
+    reopened(0, engine.restage(&index(0)).await.unwrap());
     staged.sink.seeded.lock().unwrap().remove(&name(1));
-    engine.restage(&index(1)).await.unwrap();
+    reopened(1, engine.restage(&index(1)).await.unwrap());
     assert_eq!(requests(&staged.stream).await, [vec![name(1)]]);
-    engine.restage(&index(3)).await.unwrap();
+    reopened(3, engine.restage(&index(3)).await.unwrap());
     assert_eq!(
         requests(&staged.stream).await,
         [vec![name(3)]],
         "a restage cuts the backfill asked for the old target and asks again"
     );
     stop.request();
-    engine.restage(&index(4)).await.unwrap();
+    let found = engine.restage(&index(4)).await.unwrap();
     assert!(requests(&staged.stream).await.is_empty());
+    let left_restaging = LaneHealth::Restaging {
+        since: tokio::time::Instant::now(),
+        reason: "gone".to_owned(),
+    };
+    engine.report_restaged(&index(4), found, &left_restaging);
+    reopened(4, found);
 
     assert_eq!(
         stagings.alone(),
@@ -1019,6 +1032,7 @@ async fn a_restage_reports_what_it_found_of_its_index() {
             (name(0), IndexStaging::Seeded),
             (name(1), IndexStaging::Backfilling),
             (name(3), IndexStaging::Backfilling),
+            (name(4), IndexStaging::SetAside),
             (name(4), IndexStaging::Unseeded),
         ]
     );
