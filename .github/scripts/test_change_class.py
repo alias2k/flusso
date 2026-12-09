@@ -44,6 +44,12 @@ def classify(*changes: Change, event: str = "pull_request", root: pathlib.Path =
     return rule.classify(event, list(changes), root, base, default, base_text)
 
 
+# The two editor-schema suites, as the tests a changed config, schema or page selects (issue #566).
+CONFIG_SUITE = ("flusso-cli", "kind(bin) & test(~schema_cmd::suite::)")
+INDEX_SUITE = ("flusso-config", "binary(index_schema)")
+SCHEMA_SUITES = " | ".join(f"(package({package}) & {tests})" for package, tests in (CONFIG_SUITE, INDEX_SUITE))
+
+
 def m(path: str) -> Change:
     return Change("M", path)
 
@@ -102,15 +108,37 @@ class Placement(unittest.TestCase):
         self.assertIn(("flusso-design", "all()"), self.place("dev/users.schema.yml").tests)
         self.assertEqual(self.place("dev/postgres/init/01_schema.sql").crates, {"flusso-bench"})
         self.assertEqual({p for p, _ in self.place("plugin/skills/flusso-query/maps.md").tests},
-                         {"flusso-cli", "flusso-query-manual"})
+                         {"flusso-cli", "flusso-config", "flusso-query-manual"})
 
     def test_files_no_crate_reads(self) -> None:
-        for path in ("docs/src/SUMMARY.md", "README.md", "release-groups.toml", "deploy/helm/flusso/values.yaml",
-                     "Dockerfile", "justfile", ".github/scripts/test_change_class.py",
-                     ".github/ISSUE_TEMPLATE/bug_report.md", "libs/README.md", "scripts/tombstone-crates.sh"):
+        for path in ("LICENSE", ".gitignore", "dev/load.sql", "Dockerfile", "justfile",
+                     ".github/scripts/test_change_class.py", "scripts/tombstone-crates.sh"):
             with self.subTest(path):
                 place = self.place(path)
                 self.assertFalse(place.everything or place.crates or place.tests, place)
+
+    def test_a_config_a_schema_or_a_page_is_read_by_the_editor_schema_suites_and_no_crate(self) -> None:
+        # The suites take every TOML, YAML and Markdown file git lists as a candidate (issue #566).
+        cases = {
+            "docs/src/SUMMARY.md": {CONFIG_SUITE, INDEX_SUITE},
+            "README.md": {CONFIG_SUITE, INDEX_SUITE},
+            "libs/README.md": {CONFIG_SUITE, INDEX_SUITE},
+            ".github/ISSUE_TEMPLATE/bug_report.md": {CONFIG_SUITE, INDEX_SUITE},
+            "release-groups.toml": {CONFIG_SUITE},
+            "dev/bench/scenarios/reference/flusso.toml": {CONFIG_SUITE},
+            "deploy/helm/flusso/values.yaml": {INDEX_SUITE},
+            "docker-compose.yml": {INDEX_SUITE},
+        }
+        for path, suites in cases.items():
+            with self.subTest(path):
+                place = self.place(path)
+                self.assertFalse(place.everything, place)
+                self.assertEqual(place.tests & {CONFIG_SUITE, INDEX_SUITE}, suites)
+        self.assertEqual(self.place("docs/src/SUMMARY.md").crates, frozenset())
+        # A fixture inside a crate runs that crate's tests and the suite that reads it.
+        fixture = self.place("sdk/query-derive/tests/fixtures/users.schema.yml")
+        self.assertEqual(fixture.crates, {"flusso-query-derive"})
+        self.assertIn(INDEX_SUITE, fixture.tests)
 
     def test_an_unknown_file_is_unplaced_and_runs_everything(self) -> None:
         place = self.place("new-tool.cfg")
@@ -220,7 +248,7 @@ class Jobs(unittest.TestCase):
     """One case per job: a change it checks runs it; a change it doesn't skips it."""
 
     CASES = {
-        "test": ("libs/2-adapters/sink-stdout/src/lib.rs", "docs/src/SUMMARY.md"),
+        "test": ("libs/2-adapters/sink-stdout/src/lib.rs", "dev/load.sql"),
         "other-platforms": ("libs/2-adapters/sink-stdout/src/lib.rs", "sdk/query-derive/src/lib.rs"),
         "fuzz": ("libs/0-kernel/src/lib.rs", "sdk/query/src/lib.rs"),
         "bench": ("libs/2-script/src/lib.rs", "sdk/query/src/lib.rs"),
@@ -249,8 +277,11 @@ class Jobs(unittest.TestCase):
         self.assertIn("scenarios", ran(classify(m(".github/scripts/bench-regression.py"))))
         self.assertIn("manual", ran(classify(m(".github/scripts/check-manual-links.sh"))))
 
-    def test_a_manual_page_runs_the_manual_alone(self) -> None:
-        self.assertEqual(ran(classify(m("docs/src/operate/troubleshooting.md"))), {"manual"})
+    def test_a_manual_page_runs_the_manual_and_the_editor_schema_suites_and_nothing_else(self) -> None:
+        plan = classify(m("docs/src/operate/troubleshooting.md"))
+        self.assertEqual(ran(plan), {"manual", "test"})
+        self.assertEqual(plan.affected, set())
+        self.assertEqual(plan.test_filter, SCHEMA_SUITES)
 
     def test_a_page_a_test_reads_runs_that_test(self) -> None:
         plan = classify(m("docs/src/operate/upgrade-to-0-18.md"))
@@ -271,7 +302,7 @@ class Jobs(unittest.TestCase):
     def test_an_agent_doc_runs_its_path_check_and_no_crate(self) -> None:
         plan = classify(m(".claude/skills/coordinator/SKILL.md"))
         self.assertEqual(plan.affected, set())
-        self.assertEqual(plan.test_filter, "(package(flusso-cli) & binary(agent_docs_paths))")
+        self.assertEqual(plan.test_filter, f"(package(flusso-cli) & binary(agent_docs_paths)) | {SCHEMA_SUITES}")
 
     def test_any_rust_change_runs_the_engines_walk_of_every_source(self) -> None:
         plan = classify(m("sdk/query/src/lib.rs"))
@@ -322,7 +353,7 @@ class Jobs(unittest.TestCase):
 
     def test_a_copy_removes_nothing(self) -> None:
         plan = classify(Change("C", "docs/src/b.md", "docs/src/a.md"))
-        self.assertEqual(plan.test_filter, "")
+        self.assertEqual(plan.test_filter, SCHEMA_SUITES)
         self.assertTrue(plan.run("scripts"))  # a new file: the placement guard reads the file list
 
     def test_what_runs_everything(self) -> None:
@@ -340,7 +371,8 @@ class Jobs(unittest.TestCase):
                 self.assertEqual(ran(plan), set(rule.JOBS))
 
     def test_a_push_to_the_default_branch_is_judged_like_a_pull_request(self) -> None:
-        self.assertEqual(ran(classify(m("docs/src/SUMMARY.md"), event="push")), {"manual"})
+        self.assertEqual(ran(classify(m("docs/src/SUMMARY.md"), event="push")), {"manual", "test"})
+        self.assertEqual(ran(classify(m("dev/load.sql"), event="push")), set())
 
 
 class VersionsOnly(unittest.TestCase):
@@ -439,7 +471,7 @@ class Cli(unittest.TestCase):
         for job, skipped in rule.SKIPPED.items():
             with self.subTest(job):
                 out, summary = self.run_cli("--event", "pull_request", "--job", job, changes=b"M\0docs/src/SUMMARY.md\0")
-                expected = "true" if job == "manual" else "false"
+                expected = "true" if job in ("manual", "test") else "false"
                 self.assertTrue(out.endswith(f"run={expected}\n"), out)
                 if expected == "false":
                     self.assertIn(f"**Skipped** (nothing it checks changed): {skipped}", summary)
@@ -460,9 +492,18 @@ class Cli(unittest.TestCase):
     def test_a_change_only_a_test_reads_builds_that_package_and_no_lint(self) -> None:
         out, _ = self.run_cli("--event", "pull_request", "--job", "test", changes=b"M\0plugin/x.md\0")
         self.assertIn("packages=none\n", out)
-        self.assertIn("archive=-p flusso-cli\n", out)
+        self.assertIn("archive=-p flusso-cli -p flusso-config\n", out)
         self.assertIn("crates=false\n", out)
         self.assertTrue(out.endswith("run=true\n"))
+
+    def test_a_docs_change_runs_the_editor_schema_suites_and_no_lint(self) -> None:
+        out, summary = self.run_cli("--event", "pull_request", "--job", "test", changes=b"M\0docs/src/SUMMARY.md\0")
+        self.assertEqual(
+            out,
+            f"packages=none\ntests={SCHEMA_SUITES}\narchive=-p flusso-cli -p flusso-config\n"
+            "crates=false\nlock_check=false\nrun=true\n",
+        )
+        self.assertIn("| `docs/src/SUMMARY.md` | read by `flusso-cli`, `flusso-config`", summary)
 
     def test_everything_writes_no_scope(self) -> None:
         out, summary = self.run_cli("--event", "pull_request", "--job", "test", changes=b"M\0rust-toolchain.toml\0")
@@ -579,12 +620,21 @@ class Action(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         return out.read_text(), summary.read_text()
 
-    def test_a_docs_pr_skips_the_suite(self) -> None:
+    def test_a_pr_nothing_reads_skips_the_suite(self) -> None:
         self.base()
-        self.merge({"docs/src/page.md": "changed\n"})
+        self.merge({"justfile": "changed\n"})
         out, summary = self.run_action()
         self.assertEqual(verdict(out), "false")
         self.assertIn("**Skipped**", summary)
+
+    def test_a_docs_pr_runs_the_editor_schema_suites_and_nothing_else(self) -> None:
+        self.base()
+        self.merge({"docs/src/page.md": "changed\n"})
+        out, _ = self.run_action()
+        self.assertEqual(verdict(out), "true")
+        self.assertIn("packages=none\n", out)
+        self.assertIn(f"tests={SCHEMA_SUITES}\n", out)
+        self.assertIn("crates=false\n", out)
 
     def test_a_code_pr_runs_the_suite(self) -> None:
         self.base()
@@ -610,9 +660,9 @@ class Action(unittest.TestCase):
         self.assertEqual(verdict(out), "true")
         self.assertIn("packages=flusso-a\n", out)
 
-    def test_a_docs_push_skips_the_suite(self) -> None:
+    def test_a_push_nothing_reads_skips_the_suite(self) -> None:
         before = self.base()
-        self.commit({"docs/src/page.md": "x\n"})
+        self.commit({"justfile": "x\n"})
         out, _ = self.run_action(event="push", before=before)
         self.assertEqual(verdict(out), "false")
 
@@ -729,7 +779,7 @@ class Action(unittest.TestCase):
     def test_every_prefix_of_a_skip_reads_as_a_run(self) -> None:
         # A write to $GITHUB_OUTPUT cut short anywhere never leaves `run=false` without the rest.
         self.base()
-        self.merge({"docs/src/page.md": "changed\n"})
+        self.merge({"justfile": "changed\n"})
         out, _ = self.run_action()
         self.assertTrue(out.endswith("run=false\n"), out)
         rest = out[: -len("run=false\n")]
@@ -741,7 +791,6 @@ class Action(unittest.TestCase):
 
 
 NOT_READS = {
-    ("apps/cli/src/commands/run/tests.rs", "dev/flusso.toml"): "a path the test's fake file system holds",
     ("apps/cli/tests/agent_docs_paths.rs", "libs/"): "a prefix it recognises in agent docs; it checks named files exist",
     ("apps/cli/tests/agent_docs_paths.rs", "apps/"): "a prefix it recognises in agent docs",
     ("apps/cli/tests/agent_docs_paths.rs", "docs/"): "a prefix it recognises in agent docs",

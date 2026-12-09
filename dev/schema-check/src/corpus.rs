@@ -1,20 +1,27 @@
 //! The documents the repository holds: its files as git lists them, and the
 //! fenced code blocks of its Markdown.
 //!
-//! ```no_run
-//! use schema_check::corpus::{self, Candidates};
+//! ```
+//! use schema_check::{Candidates, Document};
 //!
-//! let whole = |name: &str| name.ends_with(".schema.yml");
+//! // In a suite the two lists are `corpus::files` and `corpus::fenced_blocks`.
+//! let files = [Document { origin: "dev/users.schema.yml".to_owned(), text: "version: 1".to_owned() }];
+//! let blocks = [Document { origin: "docs/page.md:12".to_owned(), text: "- keyword: email".to_owned() }];
 //! let candidates = Candidates {
-//!     files: corpus::files(&[".yml"]),
-//!     blocks: corpus::fenced_blocks(&["yaml"]),
-//!     whole_file: &whole,
-//!     whole_block: &|text| text.contains("version:"),
+//!     files: &files,
+//!     blocks: &blocks,
+//!     whole_file: &|path| path.ends_with(".schema.yml"),
+//!     whole_block: &|text| text.starts_with("- "),
 //! };
-//! let loads = |text: &str| if text.is_empty() { Err("empty".to_owned()) } else { Ok(()) };
+//! let loads = |text: &str| match text.starts_with("version") {
+//!     true => Ok(()),
+//!     false => Err("no version".to_owned()),
+//! };
+//! let completions = |text: &str| vec![format!("version: 1\nfields:\n{text}")];
 //!
-//! let sorted = candidates.sorted(&loads, &|_| Vec::new());
+//! let sorted = candidates.sorted(&loads, &completions);
 //!
+//! assert_eq!(sorted.accepted.len(), 2);
 //! assert_eq!(sorted.unexplained(&[]), None);
 //! ```
 //!

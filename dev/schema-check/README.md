@@ -11,8 +11,8 @@ The schemas are `libs/1-config/config.schema.json` (generated, for
 | Question | Module |
 | --- | --- |
 | Is the schema valid draft-07, with every `$ref`, `default` and example in order? | `schema` |
-| Which documents does the repository hold? | `corpus` |
-| What does every accepted document look like with one thing wrong? | `mutate` |
+| Which documents does the repository hold, and does each one meant to load do so? | `corpus` |
+| What does every accepted document look like with one thing wrong, every way the schema suggests? | `mutate` |
 | Does the schema's verdict match flusso's? | `compare` |
 
 Each suite supplies flusso's verdict: this crate names no loader and no

@@ -1,5 +1,23 @@
 //! A draft-07 schema compiled once, and the checks it must pass on its own.
 //!
+//! ```
+//! use schema_check::Schema;
+//! use serde_json::json;
+//!
+//! let schema = Schema::draft07(json!({
+//!     "$schema": "http://json-schema.org/draft-07/schema#",
+//!     "type": "object",
+//!     "properties": { "size": { "$ref": "#/definitions/size" } },
+//!     "definitions": { "size": { "type": "integer", "default": 4 } },
+//! }))?;
+//!
+//! assert!(schema.unresolved_references().is_empty());
+//! assert!(schema.refused_annotations().is_empty());
+//! assert_eq!(schema.refusal(&json!({ "size": 8 })), None);
+//! assert!(schema.refusal(&json!({ "size": "large" })).is_some());
+//! # Ok::<(), String>(())
+//! ```
+//!
 //! # Owns
 //!
 //! Meta-validation, reference resolution, the walk over every sub-schema, and

@@ -7,6 +7,37 @@
 //! failure unless a gap names it with the reason a schema cannot say it
 //! ([`Known::gaps`]).
 //!
+//! ```
+//! use schema_check::{Case, Comparison, Gap, Known, Schema};
+//! use serde_json::{Value, json};
+//!
+//! let schema = Schema::draft07(json!({
+//!     "$schema": "http://json-schema.org/draft-07/schema#",
+//!     "type": "object",
+//!     "properties": { "low": { "type": "integer" }, "high": { "type": "integer" } },
+//! }))?;
+//! // A loader that also wants `low` below `high`, which a schema cannot say.
+//! let loads = |instance: &Value| match instance["low"].as_i64() < instance["high"].as_i64() {
+//!     true => Ok(()),
+//!     false => Err("`low` must be below `high`".to_owned()),
+//! };
+//! let cases = [Case {
+//!     id: "(root) set:low=number:9".to_owned(),
+//!     origin: "an example".to_owned(),
+//!     instance: json!({ "low": 9, "high": 5 }),
+//! }];
+//! let known = Known {
+//!     gaps: &[Gap { pattern: "(root) set:low=*", reason: "a rule between two keys" }],
+//!     quirks: &[],
+//! };
+//!
+//! let comparison = Comparison::of(&schema, cases, &loads, known);
+//!
+//! assert_eq!(comparison.failure(), None);
+//! assert_eq!(comparison.known_gaps, 1);
+//! # Ok::<(), String>(())
+//! ```
+//!
 //! # Not here
 //!
 //! Producing the documents ([`mutate`](crate::mutate),
