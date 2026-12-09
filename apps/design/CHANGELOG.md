@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.4](https://github.com/alias2k/flusso/compare/flusso-design-v0.19.3...flusso-design-v0.19.4) - 2026-12-09
+
+### Other
+
+- released with the cli group; no change of its own
+
 ## [0.19.3](https://github.com/alias2k/flusso/compare/flusso-design-v0.19.2...flusso-design-v0.19.3) - 2026-12-03
 
 ### Other
