@@ -1271,6 +1271,7 @@ name = "flusso-config"
 version = "0.20.0"
 dependencies = [
  "flusso-kernel",
+ "flusso-schema-check",
  "rust_decimal",
  "schemars 1.2.3",
  "serde",

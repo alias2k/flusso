@@ -28,4 +28,7 @@ toml.workspace = true
 rust_decimal.workspace = true
 
 [dev-dependencies]
+# The editor-schema suite (`tests/index_schema.rs`): the schema's verdict on
+# every accepted and mutated `*.schema.yml` beside the parser's.
+schema-check.workspace = true
 serde_json.workspace = true

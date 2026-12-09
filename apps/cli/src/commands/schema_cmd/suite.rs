@@ -41,7 +41,8 @@ const DOCUMENTS_PER_MUTATION: usize = 3;
 
 /// The source a manual snippet without one is completed with, so a page that
 /// shows only `[sinks.primary]` is still checked.
-const ASSUMED_SOURCE: &str = "\n[source]\ntype = \"postgres\"\nconnection_url = \"postgres://localhost/app\"\n";
+const ASSUMED_SOURCE: &str =
+    "\n[source]\ntype = \"postgres\"\nconnection_url = \"postgres://localhost/app\"\n";
 
 /// Mutations flusso refuses and the schema accepts, each with the reason a
 /// schema cannot refuse it. A mutation not listed here that the schema lets
@@ -241,9 +242,18 @@ fn every_config_flusso_accepts_passes_the_schema() {
 
     let from = |marker: &str| corpus.iter().filter(|d| d.origin.contains(marker)).count();
     let (files, blocks) = (from(".toml"), from(".md:"));
-    println!("{} accepted configs: {files} files, {blocks} Markdown blocks, the adapters' examples", corpus.len());
-    assert!(files > 0 && blocks > 0, "{files} files and {blocks} Markdown blocks were accepted");
-    assert!(refused.is_empty(), "the schema refuses configs flusso accepts:\n{refused:#?}");
+    println!(
+        "{} accepted configs: {files} files, {blocks} Markdown blocks, the adapters' examples",
+        corpus.len()
+    );
+    assert!(
+        files > 0 && blocks > 0,
+        "{files} files and {blocks} Markdown blocks were accepted"
+    );
+    assert!(
+        refused.is_empty(),
+        "the schema refuses configs flusso accepts:\n{refused:#?}"
+    );
     if let Some(directory) = std::env::var_os(CORPUS_DIR_VAR) {
         write_corpus(Path::new(&directory), &corpus);
     }
@@ -255,7 +265,10 @@ fn a_mutated_config_gets_the_verdict_flusso_gives_it() {
     let walk = Walk::new(&schema, adapter_kind);
 
     let mutations = Mutations::of(&walk, &bases(), DOCUMENTS_PER_MUTATION);
-    let known = Known { gaps: GAPS, quirks: QUIRKS };
+    let known = Known {
+        gaps: GAPS,
+        quirks: QUIRKS,
+    };
     let comparison = Comparison::of(&schema, &mutations.cases, &accepts_instance, known);
 
     println!(
@@ -283,7 +296,11 @@ fn what_no_schema_can_refuse_is_still_refused_by_flusso() {
 
     for (what, config, _why) in UNSAYABLE {
         assert!(accepts(config).is_err(), "flusso now accepts: {what}");
-        assert_eq!(schema.refusal(&instance(config)), None, "the schema now refuses: {what}");
+        assert_eq!(
+            schema.refusal(&instance(config)),
+            None,
+            "the schema now refuses: {what}"
+        );
     }
 }
 
@@ -300,7 +317,10 @@ fn is_secret(document: &Value, pointer: &str) -> bool {
         return is_secret(document, target.trim_start_matches('#'));
     }
     ["allOf", "anyOf"].iter().any(|keyword| {
-        let members = node.get(*keyword).and_then(Value::as_array).map_or(0, Vec::len);
+        let members = node
+            .get(*keyword)
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
         (0..members).any(|member| is_secret(document, &format!("{pointer}/{keyword}/{member}")))
     })
 }
@@ -351,7 +371,10 @@ fn a_secret_passes_the_schema_as_a_literal_and_as_an_env_reference() {
     }
 
     assert!(!options.is_empty());
-    assert_eq!(tried, options, "a secret option no accepted config could be given");
+    assert_eq!(
+        tried, options,
+        "a secret option no accepted config could be given"
+    );
 }
 
 /// Keys the generator adds to an adapter's alternative: no config struct has
@@ -390,7 +413,10 @@ fn every_adapter_option_is_a_property_of_its_schema() {
             })
             .to_vec(),
         ),
-        ("stream_channel", fields!(ChannelConfig { capacity }).to_vec()),
+        (
+            "stream_channel",
+            fields!(ChannelConfig { capacity }).to_vec(),
+        ),
         (
             "sink_opensearch",
             fields!(OpensearchConfig {
@@ -438,5 +464,8 @@ fn every_adapter_option_is_a_property_of_its_schema() {
             .iter()
             .filter(|description| description.index_schema.is_some())
             .count();
-    assert_eq!(registered, 5, "an adapter was registered: name its config's fields above");
+    assert_eq!(
+        registered, 5,
+        "an adapter was registered: name its config's fields above"
+    );
 }

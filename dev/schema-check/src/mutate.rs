@@ -142,8 +142,8 @@ impl<'a> Walk<'a> {
             let members = node.get(keyword).and_then(Value::as_array);
             for position in 0..members.map_or(0, Vec::len) {
                 let member = child_pointer(&child_pointer(schema, keyword), &position.to_string());
-                let accepts = every_member
-                    || matches!(self.schema.refusal_at(&member, instance), Ok(None));
+                let accepts =
+                    every_member || matches!(self.schema.refusal_at(&member, instance), Ok(None));
                 if accepts {
                     found.extend(self.applicable(&member, instance));
                 }
@@ -404,7 +404,10 @@ mod tests {
     }
 
     fn kind(object: &Map<String, Value>) -> Option<String> {
-        object.get("type").and_then(Value::as_str).map(str::to_owned)
+        object
+            .get("type")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
     }
 
     #[test]
@@ -434,13 +437,23 @@ mod tests {
         let schema = schema();
         let walk = Walk::new(&schema, kind);
         let bases = [
-            Base { origin: "one".to_owned(), instance: json!({ "port": { "type": "a" } }) },
-            Base { origin: "two".to_owned(), instance: json!({ "port": { "type": "b" } }) },
+            Base {
+                origin: "one".to_owned(),
+                instance: json!({ "port": { "type": "a" } }),
+            },
+            Base {
+                origin: "two".to_owned(),
+                instance: json!({ "port": { "type": "b" } }),
+            },
         ];
 
         let mutations = Mutations::of(&walk, &bases, 1);
 
-        let ids: BTreeSet<&str> = mutations.cases.iter().map(|case| case.id.as_str()).collect();
+        let ids: BTreeSet<&str> = mutations
+            .cases
+            .iter()
+            .map(|case| case.id.as_str())
+            .collect();
         for expected in [
             "(root) add:?",
             "(root) remove:port",
@@ -454,7 +467,11 @@ mod tests {
         }
         assert_eq!(
             mutations.uncovered(&schema),
-            ["/definitions/a: size", "/definitions/named: name", ": names"]
+            [
+                "/definitions/a: size",
+                "/definitions/named: name",
+                ": names"
+            ]
         );
     }
 
@@ -463,8 +480,14 @@ mod tests {
         let schema = schema();
         let walk = Walk::new(&schema, kind);
         let bases = [
-            Base { origin: "set".to_owned(), instance: json!({ "port": { "type": "a", "size": 3 } }) },
-            Base { origin: "unset".to_owned(), instance: json!({ "port": { "type": "a" } }) },
+            Base {
+                origin: "set".to_owned(),
+                instance: json!({ "port": { "type": "a", "size": 3 } }),
+            },
+            Base {
+                origin: "unset".to_owned(),
+                instance: json!({ "port": { "type": "a" } }),
+            },
         ];
 
         let mutations = Mutations::of(&walk, &bases, 2);
@@ -475,6 +498,9 @@ mod tests {
             .find(|case| case.id == "/definitions/a[a] add:size")
             .unwrap_or_else(|| panic!("no added key"));
         assert_eq!(added.origin, "unset");
-        assert_eq!(added.instance, json!({ "port": { "type": "a", "size": 3 } }));
+        assert_eq!(
+            added.instance,
+            json!({ "port": { "type": "a", "size": 3 } })
+        );
     }
 }

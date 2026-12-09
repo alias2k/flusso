@@ -108,7 +108,8 @@ fn collect_paths(directory: &Path, paths: &mut Vec<PathBuf>) {
     let entries = std::fs::read_dir(directory)
         .unwrap_or_else(|error| panic!("listing {}: {error}", directory.display()));
     for entry in entries {
-        let entry = entry.unwrap_or_else(|error| panic!("listing {}: {error}", directory.display()));
+        let entry =
+            entry.unwrap_or_else(|error| panic!("listing {}: {error}", directory.display()));
         let path = entry.path();
         let file_type = entry
             .file_type()
@@ -151,14 +152,25 @@ mod tests {
 
         let texts: Vec<&str> = blocks.iter().map(|block| block.text.as_str()).collect();
         assert_eq!(texts, ["[source]\n  type = \"postgres\"\n", "version: 1\n"]);
-        assert_eq!(blocks.first().map(|block| block.origin.as_str()), Some("page.md:3"));
+        assert_eq!(
+            blocks.first().map(|block| block.origin.as_str()),
+            Some("page.md:3")
+        );
     }
 
     #[test]
     fn the_walk_finds_this_crate_and_skips_build_output() {
         let manifests = files(&["Cargo.toml"]);
 
-        assert!(manifests.iter().any(|file| file.origin == "dev/schema-check/Cargo.toml"));
-        assert!(manifests.iter().all(|file| !file.origin.starts_with("target/")));
+        assert!(
+            manifests
+                .iter()
+                .any(|file| file.origin == "dev/schema-check/Cargo.toml")
+        );
+        assert!(
+            manifests
+                .iter()
+                .all(|file| !file.origin.starts_with("target/"))
+        );
     }
 }

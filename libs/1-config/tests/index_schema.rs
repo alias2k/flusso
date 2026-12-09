@@ -1,0 +1,241 @@
+#![allow(
+    unused_crate_dependencies,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::print_stdout
+)]
+
+//! The `*.schema.yml` editor schema checked against the parser itself.
+//!
+//! The schema must never refuse an index schema flusso loads, and must refuse
+//! what flusso refuses wherever a schema can say it. Each test here holds one
+//! side of that: the schema on its own (valid draft-07, every reference,
+//! default and example in order), every accepted index schema the repository
+//! holds, and every mutation of those.
+//!
+//! `schema_drift.rs` beside this file keeps the schema's enumerated sets equal
+//! to the parser's types; this file checks what the schema decides.
+//!
+//! # Owns
+//!
+//! flusso's verdict on a `*.schema.yml` ([`accepts`]), the corpus of accepted
+//! index schemas, and the list of what the schema does not refuse ([`GAPS`]).
+//!
+//! # Not here
+//!
+//! The schema checks themselves and the mutation engine: `schema_check`
+//! (`dev/schema-check`), shared with the `flusso.toml` suite in
+//! `apps/cli/src/commands/schema_cmd/suite.rs`.
+
+use std::collections::BTreeSet;
+use std::sync::LazyLock;
+
+use config::yaml::SchemaYaml;
+use kernel::{IndexSchema, ParseFrom};
+use schema_check::{Base, Comparison, Document, Gap, Known, Mutations, Schema, Walk, corpus};
+use serde_json::{Map, Value, json};
+
+/// How many documents each mutation is tried on.
+const DOCUMENTS_PER_MUTATION: usize = 3;
+
+/// Mutations flusso refuses and the schema accepts, each with the reason the
+/// schema does not refuse it. A mutation not listed here that the schema lets
+/// through fails `a_mutated_index_schema_gets_the_verdict_flusso_gives_it`,
+/// and so does an entry that no longer covers anything.
+const GAPS: &[Gap] = &[];
+
+/// Mutations flusso loads and the schema refuses, where the schema is right.
+const QUIRKS: &[Gap] = &[Gap {
+    pattern: "(root) set:*=boolean",
+    reason: "the loader reads an unquoted `true` as the name `true` for `table`, `schema` and \
+             `primary_key`; a name is a string",
+}];
+
+/// Properties the schema declares that no accepted index schema can set.
+const NEVER_SET: &[&str] = &[];
+
+fn schema() -> Schema {
+    let document = serde_yaml::from_str(config::INDEX_SCHEMA).expect("the index schema is YAML");
+    Schema::draft07(document).expect("the index schema is draft-07")
+}
+
+/// Why flusso refuses `text` as a `*.schema.yml`: the parse, then the
+/// conversion into the kernel's model. Whether the tables and columns exist
+/// is the database's to say.
+fn accepts(text: &str) -> Result<(), String> {
+    let parsed = SchemaYaml::try_parse(text).map_err(|error| error.to_string())?;
+    IndexSchema::try_from(parsed)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+fn accepts_instance(instance: &Value) -> Result<(), String> {
+    let text = serde_yaml::to_string(instance).expect("a mutation is YAML");
+    accepts(&text)
+}
+
+/// `text` as the schema's validator sees it, when YAML this plain is JSON.
+fn instance(text: &str) -> Option<Value> {
+    serde_yaml::from_str(text).ok()
+}
+
+/// A manual snippet completed into a whole index schema: a list is taken as
+/// `fields`, one field as the only field, and a root table is given the
+/// `version`, `table` and `fields` it leaves out.
+fn completions(text: &str) -> Vec<String> {
+    let root = |members: Value| {
+        let mut root = json!({ "version": 1, "table": "a_table", "fields": [] });
+        if let (Some(root), Some(members)) = (root.as_object_mut(), members.as_object()) {
+            root.extend(members.clone());
+        }
+        serde_yaml::to_string(&root).expect("a completed snippet is YAML")
+    };
+    match instance(text) {
+        Some(fields @ Value::Array(_)) => vec![root(json!({ "fields": fields }))],
+        Some(table @ Value::Object(_)) => {
+            vec![root(table.clone()), root(json!({ "fields": [table] }))]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Every index schema the repository holds that flusso accepts: YAML files,
+/// and the `yaml` blocks of its Markdown, a fragment tried as its
+/// [`completions`].
+fn accepted_corpus() -> Vec<Document> {
+    let mut accepted: Vec<Document> = corpus::files(&[".yml", ".yaml"])
+        .into_iter()
+        .filter(|file| accepts(&file.text).is_ok())
+        .collect();
+    for block in corpus::fenced_blocks(&["yaml", "yml"]) {
+        if accepts(&block.text).is_ok() {
+            accepted.push(block);
+        } else if let Some(text) = completions(&block.text)
+            .into_iter()
+            .find(|text| accepts(text).is_ok())
+        {
+            accepted.push(Document {
+                origin: format!("{} (completed)", block.origin),
+                text,
+            });
+        }
+    }
+    accepted
+}
+
+fn bases() -> Vec<Base> {
+    accepted_corpus()
+        .into_iter()
+        .map(|document| Base {
+            instance: instance(&document.text)
+                .unwrap_or_else(|| panic!("{} is not JSON-shaped YAML", document.origin)),
+            origin: document.origin,
+        })
+        .collect()
+}
+
+/// The field type keys: the properties of a field that hold its name.
+static TYPE_KEYS: LazyLock<BTreeSet<String>> = LazyLock::new(|| {
+    let schema = schema();
+    let properties = schema
+        .document()
+        .pointer("/definitions/field/properties")
+        .and_then(Value::as_object)
+        .expect("the schema defines a field");
+    properties
+        .iter()
+        .filter(|(_, property)| property.get("$ref") == Some(&json!("#/definitions/field_name")))
+        .map(|(key, _)| key.clone())
+        .collect()
+});
+
+/// The type key of a field: `keyword`, `has_many`, `count`.
+fn field_kind(table: &Map<String, Value>) -> Option<String> {
+    table.keys().find(|key| TYPE_KEYS.contains(*key)).cloned()
+}
+
+#[test]
+fn the_index_schema_is_valid_draft_07_and_every_reference_resolves() {
+    let schema = schema();
+
+    let unresolved = schema.unresolved_references();
+
+    assert!(unresolved.is_empty(), "{unresolved:#?}");
+}
+
+#[test]
+fn every_default_and_example_in_the_index_schema_passes_it() {
+    let schema = schema();
+
+    let refused = schema.refused_annotations();
+
+    assert!(refused.is_empty(), "{refused:#?}");
+}
+
+#[test]
+fn every_index_schema_flusso_accepts_passes_the_schema() {
+    let schema = schema();
+    let corpus = accepted_corpus();
+
+    let refused: Vec<String> = corpus
+        .iter()
+        .filter_map(|document| match instance(&document.text) {
+            Some(instance) => Some(format!(
+                "{}: {}",
+                document.origin,
+                schema.refusal(&instance)?
+            )),
+            None => Some(format!("{}: not JSON-shaped YAML", document.origin)),
+        })
+        .collect();
+
+    let blocks = corpus.iter().filter(|d| d.origin.contains(".md:")).count();
+    let files = corpus.len() - blocks;
+    println!(
+        "{} accepted index schemas: {files} files, {blocks} Markdown blocks",
+        corpus.len()
+    );
+    assert!(
+        files > 0 && blocks > 0,
+        "{files} files and {blocks} Markdown blocks were accepted"
+    );
+    assert!(
+        refused.is_empty(),
+        "the schema refuses index schemas flusso accepts:\n{refused:#?}"
+    );
+}
+
+#[test]
+fn a_mutated_index_schema_gets_the_verdict_flusso_gives_it() {
+    let schema = schema();
+    let walk = Walk::new(&schema, field_kind);
+
+    let mutations = Mutations::of(&walk, &bases(), DOCUMENTS_PER_MUTATION);
+    let known = Known {
+        gaps: GAPS,
+        quirks: QUIRKS,
+    };
+    let comparison = Comparison::of(&schema, &mutations.cases, &accepts_instance, known);
+
+    println!(
+        "{} mutations: {} both refuse, {} both accept, {} known gaps, {} known quirks",
+        comparison.total(),
+        comparison.both_refuse,
+        comparison.both_accept,
+        comparison.known_gaps,
+        comparison.known_quirks
+    );
+    if let Some(failure) = comparison.failure() {
+        panic!("{failure}");
+    }
+    let uncovered: Vec<String> = mutations
+        .uncovered(&schema)
+        .into_iter()
+        .filter(|option| !NEVER_SET.contains(&option.as_str()))
+        .collect();
+    assert!(
+        uncovered.is_empty(),
+        "no accepted index schema sets these keys, so nothing mutates them; set them in \
+         libs/1-config/tests/fixtures/:\n{uncovered:#?}"
+    );
+}

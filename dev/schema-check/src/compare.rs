@@ -22,6 +22,10 @@ use crate::schema::Schema;
 /// How many disagreements of one kind a failure message spells out.
 const SHOWN_PER_KIND: usize = 40;
 
+/// Set to any value, a failure message spells out every disagreement: for
+/// working through a schema change that moves many verdicts at once.
+pub const SHOW_ALL_VAR: &str = "SCHEMA_CHECK_SHOW_ALL";
+
 /// A set of cases on which the two verdicts are known to differ.
 #[derive(Debug, Clone, Copy)]
 pub struct Gap {
@@ -109,19 +113,23 @@ impl Comparison {
     #[must_use]
     pub fn failure(&self) -> Option<String> {
         let mut report = String::new();
+        let shown = match std::env::var_os(SHOW_ALL_VAR) {
+            Some(_) => usize::MAX,
+            None => SHOWN_PER_KIND,
+        };
         let mut section = |title: &str, found: &BTreeMap<String, String>| {
             if found.is_empty() {
                 return;
             }
             report.push_str(&format!("\n{title} ({}):\n", found.len()));
-            for (id, detail) in found.iter().take(SHOWN_PER_KIND) {
+            for (id, detail) in found.iter().take(shown) {
                 report.push_str(&format!("  {id}\n    {detail}\n"));
             }
+            if found.len() > shown {
+                report.push_str(&format!("  … set {SHOW_ALL_VAR} to see the rest\n"));
+            }
         };
-        section(
-            "the schema refuses what flusso accepts",
-            &self.false_errors,
-        );
+        section("the schema refuses what flusso accepts", &self.false_errors);
         section(
             "flusso refuses what the schema accepts, and no gap names it",
             &self.missed_errors,
@@ -189,7 +197,11 @@ mod tests {
     use crate::schema::DRAFT_07;
 
     fn case(id: &str, instance: Value) -> Case {
-        Case { id: id.to_owned(), origin: "base".to_owned(), instance }
+        Case {
+            id: id.to_owned(),
+            origin: "base".to_owned(),
+            instance,
+        }
     }
 
     fn schema() -> Schema {
@@ -206,9 +218,15 @@ mod tests {
 
     #[test]
     fn a_pattern_matches_with_a_star_for_any_run() {
-        assert!(matches("/definitions/field[*] remove:*", "/definitions/field[geo] remove:lat"));
+        assert!(matches(
+            "/definitions/field[*] remove:*",
+            "/definitions/field[geo] remove:lat"
+        ));
         assert!(matches("exact", "exact"));
-        assert!(!matches("/definitions/field[*] remove:lat", "/definitions/field[geo] remove:lon"));
+        assert!(!matches(
+            "/definitions/field[*] remove:lat",
+            "/definitions/field[geo] remove:lon"
+        ));
         assert!(!matches("exact", "exact and more"));
     }
 
@@ -223,7 +241,10 @@ mod tests {
         let comparison = Comparison::of(&schema(), &cases, &refuses_b, Known::default());
 
         let failure = comparison.failure().unwrap_or_default();
-        assert!(failure.contains("the schema refuses what flusso accepts (1)"), "{failure}");
+        assert!(
+            failure.contains("the schema refuses what flusso accepts (1)"),
+            "{failure}"
+        );
         assert!(failure.contains("no gap names it (1)"), "{failure}");
         assert_eq!(comparison.total(), 3);
     }
@@ -231,11 +252,23 @@ mod tests {
     #[test]
     fn a_gap_covers_a_missed_error_and_an_unused_gap_is_a_failure() {
         let cases = [case("missed error", json!({ "a": 1, "b": 1 }))];
-        let named = Gap { pattern: "missed*", reason: "a test" };
-        let stale = Gap { pattern: "gone", reason: "a test" };
+        let named = Gap {
+            pattern: "missed*",
+            reason: "a test",
+        };
+        let stale = Gap {
+            pattern: "gone",
+            reason: "a test",
+        };
 
-        let covered = Known { gaps: &[named], quirks: &[] };
-        let with_stale = Known { gaps: &[named, stale], quirks: &[] };
+        let covered = Known {
+            gaps: &[named],
+            quirks: &[],
+        };
+        let with_stale = Known {
+            gaps: &[named, stale],
+            quirks: &[],
+        };
         let covered = Comparison::of(&schema(), &cases, &refuses_b, covered);
         let with_stale = Comparison::of(&schema(), &cases, &refuses_b, with_stale);
 
@@ -247,10 +280,20 @@ mod tests {
     #[test]
     fn a_quirk_covers_a_false_error() {
         let cases = [case("false error", json!({}))];
-        let quirk = Gap { pattern: "false error", reason: "a test" };
+        let quirk = Gap {
+            pattern: "false error",
+            reason: "a test",
+        };
 
-        let comparison =
-            Comparison::of(&schema(), &cases, &refuses_b, Known { gaps: &[], quirks: &[quirk] });
+        let comparison = Comparison::of(
+            &schema(),
+            &cases,
+            &refuses_b,
+            Known {
+                gaps: &[],
+                quirks: &[quirk],
+            },
+        );
 
         assert_eq!(comparison.failure(), None);
         assert_eq!(comparison.known_quirks, 1);

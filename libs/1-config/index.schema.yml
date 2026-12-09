@@ -14,10 +14,6 @@ properties:
     default: public
   primary_key:
     $ref: "#/definitions/pg_identifier"
-  # Not supported yet: setting `doc_id` is a hard error. The document `_id` is
-  # always derived from `primary_key`. Kept here so existing schemas still parse.
-  doc_id:
-    $ref: "#/definitions/pg_identifier"
   soft_delete:
     oneOf:
       - type: object
@@ -47,10 +43,12 @@ properties:
       $ref: "#/definitions/field"
 
 definitions:
+  # A Postgres identifier as flusso reads it: surrounding whitespace is
+  # trimmed and capitals are lowercased before the name is checked, so the
+  # pattern takes both. `\u212A` is the Kelvin sign, which lowercases to `k`.
   pg_identifier:
     type: string
-    pattern: "^[a-z_][a-z0-9_]*$"
-    maxLength: 63
+    pattern: "^[\\s\\u0085]*[A-Za-z_\\u212A][A-Za-z0-9_\\u212A]{0,62}[\\s\\u0085]*$"
 
   # The input of a `sum`/`avg`/`min`/`max` aggregate. No `pattern`: the
   # grammar nests, so the loader's parser is the authority and reports the
@@ -64,10 +62,10 @@ definitions:
       parentheses, with the usual precedence. No functions. Integer division
       truncates; a null operand makes that row's value null.
 
+  # A document key. Surrounding whitespace is trimmed; case is kept.
   field_name:
     type: string
-    pattern: "^[a-zA-Z_][a-zA-Z0-9_]*$"
-    maxLength: 63
+    pattern: "^[\\s\\u0085]*[a-zA-Z_][a-zA-Z0-9_]{0,62}[\\s\\u0085]*$"
 
   # A field is written **type-first**: exactly one type key (its value is the
   # document key) plus that type's siblings.
@@ -91,13 +89,9 @@ definitions:
   #     table: orders
   #     foreign_key: user_id
   #
-  # This schema lists every legal key for editor assist; the loader enforces the
-  # rules JSON Schema can't state here: exactly one type key per field, and the
-  # per-type sibling set (e.g. `count` takes no `column`; `sum`/`min`/`max`
-  # require `column` + `value_type`; a `geo` needs `lat`+`lon` or a single
-  # `column`; a join takes exactly the key its verb implies — `column` for
-  # `belongs_to`, `foreign_key` for `has_one`/`has_many`, `through` for
-  # `many_to_many`).
+  # `properties` lists every key of every type, with its description, for
+  # editor completion. `allOf` below then states the rules: exactly one type
+  # key per field, and for each type the siblings it takes and requires.
   field:
     type: object
     additionalProperties: false
@@ -181,6 +175,9 @@ definitions:
         type: array
         items:
           type: string
+          pattern: "\\S"
+          not:
+            pattern: "=>|[\\r\\n]"
         description: >-
           For an `enum` field, its variants in rank order. Optional: when given,
           the field sorts by this order instead of alphabetically (the rank is
@@ -208,6 +205,7 @@ definitions:
       # scalar / enum, computed (`column`, `transforms`, `default` are rejected with it):
       script:
         type: string
+        pattern: "\\S"
         description: >-
           A Rhai script computing the value from the built document, in place of
           a column. `this` is the object at the field's level (one element inside
@@ -264,7 +262,7 @@ definitions:
         $ref: "#/definitions/order_by"
       limit:
         type: integer
-        minimum: 1
+        minimum: 0
       # aggregate (sum/min/max result type):
       value_type:
         $ref: "#/definitions/flusso_type"
@@ -290,6 +288,174 @@ definitions:
         $ref: "#/definitions/flusso_type"
       # constant:
       value: {}
+    allOf:
+      # Exactly one type key.
+      - oneOf:
+          - required: [text]
+          - required: [identifier]
+          - required: [keyword]
+          - required: [uuid]
+          - required: [boolean]
+          - required: [short]
+          - required: [integer]
+          - required: [long]
+          - required: [float]
+          - required: [double]
+          - required: [decimal]
+          - required: [date]
+          - required: [timestamp]
+          - required: [binary]
+          - required: [json]
+          - required: [enum]
+          - required: [custom]
+          - required: [geo]
+          - required: [object]
+          - required: [map]
+          - required: [belongs_to]
+          - required: [has_one]
+          - required: [has_many]
+          - required: [many_to_many]
+          - required: [count]
+          - required: [sum]
+          - required: [avg]
+          - required: [min]
+          - required: [max]
+          - required: [ids]
+          - required: [exists]
+          - required: [constant]
+      # A scalar leaf: a column, or a `script` computing the value.
+      - if: { anyOf: [{ required: [text] }, { required: [identifier] }, { required: [keyword] }, { required: [uuid] }, { required: [boolean] }, { required: [short] }, { required: [integer] }, { required: [long] }, { required: [float] }, { required: [double] }, { required: [decimal] }, { required: [date] }, { required: [timestamp] }, { required: [binary] }, { required: [json] }] }
+        then:
+          required: [required]
+          propertyNames:
+            enum: [text, identifier, keyword, uuid, boolean, short, integer, long, float, double, decimal, date, timestamp, binary, json, column, required, options, transforms, default, subfields, indexed, script, array, emit]
+      - if: { anyOf: [{ required: [identifier] }, { required: [boolean] }, { required: [short] }, { required: [integer] }, { required: [long] }, { required: [float] }, { required: [double] }, { required: [decimal] }, { required: [date] }, { required: [timestamp] }, { required: [binary] }, { required: [json] }] }
+        then:
+          propertyNames:
+            not: { enum: [subfields] }
+      - if: { anyOf: [{ required: [text] }, { required: [identifier] }, { required: [keyword] }, { required: [uuid] }, { required: [boolean] }, { required: [short] }, { required: [integer] }, { required: [long] }, { required: [float] }, { required: [double] }, { required: [decimal] }, { required: [date] }, { required: [timestamp] }, { required: [binary] }] }
+        then:
+          propertyNames:
+            not: { enum: [indexed] }
+      - if: { anyOf: [{ required: [binary] }, { required: [json] }] }
+        then:
+          propertyNames:
+            not: { enum: [script] }
+      # An array column's `default` is a list, any other a single value.
+      - if:
+          required: [array]
+          properties:
+            array: { const: true }
+        then:
+          properties:
+            default: { type: array }
+        else:
+          properties:
+            default: { not: { type: array } }
+      - if:
+          required: [json, array]
+          properties:
+            array: { const: true }
+        then:
+          propertyNames:
+            not: { enum: [transforms] }
+      # A script reads no column.
+      - if: { required: [script] }
+        then:
+          propertyNames:
+            not: { enum: [column, transforms, default, indexed] }
+      - if: { required: [enum] }
+        then:
+          required: [required]
+          propertyNames:
+            enum: [enum, variants, column, required, options, transforms, default, script, array, emit]
+      - if: { required: [custom] }
+        then:
+          required: [postgres, opensearch, required]
+          propertyNames:
+            enum: [custom, postgres, opensearch, column, required, options, default, array, emit]
+      # `lat` and `lon` together, or one `column` holding the point.
+      - if: { required: [geo] }
+        then:
+          required: [required]
+          propertyNames:
+            enum: [geo, lat, lon, column, required, options, emit]
+          dependencies:
+            lat: { required: [lon], not: { required: [column] } }
+            lon: { required: [lat], not: { required: [column] } }
+      - if: { required: [map] }
+        then:
+          required: [values, required]
+          propertyNames:
+            enum: [map, values, column, required, options, emit]
+      - if: { required: [object] }
+        then:
+          required: [fields]
+          propertyNames:
+            enum: [object, fields, options, emit]
+      # A join takes the key its verb implies.
+      - if: { required: [belongs_to] }
+        then:
+          required: [table, primary_key, fields]
+          propertyNames:
+            enum: [belongs_to, table, primary_key, required, filters, on, fields, options, indexed, column, emit]
+      - if: { required: [has_one] }
+        then:
+          required: [table, primary_key, foreign_key, fields]
+          propertyNames:
+            enum: [has_one, table, primary_key, required, filters, on, fields, options, indexed, foreign_key, order_by, emit]
+      - if: { required: [has_many] }
+        then:
+          required: [table, primary_key, foreign_key, fields]
+          propertyNames:
+            enum: [has_many, table, primary_key, filters, on, fields, options, indexed, foreign_key, order_by, limit, emit]
+      - if: { required: [many_to_many] }
+        then:
+          required: [table, primary_key, through, fields]
+          propertyNames:
+            enum: [many_to_many, table, primary_key, filters, on, fields, options, indexed, through, order_by, limit, emit]
+          properties:
+            on: { maxItems: 0 }
+      # An aggregate is keyed by `foreign_key` or by `through`, never both.
+      - if: { anyOf: [{ required: [count] }, { required: [avg] }, { required: [sum] }, { required: [min] }, { required: [max] }, { required: [ids] }, { required: [exists] }] }
+        then:
+          required: [table]
+          propertyNames:
+            enum: [count, avg, sum, min, max, ids, exists, table, foreign_key, through, distinct, filters, via, on, options, column, value_type, element_type, emit]
+          oneOf:
+            - required: [foreign_key]
+            - required: [through]
+          dependencies:
+            foreign_key:
+              properties:
+                distinct: { const: false }
+            through:
+              properties:
+                on: { maxItems: 0 }
+      - if: { required: [avg] }
+        then:
+          required: [column]
+      - if: { anyOf: [{ required: [sum] }, { required: [min] }, { required: [max] }] }
+        then:
+          required: [column, value_type]
+      - if: { required: [ids] }
+        then:
+          required: [element_type]
+          propertyNames:
+            not: { enum: [column, value_type] }
+      - if: { required: [exists] }
+        then:
+          propertyNames:
+            not: { enum: [column, value_type] }
+      - if: { anyOf: [{ required: [count] }, { required: [avg] }, { required: [sum] }, { required: [min] }, { required: [max] }, { required: [exists] }] }
+        then:
+          propertyNames:
+            not: { enum: [element_type] }
+      - if: { required: [constant] }
+        then:
+          required: [value]
+          propertyNames:
+            enum: [constant, value, emit]
 
   flusso_type:
     description: >-
@@ -341,7 +507,7 @@ definitions:
             type: string
             enum: [is_null, is_not_null]
       - type: object
-        required: [column, op]
+        required: [column, op, value]
         additionalProperties: false
         properties:
           column:

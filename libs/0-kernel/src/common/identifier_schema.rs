@@ -44,10 +44,19 @@ mod tests {
         let disagreements: Vec<String> = (0..=u32::from(char::MAX))
             .filter_map(char::from_u32)
             .flat_map(positions)
-            .chain([String::new(), "a".repeat(63), "a".repeat(64), format!(" {} ", "A".repeat(63))])
+            .chain([
+                String::new(),
+                "a".repeat(63),
+                "a".repeat(64),
+                format!(" {} ", "A".repeat(63)),
+            ])
             .filter(|name| {
                 let accepted = IndexName::try_new(name.clone()).is_ok();
-                assert_eq!(accepted, SinkName::try_new(name.clone()).is_ok(), "{name:?}");
+                assert_eq!(
+                    accepted,
+                    SinkName::try_new(name.clone()).is_ok(),
+                    "{name:?}"
+                );
                 accepted != pattern.is_match(name)
             })
             .map(|name| format!("{name:?}"))
