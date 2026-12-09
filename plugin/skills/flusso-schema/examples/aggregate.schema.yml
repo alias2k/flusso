@@ -1,4 +1,5 @@
-# yaml-language-server: $schema=https://alias2k.github.io/flusso/schemas/v0.3/index.schema.yml
+# Replace vMAJOR.MINOR with the flusso version the project runs.
+# yaml-language-server: $schema=https://alias2k.github.io/flusso/schemas/vMAJOR.MINOR/index.schema.yml
 #
 # Worked example: aggregates (the op is the type key) + a custom scaled_float
 # for exact money (a decimal is indexed as a double).

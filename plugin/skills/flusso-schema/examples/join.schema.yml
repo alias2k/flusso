@@ -1,4 +1,5 @@
-# yaml-language-server: $schema=https://alias2k.github.io/flusso/schemas/v0.3/index.schema.yml
+# Replace vMAJOR.MINOR with the flusso version the project runs.
+# yaml-language-server: $schema=https://alias2k.github.io/flusso/schemas/vMAJOR.MINOR/index.schema.yml
 #
 # Worked example: every join verb in one document.
 # The verb names WHERE the key lives — that's the whole mental model.
