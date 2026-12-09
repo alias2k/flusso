@@ -51,8 +51,8 @@ const GAPS: &[Gap] = &[
     },
     Gap {
         pattern: "/definitions/field[*] set:column=*",
-        reason: "an aggregate's `column` is an expression: its grammar nests, so the schema \
-                 states only the characters one is written in, and the loader's parser reports \
+        reason: "an aggregate's `column` is an expression: its grammar nests, which a pattern \
+                 cannot follow, so the schema takes any text and the loader's parser reports \
                  where a mistake is.",
     },
 ];

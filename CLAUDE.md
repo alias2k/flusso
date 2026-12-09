@@ -374,7 +374,7 @@ Postgres wrote: a mapped number field is an item-level rejection `on_error` deci
   schema knows and an unknown one, a name in capitals, padded with each whitespace, dotted, with `$`,
   a leading digit, a space, empty, at and past its length limit, each number at and around every
   stated bound and integer width, as a fraction and as a whole float, each list one shorter and one
-  longer; about 9,000 for the config schema, 128,000 for the index schema, which takes half a
+  longer; about 9,000 for the config schema, 135,000 for the index schema, which takes half a
   minute). flusso's verdict is the real loader's (the config suite writes each config beside a stub
   schema and calls `config::load`, then `adapters::validate`). The index suite also holds the two
   hand-written name patterns to the newtypes character by character. A disagreement fails unless
