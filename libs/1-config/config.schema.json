@@ -251,7 +251,7 @@
             "null"
           ],
           "description": "Public, read-only surface (`/healthz`, `/readyz`, `/status`, `/metrics`,\n`/wait`, `/indexes/<name>/status`), e.g. `0.0.0.0:9464`.",
-          "pattern": "^(\\d{1,3}(\\.\\d{1,3}){3}|\\[[0-9A-Fa-f:.%]+\\]):\\d+$"
+          "pattern": "^([0-9]{1,3}(\\.[0-9]{1,3}){3}|\\[[0-9A-Fa-f:.%]+\\]):[0-9]+$"
         },
         "private_address": {
           "type": [
@@ -259,7 +259,7 @@
             "null"
           ],
           "description": "Private, Basic-auth control surface (`/indexes`,\n`/indexes/<name>/reindex`), e.g. `0.0.0.0:9465`.",
-          "pattern": "^(\\d{1,3}(\\.\\d{1,3}){3}|\\[[0-9A-Fa-f:.%]+\\]):\\d+$"
+          "pattern": "^([0-9]{1,3}(\\.[0-9]{1,3}){3}|\\[[0-9A-Fa-f:.%]+\\]):[0-9]+$"
         }
       },
       "description": "Bind addresses for the two operational HTTP surfaces, from a `flusso.toml`\n`[server]` table. Both are optional — the binary layers `FLUSSO_*` env vars\nand CLI flags on top (which win), falling back to built-in defaults when all\nare absent. Each is a `host:port` socket address, parsed and validated at\nconfig-read time by [`SocketAddr`]'s own deserializer."
@@ -566,7 +566,56 @@
     },
     "sink_opensearch_IndexSettings": {
       "type": "object",
-      "additionalProperties": true
+      "propertyNames": {
+        "allOf": [
+          {
+            "pattern": "^[^.]+(\\.[^.]+)*$"
+          },
+          {
+            "not": {
+              "pattern": "^(index\\.)?(refresh_interval|analysis|blocks|hidden)(\\.|$)"
+            }
+          }
+        ]
+      },
+      "properties": {
+        "index": {
+          "not": {
+            "type": "object",
+            "maxProperties": 0
+          },
+          "propertyNames": {
+            "allOf": [
+              {
+                "pattern": "^[^.]+(\\.[^.]+)*$"
+              },
+              {
+                "not": {
+                  "pattern": "^(refresh_interval|analysis|blocks|hidden)(\\.|$)"
+                }
+              }
+            ]
+          },
+          "additionalProperties": {
+            "$ref": "#/definitions/sink_opensearch_IndexSettingValue"
+          }
+        }
+      },
+      "additionalProperties": {
+        "$ref": "#/definitions/sink_opensearch_IndexSettingValue"
+      }
+    },
+    "sink_opensearch_IndexSettingValue": {
+      "not": {
+        "type": "object",
+        "maxProperties": 0
+      },
+      "propertyNames": {
+        "pattern": "^[^.]+(\\.[^.]+)*$"
+      },
+      "additionalProperties": {
+        "$ref": "#/definitions/sink_opensearch_IndexSettingValue"
+      }
     },
     "sink_opensearch": {
       "type": "object",
@@ -738,7 +787,56 @@
     },
     "sink_opensearch_index_IndexSettings": {
       "type": "object",
-      "additionalProperties": true
+      "propertyNames": {
+        "allOf": [
+          {
+            "pattern": "^[^.]+(\\.[^.]+)*$"
+          },
+          {
+            "not": {
+              "pattern": "^(index\\.)?(refresh_interval|analysis|blocks|hidden)(\\.|$)"
+            }
+          }
+        ]
+      },
+      "properties": {
+        "index": {
+          "not": {
+            "type": "object",
+            "maxProperties": 0
+          },
+          "propertyNames": {
+            "allOf": [
+              {
+                "pattern": "^[^.]+(\\.[^.]+)*$"
+              },
+              {
+                "not": {
+                  "pattern": "^(refresh_interval|analysis|blocks|hidden)(\\.|$)"
+                }
+              }
+            ]
+          },
+          "additionalProperties": {
+            "$ref": "#/definitions/sink_opensearch_index_IndexSettingValue"
+          }
+        }
+      },
+      "additionalProperties": {
+        "$ref": "#/definitions/sink_opensearch_index_IndexSettingValue"
+      }
+    },
+    "sink_opensearch_index_IndexSettingValue": {
+      "not": {
+        "type": "object",
+        "maxProperties": 0
+      },
+      "propertyNames": {
+        "pattern": "^[^.]+(\\.[^.]+)*$"
+      },
+      "additionalProperties": {
+        "$ref": "#/definitions/sink_opensearch_index_IndexSettingValue"
+      }
     },
     "sink_opensearch_index": {
       "type": "object",

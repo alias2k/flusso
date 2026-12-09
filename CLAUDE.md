@@ -364,7 +364,8 @@ Postgres wrote: a mapped number field is an item-level rejection `on_error` deci
   for `config.schema.json` and `libs/1-config/tests/index_schema.rs` for `index.schema.yml`. Each:
   the schema is valid draft-07 with every `$ref`, `default` and example in order; **every file is
   accounted for**: the repository's files as git lists them (`corpus.rs`: tracked and untracked,
-  ignored left out, so a git checkout is required), every config (or `*.schema.yml`) file and every
+  ignored left out, so a git checkout is required; a `CHANGELOG.md`'s blocks left out, as the
+  classifier runs nothing for one), every config (or `*.schema.yml`) file and every
   Markdown block that is a whole document must load or be named with a reason in the suite's
   `REFUSED_ON_PURPOSE` (the designer's recovery fixtures, a command template holding `$1`), a block
   that is a fragment is completed and counted, and the schema passes all of them (counts printed,
@@ -372,14 +373,19 @@ Postgres wrote: a mapped number field is an item-level rejection `on_error` deci
   sampled or capped (`mutate.rs`: an unknown key per level, every other kind's key added, each key
   removed, every other JSON type and `null`, a key written empty in YAML, every other token the
   schema knows and an unknown one, a name in capitals, padded with each whitespace, dotted, with `$`,
-  a leading digit, a space, empty, at and past its length limit, each number at and around every
-  stated bound and integer width, as a fraction and as a whole float, each list one shorter and one
-  longer; about 9,000 for the config schema, 135,000 for the index schema, which takes half a
-  minute). flusso's verdict is the real loader's (the config suite writes each config beside a stub
+  a leading digit, a space, empty, at and past its length limit, each string blank in each kind of
+  whitespace (U+0085 and U+FEFF included) and holding `\r`, `\n` and `=>`, each number at and around
+  every stated bound and integer width, as a fraction and as a whole float, each list one shorter,
+  one longer, longer by its first item in capitals, its first item a list and a `null`; and, from
+  the loader itself (`Extras`), each key its refusal of an unknown key lists and the schema leaves
+  out, as a string and as `null`, every type name it parses wherever a type is enumerated, the key
+  the parser injects (`field`, #571) and the index settings flusso owns; about 12,500 for the config
+  schema, 155,000 for the index schema, which takes about 40 s under nextest). flusso's verdict is the real loader's (the config suite writes each config beside a stub
   schema and calls `config::load`, then `adapters::validate`). The index suite also holds the two
   hand-written name patterns to the newtypes character by character. A disagreement fails unless
   listed with a reason: `GAPS` (flusso refuses, the schema accepts: only rules a schema can't state,
-  never an unknown key, wrong type or missing key) or `QUIRKS` (flusso loads, the schema rightly
+  never an unknown key, wrong type or missing key; an entry wider than its rule names a phrase the
+  refusal must hold, `saying`) or `QUIRKS` (flusso loads, the schema rightly
   refuses); an entry matching nothing fails, and so does a schema property no accepted document sets
   (add it to `apps/cli/tests/fixtures/schema/every-option.toml` or
   `libs/1-config/tests/fixtures/schema/`). The config suite also checks every field of every adapter
@@ -393,7 +399,9 @@ Postgres wrote: a mapped number field is an item-level rejection `on_error` deci
   one entry per type key with that kind's keys as `propertyNames`, its required keys, and the keys
   that may not be `null` for it, as the loader's per-kind struct has them; `allOf` holds the rules
   across keys; each rule carries an `errorMessage`/`patternErrorMessage` where `yaml-language-server`
-  shows one, never a `not` or `oneOf`, whose messages it doesn't). Outside the suites: the test parts
+  shows one; a rule across keys is an `if`/`then`, never a `not` or `oneOf`, whose messages it
+  doesn't show (`filter` and `soft_delete` are `oneOf`s of whole shapes, not rules); no regex
+  shorthand (`\s`, `\S`, `\d`, `\w`, `\b`) in either schema: engines disagree on them). Outside the suites: the test parts
   export the accepted configs (`FLUSSO_SCHEMA_CORPUS_DIR`) and `.github/scripts/check-taplo.sh` lints
   them with a pinned `@taplo/cli` plus a config taplo must refuse, failing on a missing or empty
   export unless the part's JUnit report shows the writer test didn't run; `pages.yml` runs

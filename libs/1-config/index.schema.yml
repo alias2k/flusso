@@ -225,10 +225,10 @@ definitions:
         items:
           type: string
           allOf:
-            - pattern: "\\S"
+            - pattern: "[^\\t\\n\\u000B\\f\\r \\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]"
               patternErrorMessage: A variant holds at least one character that is not a space.
-            - pattern: "^([^=\\r\\n]|=+[^=>\\r\\n])*=*$"
-              patternErrorMessage: A variant holds no `=>` and no line break.
+            - pattern: "^([^=\\n]|=+[^=>\\n])*=*$"
+              patternErrorMessage: A variant holds no `=>` and no line feed.
         description: >-
           For an `enum` field, its variants in rank order. Optional: when given,
           the field sorts by this order instead of alphabetically (the rank is
@@ -256,7 +256,8 @@ definitions:
       # scalar / enum, computed (`column`, `transforms`, `default` are rejected with it):
       script:
         type: [string, "null"]
-        pattern: "\\S"
+        pattern: "[^\\t\\n\\u000B\\f\\r \\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]"
+        patternErrorMessage: A script holds at least one character that is not a space.
         description: >-
           A Rhai script computing the value from the built document, in place of
           a column. `this` is the object at the field's level (one element inside
@@ -320,7 +321,7 @@ definitions:
       value_type:
         anyOf:
           - type: "null"
-          - $ref: "#/definitions/flusso_type"
+          - $ref: "#/definitions/parsed_type"
       # aggregate (ids element type — the scalar type of each collected key):
       element_type:
         anyOf:
@@ -600,7 +601,7 @@ definitions:
           errorMessage: "Not a key of a `sum` field, which has one type key and takes: table, column, value_type, foreign_key, through, distinct, filters, via, on, options, emit."
         properties:
           column: { $ref: "#/definitions/set_aggregate_expression" }
-          value_type: { type: string, doNotSuggest: true, errorMessage: "`value_type` needs a value on a `sum` field." }
+          value_type: { allOf: [{ $ref: "#/definitions/flusso_type" }], doNotSuggest: true, errorMessage: "`value_type` names a scalar type on a `sum` field." }
           element_type: { type: "null", doNotSuggest: true, errorMessage: "`element_type` does not apply to a `sum` field." }
       min:
         required: [table, column, value_type]
@@ -609,7 +610,7 @@ definitions:
           errorMessage: "Not a key of a `min` field, which has one type key and takes: table, column, value_type, foreign_key, through, distinct, filters, via, on, options, emit."
         properties:
           column: { $ref: "#/definitions/set_aggregate_expression" }
-          value_type: { type: string, doNotSuggest: true, errorMessage: "`value_type` needs a value on a `min` field." }
+          value_type: { allOf: [{ $ref: "#/definitions/flusso_type" }], doNotSuggest: true, errorMessage: "`value_type` names a scalar type on a `min` field." }
           element_type: { type: "null", doNotSuggest: true, errorMessage: "`element_type` does not apply to a `min` field." }
       max:
         required: [table, column, value_type]
@@ -618,7 +619,7 @@ definitions:
           errorMessage: "Not a key of a `max` field, which has one type key and takes: table, column, value_type, foreign_key, through, distinct, filters, via, on, options, emit."
         properties:
           column: { $ref: "#/definitions/set_aggregate_expression" }
-          value_type: { type: string, doNotSuggest: true, errorMessage: "`value_type` needs a value on a `max` field." }
+          value_type: { allOf: [{ $ref: "#/definitions/flusso_type" }], doNotSuggest: true, errorMessage: "`value_type` names a scalar type on a `max` field." }
           element_type: { type: "null", doNotSuggest: true, errorMessage: "`element_type` does not apply to a `max` field." }
       ids:
         required: [table, element_type]
@@ -696,6 +697,14 @@ definitions:
         then:
           properties:
             transforms: { type: "null", doNotSuggest: true, errorMessage: "`transforms` do not apply to a `json` array." }
+            default:
+              doNotSuggest: true
+              items: { type: [string, number, boolean, object, array], errorMessage: "A `default` list holds no `null`." }
+        else:
+          properties:
+            default:
+              doNotSuggest: true
+              items: { type: [string, number, boolean], errorMessage: "A `default` list holds strings, numbers and booleans." }
       # A script reads no column.
       - if:
           required: [script]
@@ -765,18 +774,6 @@ definitions:
           required: [through]
           properties:
             through: { type: object, doNotSuggest: true, errorMessage: "`distinct` counts each row reached over `through` once; it needs `through`." }
-      # Arithmetic yields a number.
-      - if:
-          anyOf: [{ required: [sum] }, { required: [min] }, { required: [max] }]
-          required: [column]
-          properties:
-            column:
-              type: string
-              not: { pattern: "^[\\t\\n\\u000B\\f\\r \\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]*[A-Za-z_\\u212A][A-Za-z0-9_\\u212A]{0,62}[\\t\\n\\u000B\\f\\r \\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]*$" }
-              doNotSuggest: true
-        then:
-          properties:
-            value_type: { enum: [short, integer, long, float, double, decimal], doNotSuggest: true, errorMessage: "Over an expression the `value_type` is a number: `short`, `integer`, `long`, `float`, `double` or `decimal`." }
 
   flusso_type:
     description: >-
@@ -803,6 +800,13 @@ definitions:
         json,
       ]
 
+  # Every type the loader parses from a name. `count` and `avg` have a fixed
+  # result type and read their `value_type` no further than that.
+  parsed_type:
+    anyOf:
+      - $ref: "#/definitions/flusso_type"
+      - const: geo_point
+
   # The leaf types a `map`'s `values` takes: `flusso_type` without `boolean`,
   # `binary` and `json`.
   map_value_type:
@@ -822,7 +826,8 @@ definitions:
         properties:
           raw:
             type: string
-            minLength: 1
+            pattern: "[^\\t\\n\\u000B\\f\\r \\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]"
+            patternErrorMessage: A raw filter holds at least one character that is not a space.
       - type: object
         required: [column, op]
         additionalProperties: false
@@ -926,6 +931,8 @@ definitions:
             Extra column equalities between the table before this hop (`local`)
             and this hop's table (`related`), ANDed with `foreign_key`.
           $ref: "#/definitions/on"
+        column: { type: "null", doNotSuggest: true, errorMessage: "A hop follows a foreign key on its own table: `foreign_key`, not `column`." }
+        through: { type: "null", doNotSuggest: true, errorMessage: "A hop follows a foreign key on its own table: `foreign_key`, not `through`." }
 
   on:
     description: >-

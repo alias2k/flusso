@@ -6,8 +6,13 @@
 //! present, and replaces each value: with one of every other type, with names
 //! no identifier rule takes, with numbers at and past each bound the schema
 //! states and each integer width, with every token another enumeration of the
-//! schema holds, and with other spellings of itself. A list is also shortened
-//! and lengthened. The mutations are a complete enumeration, not a sample:
+//! schema holds, with blank strings of each kind of whitespace, and with other
+//! spellings of itself. A list is also shortened, lengthened by a copy of its
+//! first item and by that item in capitals, and its first
+//! item replaced with a list and with a null. [`Extras`] adds what a schema
+//! cannot say of itself: the keys a loader reads that the schema leaves out,
+//! and the values a loader's own enumerations hold. The mutations are a
+//! complete enumeration, not a sample:
 //! every mutation of every document is produced, a new option is mutated as
 //! soon as one accepted document sets it, and [`Mutations::uncovered`] lists
 //! the options none sets.
@@ -72,6 +77,23 @@ pub struct Site {
     pub schema: String,
     /// What kind of node this is among those one sub-schema describes.
     pub context: Option<String>,
+}
+
+impl Site {
+    /// How a [`Case::id`] names the site: `<schema pointer>[<context>]`.
+    #[must_use]
+    pub fn label(&self) -> String {
+        let context = self
+            .context
+            .as_ref()
+            .map(|context| format!("[{context}]"))
+            .unwrap_or_default();
+        let schema = match self.schema.as_str() {
+            "" => ROOT,
+            pointer => pointer,
+        };
+        format!("{schema}{context}")
+    }
 }
 
 /// One mutated document.
@@ -205,6 +227,17 @@ enum Nulls {
     Absent,
 }
 
+/// What a loader knows and the schema may not say.
+#[derive(Debug, Clone, Default)]
+pub struct Extras {
+    /// The keys the loader reads at a site, by [`Site::label`]. Each one the
+    /// schema leaves out is added there, as a string and as a null.
+    pub keys: BTreeMap<String, BTreeSet<String>>,
+    /// Named values written wherever the schema enumerates a value, beside
+    /// the schema's own tokens.
+    pub values: Vec<(String, Value)>,
+}
+
 /// The mutations of a set of accepted documents.
 #[derive(Debug)]
 pub struct Mutations<'a> {
@@ -215,6 +248,7 @@ pub struct Mutations<'a> {
     /// Every string an `enum` or a `const` of the schema holds.
     tokens: BTreeSet<String>,
     nulls: Nulls,
+    extras: Extras,
 }
 
 impl<'a> Mutations<'a> {
@@ -258,23 +292,54 @@ impl<'a> Mutations<'a> {
             samples,
             tokens,
             nulls,
+            extras: Extras::default(),
         }
+    }
+
+    /// The keys `flusso` reads at each site, by [`Site::label`]: what its
+    /// refusal of an unknown key there lists. A site whose refusal lists none
+    /// (a table of the user's own keys, a loader that tries several shapes)
+    /// has no entry.
+    #[must_use]
+    pub fn keys_read_by(
+        &self,
+        flusso: &dyn Fn(&Value) -> Result<(), String>,
+    ) -> BTreeMap<String, BTreeSet<String>> {
+        let mut read: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (base, sites) in &self.sited {
+            for site in sites {
+                let mut instance = base.instance.clone();
+                let Some(target) = instance.pointer_mut(&site.instance) else {
+                    continue;
+                };
+                if !target.is_object() {
+                    continue;
+                }
+                insert(target, UNKNOWN_KEY, json!(UNKNOWN_TOKEN));
+                let listed = flusso(&instance)
+                    .err()
+                    .and_then(|refusal| keys_read(&refusal));
+                read.entry(site.label())
+                    .or_default()
+                    .extend(listed.into_iter().flatten());
+            }
+        }
+        read.retain(|_, keys| !keys.is_empty());
+        read
+    }
+
+    /// These mutations, and those `extras` adds.
+    #[must_use]
+    pub fn also_trying(mut self, extras: Extras) -> Self {
+        self.extras = extras;
+        self
     }
 
     /// Every mutated document, one accepted document after another.
     pub fn cases(&self) -> impl Iterator<Item = Case> + '_ {
         self.sited.iter().flat_map(move |(base, sites)| {
             sites.iter().flat_map(move |site| {
-                let context = site
-                    .context
-                    .as_ref()
-                    .map(|context| format!("[{context}]"))
-                    .unwrap_or_default();
-                let schema = match site.schema.as_str() {
-                    "" => ROOT,
-                    pointer => pointer,
-                };
-                let prefix = format!("{schema}{context}");
+                let prefix = site.label();
                 self.mutations_at(base, site)
                     .into_iter()
                     .map(move |(mutation, instance)| Case {
@@ -339,11 +404,29 @@ impl<'a> Mutations<'a> {
                     if object.contains_key(key) {
                         continue;
                     }
-                    if let Some(sample) = sample {
-                        mutate(format!("add:{key}"), &|target| {
+                    match sample {
+                        Some(sample) => mutate(format!("add:{key}"), &|target| {
                             insert(target, key, sample.clone());
+                        }),
+                        None => mutate(format!("add:{key}=string"), &|target| {
+                            insert(target, key, json!(UNKNOWN_TOKEN));
+                        }),
+                    }
+                    if self.nulls == Nulls::Written {
+                        mutate(format!("add:{key}=null"), &|target| {
+                            insert(target, key, Value::Null);
                         });
                     }
+                }
+                let read_by_loader = self.extras.keys.get(&site.label());
+                let undeclared = read_by_loader.into_iter().flatten().filter(|key| {
+                    !object.contains_key(*key)
+                        && !declared.is_some_and(|declared| declared.contains_key(*key))
+                });
+                for key in undeclared {
+                    mutate(format!("add:{key}=string"), &|target| {
+                        insert(target, key, json!(UNKNOWN_TOKEN));
+                    });
                     if self.nulls == Nulls::Written {
                         mutate(format!("add:{key}=null"), &|target| {
                             insert(target, key, Value::Null);
@@ -379,9 +462,12 @@ impl<'a> Mutations<'a> {
                             insert(target, key, replacement.clone());
                         });
                     }
-                    for (name, resized) in resizings(value) {
+                    let reshaped = resizings(value)
+                        .into_iter()
+                        .chain(self.first_item_replacements(value));
+                    for (name, reshaped) in reshaped {
                         mutate(format!("{name}:{label}"), &|target| {
-                            insert(target, key, resized.clone());
+                            insert(target, key, reshaped.clone());
                         });
                     }
                 }
@@ -401,6 +487,22 @@ impl<'a> Mutations<'a> {
             _ => {}
         }
         mutated
+    }
+
+    /// A list with its first item wrapped in a list, and with a null in its
+    /// place where the format has one: the items a rule on a list's members
+    /// turns on, whether or not the schema describes them.
+    fn first_item_replacements(&self, current: &Value) -> Vec<(&'static str, Value)> {
+        let Some((first, rest)) = current.as_array().and_then(|items| items.split_first()) else {
+            return Vec::new();
+        };
+        let with_first =
+            |first: Value| Value::Array([first].into_iter().chain(rest.iter().cloned()).collect());
+        let mut replaced = vec![("nest", with_first(json!([first])))];
+        if self.nulls == Nulls::Written && !first.is_null() {
+            replaced.push(("void", with_first(Value::Null)));
+        }
+        replaced
     }
 
     /// What a value is replaced with: one value of each JSON type, an unknown
@@ -431,6 +533,7 @@ impl<'a> Mutations<'a> {
                         .iter()
                         .map(|token| (format!("token:{token}"), json!(token)));
                     replacements.extend(tokens);
+                    replacements.extend(self.extras.values.iter().cloned());
                 }
             }
             Value::Number(number) => {
@@ -549,18 +652,40 @@ fn insert(target: &mut Value, key: &str, value: Value) {
     }
 }
 
-/// A list one item shorter and one item longer, the added item a copy of its
-/// first: the lengths a rule on a list's size or on repeated items turns on.
+/// A list one item shorter, one item longer (the added item a copy of its
+/// first) and one longer by its first item in capitals: the lengths a rule on
+/// a list's size or on repeated items turns on.
 fn resizings(current: &Value) -> Vec<(&'static str, Value)> {
     let Some(items) = current.as_array().filter(|items| !items.is_empty()) else {
         return Vec::new();
     };
     let shorter = items.iter().skip(1).cloned().collect();
     let longer = items.iter().chain(items.first()).cloned().collect();
-    vec![
+    let mut resized = vec![
         ("shorten", Value::Array(shorter)),
         ("lengthen", Value::Array(longer)),
-    ]
+    ];
+    let respelled = items.first().map(in_capitals);
+    if let Some(respelled) = respelled.filter(|respelled| Some(respelled) != items.first()) {
+        let echoed = items.iter().cloned().chain([respelled]).collect();
+        resized.push(("echo", Value::Array(echoed)));
+    }
+    resized
+}
+
+/// `value` with every string under it in capitals: an item a loader that
+/// lowercases names reads as a copy, and a rule on repeated items does not.
+fn in_capitals(value: &Value) -> Value {
+    match value {
+        Value::String(text) => json!(text.to_uppercase()),
+        Value::Array(items) => items.iter().map(in_capitals).collect(),
+        Value::Object(members) => members
+            .iter()
+            .map(|(key, value)| (key.clone(), in_capitals(value)))
+            .collect::<Map<String, Value>>()
+            .into(),
+        other => other.clone(),
+    }
 }
 
 /// Spaces a loader that trims by Unicode's rule removes and a regular
@@ -592,19 +717,54 @@ fn not_identifiers() -> [(&'static str, String); 5] {
     ]
 }
 
-/// What a key the schema does not name is renamed to.
+/// What a key the schema does not name is renamed to: other spellings of
+/// itself, names no identifier rule takes, an empty key and a dotted one with
+/// an empty segment.
 fn key_respellings(key: &str) -> impl Iterator<Item = (&'static str, String)> {
     same_name_spellings(key)
         .into_iter()
         .chain(not_identifiers())
+        .chain([("empty", String::new()), ("hollow", "zz..wrong".to_owned())])
 }
+
+/// Strings a loader that trims reads as empty, one of each kind of
+/// whitespace, and the one Rust's `trim` keeps although other engines call it
+/// a space: a byte order mark.
+const BLANKS: [(&str, &str); 5] = [
+    ("blank", " "),
+    ("blank:tab", "\t"),
+    ("blank:next_line", "\u{85}"),
+    ("blank:wide", "\u{3000}"),
+    ("blank:mark", "\u{feff}"),
+];
+
+/// Strings holding a character a rule on free text may single out: each line
+/// break and the arrow a mapping is written with.
+const BROKEN: [(&str, &str); 3] = [
+    ("return", "zz\rwrong"),
+    ("newline", "zz\nwrong"),
+    ("arrow", "zz=>wrong"),
+];
 
 /// What a string value is replaced with, beside a value of another type.
 fn value_respellings(text: &str) -> impl Iterator<Item = (&'static str, String)> {
+    let fixed = BLANKS.into_iter().chain(BROKEN);
     same_name_spellings(text)
         .into_iter()
         .chain(not_identifiers())
         .chain([("empty", String::new())])
+        .chain(fixed.map(|(name, text)| (name, text.to_owned())))
+}
+
+/// The keys a loader's refusal of [`UNKNOWN_KEY`] says it reads at that
+/// level, when the refusal lists them as serde does: `` unknown field `x`,
+/// expected one of `a`, `b` ``.
+#[must_use]
+pub fn keys_read(refusal: &str) -> Option<BTreeSet<String>> {
+    let (_, listed) = refusal.split_once(&format!("`{UNKNOWN_KEY}`, expected "))?;
+    let listed = listed.lines().next().unwrap_or_default();
+    let names = listed.split('`').skip(1).step_by(2);
+    Some(names.map(str::to_owned).collect())
 }
 
 #[cfg(test)]

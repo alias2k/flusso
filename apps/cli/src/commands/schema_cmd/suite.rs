@@ -25,8 +25,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use config::toml::ConfigToml;
 use kernel::ParseFrom;
 use schema_check::{
-    Base, Candidates, Comparison, Document, Gap, Known, Mutations, OnPurpose, Schema, Sorted, Walk,
-    corpus,
+    Base, Candidates, Comparison, Document, Extras, Gap, Known, Mutations, OnPurpose, Schema,
+    Sorted, Walk, corpus,
 };
 use serde_json::{Map, Value, json};
 use sink_opensearch::{OpensearchConfig, OpensearchIndexConfig};
@@ -47,43 +47,64 @@ const CORPUS_DIR_VAR: &str = "FLUSSO_SCHEMA_CORPUS_DIR";
 const GAPS: &[Gap] = &[
     Gap {
         pattern: "/definitions/Backoff *:initial_ms*",
+        saying: "",
         reason: "`max_ms` must be at least `initial_ms`, set or defaulted: a rule between two \
                  keys, which draft-07 cannot state without `$data`.",
     },
     Gap {
         pattern: "/definitions/Backoff set:max_ms=number:*",
+        saying: "",
         reason: "the same rule from the other key: a `max_ms` below `initial_ms`, or below its \
                  default when it is not set.",
     },
     Gap {
         pattern: "/definitions/Concurrency set:max_waiting*=*",
+        saying: "",
         reason: "`max_waiting` must be at least `max_waiting_per_index`: a rule between two keys.",
     },
     Gap {
         pattern: "* set:*=whole",
+        saying: "",
         reason: "`batch_size = 10.0`: to JSON Schema a number with a zero fraction is an \
                  integer, and the loader reads an integer only from one written without a \
                  fraction.",
     },
     Gap {
         pattern: "(root) lengthen:index",
+        saying: "",
         reason: "two `[[index]]` entries with one name: `uniqueItems` compares whole entries, \
                  so it would refuse only an entry repeated key for key.",
     },
     Gap {
+        pattern: "(root) echo:index",
+        saying: "duplicate index name",
+        reason: "the same rule for a name repeated in capitals, which the loader lowercases.",
+    },
+    Gap {
+        pattern: "/definitions/sink_opensearch*IndexSettings add:index",
+        saying: "is given twice",
+        reason: "one setting written both ways, `\"mapping.total_fields.limit\"` beside \
+                 `index = { \"mapping.total_fields.limit\" = … }`: a rule between two keys at \
+                 different depths.",
+    },
+    Gap {
         pattern: "(root) remove:sinks",
+        saying: "",
         reason: UNDECLARED_SINK,
     },
     Gap {
         pattern: "(root) set:sinks=table",
+        saying: "",
         reason: UNDECLARED_SINK,
     },
     Gap {
         pattern: "/properties/sinks remove:*",
+        saying: "",
         reason: UNDECLARED_SINK,
     },
     Gap {
         pattern: "/definitions/IndexEntry add:sinks",
+        saying: "",
         reason: UNDECLARED_SINK,
     },
 ];
@@ -99,6 +120,7 @@ const UNDECLARED_SINK: &str =
 /// call, so each stays listed until then.
 const QUIRKS: &[Gap] = &[Gap {
     pattern: "(root) set:*=list",
+    saying: "",
     reason: "`batch = []` loads: serde reads a struct from a list, field by field, and every \
              field of the tuning tables has a default. A table is the only documented form.",
 }];
@@ -270,11 +292,15 @@ const REFUSED_ON_PURPOSE: &[OnPurpose] = &[
 const DESIGNER_FIXTURE: &str = "a file of a save cut short, for the designer's recovery tests: \
                                 its content is a label, never read as a config";
 
+/// The configs written for this suite, each of which must load.
+const SUITE_FIXTURES: &str = "apps/cli/tests/fixtures/schema/";
+
 /// Whether a file is one flusso is meant to load, among the repository's
 /// other TOML (manifests, tool settings).
 fn is_config_file(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
-    name.starts_with("flusso") && name.ends_with(".toml")
+    let is_named = name.starts_with("flusso") && name.ends_with(".toml");
+    is_named || path.starts_with(SUITE_FIXTURES)
 }
 
 /// Whether a Markdown block is written in a config's keys: TOML whose every
@@ -428,6 +454,15 @@ fn the_config_schema_is_valid_draft_07_and_every_reference_resolves() {
 }
 
 #[test]
+fn no_pattern_in_the_config_schema_uses_a_class_shorthand() {
+    let schema = schema();
+
+    let shorthand = schema.shorthand_patterns();
+
+    assert!(shorthand.is_empty(), "{shorthand:#?}");
+}
+
+#[test]
 fn every_default_and_example_in_the_config_schema_passes_it() {
     let schema = schema();
 
@@ -483,6 +518,34 @@ fn every_config_flusso_accepts_passes_the_schema() {
     }
 }
 
+/// What the loader knows and the schema may leave out: the keys its structs
+/// read at each level (from its own refusal of an unknown key), and the index
+/// settings flusso owns, at the top of a settings table (with and without the
+/// `index.` prefix) and under its `index` table.
+fn extras(mutations: &Mutations<'_>) -> Extras {
+    let mut keys = mutations.keys_read_by(&accepts_instance);
+    assert!(
+        keys.get("/definitions/Batch")
+            .is_some_and(|keys| keys.contains("max_changes")),
+        "the loader's refusal of an unknown key no longer lists the keys it reads: {keys:#?}"
+    );
+    let owned = || sink_opensearch::IndexSettings::owned();
+    let bare = || owned().filter_map(|key| key.strip_prefix("index."));
+    for settings in [
+        "sink_opensearch_IndexSettings",
+        "sink_opensearch_index_IndexSettings",
+    ] {
+        let top = owned().chain(bare()).map(str::to_owned).collect();
+        keys.insert(format!("/definitions/{settings}"), top);
+        let nested = bare().map(str::to_owned).collect();
+        keys.insert(format!("/definitions/{settings}/properties/index"), nested);
+    }
+    Extras {
+        keys,
+        values: Vec::new(),
+    }
+}
+
 #[test]
 fn a_mutated_config_gets_the_verdict_flusso_gives_it() {
     let schema = schema();
@@ -490,6 +553,9 @@ fn a_mutated_config_gets_the_verdict_flusso_gives_it() {
 
     let bases = bases();
     let mutations = Mutations::of(&walk, &bases);
+    let extras = extras(&mutations);
+    println!("keys the loader reads, by site: {:#?}", extras.keys);
+    let mutations = mutations.also_trying(extras);
     let known = Known {
         gaps: GAPS,
         quirks: QUIRKS,

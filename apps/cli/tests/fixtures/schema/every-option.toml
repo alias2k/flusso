@@ -17,3 +17,12 @@ type = "opensearch"
 url = "https://search.example.com:9200"
 ca_file = "/etc/ssl/search-ca.pem"
 backfill = false
+index_settings = { index = { "mapping.total_fields.limit" = 5000 }, "max_result_window" = 20000 }
+
+[[index]]
+name = "users"
+schema = "users.schema.yml"
+enabled = true
+
+[index.sinks.primary]
+index_settings = { index = { number_of_replicas = 0 } }

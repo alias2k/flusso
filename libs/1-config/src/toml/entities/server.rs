@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 /// bracketed IPv6 one, then a port. Looser than [`SocketAddr`]'s parser (an
 /// octet past 255 passes, and so does a port past 65535: the parser takes
 /// leading zeros, so the port has no length to count), never stricter.
-const SOCKET_ADDRESS: &str = r"^(\d{1,3}(\.\d{1,3}){3}|\[[0-9A-Fa-f:.%]+\]):\d+$";
+const SOCKET_ADDRESS: &str = r"^([0-9]{1,3}(\.[0-9]{1,3}){3}|\[[0-9A-Fa-f:.%]+\]):[0-9]+$";
 
 /// Bind addresses for the two operational HTTP surfaces, from a `flusso.toml`
 /// `[server]` table. Both are optional — the binary layers `FLUSSO_*` env vars

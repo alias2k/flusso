@@ -33,8 +33,8 @@ use std::sync::LazyLock;
 use config::yaml::SchemaYaml;
 use kernel::{IndexSchema, ParseFrom};
 use schema_check::{
-    Base, Candidates, Comparison, Document, Gap, Known, Mutations, OnPurpose, Schema, Sorted, Walk,
-    corpus,
+    Base, Candidates, Comparison, Document, Extras, Gap, Known, Mutations, OnPurpose, Schema,
+    Sorted, Walk, corpus, mutate::UNKNOWN_TOKEN,
 };
 use serde_json::{Map, Value, json};
 
@@ -45,15 +45,30 @@ use serde_json::{Map, Value, json};
 const GAPS: &[Gap] = &[
     Gap {
         pattern: "* set:*=whole",
+        saying: "",
         reason: "`version: 1.0` and `limit: 3.0`: to JSON Schema a number with a zero fraction \
                  is an integer, and the loader reads an integer only from one written without \
                  a fraction.",
     },
     Gap {
         pattern: "/definitions/field[*] set:column=*",
+        saying: "invalid expression",
         reason: "an aggregate's `column` is an expression: its grammar nests, which a pattern \
-                 cannot follow, so the schema takes any text and the loader's parser reports \
-                 where a mistake is.",
+                 cannot follow, so the schema takes any text there and the loader's parser \
+                 reports where a mistake is.",
+    },
+    Gap {
+        pattern: "/definitions/field[*] set:value_type=*",
+        saying: "over an expression needs a numeric `value_type`",
+        reason: "whether a `column` is arithmetic or one column in parentheses takes the \
+                 expression parser to tell, so the schema asks a numeric `value_type` of no \
+                 `sum`, `min` or `max`.",
+    },
+    Gap {
+        pattern: "/definitions/* echo:on",
+        saying: "",
+        reason: "`{local: a}` beside `{local: A}`: the loader lowercases a name before it \
+                 compares the pairs, and `uniqueItems` compares them as written.",
     },
 ];
 
@@ -61,13 +76,22 @@ const GAPS: &[Gap] = &[
 const QUIRKS: &[Gap] = &[
     Gap {
         pattern: "(root) set:*=boolean",
+        saying: "",
         reason: "the loader reads an unquoted `true` as the name `true` for `table`, `schema` \
                  and `primary_key`; a name is a string",
     },
     Gap {
         pattern: "(root) set:table=null",
+        saying: "",
         reason: "the loader reads `table: null` as the table named `null`; a name is a string, \
                  and a table is not optional",
+    },
+    Gap {
+        pattern: "/definitions/field[*] add:field=*",
+        saying: "'field' was unexpected",
+        reason: "the parser writes a field's name under the key `field` before it reads the \
+                 body, over a `field:` the file wrote there, so the key loads and is dropped \
+                 (#571); no field kind has such a key",
     },
 ];
 
@@ -240,6 +264,51 @@ fn field_kind(table: &Map<String, Value>) -> Option<String> {
     table.keys().find(|key| TYPE_KEYS.contains(*key)).cloned()
 }
 
+/// The key the parser writes a field's name under before it reads the body,
+/// over whatever the file put there.
+const INJECTED_KEY: &str = "field";
+
+/// What the loader knows and the schema may leave out: the keys its structs
+/// read at each level (from its own refusal of an unknown key), the key it
+/// injects into every field, and every type it parses (from its own refusal
+/// of an unknown one), bare and in the two forms that carry data.
+fn extras(mutations: &Mutations<'_>) -> Extras {
+    let mut keys = mutations.keys_read_by(&accepts_instance);
+    let hop = keys.get("/definitions/via/items");
+    assert!(
+        hop.is_some_and(|keys| keys.contains("foreign_key")),
+        "the loader's refusal of an unknown key no longer lists the keys it reads: {keys:#?}"
+    );
+    for (site, keys) in &mut keys {
+        if site.starts_with("/definitions/field[") {
+            keys.insert(INJECTED_KEY.to_owned());
+        }
+    }
+
+    let unknown_type = serde_yaml::from_str::<kernel::FlussoType>(UNKNOWN_TOKEN)
+        .expect_err("no type is named as the unknown token is")
+        .to_string();
+    let types: Vec<&str> = unknown_type.split('`').skip(3).step_by(2).collect();
+    assert!(types.contains(&"geo_point"), "{unknown_type}");
+    let bare = types
+        .iter()
+        .map(|name| (format!("type:{name}"), json!(name)));
+    let with_data = [
+        ("type:map{}", json!({ "map": { "values": "keyword" } })),
+        (
+            "type:custom{}",
+            json!({ "custom": { "postgres": ["inet"], "opensearch": "ip" } }),
+        ),
+    ];
+    let with_data = with_data
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), value));
+    Extras {
+        keys,
+        values: bare.chain(with_data).collect(),
+    }
+}
+
 #[test]
 fn the_index_schema_is_valid_draft_07_and_every_reference_resolves() {
     let schema = schema();
@@ -247,6 +316,15 @@ fn the_index_schema_is_valid_draft_07_and_every_reference_resolves() {
     let unresolved = schema.unresolved_references();
 
     assert!(unresolved.is_empty(), "{unresolved:#?}");
+}
+
+#[test]
+fn no_pattern_in_the_index_schema_uses_a_class_shorthand() {
+    let schema = schema();
+
+    let shorthand = schema.shorthand_patterns();
+
+    assert!(shorthand.is_empty(), "{shorthand:#?}");
 }
 
 #[test]
@@ -313,6 +391,9 @@ fn a_mutated_index_schema_gets_the_verdict_flusso_gives_it() {
 
     let bases = bases();
     let mutations = Mutations::with_nulls(&walk, &bases);
+    let extras = extras(&mutations);
+    println!("keys the loader reads, by site: {:#?}", extras.keys);
+    let mutations = mutations.also_trying(extras);
     let known = Known {
         gaps: GAPS,
         quirks: QUIRKS,

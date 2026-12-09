@@ -35,6 +35,16 @@ fields:
     filters:
     via:
     "on":
+  - exists: has_shipped_item
+    table: shipments
+    foreign_key: order_item_id
+    via:
+      - table: order_items
+        foreign_key: product_id
+        filters:
+        "on":
+        column:
+        through:
   - has_many: reviews
     table: reviews
     primary_key: id

@@ -27,7 +27,7 @@
 //!     instance: json!({ "low": 9, "high": 5 }),
 //! }];
 //! let known = Known {
-//!     gaps: &[Gap { pattern: "(root) set:low=*", reason: "a rule between two keys" }],
+//!     gaps: &[Gap { pattern: "(root) set:low=*", saying: "", reason: "a rule between two keys" }],
 //!     quirks: &[],
 //! };
 //!
@@ -62,6 +62,10 @@ pub const SHOW_ALL_VAR: &str = "SCHEMA_CHECK_SHOW_ALL";
 pub struct Gap {
     /// The [`Case::id`]s it covers; `*` stands for any run of characters.
     pub pattern: &'static str,
+    /// A phrase the one refusal holds (flusso's for a gap, the schema's for a
+    /// quirk), so a case refused for another reason is not covered. Empty
+    /// takes any refusal.
+    pub saying: &'static str,
     /// Why the verdicts differ, and why that stands.
     pub reason: &'static str,
 }
@@ -115,7 +119,7 @@ impl Comparison {
             match (flusso(&case.instance), schema.refusal(&case.instance)) {
                 (Ok(()), None) => comparison.both_accept += 1,
                 (Err(_), Some(_)) => comparison.both_refuse += 1,
-                (Ok(()), Some(reason)) => match covering(known.quirks, &case.id) {
+                (Ok(()), Some(reason)) => match covering(known.quirks, &case.id, &reason) {
                     Some(quirk) => {
                         used_quirks.insert(quirk);
                         comparison.known_quirks += 1;
@@ -125,7 +129,7 @@ impl Comparison {
                         found.or_insert_with(|| detail(&reason));
                     }
                 },
-                (Err(reason), None) => match covering(known.gaps, &case.id) {
+                (Err(reason), None) => match covering(known.gaps, &case.id, &reason) {
                     Some(gap) => {
                         used_gaps.insert(gap);
                         comparison.known_gaps += 1;
@@ -179,8 +183,10 @@ impl Comparison {
 }
 
 /// The position of the first of `listed` that covers `id`.
-fn covering(listed: &[Gap], id: &str) -> Option<usize> {
-    listed.iter().position(|gap| matches(gap.pattern, id))
+fn covering(listed: &[Gap], id: &str, refusal: &str) -> Option<usize> {
+    listed
+        .iter()
+        .position(|gap| matches(gap.pattern, id) && refusal.contains(gap.saying))
 }
 
 fn unused<'a>(
@@ -277,10 +283,12 @@ mod tests {
         let cases = [case("missed error", json!({ "a": 1, "b": 1 }))];
         let named = Gap {
             pattern: "missed*",
+            saying: "",
             reason: "a test",
         };
         let stale = Gap {
             pattern: "gone",
+            saying: "",
             reason: "a test",
         };
 
@@ -301,10 +309,48 @@ mod tests {
     }
 
     #[test]
+    fn a_gap_covers_only_a_refusal_that_says_its_phrase() {
+        let cases = [case("missed error", json!({ "a": 1, "b": 1 }))];
+        let gap = |saying| Gap {
+            pattern: "missed*",
+            saying,
+            reason: "a test",
+        };
+
+        let said = Comparison::of(
+            &schema(),
+            cases.clone(),
+            &refuses_b,
+            Known {
+                gaps: &[gap("no b")],
+                quirks: &[],
+            },
+        );
+        let unsaid = Comparison::of(
+            &schema(),
+            cases,
+            &refuses_b,
+            Known {
+                gaps: &[gap("another reason")],
+                quirks: &[],
+            },
+        );
+
+        assert_eq!(said.failure(), None);
+        assert!(
+            unsaid
+                .failure()
+                .unwrap_or_default()
+                .contains("no gap names it (1)")
+        );
+    }
+
+    #[test]
     fn a_quirk_covers_a_false_error() {
         let cases = [case("false error", json!({}))];
         let quirk = Gap {
             pattern: "false error",
+            saying: "",
             reason: "a test",
         };
 

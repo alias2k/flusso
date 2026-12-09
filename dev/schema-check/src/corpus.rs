@@ -119,8 +119,13 @@ pub fn files(suffixes: &[&str]) -> Vec<Document> {
         .collect()
 }
 
+/// A file the bump pull request writes from commit subjects: no page of the
+/// manual, and CI's change classifier runs no test for a change to one.
+const CHANGELOG: &str = "CHANGELOG.md";
+
 /// Every fenced block of the repository's Markdown files whose info string
-/// starts with one of `languages`, with the fence's indentation removed.
+/// starts with one of `languages`, with the fence's indentation removed. A
+/// changelog is left out.
 ///
 /// # Panics
 ///
@@ -129,6 +134,7 @@ pub fn files(suffixes: &[&str]) -> Vec<Document> {
 pub fn fenced_blocks(languages: &[&str]) -> Vec<Document> {
     files(&[".md"])
         .iter()
+        .filter(|file| file.origin.rsplit('/').next() != Some(CHANGELOG))
         .flat_map(|file| blocks_of(file, languages))
         .collect()
 }

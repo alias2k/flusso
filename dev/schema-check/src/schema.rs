@@ -170,6 +170,30 @@ impl Schema {
         found
     }
 
+    /// Every `pattern` written with a class shorthand, as `pointer: pattern`.
+    /// Regular expression engines disagree on what `\s`, `\d`, `\w` and
+    /// `\b` take (ECMAScript's `\s` holds a byte order mark, Rust's `\d`
+    /// every script's digits), so a pattern an editor and a validator must
+    /// read alike writes its classes out.
+    #[must_use]
+    pub fn shorthand_patterns(&self) -> Vec<String> {
+        let shorthand = |pattern: &str| {
+            let escaped = pattern
+                .split("\\\\")
+                .flat_map(|part| part.split('\\').skip(1));
+            escaped
+                .filter_map(|after| after.chars().next())
+                .any(|escape| "sSdDwWbB".contains(escape))
+        };
+        self.subschemas()
+            .into_iter()
+            .filter_map(|pointer| {
+                let pattern = self.document.pointer(&pointer)?.get("pattern")?.as_str()?;
+                shorthand(pattern).then(|| format!("`{pointer}`: {pattern}"))
+            })
+            .collect()
+    }
+
     /// Every `default` and every `examples` entry the sub-schema it sits in
     /// refuses, as `pointer: reason`.
     #[must_use]
@@ -277,4 +301,28 @@ fn collect_subschemas(node: &Value, pointer: String, found: &mut Vec<String>) {
 #[must_use]
 pub fn child_pointer(pointer: &str, key: &str) -> String {
     format!("{pointer}/{}", key.replace('~', "~0").replace('/', "~1"))
+}
+
+#[cfg(test)]
+mod shorthand_tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_class_shorthand_is_found_and_an_escaped_backslash_is_not_one() {
+        let schema = Schema::draft07(json!({
+            "$schema": DRAFT_07,
+            "properties": {
+                "spaced": { "pattern": r"^\s*a$" },
+                "digits": { "pattern": r"^[0-9]+\.[0-9]+$" },
+                "backslash": { "pattern": r"^\\d$" },
+            },
+        }))
+        .unwrap_or_else(|error| panic!("{error}"));
+
+        let found = schema.shorthand_patterns();
+
+        assert_eq!(found, [r"`/properties/spaced`: ^\s*a$"]);
+    }
 }

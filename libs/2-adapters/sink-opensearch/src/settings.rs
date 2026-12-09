@@ -80,6 +80,12 @@ impl IndexSettings {
         self.0.get(key)
     }
 
+    /// The settings flusso sets itself and refuses from a user, by their full
+    /// dotted key.
+    pub fn owned() -> impl Iterator<Item = &'static str> {
+        OWNED.iter().map(|(key, _)| *key)
+    }
+
     /// Whether no setting is given.
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
@@ -206,15 +212,68 @@ impl From<IndexSettings> for BTreeMap<String, Value> {
     }
 }
 
+/// A key with no empty segment, as [`flatten`] requires of every key.
+const KEY_SEGMENTS: &str = r"^[^.]+(\.[^.]+)*$";
+
+/// The pattern of a key that names, or sits under, a setting of [`OWNED`]:
+/// with or without the `index.` prefix at the top of the table, without it
+/// under an `index` table.
+fn owned_key_pattern(prefix: &str) -> String {
+    let owned: Vec<String> = OWNED
+        .iter()
+        .filter_map(|(key, _)| key.strip_prefix(INDEX_PREFIX))
+        .map(|key| key.replace('.', r"\."))
+        .collect();
+    format!(r"^{prefix}({})(\.|$)", owned.join("|"))
+}
+
+/// A setting's value: anything but an empty table, and a table's own keys and
+/// values by the same rule.
+struct SettingValue;
+
+impl JsonSchema for SettingValue {
+    fn schema_name() -> Cow<'static, str> {
+        "IndexSettingValue".into()
+    }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let nested = generator.subschema_for::<SettingValue>();
+        json_schema!({
+            "not": { "type": "object", "maxProperties": 0 },
+            "propertyNames": { "pattern": KEY_SEGMENTS },
+            "additionalProperties": nested,
+        })
+    }
+}
+
 impl JsonSchema for IndexSettings {
     fn schema_name() -> Cow<'static, str> {
         "IndexSettings".into()
     }
 
-    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let value = generator.subschema_for::<SettingValue>();
         json_schema!({
             "type": "object",
-            "additionalProperties": true,
+            "propertyNames": {
+                "allOf": [
+                    { "pattern": KEY_SEGMENTS },
+                    { "not": { "pattern": owned_key_pattern(r"(index\.)?") } },
+                ],
+            },
+            "properties": {
+                "index": {
+                    "not": { "type": "object", "maxProperties": 0 },
+                    "propertyNames": {
+                        "allOf": [
+                            { "pattern": KEY_SEGMENTS },
+                            { "not": { "pattern": owned_key_pattern("") } },
+                        ],
+                    },
+                    "additionalProperties": value,
+                },
+            },
+            "additionalProperties": value,
         })
     }
 }

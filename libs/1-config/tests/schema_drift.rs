@@ -462,14 +462,15 @@ fn index_via_keys_match_parser() {
             foreign_key: _,
             filters: _,
             on: _,
-            // Parsed only to be rejected at conversion; not offered to editors.
+            // Read only to refuse a value: the schema takes them written empty
+            // and does not offer them.
             column: _,
             through: _,
         } = hop;
     }
     assert_eq!(
         schema_keys(&index_schema(), "/definitions/via/items/properties"),
-        strs(&["table", "foreign_key", "filters", "on"]),
+        strs(&["table", "foreign_key", "filters", "on", "column", "through"]),
         "`via` keys drifted",
     );
 }
