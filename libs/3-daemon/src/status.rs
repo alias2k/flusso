@@ -51,9 +51,12 @@ pub enum Phase {
 pub enum SinkPhase {
     /// Not yet staged.
     Starting,
-    /// Following its lane while at least one index is being seeded.
+    /// Following its lanes while a backfill of at least one index is in
+    /// flight on an attached lane.
     Backfilling,
-    /// Following its lane with every index seeded.
+    /// Following its lanes with no backfill in flight. Its indexes need not
+    /// all be seeded: one may be unseeded, live only, detached, rebuilding
+    /// with no backfill asked, or `pending` while its lane is staged again.
     Live,
     /// Stopped on an error; the daemon is restarting it with backoff.
     Failed,
@@ -598,17 +601,10 @@ impl Status {
                 }
             }
         }
-        // A lane staged again on its own tells nothing of its index until
-        // that staging reports: what a staging found of it before is no
-        // longer known. `rebuilding` is not a staging's finding: the engine
-        // reports where it begins and ends (`mark_rebuilding`,
-        // `rebuilding_over`, a backfill asked, the seed).
         if matches!(health, engine::LaneHealth::Restaging { .. })
             && let Some(status) = self.sink(&lane.sink)
-            && let Some(shown) = lock(&status.indexes).get_mut(&lane.index)
-            && *shown != IndexState::Rebuilding
         {
-            *shown = IndexState::Pending;
+            Self::set_aside(status, &lane.index);
         }
         self.follow(&lane.sink);
     }
@@ -640,16 +636,28 @@ impl Status {
     }
 
     /// Bring a running sink's phase up to date with its indexes. One that is
-    /// starting, failed or stopped keeps its phase.
+    /// starting, failed or stopped keeps its phase. The indexes are read
+    /// under the phase's lock, so of two reports at once the phase stored
+    /// last was computed last.
     fn follow(&self, sink: &SinkName) {
         if let Some(status) = self.sink(sink) {
-            let phase = self.following(sink, status);
             let mut now = lock(&status.phase);
             if matches!(*now, SinkPhase::Backfilling | SinkPhase::Live) {
-                *now = phase;
+                *now = self.following(sink, status);
             }
         }
         self.recompute_phase();
+    }
+
+    /// `index`'s lane is staged again on its own, so nothing a staging found
+    /// of it is known any more: it reads `pending`. A rebuild stays
+    /// `rebuilding`, since the engine reports where one begins and ends.
+    fn set_aside(status: &SinkStatus, index: &IndexName) {
+        if let Some(shown) = lock(&status.indexes).get_mut(index)
+            && *shown != IndexState::Rebuilding
+        {
+            *shown = IndexState::Pending;
+        }
     }
 
     /// Record a lane's rebuild after a detach (ADR 0012 stage 10).
@@ -942,8 +950,8 @@ impl Status {
             for (index, found) in staging.iter() {
                 Self::staged(status, index, found);
             }
-            let phase = self.following(sink, status);
-            *lock(&status.phase) = phase;
+            let mut phase = lock(&status.phase);
+            *phase = self.following(sink, status);
         }
         self.recompute_phase();
     }
@@ -971,7 +979,7 @@ impl Status {
             Found::Rebuilding => IndexState::Rebuilding,
             Found::Unseeded => IndexState::Unseeded,
             Found::LiveOnly => IndexState::LiveOnly,
-            Found::SetAside => IndexState::Pending,
+            Found::SetAside => return Self::set_aside(status, index),
             Found::Detached | Found::NotStaged => return,
         };
         if let Some(shown) = lock(&status.indexes).get_mut(index) {
@@ -2861,6 +2869,35 @@ mod tests {
         );
         observer.on_lane_health(&stream::LaneKey::new(users(), primary.clone()), &detached());
         assert_eq!(primary_reads(&status).1, IndexState::Detached);
+    }
+
+    /// The second review of #575, 2: a staging that sets an index aside
+    /// learned nothing of it, exactly as its lane's `restaging` report says.
+    /// It reads `pending`, and a rebuild the engine reported under way stays
+    /// `rebuilding`, whichever of the two reports comes.
+    #[test]
+    fn an_index_set_aside_reads_as_its_restaging_lane_does() {
+        use engine::Observer;
+        let (status, observer) = observed();
+        let primary = sink("primary");
+        observer.on_sink_started(&primary, &found(IndexStaging::Seeded, IndexStaging::Seeded));
+        observer.on_sink_started(
+            &primary,
+            &found(IndexStaging::SetAside, IndexStaging::Seeded),
+        );
+        assert_eq!(primary_reads(&status).1, IndexState::Pending);
+
+        observer.on_index_writes_unseen(&primary, &users());
+        observer.on_lane_health(
+            &stream::LaneKey::new(users(), primary.clone()),
+            &restaging(),
+        );
+        assert_eq!(primary_reads(&status).1, IndexState::Rebuilding);
+        observer.on_sink_started(
+            &primary,
+            &found(IndexStaging::SetAside, IndexStaging::Seeded),
+        );
+        assert_eq!(primary_reads(&status).1, IndexState::Rebuilding);
     }
 
     /// A backfill asked while the sink still stages changes the index, not

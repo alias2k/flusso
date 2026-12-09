@@ -2688,11 +2688,17 @@ is the one concrete piece.
   `Rebuilding`, `Unseeded` (`--skip-backfill`, a staging a stop cut short after it asked the sink, a
   rebuild over a gap that waits), `LiveOnly` (`backfill = false`: the sink is never asked whether it
   is seeded), `Detached` (also a lane taken detached while its record write waits for the slot),
-  `SetAside` (not ensured, its lane `restaging`), `NotStaged` (a staging begun under the stop, which
-  ensures and asks nothing)). A `SinkStaging` is built only by `SinkStaging::of`, which asks an
+  `SetAside` (its lane is left `restaging`, whose own staging reports it: not ensured, owed a reindex,
+  or not reopened under the stop), `NotStaged` (nothing learned: a staging begun under the stop, which
+  ensures and asks nothing, and under a `Fresh` source cut by the stop both the indexes it never
+  reached, whose lanes are open, and the ones the sink holds complete, whose seeds are stale with no
+  rebuild staged)). A `SinkStaging` is built only by `SinkStaging::of`, which asks an
   outcome for each index, and the engine builds it in one place, `SinkEngine::staging`, over
   `self.mappings` with a total match on what each index's step returned: an index can't be left
-  without an outcome, and a new exit of `stage_inner` can't reach `staged` without one. It rides
+  without an outcome, and a new exit of `stage_inner` can't reach `staged` without one. It is called
+  last, after `reopen_restaged`, and reads each lane's health: a lane still `restaging` is `SetAside`
+  whatever its step returned, so a sink engine restart never reports `Seeded` for a lane whose next
+  retry reports `restaging` again. It rides
   `on_sink_started` rather than an event of its own so no observer hears the start without it. A lane
   staged on its own later reports `Observer::on_index_staged`: `restage` and `ensure_again`
   (`report_restaged`, from `Restaged::Staged { seeded }` and `found_unseeded`), and an attach that
@@ -2703,8 +2709,9 @@ is the one concrete piece.
   is set: `Pending` when the sink's map is built (nothing reported yet) and when its lane's health
   becomes `Restaging` (`set_lane_health`: staged again on its own, so what a staging found before no
   longer counts; a stored `Rebuilding` stays, since the engine reports where a rebuild ends);
-  `Status::staged` from `on_sink_started` / `on_index_staged` (`SetAside` reads `pending`,
-  `NotStaged` and `Detached` change nothing stored); `mark_backfilling` from `on_backfill_requested`;
+  `Status::staged` from `on_sink_started` / `on_index_staged` (`SetAside` is the lane's `Restaging`
+  report again, `Status::set_aside`: `pending`, a stored `Rebuilding` kept; `NotStaged` and `Detached`
+  change nothing stored); `mark_backfilling` from `on_backfill_requested`;
   `mark_seeded` from `on_index_seeded`; `mark_rebuilding` from `on_index_writes_unseen`;
   `rebuilding_over` from `on_index_writes_seen` (a stored `Rebuilding` becomes `Pending`: the seed's
   report follows, or the rebuild was put back and the lane's `Detached` health shows; nothing is
@@ -2715,7 +2722,9 @@ is the one concrete piece.
   `Stopped` from `on_engine_error` / `on_engine_stopped`, and `Status::following` at
   `on_sink_started` and, through `follow` (which moves only a sink already `backfilling` or `live`),
   after every index or lane-health change: `backfilling` only while an index on an attached lane
-  reads `backfilling`, else `live`. So `/readyz` is as before: unseeded, live-only, detached and
+  reads `backfilling`, else `live` (so a `backfilling` sink whose only backfilling lane goes
+  `restaging` reads `live` until the backfill is asked again, and a `failed` sink stays `failed` until
+  its staging ends); the indexes are read under the phase's lock. So `/readyz` is as before: unseeded, live-only, detached and
   pending indexes hold neither. Across sinks `indexes` shows the first of `backfilling`,
   `rebuilding`, `detached`, `unseeded`, `pending`, `seeded`, `live_only` any sink reports. The
   metrics observer's `flusso.indexes.seeded` still counts `on_index_seeded` only: seeds by this
@@ -2726,10 +2735,12 @@ is the one concrete piece.
   `a_fresh_staging_reports_every_rebuilt_index_backfilling`,
   `a_staging_under_the_stop_reports_that_it_learned_nothing`,
   `a_staging_a_stop_cuts_short_reports_what_it_had_found`,
+  `a_fresh_staging_a_stop_cuts_short_reports_no_stale_seed`, `tests::parking`'s
+  `an_owed_reindex_outlives_a_failed_run` (the restart's staging reports the owed lane `SetAside`),
   `an_index_staged_on_its_own_reports_what_it_found`, `a_restage_reports_what_it_found_of_its_index`;
   `tests::detach`'s `a_staging_reports_an_index_its_records_say_is_detached`,
   `a_staging_reports_a_lane_that_waits_for_the_slot_as_detached`,
-  `a_rebuild_over_a_gap_that_waits_is_reported_unseeded`,
+  `a_rebuild_over_a_gap_that_waits_reads_restaging_past_its_staging`,
   `a_reattached_lane_reports_its_index_live_only`,
   `a_plain_attach_reports_what_the_sink_says_of_its_index`,
   `a_target_gone_mid_run_is_heard_restaging_before_its_staging_reports`; the daemon's
@@ -2742,7 +2753,9 @@ is the one concrete piece.
   `a_disabled_index_reads_disabled_and_no_sink_tracks_it`,
   `an_index_whose_lane_is_staged_again_reads_pending_until_that_staging_reports`,
   `a_rebuild_put_back_never_reads_a_state_shown_before_it`,
-  `a_backfill_asked_during_a_staging_does_not_start_the_sink`), `tests`'
+  `a_backfill_asked_during_a_staging_does_not_start_the_sink`,
+  `an_index_set_aside_reads_as_its_restaging_lane_does`), `tests::restaged` (the real daemon: a target
+  gone mid-run reads `pending` with the sink `live`, then `backfilling`, then `seeded`), `tests`'
   `a_rebuild_put_back_reads_detached_not_what_it_read_before`, and `tests::partly_seeded` (the real
   daemon, asserted while it runs: one index seeded, one backfilled, one disabled).
 - **Observability is a trait, not baked in.** Both engines report to an `Observer`

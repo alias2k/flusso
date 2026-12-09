@@ -17,13 +17,13 @@ use super::{
 use crate::Daemon;
 use crate::status::{IndexState, Phase, SinkPhase};
 
-fn orders() -> IndexName {
+pub(super) fn orders() -> IndexName {
     IndexName::try_new("orders").unwrap()
 }
 
 /// `ScriptedDocuments` over two indexes: `users` and `orders`.
 #[derive(Debug, Default)]
-struct TwoIndexes {
+pub(super) struct TwoIndexes {
     inner: ScriptedDocuments,
 }
 

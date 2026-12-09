@@ -8039,10 +8039,12 @@ async fn a_staging_reports_a_lane_that_waits_for_the_slot_as_detached() {
 }
 
 /// An unseeded index that keeps a gap is not backfilled in place: its
-/// rebuild is owed, and while that waits for the slot the staging reports
-/// it unseeded with no backfill asked.
+/// rebuild is owed. The staging reports it unseeded with no backfill asked,
+/// and once the run finds the rebuild can't begin without the slot its lane
+/// reports `restaging` on every retry, with nothing staged after: that, not
+/// `unseeded`, is what a reader is left with while the rebuild waits.
 #[tokio::test(start_paused = true)]
-async fn a_rebuild_over_a_gap_that_waits_is_reported_unseeded() {
+async fn a_rebuild_over_a_gap_that_waits_reads_restaging_past_its_staging() {
     let rig = Rig::new(64);
     rig.rereads.will_open();
     rig.sink.unseeded.lock().unwrap().insert("users".to_owned());
@@ -8063,6 +8065,25 @@ async fn a_rebuild_over_a_gap_that_waits_is_reported_unseeded() {
         rig.heard.staged(&orders()),
         Some(crate::IndexStaging::Seeded)
     );
+
+    assert!(rig.heard.log_of(&users()).is_empty());
+    let engine = Arc::new(engine);
+    let (task, _control) = spawn(&engine);
+    eventually("the owed rebuild waits", || {
+        engine.lane_health(&lane(users())).kind() == "restaging"
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    let log = rig.heard.log_of(&users());
+    assert!(
+        log.iter().all(|line| line == "health users restaging"),
+        "past its staging the index is only ever heard restaging: {log:?}"
+    );
+    assert!(
+        log.len() > 1,
+        "each retry that can't begin reports the lane again: {log:?}"
+    );
+    task.abort();
 }
 
 /// A reattach on a sink that takes no backfill reports its index live only

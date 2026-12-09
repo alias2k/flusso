@@ -19,8 +19,8 @@ use tokio::time::Instant;
 use super::sink_name;
 use crate::sink_engine::Blame;
 use crate::{
-    FailurePolicies, FailurePolicy, LaneHealth, Level, Observer, ParkReason, ProbeOutcome,
-    Progress, SinkControl, SinkEngine, Stop,
+    FailurePolicies, FailurePolicy, IndexStaging, LaneHealth, Level, Observer, ParkReason,
+    ProbeOutcome, Progress, SinkControl, SinkEngine, SinkStaging, Stop,
 };
 
 fn index(name: &str) -> IndexName {
@@ -295,9 +295,19 @@ struct Health {
     health: Mutex<Vec<(LaneKey, LaneHealth)>>,
     probes: Mutex<Vec<(LaneKey, ProbeOutcome)>>,
     quarantined: Mutex<Vec<String>>,
+    stagings: Mutex<Vec<SinkStaging>>,
 }
 
 impl Health {
+    /// What the last whole staging reported of `index`.
+    fn staged(&self, index: &IndexName) -> Option<IndexStaging> {
+        let stagings = self.stagings.lock().unwrap();
+        let last = stagings.last()?;
+        last.iter()
+            .find(|(at, _)| *at == index)
+            .map(|(_, found)| found)
+    }
+
     fn kinds(&self, of: &LaneKey) -> Vec<&'static str> {
         self.health
             .lock()
@@ -325,6 +335,10 @@ impl Observer for Health {
             .lock()
             .unwrap()
             .push((lane.clone(), health.clone()));
+    }
+
+    fn on_sink_started(&self, _: &kernel::SinkName, staging: &SinkStaging) {
+        self.stagings.lock().unwrap().push(staging.clone());
     }
 
     fn on_lane_probe(&self, lane: &LaneKey, outcome: ProbeOutcome) {
@@ -3892,6 +3906,12 @@ async fn an_owed_reindex_outlives_a_failed_run() {
         "restaging",
         "staging the run leaves the owed reindex to its retry"
     );
+    assert_eq!(
+        rig.observer.staged(&orders()),
+        Some(IndexStaging::SetAside),
+        "a lane the staging leaves restaging tells nothing of its index"
+    );
+    assert_eq!(rig.observer.staged(&users()), Some(IndexStaging::Seeded));
     let (_control, task) = spawn_controlled(Arc::clone(&engine));
     let (index, ticket) = next_backfill(&rig).await;
     assert_eq!(index, orders(), "the retry stages the reindex");

@@ -1456,12 +1456,20 @@ impl SinkEngine {
 
     /// One outcome for every index of this sink, from what a staging
     /// learned: `staged` for each index whose step returned, `unensured` the
-    /// indexes it set aside, and `unseeded` deciding an index the sink did
-    /// not report seeded.
+    /// indexes it set aside, `seeded` deciding an index the sink reported
+    /// seeded and `unseeded` one it did not.
+    ///
+    /// Called last, once the staging reopened the lanes it stages: an index
+    /// whose lane it leaves `restaging` is set aside whatever its step
+    /// returned, since that lane's own staging reports it (one not ensured,
+    /// one owed a reindex, one a staging under the stop doesn't reopen). An
+    /// index no step reached and whose lane is open was not staged: a
+    /// `Fresh` staging the stop cut short leaves those.
     fn staging(
         &self,
         staged: &[(&IndexMapping, Staged)],
         unensured: &BTreeSet<IndexName>,
+        seeded: IndexStaging,
         unseeded: impl Fn(&IndexName) -> IndexStaging,
     ) -> SinkStaging {
         let staged: BTreeMap<&IndexName, &Staged> = staged
@@ -1469,12 +1477,16 @@ impl SinkEngine {
             .map(|(mapping, staged)| (&mapping.index, staged))
             .collect();
         SinkStaging::of(self.mappings.iter().map(|m| &m.index), |index| {
-            if unensured.contains(index) {
+            let restaging = matches!(
+                self.lane_health(&LaneKey::new(index.clone(), self.name.clone())),
+                LaneHealth::Restaging { .. }
+            );
+            if restaging || unensured.contains(index) {
                 return IndexStaging::SetAside;
             }
             match staged.get(index) {
                 None => IndexStaging::NotStaged,
-                Some(Staged::Seeded) => IndexStaging::Seeded,
+                Some(Staged::Seeded) => seeded,
                 Some(Staged::Detached | Staged::Unheld { .. }) => IndexStaging::Detached,
                 Some(Staged::Unseeded { .. }) => unseeded(index),
             }
@@ -2004,7 +2016,16 @@ impl SinkEngine {
         // A stop that came while ensuring makes this staging ensure only too
         // (X21): nothing asked for, no restaging lane reopened.
         if self.stop.is_requested() {
-            let staging = self.staging(&seeded, &unensured, |index| self.found_unseeded(index));
+            // A `Fresh` source makes every seed stale, and this staging
+            // stages no rebuild: it knows nothing a reader could rely on.
+            let seeded_reads = if continuity == Continuity::Fresh {
+                IndexStaging::NotStaged
+            } else {
+                IndexStaging::Seeded
+            };
+            let staging = self.staging(&seeded, &unensured, seeded_reads, |index| {
+                self.found_unseeded(index)
+            });
             self.staged(started, &unensured, &staging);
             return Ok(());
         }
@@ -2018,7 +2039,9 @@ impl SinkEngine {
                 .collect();
             self.announce_rebuilds(&unseeded).await?;
             self.reopen_restaged(&unensured);
-            let staging = self.staging(&seeded, &unensured, |index| self.found_unseeded(index));
+            let staging = self.staging(&seeded, &unensured, IndexStaging::Seeded, |index| {
+                self.found_unseeded(index)
+            });
             self.staged(started, &unensured, &staging);
             return Ok(());
         }
@@ -2076,7 +2099,9 @@ impl SinkEngine {
             tracing::info!("every index is seeded; no backfill needed");
         }
         self.reopen_restaged(&unensured);
-        let staging = self.staging(&seeded, &unensured, |index| self.found_unseeded(index));
+        let staging = self.staging(&seeded, &unensured, IndexStaging::Seeded, |index| {
+            self.found_unseeded(index)
+        });
         self.staged(started, &unensured, &staging);
         Ok(())
     }
@@ -2099,7 +2124,9 @@ impl SinkEngine {
         self.observer
             .on_indexes_ensured(&self.name, tried.done.len());
         let left_out = self.leave_restaging(tried.failed, tried.not_started, true);
-        let staging = self.staging(&tried.done, &left_out, |_| IndexStaging::NotStaged);
+        let staging = self.staging(&tried.done, &left_out, IndexStaging::NotStaged, |_| {
+            IndexStaging::NotStaged
+        });
         self.staged(started, &left_out, &staging);
     }
 

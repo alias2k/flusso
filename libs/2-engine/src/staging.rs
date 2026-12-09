@@ -49,13 +49,16 @@ pub enum IndexStaging {
     /// Detached: not ensured, not backfilled, its lane reported
     /// [`LaneHealth::Detached`](crate::LaneHealth::Detached).
     Detached,
-    /// Not ensured: its lane is reported
+    /// Left to its lane, which is reported
     /// [`LaneHealth::Restaging`](crate::LaneHealth::Restaging) and staged
-    /// again on its own, which reports what it finds.
+    /// again on its own: an index this staging could not ensure, one owed a
+    /// reindex, one a staging under the stop did not reopen. That staging
+    /// reports what it finds.
     SetAside,
-    /// Ensured, and the sink was not asked whether it is seeded: a staging
-    /// begun under the stop, which asks nothing. It learned nothing of the
-    /// index's state.
+    /// The staging learned nothing a reader could rely on. One begun under
+    /// the stop ensures and asks the sink nothing. One on a source with no
+    /// resume point that the stop cut short never reached some indexes, and
+    /// found seeds it knows are stale without staging their rebuild.
     NotStaged,
 }
 

@@ -934,6 +934,51 @@ async fn a_staging_a_stop_cuts_short_reports_what_it_had_found() {
     );
 }
 
+/// The second review of #575, 2: a `Fresh` staging the stop cuts short
+/// stages no rebuild, so the seeds it found are stale and it says nothing
+/// of them; an index it never reached has an open lane no one stages again,
+/// so it is not staged rather than set aside. Only what holds whatever the
+/// source is, an index with no snapshot and nothing asked, is reported.
+#[tokio::test(start_paused = true)]
+async fn a_fresh_staging_a_stop_cuts_short_reports_no_stale_seed() {
+    let (staged, stagings) = observed(staged(
+        SlowSink::seeded((0..INDEXES).filter(|i| *i != 1).map(name)),
+        INDEXES,
+    ));
+    let stop = Stop::new();
+    let engine = staged.engine.with_stop(stop.clone());
+    let asked = tokio::spawn(async move {
+        tokio::time::sleep(CALL / 2).await;
+        stop.request();
+    });
+    engine.stage(Continuity::Fresh).await.unwrap();
+    asked.await.unwrap();
+
+    let reached = |i: usize| {
+        staged
+            .sink
+            .calls_for(&name(i))
+            .contains(&"seeded?".to_owned())
+    };
+    assert!(reached(0) && reached(1), "some indexes were reached");
+    assert!((0..INDEXES).any(|i| !reached(i)), "the stop cut it short");
+    assert_eq!(
+        stagings.last(),
+        each(|i| match i {
+            1 => IndexStaging::Unseeded,
+            _ => IndexStaging::NotStaged,
+        })
+    );
+    assert!(
+        staged
+            .sink
+            .calls()
+            .iter()
+            .all(|call| !call.contains("reindex")),
+        "no rebuild is staged under the stop"
+    );
+}
+
 /// The review of #575, 7: a lane whose target went missing is staged again
 /// by `restage`, which reports what it found: still seeded, a backfill
 /// asked for an index found unseeded, a backfill cut and asked again, and

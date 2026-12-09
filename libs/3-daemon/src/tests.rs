@@ -1415,6 +1415,7 @@ mod budget;
 mod committed;
 mod lanes;
 mod partly_seeded;
+mod restaged;
 mod roots;
 mod seed_blocked;
 mod staging;
