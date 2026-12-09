@@ -1,21 +1,36 @@
-//! The documents the repository holds: files found by walking it, and the
+//! The documents the repository holds: its files as git lists them, and the
 //! fenced code blocks of its Markdown.
+//!
+//! ```no_run
+//! use schema_check::corpus::{self, Candidates};
+//!
+//! let whole = |name: &str| name.ends_with(".schema.yml");
+//! let candidates = Candidates {
+//!     files: corpus::files(&[".yml"]),
+//!     blocks: corpus::fenced_blocks(&["yaml"]),
+//!     whole_file: &whole,
+//!     whole_block: &|text| text.contains("version:"),
+//! };
+//! let loads = |text: &str| if text.is_empty() { Err("empty".to_owned()) } else { Ok(()) };
+//!
+//! let sorted = candidates.sorted(&loads, &|_| Vec::new());
+//!
+//! assert_eq!(sorted.unexplained(&[]), None);
+//! ```
 //!
 //! # Owns
 //!
 //! Finding candidate documents, so a new fixture or manual example is covered
-//! with no list to edit.
+//! with no list to edit, and accounting for each: accepted, refused although
+//! it is meant to load ([`Sorted::refused`]), or not a document of this kind.
 //!
 //! # Not here
 //!
 //! Deciding which candidates flusso accepts: each test crate asks its own
-//! loader, and skips what it refuses.
+//! loader.
 
 use std::path::{Path, PathBuf};
-
-/// Directories the walk never enters: version control, build output and
-/// installed packages hold no document flusso's own tree wrote.
-const SKIPPED_DIRECTORIES: &[&str] = &[".git", "target", "node_modules"];
+use std::process::Command;
 
 /// One candidate document.
 #[derive(Debug, Clone)]
@@ -33,29 +48,66 @@ pub fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-/// Every file under the repository root whose name ends with one of
-/// `suffixes`, in path order.
+/// Every path git lists under the repository root, tracked or new and not
+/// ignored, in path order.
+///
+/// Git's list, not the directory tree: a checkout holds other trees (build
+/// output, other worktrees) whose files are not the repository's.
 ///
 /// # Panics
 ///
-/// When a directory or a matching file cannot be read: a corpus silently cut
-/// short would pass for a checked one.
+/// When git cannot list the root (no `git`, or a copy of the sources that is
+/// no checkout). The corpus is then unknown, and a suite that ran on an empty
+/// one would pass for a checked one.
+fn listed_paths() -> Vec<String> {
+    let root = repo_root();
+    let listed = Command::new("git")
+        .arg("-C")
+        .arg(&root)
+        .args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ])
+        .output()
+        .unwrap_or_else(|error| panic!("the corpus is what `git ls-files` lists: {error}"));
+    assert!(
+        listed.status.success(),
+        "the corpus is what `git ls-files` lists, and {} is no git checkout: {}",
+        root.display(),
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    let mut paths: Vec<String> = String::from_utf8_lossy(&listed.stdout)
+        .split('\0')
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned)
+        .collect();
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+/// Every listed file whose name ends with one of `suffixes`, in path order.
+/// A listed path that is no file now (deleted and not yet committed, another
+/// repository's directory) is left out.
+///
+/// # Panics
+///
+/// When git cannot list the repository, or a matching file cannot be read: a
+/// corpus silently cut short would pass for a checked one.
 #[must_use]
 pub fn files(suffixes: &[&str]) -> Vec<Document> {
     let root = repo_root();
-    let mut paths = Vec::new();
-    collect_paths(&root, &mut paths);
-    paths.sort();
-    paths
+    listed_paths()
         .into_iter()
-        .filter(|path| {
-            let name = path.file_name().and_then(|name| name.to_str());
-            name.is_some_and(|name| suffixes.iter().any(|suffix| name.ends_with(suffix)))
-        })
+        .filter(|path| suffixes.iter().any(|suffix| path.ends_with(suffix)))
+        .filter(|path| root.join(path).is_file())
         .map(|path| Document {
-            origin: relative(&root, &path),
-            text: std::fs::read_to_string(&path)
-                .unwrap_or_else(|error| panic!("reading {}: {error}", path.display())),
+            text: std::fs::read_to_string(root.join(&path))
+                .unwrap_or_else(|error| panic!("reading {path}: {error}")),
+            origin: path,
         })
         .collect()
 }
@@ -104,37 +156,199 @@ fn blocks_of(file: &Document, languages: &[&str]) -> Vec<Document> {
     blocks
 }
 
-fn collect_paths(directory: &Path, paths: &mut Vec<PathBuf>) {
-    let entries = std::fs::read_dir(directory)
-        .unwrap_or_else(|error| panic!("listing {}: {error}", directory.display()));
-    for entry in entries {
-        let entry =
-            entry.unwrap_or_else(|error| panic!("listing {}: {error}", directory.display()));
-        let path = entry.path();
-        let file_type = entry
-            .file_type()
-            .unwrap_or_else(|error| panic!("reading the type of {}: {error}", path.display()));
-        if file_type.is_file() {
-            paths.push(path);
-            continue;
-        }
-        let skipped = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| SKIPPED_DIRECTORIES.contains(&name));
-        if file_type.is_dir() && !skipped {
-            collect_paths(&path, paths);
-        }
+/// The documents one loader may be given, and which of them are meant to
+/// load as they stand.
+#[derive(Clone, Copy)]
+pub struct Candidates<'a> {
+    /// Files, from [`files`].
+    pub files: &'a [Document],
+    /// Markdown blocks, from [`fenced_blocks`].
+    pub blocks: &'a [Document],
+    /// Whether a file of this path is one the loader is meant to load (a
+    /// `flusso.toml`), as opposed to another file of the same format.
+    pub whole_file: &'a dyn Fn(&str) -> bool,
+    /// Whether a block of this text is meant to load, whole or completed, as
+    /// opposed to text of the same language written for something else.
+    pub whole_block: &'a dyn Fn(&str) -> bool,
+}
+
+impl std::fmt::Debug for Candidates<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Candidates")
+            .field("files", &self.files.len())
+            .field("blocks", &self.blocks.len())
+            .finish_non_exhaustive()
     }
 }
 
-fn relative(root: &Path, path: &Path) -> String {
-    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    path.strip_prefix(&root)
-        .unwrap_or(&path)
-        .to_string_lossy()
-        .into_owned()
+/// A document meant to load that the loader refuses.
+#[derive(Debug, Clone)]
+pub struct Refused {
+    /// The document.
+    pub document: Document,
+    /// Why the loader refuses it.
+    pub reason: String,
+}
+
+/// A refused document that is meant to be refused.
+#[derive(Debug, Clone, Copy)]
+pub struct OnPurpose {
+    /// The path of the file, or of the Markdown file holding the block.
+    pub path: &'static str,
+    /// Text the block holds, telling it from the page's other blocks; empty
+    /// for a file.
+    pub holding: &'static str,
+    /// Why it is there although the loader refuses it.
+    pub reason: &'static str,
+}
+
+/// What became of every candidate.
+#[derive(Debug, Default)]
+pub struct Sorted {
+    /// What the loader accepts: files and blocks as written, and fragments
+    /// completed into a whole document.
+    pub accepted: Vec<Document>,
+    /// Whole files and whole blocks the loader refuses.
+    pub refused: Vec<Refused>,
+    /// Blocks that are not the loader's kind and that no completion turns
+    /// into a document, by origin.
+    pub fragments: Vec<String>,
+    /// How many files of the format are not the loader's kind and do not load.
+    pub other_files: usize,
+}
+
+impl Candidates<'_> {
+    /// Asks `loads` about every candidate. A block the loader refuses as
+    /// written is tried as each of its `completions`.
+    #[must_use]
+    pub fn sorted(
+        &self,
+        loads: &dyn Fn(&str) -> Result<(), String>,
+        completions: &dyn Fn(&str) -> Vec<String>,
+    ) -> Sorted {
+        let mut sorted = Sorted::default();
+        for file in self.files {
+            match loads(&file.text) {
+                Ok(()) => sorted.accepted.push(file.clone()),
+                Err(reason) if (self.whole_file)(&file.origin) => sorted.refused.push(Refused {
+                    document: file.clone(),
+                    reason,
+                }),
+                Err(_) => sorted.other_files += 1,
+            }
+        }
+        for block in self.blocks {
+            let reason = match loads(&block.text) {
+                Ok(()) => {
+                    sorted.accepted.push(block.clone());
+                    continue;
+                }
+                Err(reason) => reason,
+            };
+            let completions = completions(&block.text);
+            let verdicts: Vec<Result<(), String>> =
+                completions.iter().map(|text| loads(text)).collect();
+            let loaded = verdicts.iter().position(Result::is_ok);
+            match loaded.and_then(|position| completions.get(position)) {
+                Some(text) => sorted.accepted.push(Document {
+                    origin: format!("{} (completed)", block.origin),
+                    text: text.clone(),
+                }),
+                None if (self.whole_block)(&block.text) => sorted.refused.push(Refused {
+                    document: block.clone(),
+                    // A fragment's own refusal says only that it is one; its
+                    // first completion's says what is wrong with it.
+                    reason: verdicts.into_iter().find_map(Result::err).unwrap_or(reason),
+                }),
+                None => sorted.fragments.push(block.origin.clone()),
+            }
+        }
+        sorted
+    }
+}
+
+impl Sorted {
+    /// Every refused document `on_purpose` does not name, and every entry of
+    /// `on_purpose` that names none, or `None` when the two lists are equal.
+    #[must_use]
+    pub fn unexplained(&self, on_purpose: &[OnPurpose]) -> Option<String> {
+        let names = |entry: &OnPurpose, refused: &Refused| {
+            let path = refused.document.origin.split(".md:").next().unwrap_or("");
+            let is_block = refused.document.origin.contains(".md:");
+            let path = if is_block {
+                format!("{path}.md")
+            } else {
+                path.to_owned()
+            };
+            path == entry.path && (!is_block || refused.document.text.contains(entry.holding))
+        };
+        let unnamed: Vec<String> = self
+            .refused
+            .iter()
+            .filter(|refused| !on_purpose.iter().any(|entry| names(entry, refused)))
+            .map(|refused| {
+                format!(
+                    "  {}: {}",
+                    refused.document.origin,
+                    one_line(&refused.reason)
+                )
+            })
+            .collect();
+        let unused: Vec<String> = on_purpose
+            .iter()
+            .filter(|entry| !self.refused.iter().any(|refused| names(entry, refused)))
+            .map(|entry| format!("  {} {:?}", entry.path, entry.holding))
+            .collect();
+        let mut report = String::new();
+        if !unnamed.is_empty() {
+            report.push_str(&format!(
+                "meant to load, and the loader refuses them (fix the document, or name it as \
+                 refused on purpose):\n{}\n",
+                unnamed.join("\n")
+            ));
+        }
+        if !unused.is_empty() {
+            report.push_str(&format!(
+                "named as refused on purpose, and no refused document matches:\n{}\n",
+                unused.join("\n")
+            ));
+        }
+        (!report.is_empty()).then_some(report)
+    }
+
+    /// One line per kind of candidate with its count, then the origin of each
+    /// fragment left out, for a test's output.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        let blocks = |documents: &[Document]| {
+            documents
+                .iter()
+                .filter(|document| document.origin.contains(".md:"))
+                .count()
+        };
+        let accepted_blocks = blocks(&self.accepted);
+        format!(
+            "{} accepted: {} files, {} Markdown blocks ({} of them completed); {} meant to load \
+             and refused; {} other files of the format; {} Markdown blocks of another kind left \
+             out:\n  {}",
+            self.accepted.len(),
+            self.accepted.len() - accepted_blocks,
+            accepted_blocks,
+            self.accepted
+                .iter()
+                .filter(|document| document.origin.ends_with("(completed)"))
+                .count(),
+            self.refused.len(),
+            self.other_files,
+            self.fragments.len(),
+            self.fragments.join("\n  ")
+        )
+    }
+}
+
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]
@@ -159,7 +373,7 @@ mod tests {
     }
 
     #[test]
-    fn the_walk_finds_this_crate_and_skips_build_output() {
+    fn the_listing_finds_this_crate_and_no_build_output() {
         let manifests = files(&["Cargo.toml"]);
 
         assert!(
@@ -171,6 +385,79 @@ mod tests {
             manifests
                 .iter()
                 .all(|file| !file.origin.starts_with("target/"))
+        );
+    }
+
+    fn document(origin: &str, text: &str) -> Document {
+        Document {
+            origin: origin.to_owned(),
+            text: text.to_owned(),
+        }
+    }
+
+    fn loads(text: &str) -> Result<(), String> {
+        match text.contains("good") {
+            true => Ok(()),
+            false => Err("not good".to_owned()),
+        }
+    }
+
+    #[test]
+    fn a_refused_whole_document_is_unexplained_until_it_is_named() {
+        let files = [
+            document("a/flusso.toml", "good"),
+            document("b/flusso.toml", "bad"),
+            document("Cargo.toml", "another kind"),
+        ];
+        let blocks = [
+            document("page.md:3", "whole and bad"),
+            document("page.md:9", "half"),
+            document("page.md:20", "fragment"),
+        ];
+        let candidates = Candidates {
+            files: &files,
+            blocks: &blocks,
+            whole_file: &|path| path.ends_with("flusso.toml"),
+            whole_block: &|text| text.contains("whole"),
+        };
+        let completions = |text: &str| match text {
+            "half" => vec!["half made good".to_owned()],
+            _ => Vec::new(),
+        };
+
+        let sorted = candidates.sorted(&loads, &completions);
+
+        let origins: Vec<&str> = sorted.accepted.iter().map(|d| d.origin.as_str()).collect();
+        assert_eq!(origins, ["a/flusso.toml", "page.md:9 (completed)"]);
+        assert_eq!(sorted.fragments, ["page.md:20"]);
+        assert_eq!(sorted.other_files, 1);
+        let unexplained = sorted.unexplained(&[]).unwrap_or_default();
+        assert!(unexplained.contains("b/flusso.toml"), "{unexplained}");
+        assert!(unexplained.contains("page.md:3"), "{unexplained}");
+        let named = [
+            OnPurpose {
+                path: "b/flusso.toml",
+                holding: "",
+                reason: "a test",
+            },
+            OnPurpose {
+                path: "page.md",
+                holding: "whole and",
+                reason: "a test",
+            },
+        ];
+        assert_eq!(sorted.unexplained(&named), None);
+        let stale = OnPurpose {
+            path: "gone.toml",
+            holding: "",
+            reason: "a test",
+        };
+        let with_stale = [named[0], named[1], stale];
+        assert!(
+            sorted
+                .unexplained(&with_stale)
+                .unwrap_or_default()
+                .contains("gone.toml")
         );
     }
 }

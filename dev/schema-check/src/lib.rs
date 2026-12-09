@@ -6,6 +6,6 @@ pub mod mutate;
 pub mod schema;
 
 pub use compare::{Comparison, Gap, Known};
-pub use corpus::Document;
+pub use corpus::{Candidates, Document, OnPurpose, Sorted};
 pub use mutate::{Base, Case, Mutations, Site, Walk};
 pub use schema::Schema;

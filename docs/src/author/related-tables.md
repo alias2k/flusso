@@ -120,18 +120,21 @@ A search document needs more than its root row: a user with their orders, a prod
      - { column: parent_id, op: is_null }
    fields:
      - text: name
+       required: true
      - has_many: children
        table: items
        foreign_key: parent_id
        primary_key: id
        fields:
          - text: name
+           required: true
          - has_many: children
            table: items
            foreign_key: parent_id
            primary_key: id
            fields:
              - text: name
+               required: true
    ```
 
    A child change rebuilds its parent's document, and its grandparent's, up to the depth declared and no further.

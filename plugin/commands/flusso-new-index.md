@@ -17,6 +17,7 @@ Follow the **flusso-schema** skill for the field syntax. Do this:
    primary_key: id
    fields:
      - integer: id
+       required: true
      # add fields here — keyword/text/identifier/enum/number/date, joins, aggregates
    ```
 

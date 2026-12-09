@@ -63,7 +63,9 @@ fields:
   - keyword: email          # type `keyword`, document key `email`
     required: true
   - text: bio               # analyzed full text
+    required: false
   - integer: age
+    required: false
 ```
 
 There is **exactly one type key per field**. There is **no** `- field: x` + `type:` form. Adding a sibling the type doesn't allow is a load-time error.
@@ -78,6 +80,7 @@ schema: public        # optional; defaults to public
 primary_key: id       # needed for the doc id AND for relations/reverse-resolution
 fields:               # required
   - integer: id
+    required: true
   - keyword: email
     required: true
 ```
@@ -131,6 +134,7 @@ An `enum` takes an optional `variants:` list — its values in rank order (`vari
     - { local: tenant_id, related: tenant_id }
   fields:
     - integer: qty
+      required: true
 ```
 
 ## Aggregates — reduce a related table to a scalar. The op is the type key.

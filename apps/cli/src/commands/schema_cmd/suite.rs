@@ -24,7 +24,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use config::toml::ConfigToml;
 use kernel::ParseFrom;
-use schema_check::{Base, Comparison, Document, Gap, Known, Mutations, Schema, Walk, corpus};
+use schema_check::{
+    Base, Candidates, Comparison, Document, Gap, Known, Mutations, OnPurpose, Schema, Sorted, Walk,
+    corpus,
+};
 use serde_json::{Map, Value, json};
 use sink_opensearch::{OpensearchConfig, OpensearchIndexConfig};
 use sink_stdout::StdoutConfig;
@@ -36,11 +39,6 @@ use crate::adapters;
 /// When set, the accepted corpus is written into this directory, one
 /// `flusso.toml` per file, for a TOML tool to lint against the schema.
 const CORPUS_DIR_VAR: &str = "FLUSSO_SCHEMA_CORPUS_DIR";
-
-/// The source a manual snippet without one is completed with, so a page that
-/// shows only `[sinks.primary]` is still checked.
-const ASSUMED_SOURCE: &str =
-    "\n[source]\ntype = \"postgres\"\nconnection_url = \"postgres://localhost/app\"\n";
 
 /// Mutations flusso refuses and the schema accepts, each with the reason a
 /// schema cannot refuse it. A mutation not listed here that the schema lets
@@ -241,27 +239,152 @@ fn adapter_examples() -> Document {
     }
 }
 
-/// Every config the repository holds that flusso accepts: `*.toml` files,
-/// the `toml` blocks of its Markdown (a block without a `[source]` is tried
-/// with one), and the adapters' examples.
-fn accepted_corpus() -> Vec<Document> {
-    let candidates = corpus::files(&[".toml"])
+/// Configs the repository holds that flusso refuses, and why each is there.
+/// Every other `flusso*.toml` file, and every Markdown block written in a
+/// config's keys, must load: one that does not fails
+/// `every_config_file_and_example_loads_or_is_refused_on_purpose`.
+const REFUSED_ON_PURPOSE: &[OnPurpose] = &[
+    OnPurpose {
+        path: "apps/design/src/commit/fixtures/mid-recovery/project/flusso.toml",
+        holding: "",
+        reason: DESIGNER_FIXTURE,
+    },
+    OnPurpose {
+        path: "apps/design/src/commit/fixtures/mid-save/project/flusso.toml",
+        holding: "",
+        reason: DESIGNER_FIXTURE,
+    },
+    OnPurpose {
+        path: "apps/design/src/commit/fixtures/recovered-unsettled/project/flusso.toml",
+        holding: "",
+        reason: DESIGNER_FIXTURE,
+    },
+    OnPurpose {
+        path: "plugin/commands/flusso-new-index.md",
+        holding: "name = \"$1\"",
+        reason: "a command template: `$1` stands for the index the command is given",
+    },
+];
+
+/// Why the designer's recovery fixtures are no configs.
+const DESIGNER_FIXTURE: &str = "a file of a save cut short, for the designer's recovery tests: \
+                                its content is a label, never read as a config";
+
+/// Whether a file is one flusso is meant to load, among the repository's
+/// other TOML (manifests, tool settings).
+fn is_config_file(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.starts_with("flusso") && name.ends_with(".toml")
+}
+
+/// Whether a Markdown block is written in a config's keys: TOML whose every
+/// top-level key is one of `flusso.toml`'s. A manifest or another tool's
+/// settings names other tables.
+fn is_config(text: &str) -> bool {
+    let schema = schema();
+    let known = schema
+        .document()
+        .get("properties")
+        .and_then(Value::as_object);
+    let Ok(config) = toml::from_str::<toml::Table>(text) else {
+        return false;
+    };
+    !config.is_empty()
+        && config
+            .keys()
+            .all(|key| known.is_some_and(|known| known.contains_key(key)))
+}
+
+/// A manual snippet completed into a whole config, in the ways a page shows
+/// part of one. As a config: given the `[source]` it leaves out (or its
+/// `type`), an `[[index]]` entry around a lone `[index.sinks.<name>]`, and a
+/// `[sinks.<name>]` for each sink an index names and the snippet does not
+/// declare. Then as the options of a `[source]`, and of an OpenSearch sink.
+fn completions(text: &str) -> Vec<String> {
+    let Ok(snippet) = toml::from_str::<toml::Table>(text) else {
+        return Vec::new();
+    };
+    let mut as_source = toml::toml! { type = "postgres" };
+    as_source.extend(snippet.clone());
+    let mut as_sink = toml::toml! {
+        type = "opensearch"
+        url = "http://localhost:9200"
+    };
+    as_sink.extend(snippet.clone());
+    let forms = [
+        completed_config(snippet),
+        toml::toml! { source = as_source },
+        completed_config(toml::toml! { [sinks] primary = as_sink }),
+    ];
+    forms
+        .iter()
+        .filter_map(|config| toml::to_string(config).ok())
+        .collect()
+}
+
+fn completed_config(mut config: toml::Table) -> toml::Table {
+    if let Some(toml::Value::Table(options)) = config.get("index").cloned() {
+        let mut entry = toml::toml! {
+            name = "an_index"
+            schema = "an_index.schema.yml"
+            enabled = true
+        };
+        entry.extend(options);
+        config.insert("index".to_owned(), toml::Value::Array(vec![entry.into()]));
+    }
+    let named: BTreeSet<String> = config
+        .get("index")
+        .and_then(toml::Value::as_array)
         .into_iter()
-        .chain(corpus::fenced_blocks(&["toml"]))
-        .chain([adapter_examples()]);
-    let mut accepted = Vec::new();
-    for candidate in candidates {
-        let completed = format!("{}{ASSUMED_SOURCE}", candidate.text);
-        if accepts(&candidate.text).is_ok() {
-            accepted.push(candidate);
-        } else if accepts(&completed).is_ok() {
-            accepted.push(Document {
-                origin: format!("{} (with a source)", candidate.origin),
-                text: completed,
+        .flatten()
+        .filter_map(|entry| entry.get("sinks")?.as_table())
+        .flat_map(toml::Table::keys)
+        .cloned()
+        .collect();
+    let sinks = config
+        .entry("sinks")
+        .or_insert_with(|| toml::Table::new().into());
+    if let Some(sinks) = sinks.as_table_mut() {
+        for name in named {
+            sinks.entry(name).or_insert_with(|| {
+                toml::toml! {
+                    type = "opensearch"
+                    url = "http://localhost:9200"
+                }
+                .into()
             });
         }
+        if sinks.is_empty() {
+            config.remove("sinks");
+        }
     }
-    accepted
+    let source = config
+        .entry("source")
+        .or_insert_with(|| toml::toml! { connection_url = "postgres://localhost/app" }.into());
+    if let Some(source) = source.as_table_mut() {
+        source.entry("type").or_insert_with(|| "postgres".into());
+    }
+    config
+}
+
+/// Every config the repository holds, sorted by what flusso makes of it:
+/// `*.toml` files, the `toml` blocks of its Markdown (a fragment tried as its
+/// [`completions`]), and the adapters' examples.
+fn sorted_corpus() -> Sorted {
+    let mut files = corpus::files(&[".toml"]);
+    files.push(adapter_examples());
+    let blocks = corpus::fenced_blocks(&["toml"]);
+    let candidates = Candidates {
+        files: &files,
+        blocks: &blocks,
+        whole_file: &is_config_file,
+        whole_block: &is_config,
+    };
+    candidates.sorted(&accepts, &completions)
+}
+
+fn accepted_corpus() -> Vec<Document> {
+    sorted_corpus().accepted
 }
 
 fn bases() -> Vec<Base> {
@@ -279,7 +402,14 @@ fn adapter_kind(table: &Map<String, Value>) -> Option<String> {
     table.get("type").and_then(Value::as_str).map(str::to_owned)
 }
 
+/// Writes `corpus` into `directory`, one config per file, in place of
+/// whatever an earlier run left there.
 fn write_corpus(directory: &Path, corpus: &[Document]) {
+    match std::fs::remove_dir_all(directory) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => panic!("clearing {}: {error}", directory.display()),
+    }
     std::fs::create_dir_all(directory).expect("create the corpus directory");
     for (position, document) in corpus.iter().enumerate() {
         let text = format!("# From {}.\n{}", document.origin, document.text);
@@ -304,6 +434,21 @@ fn every_default_and_example_in_the_config_schema_passes_it() {
     let refused = schema.refused_annotations();
 
     assert!(refused.is_empty(), "{refused:#?}");
+}
+
+#[test]
+fn every_config_file_and_example_loads_or_is_refused_on_purpose() {
+    let sorted = sorted_corpus();
+
+    let unexplained = sorted.unexplained(REFUSED_ON_PURPOSE);
+
+    println!("{}", sorted.summary());
+    assert_eq!(
+        unexplained,
+        None,
+        "{}",
+        unexplained.clone().unwrap_or_default()
+    );
 }
 
 #[test]

@@ -32,7 +32,10 @@ use std::sync::LazyLock;
 
 use config::yaml::SchemaYaml;
 use kernel::{IndexSchema, ParseFrom};
-use schema_check::{Base, Comparison, Document, Gap, Known, Mutations, Schema, Walk, corpus};
+use schema_check::{
+    Base, Candidates, Comparison, Document, Gap, Known, Mutations, OnPurpose, Schema, Sorted, Walk,
+    corpus,
+};
 use serde_json::{Map, Value, json};
 
 /// Mutations flusso refuses and the schema accepts, each with the reason the
@@ -116,28 +119,94 @@ fn completions(text: &str) -> Vec<String> {
     }
 }
 
-/// Every index schema the repository holds that flusso accepts: YAML files,
-/// and the `yaml` blocks of its Markdown, a fragment tried as its
-/// [`completions`].
-fn accepted_corpus() -> Vec<Document> {
-    let mut accepted: Vec<Document> = corpus::files(&[".yml", ".yaml"])
-        .into_iter()
-        .filter(|file| accepts(&file.text).is_ok())
-        .collect();
-    for block in corpus::fenced_blocks(&["yaml", "yml"]) {
-        if accepts(&block.text).is_ok() {
-            accepted.push(block);
-        } else if let Some(text) = completions(&block.text)
-            .into_iter()
-            .find(|text| accepts(text).is_ok())
-        {
-            accepted.push(Document {
-                origin: format!("{} (completed)", block.origin),
-                text,
-            });
-        }
+/// Index schemas the repository holds that flusso refuses, and why each is
+/// there. Every other `*.schema.yml` file, and every Markdown block that is a
+/// schema, a field or a list of fields, must load: one that does not fails
+/// `every_schema_file_and_whole_example_loads_or_is_refused_on_purpose`.
+const REFUSED_ON_PURPOSE: &[OnPurpose] = &[
+    OnPurpose {
+        path: "apps/design/src/commit/fixtures/mid-recovery/project/new/deep/orders.schema.yml",
+        holding: "",
+        reason: DESIGNER_FIXTURE,
+    },
+    OnPurpose {
+        path: "apps/design/src/commit/fixtures/mid-recovery/project/orders.schema.yml",
+        holding: "",
+        reason: DESIGNER_FIXTURE,
+    },
+    OnPurpose {
+        path: "apps/design/src/commit/fixtures/mid-recovery/project/users.schema.yml",
+        holding: "",
+        reason: DESIGNER_FIXTURE,
+    },
+    OnPurpose {
+        path: "apps/design/src/commit/fixtures/mid-save/project/new/deep/orders.schema.yml",
+        holding: "",
+        reason: DESIGNER_FIXTURE,
+    },
+    OnPurpose {
+        path: "apps/design/src/commit/fixtures/mid-save/project/users.schema.yml",
+        holding: "",
+        reason: DESIGNER_FIXTURE,
+    },
+    OnPurpose {
+        path: "apps/design/src/commit/fixtures/recovered-unsettled/project/orders.schema.yml",
+        holding: "",
+        reason: DESIGNER_FIXTURE,
+    },
+    OnPurpose {
+        path: "apps/design/src/commit/fixtures/recovered-unsettled/project/users.schema.yml",
+        holding: "",
+        reason: DESIGNER_FIXTURE,
+    },
+    OnPurpose {
+        path: "libs/1-config/index.schema.yml",
+        holding: "",
+        reason: "the editor schema itself, which shares the file name's ending",
+    },
+    OnPurpose {
+        path: "plugin/commands/flusso-new-index.md",
+        holding: "table: $2",
+        reason: "a command template: `$2` stands for the table the command is given",
+    },
+];
+
+/// Why the designer's recovery fixtures are no schemas.
+const DESIGNER_FIXTURE: &str = "a file of a save cut short, for the designer's recovery tests: \
+                                its content is a label, never read as a schema";
+
+/// Whether a Markdown block is meant to load: a schema (a table holding
+/// `fields`), one field, or a list of fields. Any other YAML is another
+/// tool's.
+fn is_schema(text: &str) -> bool {
+    let is_field = |item: &Value| {
+        item.as_object()
+            .is_some_and(|item| field_kind(item).is_some())
+    };
+    match instance(text) {
+        Some(Value::Object(table)) => table.contains_key("fields") || field_kind(&table).is_some(),
+        Some(Value::Array(items)) => !items.is_empty() && items.iter().all(is_field),
+        _ => false,
     }
-    accepted
+}
+
+/// Every index schema the repository holds, sorted by what flusso makes of
+/// it: YAML files, and the `yaml` blocks of its Markdown, a fragment tried as
+/// its [`completions`].
+fn sorted_corpus() -> Sorted {
+    let files = corpus::files(&[".yml", ".yaml"]);
+    let blocks = corpus::fenced_blocks(&["yaml", "yml"]);
+    let candidates = Candidates {
+        files: &files,
+        blocks: &blocks,
+        whole_file: &|path| path.ends_with(".schema.yml") || path.ends_with(".schema.yaml"),
+        whole_block: &is_schema,
+    };
+    candidates.sorted(&accepts, &completions)
+}
+
+fn accepted_corpus() -> Vec<Document> {
+    sorted_corpus().accepted
 }
 
 fn bases() -> Vec<Base> {
@@ -187,6 +256,21 @@ fn every_default_and_example_in_the_index_schema_passes_it() {
     let refused = schema.refused_annotations();
 
     assert!(refused.is_empty(), "{refused:#?}");
+}
+
+#[test]
+fn every_schema_file_and_whole_example_loads_or_is_refused_on_purpose() {
+    let sorted = sorted_corpus();
+
+    let unexplained = sorted.unexplained(REFUSED_ON_PURPOSE);
+
+    println!("{}", sorted.summary());
+    assert_eq!(
+        unexplained,
+        None,
+        "{}",
+        unexplained.clone().unwrap_or_default()
+    );
 }
 
 #[test]

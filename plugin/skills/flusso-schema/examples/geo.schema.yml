@@ -8,6 +8,7 @@ primary_key: id
 
 fields:
   - integer: id
+    required: true
   - identifier: code        # store code: searchable by parts (ST-001 <-> 001)
     required: true
 
@@ -38,3 +39,4 @@ fields:
         required: true
       - keyword: zip
         column: address_zip
+        required: false

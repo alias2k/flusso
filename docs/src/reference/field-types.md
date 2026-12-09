@@ -146,6 +146,7 @@ A field mapped as a date takes `options.format` in place of the default. If no p
 
 ```yaml
 - timestamp: placedAt
+  required: true
   options:
     format: "yyyy-MM-dd HH:mm:ss"   # mapped as "yyyy-MM-dd HH:mm:ss||strict_date_optional_time"
 ```

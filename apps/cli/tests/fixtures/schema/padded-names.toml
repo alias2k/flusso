@@ -1,0 +1,15 @@
+# Names written with the spaces flusso trims: a tab, an ideographic space
+# (U+3000) and a next-line control (U+0085). The loader reads `audit` and
+# `users`, so the editor schema must take these spellings, in every engine an
+# editor reads its patterns with (`check-taplo.sh` lints this file too).
+[source]
+type = "postgres"
+connection_url = "postgres://localhost/app"
+
+[sinks."\u3000Audit\u0085"]
+type = "stdout"
+
+[[index]]
+name = "\tUsers\u3000"
+schema = "users.schema.yml"
+enabled = true

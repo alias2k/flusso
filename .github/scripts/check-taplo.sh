@@ -6,26 +6,41 @@
 # schema taplo cannot load refuses every file, so this is the check that an
 # editor can use the schema at all.
 #
-# Usage: check-taplo.sh <corpus directory>. Run from the repository root.
-# Passes with a note when the directory is missing: the test that writes it
-# runs only when a change affects flusso-cli.
+# Usage: check-taplo.sh <corpus directory> [<JUnit report>]. Run from the
+# repository root.
+#
+# A missing or empty corpus fails: nothing linted must never read as passed.
+# The one exception is a test run that did not hold the test that writes the
+# corpus (a CI part scoped to other crates), which the JUnit report of that
+# run shows; without a report the corpus is required.
 set -euo pipefail
 
 TAPLO=@taplo/cli@0.7.0
-CORPUS="${1:?usage: check-taplo.sh <corpus directory>}"
+WRITER=every_config_flusso_accepts_passes_the_schema
+CORPUS="${1:?usage: check-taplo.sh <corpus directory> [<JUnit report>]}"
+REPORT="${2:-}"
 SCHEMA="file://$PWD/libs/1-config/config.schema.json"
 
-if ! compgen -G "$CORPUS/*.toml" > /dev/null; then
-  echo "no config in $CORPUS: flusso-cli's schema tests did not run here, nothing to lint"
-  exit 0
+shopt -s nullglob
+CONFIGS=("$CORPUS"/*.toml)
+shopt -u nullglob
+
+if [ "${#CONFIGS[@]}" -eq 0 ]; then
+  if [ -n "$REPORT" ] && [ -f "$REPORT" ] && ! grep -q "$WRITER" "$REPORT"; then
+    echo "this run did not hold flusso-cli's $WRITER test, so there is no config to lint"
+    exit 0
+  fi
+  echo "no config in $CORPUS: the $WRITER test writes them when FLUSSO_SCHEMA_CORPUS_DIR names that directory" >&2
+  exit 1
 fi
 
 lint() {
   npx --yes "$TAPLO" lint --no-auto-config --schema "$SCHEMA" "$@"
 }
 
-echo "== every config flusso accepts"
-lint "$CORPUS"/*.toml
+echo "== ${#CONFIGS[@]} configs flusso accepts"
+lint "${CONFIGS[@]}"
+echo "taplo linted ${#CONFIGS[@]} configs"
 
 echo "== a config flusso refuses, which taplo must refuse too"
 WRONG="$(mktemp -d)/flusso.toml"
