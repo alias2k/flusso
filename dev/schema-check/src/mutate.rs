@@ -24,6 +24,9 @@ pub const UNKNOWN_KEY: &str = "zz_unknown";
 /// The string a mutation writes where a known token or name stood.
 pub const UNKNOWN_TOKEN: &str = "zz_wrong";
 
+/// How a [`Case::id`] names the schema's root, whose pointer is empty.
+pub const ROOT: &str = "(root)";
+
 /// Sub-schemas that state a condition on a site, not a site of their own.
 const CONDITION_KEYWORDS: &[&str] = &["if", "then", "else", "not", "propertyNames"];
 
@@ -75,7 +78,7 @@ impl<'a> Walk<'a> {
         Self { schema, context }
     }
 
-    /// Every site of `instance`, outermost first.
+    /// Every site of `instance`, a node before the nodes under it.
     #[must_use]
     pub fn sites(&self, instance: &Value) -> Vec<Site> {
         let mut sites = Vec::new();
@@ -203,7 +206,11 @@ impl Mutations {
                         .as_ref()
                         .map(|context| format!("[{context}]"))
                         .unwrap_or_default();
-                    let id = format!("{}{context} {mutation}", site.schema);
+                    let schema = match site.schema.as_str() {
+                        "" => ROOT,
+                        pointer => pointer,
+                    };
+                    let id = format!("{schema}{context} {mutation}");
                     let count = kept.entry(id.clone()).or_default();
                     if *count < per_id {
                         *count += 1;
@@ -286,10 +293,17 @@ fn mutations_at(
             for (key, value) in object {
                 // A key the schema does not name is the user's own (a sink's
                 // name, an index setting), so its mutations share one label.
-                let label = match declared.is_some_and(|declared| declared.contains_key(key)) {
-                    true => key.as_str(),
-                    false => "*",
-                };
+                let is_declared = declared.is_some_and(|declared| declared.contains_key(key));
+                let label = if is_declared { key.as_str() } else { "*" };
+                for (name, renamed) in respellings(key).filter(|_| !is_declared) {
+                    mutate(format!("rename:*={name}"), &|target| {
+                        if let Some(object) = target.as_object_mut()
+                            && let Some(value) = object.remove(key)
+                        {
+                            object.insert(renamed.clone(), value);
+                        }
+                    });
+                }
                 mutate(format!("remove:{label}"), &|target| {
                     if let Some(object) = target.as_object_mut() {
                         object.remove(key);
@@ -335,11 +349,10 @@ fn replacements(current: &Value) -> Vec<(&'static str, Value)> {
         ("table", json!({})),
     ];
     match current {
-        Value::String(text) => replacements.extend([
-            ("upper", json!(text.to_uppercase())),
-            ("padded", json!(format!(" {text} "))),
-            ("empty", json!("")),
-        ]),
+        Value::String(text) => {
+            replacements.extend(respellings(text).map(|(name, text)| (name, json!(text))));
+            replacements.push(("empty", json!("")));
+        }
         Value::Number(_) => replacements.extend([
             ("zero", json!(0)),
             ("negative", json!(-1)),
@@ -349,6 +362,16 @@ fn replacements(current: &Value) -> Vec<(&'static str, Value)> {
     }
     replacements.retain(|(_, replacement)| replacement != current);
     replacements
+}
+
+/// Other spellings of a name: ones a loader that trims and lowercases reads
+/// as the same name.
+fn respellings(text: &str) -> impl Iterator<Item = (&'static str, String)> {
+    [
+        ("upper", text.to_uppercase()),
+        ("padded", format!(" {text} ")),
+    ]
+    .into_iter()
 }
 
 #[cfg(test)]
@@ -391,18 +414,18 @@ mod tests {
 
         let sites = walk.sites(&json!({ "port": { "type": "b" }, "names": [{ "name": "x" }] }));
 
-        let found: Vec<(&str, &str)> = sites
+        let found: BTreeSet<(&str, &str)> = sites
             .iter()
             .map(|site| (site.instance.as_str(), site.schema.as_str()))
             .collect();
         assert_eq!(
             found,
-            [
+            BTreeSet::from([
                 ("", ""),
                 ("/names", "/properties/names"),
                 ("/names/0", "/definitions/named"),
                 ("/port", "/definitions/b"),
-            ]
+            ])
         );
     }
 
@@ -419,8 +442,8 @@ mod tests {
 
         let ids: BTreeSet<&str> = mutations.cases.iter().map(|case| case.id.as_str()).collect();
         for expected in [
-            " add:?",
-            " remove:port",
+            "(root) add:?",
+            "(root) remove:port",
             "/definitions/a[a] add:?",
             "/definitions/a[a] remove:type",
             "/definitions/a[a] set:type=integer",

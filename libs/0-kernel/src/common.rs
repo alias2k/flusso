@@ -4,6 +4,7 @@ mod field_name;
 mod float;
 mod generic_value;
 mod http_url;
+mod identifier_schema;
 mod index_name;
 mod index_prefix;
 mod raw_filter_value;

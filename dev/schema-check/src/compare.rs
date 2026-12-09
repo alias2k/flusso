@@ -1,9 +1,11 @@
 //! The schema's verdict beside flusso's, document by document.
 //!
 //! The two directions are not equal. A schema that refuses what flusso loads
-//! puts a false error in the editor: always a failure. A schema that accepts
-//! what flusso refuses misses an error the loader still reports: a failure
-//! unless a [`Gap`] names it with the reason a schema cannot say it.
+//! puts a false error in the editor: a failure, unless the caller names it as
+//! something flusso should not load either ([`Known::quirks`]). A schema that
+//! accepts what flusso refuses misses an error the loader still reports: a
+//! failure unless a gap names it with the reason a schema cannot say it
+//! ([`Known::gaps`]).
 //!
 //! # Not here
 //!
@@ -20,13 +22,22 @@ use crate::schema::Schema;
 /// How many disagreements of one kind a failure message spells out.
 const SHOWN_PER_KIND: usize = 40;
 
-/// A mutation flusso refuses and the schema is known to accept.
+/// A set of cases on which the two verdicts are known to differ.
 #[derive(Debug, Clone, Copy)]
 pub struct Gap {
     /// The [`Case::id`]s it covers; `*` stands for any run of characters.
     pub pattern: &'static str,
-    /// Why a schema cannot refuse it.
+    /// Why the verdicts differ, and why that stands.
     pub reason: &'static str,
+}
+
+/// The disagreements a caller has written down.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Known<'a> {
+    /// What flusso refuses and no schema can refuse.
+    pub gaps: &'a [Gap],
+    /// What flusso loads and the schema is right to refuse.
+    pub quirks: &'a [Gap],
 }
 
 /// What comparing a set of cases found.
@@ -36,14 +47,16 @@ pub struct Comparison {
     pub both_accept: usize,
     /// Cases both refuse.
     pub both_refuse: usize,
-    /// Cases flusso refuses and the schema accepts, covered by a [`Gap`].
+    /// Cases flusso refuses and the schema accepts, covered by a gap.
     pub known_gaps: usize,
+    /// Cases flusso accepts and the schema refuses, covered by a quirk.
+    pub known_quirks: usize,
     /// What the schema refuses and flusso accepts, by case id.
     false_errors: BTreeMap<String, String>,
-    /// What flusso refuses and the schema accepts with no [`Gap`], by case id.
+    /// What flusso refuses and the schema accepts with no gap, by case id.
     missed_errors: BTreeMap<String, String>,
-    /// Gaps that covered no case.
-    unused_gaps: Vec<&'static str>,
+    /// Gaps and quirks that covered no case.
+    unused: Vec<&'static str>,
 }
 
 impl Comparison {
@@ -54,37 +67,40 @@ impl Comparison {
         schema: &Schema,
         cases: &[Case],
         flusso: &dyn Fn(&Value) -> Result<(), String>,
-        gaps: &[Gap],
+        known: Known<'_>,
     ) -> Self {
         let mut comparison = Self::default();
-        let mut used = BTreeSet::new();
+        let mut used_gaps = BTreeSet::new();
+        let mut used_quirks = BTreeSet::new();
         for case in cases {
+            let detail = |reason: &str| format!("from {}: {}", case.origin, one_line(reason));
             match (flusso(&case.instance), schema.refusal(&case.instance)) {
                 (Ok(()), None) => comparison.both_accept += 1,
                 (Err(_), Some(_)) => comparison.both_refuse += 1,
-                (Ok(()), Some(reason)) => {
-                    let detail = format!("from {}: {reason}", case.origin);
-                    comparison.false_errors.entry(case.id.clone()).or_insert(detail);
-                }
-                (Err(reason), None) => {
-                    match gaps.iter().position(|gap| matches(gap.pattern, &case.id)) {
-                        Some(gap) => {
-                            used.insert(gap);
-                            comparison.known_gaps += 1;
-                        }
-                        None => {
-                            let detail = format!("from {}: {reason}", case.origin);
-                            comparison.missed_errors.entry(case.id.clone()).or_insert(detail);
-                        }
+                (Ok(()), Some(reason)) => match covering(known.quirks, &case.id) {
+                    Some(quirk) => {
+                        used_quirks.insert(quirk);
+                        comparison.known_quirks += 1;
                     }
-                }
+                    None => {
+                        let found = comparison.false_errors.entry(case.id.clone());
+                        found.or_insert_with(|| detail(&reason));
+                    }
+                },
+                (Err(reason), None) => match covering(known.gaps, &case.id) {
+                    Some(gap) => {
+                        used_gaps.insert(gap);
+                        comparison.known_gaps += 1;
+                    }
+                    None => {
+                        let found = comparison.missed_errors.entry(case.id.clone());
+                        found.or_insert_with(|| detail(&reason));
+                    }
+                },
             }
         }
-        comparison.unused_gaps = gaps
-            .iter()
-            .enumerate()
-            .filter(|(position, _)| !used.contains(position))
-            .map(|(_, gap)| gap.pattern)
+        comparison.unused = unused(known.gaps, &used_gaps)
+            .chain(unused(known.quirks, &used_quirks))
             .collect();
         comparison
     }
@@ -110,10 +126,10 @@ impl Comparison {
             "flusso refuses what the schema accepts, and no gap names it",
             &self.missed_errors,
         );
-        if !self.unused_gaps.is_empty() {
+        if !self.unused.is_empty() {
             report.push_str(&format!(
-                "\ngaps that cover no case (the schema now refuses them, or the mutation is gone):\n  {}\n",
-                self.unused_gaps.join("\n  ")
+                "\nlisted disagreements that cover no case (the verdicts now agree, or the mutation is gone):\n  {}\n",
+                self.unused.join("\n  ")
             ));
         }
         (!report.is_empty()).then_some(report)
@@ -125,9 +141,30 @@ impl Comparison {
         self.both_accept
             + self.both_refuse
             + self.known_gaps
+            + self.known_quirks
             + self.false_errors.len()
             + self.missed_errors.len()
     }
+}
+
+/// The position of the first of `listed` that covers `id`.
+fn covering(listed: &[Gap], id: &str) -> Option<usize> {
+    listed.iter().position(|gap| matches(gap.pattern, id))
+}
+
+fn unused<'a>(
+    listed: &'a [Gap],
+    used: &'a BTreeSet<usize>,
+) -> impl Iterator<Item = &'static str> + 'a {
+    listed
+        .iter()
+        .enumerate()
+        .filter(|(position, _)| !used.contains(position))
+        .map(|(_, gap)| gap.pattern)
+}
+
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Whether `text` matches `pattern`, in which `*` stands for any run of
@@ -183,7 +220,7 @@ mod tests {
             case("missed error", json!({ "a": 1, "b": 1 })),
         ];
 
-        let comparison = Comparison::of(&schema(), &cases, &refuses_b, &[]);
+        let comparison = Comparison::of(&schema(), &cases, &refuses_b, Known::default());
 
         let failure = comparison.failure().unwrap_or_default();
         assert!(failure.contains("the schema refuses what flusso accepts (1)"), "{failure}");
@@ -197,11 +234,25 @@ mod tests {
         let named = Gap { pattern: "missed*", reason: "a test" };
         let stale = Gap { pattern: "gone", reason: "a test" };
 
-        let covered = Comparison::of(&schema(), &cases, &refuses_b, &[named]);
-        let with_stale = Comparison::of(&schema(), &cases, &refuses_b, &[named, stale]);
+        let covered = Known { gaps: &[named], quirks: &[] };
+        let with_stale = Known { gaps: &[named, stale], quirks: &[] };
+        let covered = Comparison::of(&schema(), &cases, &refuses_b, covered);
+        let with_stale = Comparison::of(&schema(), &cases, &refuses_b, with_stale);
 
         assert_eq!(covered.failure(), None);
         assert_eq!(covered.known_gaps, 1);
         assert!(with_stale.failure().unwrap_or_default().contains("gone"));
+    }
+
+    #[test]
+    fn a_quirk_covers_a_false_error() {
+        let cases = [case("false error", json!({}))];
+        let quirk = Gap { pattern: "false error", reason: "a test" };
+
+        let comparison =
+            Comparison::of(&schema(), &cases, &refuses_b, Known { gaps: &[], quirks: &[quirk] });
+
+        assert_eq!(comparison.failure(), None);
+        assert_eq!(comparison.known_quirks, 1);
     }
 }

@@ -1,0 +1,442 @@
+//! The `flusso.toml` editor schema checked against flusso itself.
+//!
+//! The schema must never refuse a config flusso loads, and must refuse what
+//! flusso refuses wherever a schema can say it. Each test here holds one side
+//! of that: the schema on its own (valid draft-07, every reference, default
+//! and example in order), every accepted config the repository holds, every
+//! mutation of those configs, and every adapter option.
+//!
+//! # Owns
+//!
+//! flusso's verdict on a `flusso.toml` ([`accepts`]), the corpus of accepted
+//! configs, and the list of what a schema cannot refuse ([`GAPS`],
+//! [`UNSAYABLE`]).
+//!
+//! # Not here
+//!
+//! The schema checks themselves and the mutation engine: `schema_check`
+//! (`dev/schema-check`), shared with the `*.schema.yml` suite in
+//! `libs/1-config/tests/index_schema.rs`.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use config::toml::ConfigToml;
+use kernel::ParseFrom;
+use schema_check::{Base, Comparison, Document, Gap, Known, Mutations, Schema, Walk, corpus};
+use serde_json::{Map, Value, json};
+use sink_opensearch::{OpensearchConfig, OpensearchIndexConfig};
+use sink_stdout::StdoutConfig;
+use source_postgres::PostgresConfig;
+use stream_channel::ChannelConfig;
+
+use crate::adapters;
+
+/// When set, the accepted corpus is written into this directory, one
+/// `flusso.toml` per file, for a TOML tool to lint against the schema.
+const CORPUS_DIR_VAR: &str = "FLUSSO_SCHEMA_CORPUS_DIR";
+
+/// How many documents each mutation is tried on.
+const DOCUMENTS_PER_MUTATION: usize = 3;
+
+/// The source a manual snippet without one is completed with, so a page that
+/// shows only `[sinks.primary]` is still checked.
+const ASSUMED_SOURCE: &str = "\n[source]\ntype = \"postgres\"\nconnection_url = \"postgres://localhost/app\"\n";
+
+/// Mutations flusso refuses and the schema accepts, each with the reason a
+/// schema cannot refuse it. A mutation not listed here that the schema lets
+/// through fails `a_mutated_config_gets_the_verdict_flusso_gives_it`, and so
+/// does an entry that no longer covers anything.
+const GAPS: &[Gap] = &[
+    Gap {
+        pattern: "/definitions/Backoff *:initial_ms*",
+        reason: "`max_ms` must be at least `initial_ms`, set or defaulted: a rule between two \
+                 keys, which draft-07 cannot state without `$data`.",
+    },
+    Gap {
+        pattern: "/definitions/Concurrency set:max_waiting=integer",
+        reason: "`max_waiting` must be at least `max_waiting_per_index`: a rule between two keys.",
+    },
+];
+
+/// Mutations flusso loads and the schema refuses, where the schema is right:
+/// what the loader should not accept. Changing the loader is its owner's
+/// call, so each stays listed until then.
+const QUIRKS: &[Gap] = &[Gap {
+    pattern: "(root) set:*=list",
+    reason: "`batch = []` loads: serde reads a struct from a list, field by field, and every \
+             field of the tuning tables has a default. A table is the only documented form.",
+}];
+
+/// Configs flusso refuses for a reason no mutation above produces and no
+/// schema can state, as `(what, config, why)`. Each must stay refused by
+/// flusso and accepted by the schema: when either changes, the entry goes.
+const UNSAYABLE: &[(&str, &str, &str)] = &[
+    (
+        "two indexes with one name",
+        "[source]\ntype = \"postgres\"\n\
+         [[index]]\nname = \"users\"\nschema = \"a.yml\"\nenabled = true\n\
+         [[index]]\nname = \"users\"\nschema = \"b.yml\"\nenabled = true\n",
+        "`uniqueItems` compares whole entries, not one key of them",
+    ),
+    (
+        "per-index options for a sink that is not declared",
+        "[source]\ntype = \"postgres\"\n\
+         [[index]]\nname = \"users\"\nschema = \"a.yml\"\nenabled = true\n\
+         [index.sinks.primary]\nindex_settings = {}\n",
+        "which names `[index.sinks]` may hold is the set of keys of another table",
+    ),
+    (
+        "per-index options for a sink whose adapter takes none",
+        "[source]\ntype = \"postgres\"\n\
+         [sinks.audit]\ntype = \"stdout\"\n\
+         [[index]]\nname = \"users\"\nschema = \"a.yml\"\nenabled = true\n\
+         [index.sinks.audit]\n",
+        "the options a name takes depend on the `type` of the sink it names, in another table",
+    ),
+    (
+        "a bind address with an octet past 255",
+        "[source]\ntype = \"postgres\"\n[server]\npublic_address = \"999.0.0.1:9464\"\n",
+        "the schema gives an address a shape, not a range: a pattern that counted to 255 \
+         would be unreadable in an editor's message",
+    ),
+];
+
+fn schema() -> Schema {
+    let document = serde_json::from_str(config::CONFIG_SCHEMA).expect("the config schema is JSON");
+    Schema::draft07(document).expect("the config schema is draft-07")
+}
+
+/// Why flusso refuses `text` as a `flusso.toml`, judged from the text alone:
+/// the parse, the adapters' validation, the checks `build`, `check` and `run`
+/// make of the tuning tables, and the loader's duplicate-index rule. Whether
+/// the schema files an index names exist is not the config's concern.
+fn accepts(text: &str) -> Result<(), String> {
+    let draft = ConfigToml::try_parse(text).map_err(|error| error.to_string())?;
+    adapters::validate_draft(&draft).map_err(|error| format!("{error:#}"))?;
+    let config = config::Config::from(draft.clone());
+    let refused = |error: anyhow::Error| format!("{error:#}");
+    daemon::backoff(&config).map_err(refused)?;
+    daemon::index_budget_share(&config).map_err(refused)?;
+    daemon::max_waiting(&config).map_err(refused)?;
+    daemon::max_pending_documents(&config).map_err(refused)?;
+    let mut names = BTreeSet::new();
+    match draft.index.iter().find(|entry| !names.insert(&entry.name)) {
+        Some(entry) => Err(format!("duplicate index name `{}`", entry.name)),
+        None => Ok(()),
+    }
+}
+
+fn accepts_instance(instance: &Value) -> Result<(), String> {
+    let text = toml::to_string(instance)
+        .unwrap_or_else(|error| panic!("a mutation TOML cannot hold ({error}): {instance}"));
+    accepts(&text)
+}
+
+fn instance(text: &str) -> Value {
+    toml::from_str(text).expect("an accepted config is TOML")
+}
+
+/// One config with every registered adapter's example: the source's, the
+/// stream's, and one sink per sink adapter.
+fn adapter_examples() -> Document {
+    let mut config = Map::new();
+    let mut sinks = Map::new();
+    for description in adapters::descriptions() {
+        let mut entry = serde_json::to_value(&description.example)
+            .expect("an example is JSON")
+            .as_object()
+            .cloned()
+            .expect("an example is a table");
+        entry.insert("type".to_owned(), json!(description.kind));
+        match description.port.singleton_entry() {
+            Some(name) => config.insert(name.to_owned(), Value::Object(entry)),
+            None => sinks.insert(description.kind.clone(), Value::Object(entry)),
+        };
+    }
+    config.insert("sinks".to_owned(), Value::Object(sinks));
+    Document {
+        origin: "the adapters' examples".to_owned(),
+        text: toml::to_string(&config).expect("the examples are TOML"),
+    }
+}
+
+/// Every config the repository holds that flusso accepts: `*.toml` files,
+/// the `toml` blocks of its Markdown (a block without a `[source]` is tried
+/// with one), and the adapters' examples.
+fn accepted_corpus() -> Vec<Document> {
+    let candidates = corpus::files(&[".toml"])
+        .into_iter()
+        .chain(corpus::fenced_blocks(&["toml"]))
+        .chain([adapter_examples()]);
+    let mut accepted = Vec::new();
+    for candidate in candidates {
+        let completed = format!("{}{ASSUMED_SOURCE}", candidate.text);
+        if accepts(&candidate.text).is_ok() {
+            accepted.push(candidate);
+        } else if accepts(&completed).is_ok() {
+            accepted.push(Document {
+                origin: format!("{} (with a source)", candidate.origin),
+                text: completed,
+            });
+        }
+    }
+    accepted
+}
+
+fn bases() -> Vec<Base> {
+    accepted_corpus()
+        .into_iter()
+        .map(|document| Base {
+            instance: instance(&document.text),
+            origin: document.origin,
+        })
+        .collect()
+}
+
+/// The `type` of a port entry: the adapter whose options the table holds.
+fn adapter_kind(table: &Map<String, Value>) -> Option<String> {
+    table.get("type").and_then(Value::as_str).map(str::to_owned)
+}
+
+fn write_corpus(directory: &Path, corpus: &[Document]) {
+    std::fs::create_dir_all(directory).expect("create the corpus directory");
+    for (position, document) in corpus.iter().enumerate() {
+        let text = format!("# From {}.\n{}", document.origin, document.text);
+        std::fs::write(directory.join(format!("{position:03}.toml")), text)
+            .expect("write a corpus file");
+    }
+}
+
+#[test]
+fn the_config_schema_is_valid_draft_07_and_every_reference_resolves() {
+    let schema = schema();
+
+    let unresolved = schema.unresolved_references();
+
+    assert!(unresolved.is_empty(), "{unresolved:#?}");
+}
+
+#[test]
+fn every_default_and_example_in_the_config_schema_passes_it() {
+    let schema = schema();
+
+    let refused = schema.refused_annotations();
+
+    assert!(refused.is_empty(), "{refused:#?}");
+}
+
+#[test]
+fn every_config_flusso_accepts_passes_the_schema() {
+    let schema = schema();
+    let corpus = accepted_corpus();
+
+    let refused: Vec<String> = corpus
+        .iter()
+        .filter_map(|document| {
+            let reason = schema.refusal(&instance(&document.text))?;
+            Some(format!("{}: {reason}", document.origin))
+        })
+        .collect();
+
+    let from = |marker: &str| corpus.iter().filter(|d| d.origin.contains(marker)).count();
+    let (files, blocks) = (from(".toml"), from(".md:"));
+    println!("{} accepted configs: {files} files, {blocks} Markdown blocks, the adapters' examples", corpus.len());
+    assert!(files > 0 && blocks > 0, "{files} files and {blocks} Markdown blocks were accepted");
+    assert!(refused.is_empty(), "the schema refuses configs flusso accepts:\n{refused:#?}");
+    if let Some(directory) = std::env::var_os(CORPUS_DIR_VAR) {
+        write_corpus(Path::new(&directory), &corpus);
+    }
+}
+
+#[test]
+fn a_mutated_config_gets_the_verdict_flusso_gives_it() {
+    let schema = schema();
+    let walk = Walk::new(&schema, adapter_kind);
+
+    let mutations = Mutations::of(&walk, &bases(), DOCUMENTS_PER_MUTATION);
+    let known = Known { gaps: GAPS, quirks: QUIRKS };
+    let comparison = Comparison::of(&schema, &mutations.cases, &accepts_instance, known);
+
+    println!(
+        "{} mutations: {} both refuse, {} both accept, {} known gaps, {} known quirks",
+        comparison.total(),
+        comparison.both_refuse,
+        comparison.both_accept,
+        comparison.known_gaps,
+        comparison.known_quirks
+    );
+    if let Some(failure) = comparison.failure() {
+        panic!("{failure}");
+    }
+    let uncovered = mutations.uncovered(&schema);
+    assert!(
+        uncovered.is_empty(),
+        "no accepted config sets these options, so nothing mutates them; set them in \
+         apps/cli/tests/fixtures/schema/:\n{uncovered:#?}"
+    );
+}
+
+#[test]
+fn what_no_schema_can_refuse_is_still_refused_by_flusso() {
+    let schema = schema();
+
+    for (what, config, _why) in UNSAYABLE {
+        assert!(accepts(config).is_err(), "flusso now accepts: {what}");
+        assert_eq!(schema.refusal(&instance(config)), None, "the schema now refuses: {what}");
+    }
+}
+
+/// Whether the sub-schema at `pointer` is a secret, through the `$ref`,
+/// `allOf` and `anyOf` wrappers a field's schema is written in.
+fn is_secret(document: &Value, pointer: &str) -> bool {
+    let Some(node) = document.pointer(pointer) else {
+        return false;
+    };
+    if node.get(kernel::SECRET_MARKER) == Some(&json!(true)) {
+        return true;
+    }
+    if let Some(target) = node.get("$ref").and_then(Value::as_str) {
+        return is_secret(document, target.trim_start_matches('#'));
+    }
+    ["allOf", "anyOf"].iter().any(|keyword| {
+        let members = node.get(*keyword).and_then(Value::as_array).map_or(0, Vec::len);
+        (0..members).any(|member| is_secret(document, &format!("{pointer}/{keyword}/{member}")))
+    })
+}
+
+/// Every `<schema pointer>/properties/<key>` of the schema that takes a secret.
+fn secret_options(schema: &Schema) -> BTreeSet<String> {
+    let document = schema.document();
+    let mut options = BTreeSet::new();
+    for pointer in schema.subschemas() {
+        let properties = document
+            .pointer(&format!("{pointer}/properties"))
+            .and_then(Value::as_object);
+        for key in properties.into_iter().flat_map(Map::keys) {
+            let option = format!("{pointer}/properties/{key}");
+            if is_secret(document, &option) {
+                options.insert(option);
+            }
+        }
+    }
+    options
+}
+
+#[test]
+fn a_secret_passes_the_schema_as_a_literal_and_as_an_env_reference() {
+    let schema = schema();
+    let walk = Walk::new(&schema, adapter_kind);
+    let options = secret_options(&schema);
+    let mut tried = BTreeSet::new();
+
+    for base in bases() {
+        for site in walk.sites(&base.instance) {
+            let here = format!("{}/properties/", site.schema);
+            for option in options.iter().filter(|option| option.starts_with(&here)) {
+                let key = option.trim_start_matches(&here);
+                for form in [json!("a literal"), json!({ "env": "A_VARIABLE" })] {
+                    let mut config = base.instance.clone();
+                    config
+                        .pointer_mut(&site.instance)
+                        .and_then(Value::as_object_mut)
+                        .expect("a site is a table")
+                        .insert(key.to_owned(), form.clone());
+                    assert_eq!(accepts_instance(&config), Ok(()), "{option} = {form}");
+                    assert_eq!(schema.refusal(&config), None, "{option} = {form}");
+                }
+                tried.insert(option.clone());
+            }
+        }
+    }
+
+    assert!(!options.is_empty());
+    assert_eq!(tried, options, "a secret option no accepted config could be given");
+}
+
+/// Keys the generator adds to an adapter's alternative: no config struct has
+/// them as a field.
+const SCHEMA_ONLY_KEYS: &[&str] = &["type", "backfill"];
+
+/// The field names of a config struct, from a destructure that stops
+/// compiling when a field is added.
+macro_rules! fields {
+    ($config:ident { $($field:ident),+ $(,)? }) => {{
+        #[allow(unused_variables, dead_code)]
+        fn every_field_is_named(config: $config) {
+            let $config { $($field),+ } = config;
+        }
+        [$(stringify!($field)),+]
+    }};
+}
+
+#[test]
+fn every_adapter_option_is_a_property_of_its_schema() {
+    let schema = schema();
+    let adapter_fields: [(&str, Vec<&str>); 5] = [
+        (
+            "source_postgres",
+            fields!(PostgresConfig {
+                connection_url,
+                manage_publication,
+                manage_replica_identity,
+                slot,
+                publication,
+                ssl_mode,
+                ssl_root_cert,
+                ssl_cert,
+                ssl_key,
+                ssl_sni_hostname,
+            })
+            .to_vec(),
+        ),
+        ("stream_channel", fields!(ChannelConfig { capacity }).to_vec()),
+        (
+            "sink_opensearch",
+            fields!(OpensearchConfig {
+                url,
+                username,
+                password,
+                tls_verify,
+                ca_file,
+                batch_size,
+                max_bytes,
+                timeout_secs,
+                max_retries,
+                pipeline,
+                number_of_shards,
+                number_of_replicas,
+                refresh_interval,
+                text_analysis,
+                auto_subfields,
+                index_settings,
+            })
+            .to_vec(),
+        ),
+        ("sink_stdout", fields!(StdoutConfig { pretty }).to_vec()),
+        (
+            "sink_opensearch_index",
+            fields!(OpensearchIndexConfig { index_settings }).to_vec(),
+        ),
+    ];
+
+    for (definition, fields) in adapter_fields {
+        let properties = schema
+            .document()
+            .pointer(&format!("/definitions/{definition}/properties"))
+            .and_then(Value::as_object)
+            .unwrap_or_else(|| panic!("no definition `{definition}`"));
+        let declared: BTreeSet<&str> = properties
+            .keys()
+            .map(String::as_str)
+            .filter(|key| !SCHEMA_ONLY_KEYS.contains(key))
+            .collect();
+        assert_eq!(declared, fields.into_iter().collect(), "{definition}");
+    }
+    let registered = adapters::descriptions().len()
+        + adapters::descriptions()
+            .iter()
+            .filter(|description| description.index_schema.is_some())
+            .count();
+    assert_eq!(registered, 5, "an adapter was registered: name its config's fields above");
+}

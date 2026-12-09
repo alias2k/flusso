@@ -77,6 +77,10 @@ signal-hook.workspace = true
 # the real builder and sink against Postgres and OpenSearch containers.
 testcontainers-modules = { workspace = true, features = ["postgres", "http_wait"] }
 test-postgres.workspace = true
+# The editor-schema suite (`src/commands/schema_cmd/suite.rs`): the schema's
+# verdict on every accepted and mutated `flusso.toml` beside the loader's.
+schema-check.workspace = true
+toml.workspace = true
 sqlx.workspace = true
 # The fence-restart e2e (`tests/fence_restart.rs`) reads through the client.
 # Path only, so `cargo publish` strips it and the cli and query trains stay

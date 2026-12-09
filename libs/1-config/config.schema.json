@@ -100,9 +100,7 @@
   "definitions": {
     "SchemaPath": {
       "type": "string",
-      "format": "uri-reference",
-      "pattern": "^[^/][^:]*\\.ya?ml$",
-      "description": "Path to the index schema YAML file, resolved relative to the config file's directory."
+      "description": "Path to the index schema YAML file, resolved relative to the config file's directory; an absolute path is used as it is."
     },
     "FailurePolicy": {
       "oneOf": [
@@ -252,23 +250,24 @@
             "string",
             "null"
           ],
-          "description": "Public, read-only surface (`/healthz`, `/readyz`, `/status`, `/metrics`,\n`/wait`, `/indexes/<name>/status`), e.g. `0.0.0.0:9464`."
+          "description": "Public, read-only surface (`/healthz`, `/readyz`, `/status`, `/metrics`,\n`/wait`, `/indexes/<name>/status`), e.g. `0.0.0.0:9464`.",
+          "pattern": "^(\\d{1,3}(\\.\\d{1,3}){3}|\\[[0-9A-Fa-f:.%]+\\]):\\d{1,5}$"
         },
         "private_address": {
           "type": [
             "string",
             "null"
           ],
-          "description": "Private, Basic-auth control surface (`/indexes`,\n`/indexes/<name>/reindex`), e.g. `0.0.0.0:9465`."
+          "description": "Private, Basic-auth control surface (`/indexes`,\n`/indexes/<name>/reindex`), e.g. `0.0.0.0:9465`.",
+          "pattern": "^(\\d{1,3}(\\.\\d{1,3}){3}|\\[[0-9A-Fa-f:.%]+\\]):\\d{1,5}$"
         }
       },
       "description": "Bind addresses for the two operational HTTP surfaces, from a `flusso.toml`\n`[server]` table. Both are optional — the binary layers `FLUSSO_*` env vars\nand CLI flags on top (which win), falling back to built-in defaults when all\nare absent. Each is a `host:port` socket address, parsed and validated at\nconfig-read time by [`SocketAddr`]'s own deserializer."
     },
     "SinkName": {
       "type": "string",
-      "pattern": "^[a-z_][a-z0-9_]*$",
-      "maxLength": 63,
-      "description": "A sink name: lowercase letters, digits, and underscores, not starting with a digit, at most 63 characters."
+      "pattern": "^[\\s\\u0085]*[A-Za-z_K][A-Za-z0-9_K]{0,62}[\\s\\u0085]*$",
+      "description": "A sink name: letters, digits, and underscores, not starting with a digit, at most 63 characters. flusso lowercases it and drops surrounding whitespace."
     },
     "IndexEntry": {
       "type": "object",
@@ -329,9 +328,8 @@
     },
     "IndexName": {
       "type": "string",
-      "pattern": "^[a-z_][a-z0-9_]*$",
-      "maxLength": 63,
-      "description": "An index name: lowercase letters, digits, and underscores, not starting with a digit, at most 63 characters."
+      "pattern": "^[\\s\\u0085]*[A-Za-z_K][A-Za-z0-9_K]{0,62}[\\s\\u0085]*$",
+      "description": "An index name: letters, digits, and underscores, not starting with a digit, at most 63 characters. flusso lowercases it and drops surrounding whitespace."
     },
     "source_postgres_Connection": {
       "description": "A connection URL (literal or `{ env = \"VAR\" }`), or a table of connection parts.",

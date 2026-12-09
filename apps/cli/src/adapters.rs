@@ -73,7 +73,7 @@ pub(crate) fn validate(config: &Config) -> anyhow::Result<()> {
 
 /// [`validate`] over a parsed but unloaded `flusso.toml`: the per-index sink
 /// options come from its `[[index]]` entries, with no schema file read.
-#[cfg(feature = "design")]
+#[cfg(any(test, feature = "design"))]
 pub(crate) fn validate_draft(draft: &config::toml::ConfigToml) -> anyhow::Result<()> {
     let config = Config::from(draft.clone());
     validate_ports(&config)?;
