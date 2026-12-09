@@ -1061,9 +1061,12 @@ class Repo(unittest.TestCase):
 
     def test_no_rust_source_reads_a_changelog(self) -> None:
         # A crate's CHANGELOG.md affects no crate (change_class.py), which holds while none is read.
+        # The editor-schema corpus names the file to leave it out of the Markdown it reads.
+        left_out = {"dev/schema-check/src/corpus.rs": "CHANGELOG.md"}
         for source, literals in tree_literals():
             with self.subTest(source):
-                self.assertFalse([lit for lit in literals if "CHANGELOG" in lit])
+                named = [lit for lit in literals if "CHANGELOG" in lit]
+                self.assertEqual(named, [left_out[source]] if source in left_out else [])
 
     def test_comments_are_not_reads(self) -> None:
         for code in ('// "docs/src/SUMMARY.md"', '/// see "docs/x.md"', '/* "plugin/x.md" */'):

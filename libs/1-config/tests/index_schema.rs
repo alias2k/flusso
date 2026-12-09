@@ -481,3 +481,28 @@ fn the_field_name_pattern_accepts_exactly_the_names_the_loader_accepts() {
 
     assert!(disagreements.is_empty(), "{disagreements:?}");
 }
+
+#[test]
+fn a_text_the_loader_reads_as_blank_is_one_character_for_character() {
+    let schema = schema();
+    let free_text = [
+        "/definitions/field/properties/variants/items",
+        "/definitions/field/properties/script",
+        "/definitions/filter/oneOf/0/properties/raw",
+    ];
+
+    for pointer in free_text {
+        let disagreements: Vec<String> = (0..=u32::from(char::MAX))
+            .filter_map(char::from_u32)
+            .filter(|c| {
+                let passes = schema
+                    .accepts_at(pointer, &json!(c.to_string()))
+                    .expect("the sub-schema compiles");
+                passes == c.to_string().trim().is_empty()
+            })
+            .map(|c| format!("{c:?}"))
+            .collect();
+
+        assert!(disagreements.is_empty(), "{pointer}: {disagreements:?}");
+    }
+}
