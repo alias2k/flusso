@@ -350,13 +350,16 @@ def verdict_main(args: argparse.Namespace) -> int:
     junit = {}
     unreadable = []
     root = pathlib.Path(args.junit)
-    for part in PARTS:
-        report = root / f"nextest-junit-{part.id}" / "junit.xml"
+    # download-artifact unpacks a pattern's only match into the folder itself, with no folder
+    # named after the artifact: the layout of a run with one part.
+    reports = [(part.id, root / f"nextest-junit-{part.id}" / "junit.xml") for part in PARTS]
+    reports.append(("the only part", root / "junit.xml"))
+    for part, report in reports:
         if report.is_file():
             try:
-                junit[part.id] = junit_count(report)
+                junit[part] = junit_count(report)
             except (ET.ParseError, ValueError) as error:
-                unreadable.append(f"the JUnit report of part {part.id} can't be read: {error}")
+                unreadable.append(f"the JUnit report of part {part} can't be read: {error}")
     expected = int(args.expected) if args.expected else None
     found = unreadable + verdict(needs, expected, junit)
     lines = ["| Job | Result |", "| --- | --- |"]

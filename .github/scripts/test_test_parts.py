@@ -249,6 +249,16 @@ class VerdictCli(unittest.TestCase):
         result = self.run_verdict(reports)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_a_lone_report_is_read_where_download_artifact_puts_a_single_match(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            (pathlib.Path(tmp) / "junit.xml").write_text(self.report(self.LISTED))
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), "verdict", "--needs", json.dumps(self.NEEDS), "--expected", str(self.LISTED), "--junit", tmp],
+                capture_output=True,
+                text=True,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_a_truncated_report_is_an_error_line_not_a_traceback(self) -> None:
         reports = {p.id: self.report(2) for p in parts.PARTS}
         reports["rest"] = self.report(2)[:40]

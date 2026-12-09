@@ -8,10 +8,10 @@ Scaffold a new flusso index named `$1` (root table: `$2`, defaulting to `$1` if 
 Follow the **flusso-schema** skill for the field syntax. Do this:
 
 1. Locate the project's `flusso.toml` (ask if there are several / none).
-2. Create `$1.schema.yml` next to it, starting from this skeleton, then fill in fields by inspecting the root table's columns (ask the user for the column list or a `\d <table>` dump if no DB access):
+2. Create `$1.schema.yml` next to it, starting from this skeleton with `vMAJOR.MINOR` replaced by the flusso version the project runs (the skill's "First: wire live validation" says how to find it), then fill in fields by inspecting the root table's columns (ask the user for the column list or a `\d <table>` dump if no DB access):
 
    ```yaml
-   # yaml-language-server: $schema=https://alias2k.github.io/flusso/schemas/v0.3/index.schema.yml
+   # yaml-language-server: $schema=https://alias2k.github.io/flusso/schemas/vMAJOR.MINOR/index.schema.yml
    version: 1
    table: $2
    primary_key: id

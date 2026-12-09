@@ -19,13 +19,24 @@ flusso syncs OpenSearch from Postgres off declarative files. You write two kinds
 Put this at the top of **every** `*.schema.yml`:
 
 ```yaml
-# yaml-language-server: $schema=https://alias2k.github.io/flusso/schemas/v0.3/index.schema.yml
+# yaml-language-server: $schema=https://alias2k.github.io/flusso/schemas/vMAJOR.MINOR/index.schema.yml
 ```
 
-**Pin `vMAJOR.MINOR` to the running flusso, never `main`.** The minor alias re-resolves to the newest
-patch in that line, so you get fixes but never a breaking format change. Resolve the version from
-`flusso --version` or the `flusso`/`flusso-cli` pin in `Cargo.toml`. For a byte-exact pin use the
-full `v0.3.0`.
+**`vMAJOR.MINOR` is a placeholder: replace it with the version the project runs, never copy a
+number from an example and never use `main`.** Resolve it, in order:
+
+1. the `flusso-config` version in the project's `Cargo.lock` (the schemas are published under that
+   crate's version);
+2. else `flusso --version`, or the `flusso-cli` pin in `Cargo.toml`, a Dockerfile, a Helm value or
+   a compose file.
+
+Use its `vMAJOR.MINOR`: the alias follows the newest patch of that line, so the editor gets fixes
+and never a format the running flusso does not read. `vMAJOR.MINOR.PATCH` is the byte-exact pin.
+If the version cannot be found, ask; do not guess.
+
+**Keep it aligned.** A modeline or `.taplo.toml` rule that names another version than the one the
+project runs is out of date: say so and offer to update every one of them together (after a flusso
+upgrade, all of them move). A schema older than the running flusso reports valid keys as errors.
 
 TOML has no modeline, so wire `flusso.toml` once via `.taplo.toml` at the project root:
 
@@ -33,7 +44,7 @@ TOML has no modeline, so wire `flusso.toml` once via `.taplo.toml` at the projec
 [[rule]]
 include = ["**/flusso.toml"]
 [rule.schema]
-path = "https://alias2k.github.io/flusso/schemas/v0.3/config.schema.json"
+path = "https://alias2k.github.io/flusso/schemas/vMAJOR.MINOR/config.schema.json"
 ```
 
 **Offer to add that `.taplo.toml`, and add it only once the user agrees** — it is project-wide editor
@@ -73,7 +84,7 @@ There is **exactly one type key per field**. There is **no** `- field: x` + `typ
 ## Schema file skeleton
 
 ```yaml
-# yaml-language-server: $schema=https://alias2k.github.io/flusso/schemas/v0.3/index.schema.yml
+# yaml-language-server: $schema=https://alias2k.github.io/flusso/schemas/vMAJOR.MINOR/index.schema.yml
 version: 1            # required; only 1 is supported
 table: users          # required; the root table
 schema: public        # optional; defaults to public
