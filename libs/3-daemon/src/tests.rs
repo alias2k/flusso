@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use engine::{BuildStats, CommitStats};
+use engine::{BuildStats, CommitStats, IndexStaging};
 use futures::StreamExt;
 use futures::stream::{self, BoxStream};
 use kernel::{
@@ -29,6 +29,11 @@ fn users() -> IndexName {
 
 fn primary() -> SinkName {
     SinkName::try_new("primary").unwrap()
+}
+
+/// What a staging of a sink over `users` alone reports when it found `users`.
+fn found(users_found: IndexStaging) -> engine::SinkStaging {
+    engine::SinkStaging::of([&users()], |_| users_found)
 }
 
 fn commit(envelopes: usize) -> CommitStats {
@@ -73,7 +78,7 @@ fn a_detached_lane_or_a_gap_leaves_the_deployment_ready() {
     let (status, _progress) = status_over(&[primary()]);
     let observer = StatusObserver::new(Arc::clone(&status));
     observer.on_indexes_ensured(&primary(), 1);
-    observer.on_sink_started(&primary());
+    observer.on_sink_started(&primary(), &found(IndexStaging::Seeded));
     observer.on_live_started();
     assert!(status.is_ready());
     let lane = ::stream::LaneKey::new(users(), primary());
@@ -114,7 +119,7 @@ fn an_index_rebuilt_with_no_backfill_reads_rebuilding() {
         "the fence alone hears a rebuild announced before the marker moved"
     );
     observer.on_index_writes_unseen(&primary(), &users());
-    observer.on_sink_started(&primary());
+    observer.on_sink_started(&primary(), &found(IndexStaging::Rebuilding));
     observer.on_live_started();
     let snap = status.snapshot();
     assert_eq!(snap.indexes.get("users"), Some(&IndexState::Rebuilding));
@@ -193,7 +198,7 @@ fn observer_drives_status_through_its_lifecycle() {
     // The sink engine stages: ensures its index, requests a backfill, follows.
     observer.on_indexes_ensured(&primary(), 1);
     observer.on_backfill_requested(&primary(), &[users()]);
-    observer.on_sink_started(&primary());
+    observer.on_sink_started(&primary(), &found(IndexStaging::Backfilling));
     observer.on_live_started();
     let snap = status.snapshot();
     assert_eq!(snap.phase, Phase::Backfilling);
@@ -394,16 +399,16 @@ fn status_tracks_each_sink_separately() {
     let observer = StatusObserver::new(Arc::clone(&status));
 
     // `audit` never backfills (`backfill = false`); `primary` seeds.
-    observer.on_sink_started(&audit);
+    observer.on_sink_started(&audit, &found(IndexStaging::LiveOnly));
     observer.on_backfill_requested(&primary(), &[users()]);
-    observer.on_sink_started(&primary());
+    observer.on_sink_started(&primary(), &found(IndexStaging::Backfilling));
     observer.on_live_started();
     let snap = status.snapshot();
     assert_eq!(snap.phase, Phase::Backfilling);
     assert_eq!(snap.sinks["audit"].phase, SinkPhase::Live);
     assert_eq!(
         snap.sinks["audit"].indexes.get("users"),
-        Some(&IndexState::Seeded)
+        Some(&IndexState::LiveOnly)
     );
     assert_eq!(snap.indexes.get("users"), Some(&IndexState::Backfilling));
 
@@ -451,7 +456,7 @@ fn status_tracks_each_sink_separately() {
         !status.is_ready(),
         "the failed sink still holds readiness back"
     );
-    observer.on_sink_started(&primary());
+    observer.on_sink_started(&primary(), &found(IndexStaging::NotStaged));
     assert!(status.is_ready());
 
     observer.on_engine_stopped(&EngineId::Ingest);

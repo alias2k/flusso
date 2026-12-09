@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use kernel::{ContentHash, Envelope, IndexMapping, IndexName};
+use kernel::{ContentHash, Envelope, IndexMapping, IndexName, SinkName};
 use sink::{Sink, SinkError, SinkOptions, WriteReport};
 use source::cdc::Continuity;
 use stream::{Request, Stream};
@@ -20,7 +20,7 @@ use stream_channel::ChannelStream;
 
 use super::sink_name;
 use crate::sink_engine::STAGE_CONCURRENCY;
-use crate::{EngineError, SinkControl, SinkEngine, Stop};
+use crate::{EngineError, IndexStaging, Observer, SinkControl, SinkEngine, SinkStaging, Stop};
 
 const INDEXES: usize = 24;
 
@@ -51,6 +51,8 @@ fn mappings(n: usize) -> Vec<IndexMapping> {
 struct SlowSink {
     seeded: Mutex<BTreeSet<String>>,
     failing: BTreeSet<String>,
+    healed: AtomicBool,
+    rebuilding: BTreeSet<String>,
     calls: Mutex<Vec<String>>,
     in_flight: AtomicUsize,
     peak: AtomicUsize,
@@ -68,6 +70,11 @@ impl SlowSink {
 
     fn failing(mut self, indexes: impl IntoIterator<Item = String>) -> Self {
         self.failing = indexes.into_iter().collect();
+        self
+    }
+
+    fn rebuilding(mut self, indexes: impl IntoIterator<Item = String>) -> Self {
+        self.rebuilding = indexes.into_iter().collect();
         self
     }
 
@@ -103,7 +110,7 @@ impl Sink for SlowSink {
     async fn ensure_index(&self, mapping: &IndexMapping) -> sink::Result<sink::Ensured> {
         let index = mapping.index.as_ref();
         self.call("ensure", index).await;
-        if self.failing.contains(index) {
+        if self.failing.contains(index) && !self.healed.load(Ordering::SeqCst) {
             let attempt = self.calls_for(index).len();
             return Err(SinkError::Write(format!(
                 "{index} refused (attempt {attempt})"
@@ -119,6 +126,10 @@ impl Sink for SlowSink {
     async fn is_seeded(&self, index: &IndexName) -> sink::Result<bool> {
         self.call("seeded?", index.as_ref()).await;
         Ok(self.seeded.lock().unwrap().contains(index.as_ref()))
+    }
+
+    async fn is_rebuilding(&self, index: &IndexName) -> sink::Result<bool> {
+        Ok(self.rebuilding.contains(index.as_ref()))
     }
 
     async fn reindex(&self, mapping: &IndexMapping) -> sink::Result<()> {
@@ -659,5 +670,225 @@ async fn an_index_left_out_again_shows_the_latest_error() {
     assert!(
         matches!(&health, crate::LaneHealth::Restaging { reason, .. } if reason.contains("attempt 2")),
         "{health:?}"
+    );
+}
+
+/// Records what each staging reported: a sink's whole staging, and each
+/// index staged on its own.
+#[derive(Debug, Default)]
+struct Stagings {
+    sinks: Mutex<Vec<SinkStaging>>,
+    alone: Mutex<Vec<(String, IndexStaging)>>,
+}
+
+impl Stagings {
+    /// The last whole staging, as each index's name and outcome.
+    fn last(&self) -> Vec<(String, IndexStaging)> {
+        self.sinks
+            .lock()
+            .unwrap()
+            .last()
+            .expect("a staging was reported")
+            .iter()
+            .map(|(index, found)| (index.as_ref().to_owned(), found))
+            .collect()
+    }
+
+    fn alone(&self) -> Vec<(String, IndexStaging)> {
+        self.alone.lock().unwrap().clone()
+    }
+}
+
+impl Observer for Stagings {
+    fn on_sink_started(&self, _: &SinkName, staging: &SinkStaging) {
+        self.sinks.lock().unwrap().push(staging.clone());
+    }
+
+    fn on_index_staged(&self, _: &SinkName, index: &IndexName, found: IndexStaging) {
+        self.alone
+            .lock()
+            .unwrap()
+            .push((index.as_ref().to_owned(), found));
+    }
+}
+
+/// `staged`, reporting to the observer returned.
+fn observed(staged: Staged) -> (Staged, Arc<Stagings>) {
+    let stagings = Arc::new(Stagings::default());
+    let Staged {
+        sink,
+        stream,
+        engine,
+    } = staged;
+    let engine = engine.with_observer(Arc::clone(&stagings) as Arc<dyn Observer>);
+    (
+        Staged {
+            sink,
+            stream,
+            engine,
+        },
+        stagings,
+    )
+}
+
+/// Each of the 24 indexes with the outcome `found` gives its number.
+fn each(found: impl Fn(usize) -> IndexStaging) -> Vec<(String, IndexStaging)> {
+    (0..INDEXES).map(|i| (name(i), found(i))).collect()
+}
+
+/// Issue #574: a staging reports one outcome for every index of its sink,
+/// whatever it found of each. Every third index is seeded, one can't be
+/// ensured, the rest need a backfill: none is left out of the report.
+#[tokio::test(start_paused = true)]
+async fn a_staging_reports_what_it_found_of_every_index() {
+    let seeded = |i: usize| i % 3 == 0;
+    let (staged, stagings) = observed(staged(
+        SlowSink::seeded((0..INDEXES).filter(|i| seeded(*i)).map(name)).failing([name(7)]),
+        INDEXES,
+    ));
+    staged.engine.stage(Continuity::Resumed).await.unwrap();
+
+    assert_eq!(
+        stagings.last(),
+        each(|i| match i {
+            7 => IndexStaging::SetAside,
+            i if seeded(i) => IndexStaging::Seeded,
+            _ => IndexStaging::Backfilling,
+        })
+    );
+}
+
+/// Under `--skip-backfill` an unseeded index is reported unseeded, one whose
+/// lane writes a copy reads don't see rebuilding, and neither as seeded.
+#[tokio::test(start_paused = true)]
+async fn a_staging_that_skips_the_backfill_reports_the_unseeded_indexes() {
+    let (staged, stagings) = observed(staged(
+        SlowSink::seeded((0..INDEXES).step_by(2).map(name)).rebuilding([name(1)]),
+        INDEXES,
+    ));
+    let engine = staged.engine.skip_backfill(true);
+    engine.stage(Continuity::Resumed).await.unwrap();
+
+    assert_eq!(
+        stagings.last(),
+        each(|i| match i {
+            1 => IndexStaging::Rebuilding,
+            i if i % 2 == 0 => IndexStaging::Seeded,
+            _ => IndexStaging::Unseeded,
+        })
+    );
+    assert!(requests(&staged.stream).await.is_empty());
+}
+
+/// A sink with `backfill = false` is never asked whether an index is
+/// seeded: every index is reported live only, a rebuild as rebuilding.
+#[tokio::test(start_paused = true)]
+async fn a_sink_that_takes_no_backfill_reports_its_indexes_live_only() {
+    let (staged, stagings) = observed(staged(
+        SlowSink::seeded((0..INDEXES).map(name)).rebuilding([name(4)]),
+        INDEXES,
+    ));
+    let engine = staged.engine.with_options(SinkOptions { backfill: false });
+    engine.stage(Continuity::Resumed).await.unwrap();
+
+    assert_eq!(
+        stagings.last(),
+        each(|i| match i {
+            4 => IndexStaging::Rebuilding,
+            _ => IndexStaging::LiveOnly,
+        })
+    );
+}
+
+/// A sink engine staged again after a restart asks for nothing twice, and
+/// still reports each backfill outstanding beside the seeded indexes.
+#[tokio::test(start_paused = true)]
+async fn a_second_staging_reports_the_backfills_still_outstanding() {
+    let (staged, stagings) = observed(staged(
+        SlowSink::seeded((0..INDEXES).step_by(2).map(name)),
+        INDEXES,
+    ));
+    staged.engine.stage(Continuity::Resumed).await.unwrap();
+    let first = stagings.last();
+    assert_eq!(staged.requests().await.len(), 1);
+    staged.engine.stage(Continuity::Resumed).await.unwrap();
+
+    assert!(staged.requests().await.is_empty(), "asked once");
+    assert_eq!(stagings.last(), first);
+    assert_eq!(
+        first,
+        each(|i| if i % 2 == 0 {
+            IndexStaging::Seeded
+        } else {
+            IndexStaging::Backfilling
+        })
+    );
+}
+
+/// A `Fresh` source makes every seed stale: each index is rebuilt and
+/// reported as backfilling, none as seeded.
+#[tokio::test(start_paused = true)]
+async fn a_fresh_staging_reports_every_rebuilt_index_backfilling() {
+    let (staged, stagings) = observed(staged(
+        SlowSink::seeded((0..INDEXES).step_by(2).map(name)),
+        INDEXES,
+    ));
+    staged.engine.stage(Continuity::Fresh).await.unwrap();
+
+    assert_eq!(stagings.last(), each(|_| IndexStaging::Backfilling));
+}
+
+/// A staging under the stop ensures and asks nothing: it reports that it
+/// learned nothing of each index, and the one it could not ensure set aside.
+#[tokio::test(start_paused = true)]
+async fn a_staging_under_the_stop_reports_that_it_learned_nothing() {
+    let (staged, stagings) = observed(staged(
+        SlowSink::seeded((0..INDEXES).map(name)).failing([name(INDEXES - 1)]),
+        INDEXES,
+    ));
+    let stop = Stop::new();
+    stop.request();
+    let engine = staged.engine.with_stop(stop);
+    engine.stage(Continuity::Resumed).await.unwrap();
+
+    assert_eq!(
+        stagings.last(),
+        each(|i| if i == INDEXES - 1 {
+            IndexStaging::SetAside
+        } else {
+            IndexStaging::NotStaged
+        })
+    );
+}
+
+/// An index a staging set aside is staged again on its own, which reports
+/// what it found: seeded, or its backfill asked.
+#[tokio::test(start_paused = true)]
+async fn an_index_staged_on_its_own_reports_what_it_found() {
+    let (staged, stagings) = observed(staged(
+        SlowSink::seeded((0..INDEXES).filter(|i| *i != 9).map(name)).failing([name(8), name(9)]),
+        INDEXES,
+    ));
+    staged.engine.stage(Continuity::Resumed).await.unwrap();
+    assert_eq!(
+        stagings.last(),
+        each(|i| match i {
+            8 | 9 => IndexStaging::SetAside,
+            _ => IndexStaging::Seeded,
+        })
+    );
+    assert!(stagings.alone().is_empty());
+
+    staged.sink.healed.store(true, Ordering::SeqCst);
+    for i in [8, 9] {
+        let index = IndexName::try_new(name(i)).unwrap();
+        staged.engine.ensure_again(&index).await.unwrap();
+    }
+    assert_eq!(
+        stagings.alone(),
+        [
+            (name(8), IndexStaging::Seeded),
+            (name(9), IndexStaging::Backfilling)
+        ]
     );
 }

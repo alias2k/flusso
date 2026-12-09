@@ -4177,7 +4177,10 @@ impl<'a> Run<'a> {
                 }
                 // An attach with no backfill (m5): the cut entry the detach
                 // left would make a later reindex look outstanding.
-                Some((index, false, _)) => self.engine.forget_cut(&index),
+                Some((index, false, _)) => {
+                    self.engine.forget_cut(&index);
+                    self.engine.attached_live_only(&index);
+                }
                 None => {}
             }
         }

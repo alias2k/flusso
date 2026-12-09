@@ -948,7 +948,7 @@ impl Observer for FenceObserver {
             .seeded(&LaneKey::new(index.clone(), sink.clone()));
     }
 
-    fn on_sink_started(&self, sink: &SinkName) {
+    fn on_sink_started(&self, sink: &SinkName, _: &engine::SinkStaging) {
         self.fence.started(sink);
     }
 

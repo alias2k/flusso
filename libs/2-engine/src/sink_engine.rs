@@ -133,6 +133,7 @@ use crate::error::{EngineError, Result, StagingFailures};
 use crate::observer::{EngineId, NoopObserver, Observer, Stage, StageTiming, StartupStep};
 use crate::policy::FailurePolicies;
 use crate::progress::Progress;
+use crate::staging::{IndexStaging, SinkStaging};
 use crate::stop::Stop;
 
 /// How many of a sink's indexes are staged at once.
@@ -1363,8 +1364,14 @@ impl SinkEngine {
     /// for. Runs beside writes of the other indexes, never beside one of
     /// `index`. What staging found: staged, detached, or awaiting the slot.
     pub(super) async fn restage(&self, index: &IndexName) -> Result<Restaged> {
+        let restaged = self.restage_found(index).await?;
+        self.report_restaged(index, restaged);
+        Ok(restaged)
+    }
+
+    async fn restage_found(&self, index: &IndexName) -> Result<Restaged> {
         let Some(mapping) = self.mappings.iter().find(|m| &m.index == index) else {
-            return Ok(Restaged::Staged);
+            return Ok(Restaged::Unknown);
         };
         let staged = self
             .step(Step::Restage, mapping)
@@ -1376,26 +1383,95 @@ impl SinkEngine {
             _ => {}
         }
         let Staged::Unseeded { walked, target } = staged else {
-            return Ok(Restaged::Staged);
+            return Ok(Restaged::Staged { seeded: true });
         };
+        let unseeded = Restaged::Staged { seeded: false };
         if !self.options.backfill || self.skip_backfill {
             tracing::warn!(%index, sink = %self.name, "staged again with no backfill (backfill off for this sink, or skip_backfill): it holds only what is written from now on");
             self.announce_rebuilds(std::slice::from_ref(index)).await?;
-            return Ok(Restaged::Staged);
+            return Ok(unseeded);
         }
         if self.stop.is_requested() {
             tracing::info!(%index, sink = %self.name, "stopping: staged again, its backfill is asked for at the next start");
-            return Ok(Restaged::Staged);
+            return Ok(unseeded);
         }
         if self.outstanding().contains(index) {
             return self
                 .ask_again(vec![(index.clone(), target)])
                 .await
-                .map(|()| Restaged::Staged);
+                .map(|()| unseeded);
         }
         self.request_backfill(vec![(index.clone(), walked, target)])
             .await
-            .map(|()| Restaged::Staged)
+            .map(|()| unseeded)
+    }
+
+    /// Tell the observer what a lane's own staging found of `index`. A lane
+    /// found detached is reported by its health, and one waiting for the slot
+    /// was not staged.
+    fn report_restaged(&self, index: &IndexName, restaged: Restaged) {
+        let found = match restaged {
+            Restaged::Staged { seeded: true } => IndexStaging::Seeded,
+            Restaged::Staged { seeded: false } => self.found_unseeded(index),
+            Restaged::Detached | Restaged::WaitsForSlot | Restaged::Unknown => return,
+        };
+        self.observer.on_index_staged(&self.name, index, found);
+    }
+
+    /// What a staging found of `index`, which the sink did not report
+    /// seeded, once the staging asked what it asks: read off this engine's
+    /// own records of the backfill it asked and the rebuild it announced.
+    fn found_unseeded(&self, index: &IndexName) -> IndexStaging {
+        let asked = self
+            .lock_outstanding()
+            .get(index)
+            .is_some_and(|asked| !asked.cut);
+        if asked {
+            IndexStaging::Backfilling
+        } else if self.is_announced_rebuilding(index) {
+            IndexStaging::Rebuilding
+        } else if self.options.backfill {
+            IndexStaging::Unseeded
+        } else {
+            IndexStaging::LiveOnly
+        }
+    }
+
+    /// `index`'s detached lane was attached again with no backfill: on a
+    /// sink that takes none (a reattach), it holds what is written from now
+    /// on. On any other sink the attach learned nothing of the index.
+    pub(super) fn attached_live_only(&self, index: &IndexName) {
+        if !self.options.backfill {
+            self.observer
+                .on_index_staged(&self.name, index, IndexStaging::LiveOnly);
+        }
+    }
+
+    /// One outcome for every index of this sink, from what a staging
+    /// learned: `staged` for each index whose step returned, `unensured` the
+    /// indexes it set aside, and `unseeded` deciding an index the sink did
+    /// not report seeded.
+    fn staging(
+        &self,
+        staged: &[(&IndexMapping, Staged)],
+        unensured: &BTreeSet<IndexName>,
+        unseeded: impl Fn(&IndexName) -> IndexStaging,
+    ) -> SinkStaging {
+        let staged: BTreeMap<&IndexName, &Staged> = staged
+            .iter()
+            .map(|(mapping, staged)| (&mapping.index, staged))
+            .collect();
+        SinkStaging::of(self.mappings.iter().map(|m| &m.index), |index| {
+            if unensured.contains(index) {
+                return IndexStaging::SetAside;
+            }
+            match staged.get(index) {
+                None => IndexStaging::NotStaged,
+                Some(Staged::Seeded) => IndexStaging::Seeded,
+                Some(Staged::Detached | Staged::Unheld { .. }) => IndexStaging::Detached,
+                Some(Staged::Unseeded { .. }) => unseeded(index),
+            }
+        })
     }
 
     /// Stage again `index`, which a staging left out (#471): with ensure's
@@ -1405,8 +1481,14 @@ impl SinkEngine {
     /// asked for yet is asked for. What staging found, as for
     /// [`restage`](Self::restage).
     pub(super) async fn ensure_again(&self, index: &IndexName) -> Result<Restaged> {
+        let restaged = self.ensure_again_found(index).await?;
+        self.report_restaged(index, restaged);
+        Ok(restaged)
+    }
+
+    async fn ensure_again_found(&self, index: &IndexName) -> Result<Restaged> {
         let Some(mapping) = self.mappings.iter().find(|m| &m.index == index) else {
-            return Ok(Restaged::Staged);
+            return Ok(Restaged::Unknown);
         };
         let backfill = self.options.backfill;
         let staged = self
@@ -1424,25 +1506,26 @@ impl SinkEngine {
             _ => {}
         }
         let Staged::Unseeded { walked, target } = staged else {
-            return Ok(Restaged::Staged);
+            return Ok(Restaged::Staged { seeded: true });
         };
+        let unseeded = Restaged::Staged { seeded: false };
         if !backfill || self.skip_backfill || self.stop.is_requested() {
             self.announce_rebuilds(std::slice::from_ref(index)).await?;
-            return Ok(Restaged::Staged);
+            return Ok(unseeded);
         }
         if self.outstanding().contains(index) {
             if self.is_cut(index) {
                 return self
                     .ask_again(vec![(index.clone(), target)])
                     .await
-                    .map(|()| Restaged::Staged);
+                    .map(|()| unseeded);
             }
-            return Ok(Restaged::Staged);
+            return Ok(unseeded);
         }
         self.announce_rebuilds(std::slice::from_ref(index)).await?;
         self.request_backfill(vec![(index.clone(), walked, target)])
             .await
-            .map(|()| Restaged::Staged)
+            .map(|()| unseeded)
     }
 
     /// Tell the fence of each of `indexes` whose reads see another copy than
@@ -1914,7 +1997,8 @@ impl SinkEngine {
         // A stop that came while ensuring makes this staging ensure only too
         // (X21): nothing asked for, no restaging lane reopened.
         if self.stop.is_requested() {
-            self.staged(started, &unensured);
+            let staging = self.staging(&seeded, &unensured, |_| IndexStaging::NotStaged);
+            self.staged(started, &unensured, &staging);
             return Ok(());
         }
 
@@ -1927,7 +2011,8 @@ impl SinkEngine {
                 .collect();
             self.announce_rebuilds(&unseeded).await?;
             self.reopen_restaged(&unensured);
-            self.staged(started, &unensured);
+            let staging = self.staging(&seeded, &unensured, |index| self.found_unseeded(index));
+            self.staged(started, &unensured, &staging);
             return Ok(());
         }
 
@@ -1941,16 +2026,18 @@ impl SinkEngine {
         let already_requested = self.outstanding();
         let mut unseeded: Vec<(IndexName, Option<WalkMark>, Option<TargetId>)> = Vec::new();
         let mut cut: Vec<(IndexName, Option<TargetId>)> = Vec::new();
-        for (mapping, staged) in seeded {
+        for (mapping, staged) in &seeded {
             let index = mapping.index.clone();
             match staged {
                 Staged::Seeded | Staged::Detached | Staged::Unheld { .. } => {}
                 Staged::Unseeded { target, .. } if already_requested.contains(&index) => {
                     if self.is_cut(&index) {
-                        cut.push((index, target));
+                        cut.push((index, target.clone()));
                     }
                 }
-                Staged::Unseeded { walked, target } => unseeded.push((index, walked, target)),
+                Staged::Unseeded { walked, target } => {
+                    unseeded.push((index, walked.clone(), target.clone()));
+                }
             }
         }
         if !cut.is_empty() {
@@ -1982,7 +2069,8 @@ impl SinkEngine {
             tracing::info!("every index is seeded; no backfill needed");
         }
         self.reopen_restaged(&unensured);
-        self.staged(started, &unensured);
+        let staging = self.staging(&seeded, &unensured, |index| self.found_unseeded(index));
+        self.staged(started, &unensured, &staging);
         Ok(())
     }
 
@@ -2004,7 +2092,8 @@ impl SinkEngine {
         self.observer
             .on_indexes_ensured(&self.name, tried.done.len());
         let left_out = self.leave_restaging(tried.failed, tried.not_started, true);
-        self.staged(started, &left_out);
+        let staging = self.staging(&tried.done, &left_out, |_| IndexStaging::NotStaged);
+        self.staged(started, &left_out, &staging);
     }
 
     /// Ensure every index on its own (#471, R1): an index that can't be
@@ -2096,10 +2185,10 @@ impl SinkEngine {
         }
     }
 
-    /// The staging is done: `left_out` are the indexes it set aside, each
-    /// of whose lanes was reported `Restaging` (or `Detached`) already, as
-    /// [`Observer::on_sink_started`]'s contract asks.
-    fn staged(&self, started: Instant, left_out: &BTreeSet<IndexName>) {
+    /// The staging is done, and found `staging`: `left_out` are the indexes
+    /// it set aside, each of whose lanes was reported `Restaging` (or
+    /// `Detached`) already, as [`Observer::on_sink_started`]'s contract asks.
+    fn staged(&self, started: Instant, left_out: &BTreeSet<IndexName>, staging: &SinkStaging) {
         debug_assert!(
             left_out.iter().all(|index| matches!(
                 self.lane_health(&LaneKey::new(index.clone(), self.name.clone())),
@@ -2109,7 +2198,7 @@ impl SinkEngine {
         );
         self.observer
             .on_startup_step(StartupStep::Stage, Some(&self.name), started.elapsed());
-        self.observer.on_sink_started(&self.name);
+        self.observer.on_sink_started(&self.name, staging);
     }
 
     /// The source has no resume point, so every seed this sink recorded is
@@ -2933,8 +3022,11 @@ enum Staged {
 /// [`SinkEngine::ensure_again`]) found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Restaged {
-    /// Staged: the lane opens.
-    Staged,
+    /// Staged: the lane opens. `seeded`: whether the sink reported the
+    /// index seeded.
+    Staged { seeded: bool },
+    /// Not an index of this sink: nothing staged, the lane opens.
+    Unknown,
     /// The index is detached: the lane is taken as such.
     Detached,
     /// What the records ask waits for the slot: the lane stays restaging,

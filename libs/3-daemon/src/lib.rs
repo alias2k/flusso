@@ -30,9 +30,9 @@ pub use supervise::{ControlError, DaemonControl};
 use supervise::ControlReceivers;
 
 pub use engine::{
-    BuildStats, CommitStats, EngineId, ExemptionState, IndexStates, LaneHealth, Observer,
-    ParkReason, ProbeOutcome, ReaderBound, ReattachVerdict, Reply, SinkControl, Stage, StageTiming,
-    StartupStep, Stop, Wake, Work,
+    BuildStats, CommitStats, EngineId, ExemptionState, IndexStaging, IndexStates, LaneHealth,
+    Observer, ParkReason, ProbeOutcome, ReaderBound, ReattachVerdict, Reply, SinkControl,
+    SinkStaging, Stage, StageTiming, StartupStep, Stop, Wake, Work,
 };
 pub use kernel::{IndexName, SinkName};
 

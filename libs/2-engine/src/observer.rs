@@ -44,6 +44,7 @@ use source::document::BuildFailure;
 use stream::LaneKey;
 
 use crate::policy::FailurePolicy;
+use crate::staging::{IndexStaging, SinkStaging};
 
 /// What one ingest commit produced: how many changes it covered, how many
 /// documents it built (deduplicated), per index, and how long the build took.
@@ -452,15 +453,26 @@ pub trait Observer: std::fmt::Debug + Send + Sync {
         let _ = lane;
     }
 
-    /// A sink engine finished staging and is following its lane.
+    /// A sink engine finished staging and is following its lane. `staging`
+    /// is what it found for **every** index of the sink (issue #574): what
+    /// an observer shows of an index comes from here, never from which other
+    /// events it did or didn't hear.
     ///
     /// **Contract (#505).** Every lane this staging left out (its records
     /// unread or its index not ensured) has already been reported through
     /// [`on_lane_health`](Self::on_lane_health) as `Restaging` (or `Detached`)
     /// before this call: a fence takes that report to mean the lane is not
     /// staged yet, and serves it only when it is reported `Open`.
-    fn on_sink_started(&self, sink: &SinkName) {
-        let _ = sink;
+    fn on_sink_started(&self, sink: &SinkName, staging: &SinkStaging) {
+        let _ = (sink, staging);
+    }
+
+    /// One index of `sink` was staged on its own, after the sink started: a
+    /// lane staged again (its target went missing, or a staging had set it
+    /// aside), or a detached lane attached again with no backfill. `found`
+    /// replaces what [`on_sink_started`](Self::on_sink_started) said of it.
+    fn on_index_staged(&self, sink: &SinkName, index: &IndexName, found: IndexStaging) {
+        let _ = (sink, index, found);
     }
 
     /// A sink engine applied, flushed, and acknowledged one batch.
@@ -698,9 +710,15 @@ impl Observer for FanOut {
         }
     }
 
-    fn on_sink_started(&self, sink: &SinkName) {
+    fn on_sink_started(&self, sink: &SinkName, staging: &SinkStaging) {
         for observer in &self.observers {
-            observer.on_sink_started(sink);
+            observer.on_sink_started(sink, staging);
+        }
+    }
+
+    fn on_index_staged(&self, sink: &SinkName, index: &IndexName, found: IndexStaging) {
+        for observer in &self.observers {
+            observer.on_index_staged(sink, index, found);
         }
     }
 

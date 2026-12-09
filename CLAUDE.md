@@ -2681,6 +2681,43 @@ is the one concrete piece.
   `Observer::on_document_failed` and publishes nothing for that id, so every sink keeps its indexed
   version and the position still advances. Guards: `skip_policy_leaves_a_failed_document_out_and_keeps_going`,
   `stop_policy_fails_the_ingest_engine_on_a_failed_document`.
+- **A staging reports what it found of every index, and `Status` shows only that (issue #574).**
+  `Observer::on_sink_started(sink, &SinkStaging)` carries one `engine::IndexStaging` per index of the
+  sink (`libs/2-engine/src/staging.rs`: `Seeded`, `Backfilling` (asked now or still outstanding),
+  `Rebuilding`, `Unseeded` (`--skip-backfill`, a rebuild over a gap that waits), `LiveOnly`
+  (`backfill = false`: the sink is never asked whether it is seeded), `Detached`, `SetAside` (not
+  ensured, its lane `restaging`), `NotStaged` (a staging under the stop, which asks nothing)). A
+  `SinkStaging` is built only by `SinkStaging::of`, which asks an outcome for each index, and the
+  engine builds it in one place, `SinkEngine::staging`, over `self.mappings` with a total match on
+  what each index's step returned: an index can't be left without an outcome, and a new exit of
+  `stage_inner` can't reach `staged` without one. It rides `on_sink_started` rather than an event of
+  its own so no observer hears the start without it. A lane staged on its own later (`restage`,
+  `ensure_again`: `report_restaged`, from `Restaged::Staged { seeded }`; a reattach's attach:
+  `attached_live_only`) reports `Observer::on_index_staged`. The daemon's `Status` maps each outcome
+  to `IndexState` (`Status::staged`; `SetAside` reads `pending`, `NotStaged` and `Detached` change
+  nothing stored) and concludes nothing from silence: no "still pending means seeded", no "none
+  backfilling means all seeded". `detached` is read off the lane's health at snapshot time, the one
+  home of that fact. `on_backfill_requested`, `on_index_seeded`, `on_index_writes_unseen`/`seen`
+  still move one index between stagings (a reindex, a seed, an owed seed). A sink's phase is
+  `backfilling` only while an index on an attached lane reads `backfilling`, else `live`
+  (`Status::following`), so `/readyz` is as before: unseeded, live-only, detached and set-aside
+  indexes hold neither. Across sinks `indexes` shows the first of `backfilling`, `rebuilding`,
+  `detached`, `unseeded`, `pending`, `seeded`, `live_only` any sink reports. The metrics observer's
+  `flusso.indexes.seeded` still counts `on_index_seeded` only: seeds by this process. Guards:
+  `engine` `tests::staging`'s `a_staging_reports_what_it_found_of_every_index`,
+  `a_staging_that_skips_the_backfill_reports_the_unseeded_indexes`,
+  `a_sink_that_takes_no_backfill_reports_its_indexes_live_only`,
+  `a_second_staging_reports_the_backfills_still_outstanding`,
+  `a_fresh_staging_reports_every_rebuilt_index_backfilling`,
+  `a_staging_under_the_stop_reports_that_it_learned_nothing`,
+  `an_index_staged_on_its_own_reports_what_it_found`; the daemon's `status::tests`
+  (`an_index_found_seeded_at_start_reads_seeded_while_another_backfills`,
+  `each_staging_outcome_reads_as_what_the_sink_found`,
+  `an_index_reads_seeded_only_when_the_sink_found_it_seeded`,
+  `an_index_set_aside_reads_what_its_own_staging_finds`,
+  `a_detached_index_reads_detached_until_it_is_attached_again`,
+  `across_sinks_an_index_reads_seeded_only_when_no_sink_says_otherwise`) and `tests::partly_seeded`
+  (the real daemon over a sink with one index seeded and one not).
 - **Observability is a trait, not baked in.** Both engines report to an `Observer`
   (`libs/2-engine/src/observer.rs`) — sync, cheap, no-op by default, set via `with_observer`;
   every sink-side event carries the `SinkName`, engine errors an `EngineId`. It depends only on
