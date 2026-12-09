@@ -229,7 +229,7 @@ Both schemas are also published per release at `https://alias2k.github.io/flusso
 
 ## indexes
 
-`GET /indexes` on a running server, printed as JSON: `{"users": "seeded", …}`. States are `pending`, `seeded`, `backfilling`, `rebuilding`, `unseeded`, `live_only`, `detached` ([what each means](http.md#index-states)).
+`GET /indexes` on a running server, printed as JSON: `{"users": "seeded", …}`. It lists the enabled indexes. States are `pending`, `seeded`, `backfilling`, `rebuilding`, `unseeded`, `live_only`, `detached` ([what each means](http.md#index-states)).
 
 | Flag | Default | Meaning |
 | --- | --- | --- |

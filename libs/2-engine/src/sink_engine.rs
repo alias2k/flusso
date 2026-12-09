@@ -1437,14 +1437,21 @@ impl SinkEngine {
         }
     }
 
-    /// `index`'s detached lane was attached again with no backfill: on a
-    /// sink that takes none (a reattach), it holds what is written from now
-    /// on. On any other sink the attach learned nothing of the index.
-    pub(super) fn attached_live_only(&self, index: &IndexName) {
-        if !self.options.backfill {
-            self.observer
-                .on_index_staged(&self.name, index, IndexStaging::LiveOnly);
-        }
+    /// `index`'s detached lane was attached again with no backfill asked,
+    /// and reports what its index is from here. On a sink that takes none (a
+    /// reattach) it holds what is written from now on. Any other sink is
+    /// asked whether it holds a complete snapshot: nothing the index read
+    /// before its detach is known to hold still.
+    pub(super) async fn attached_without_backfill(&self, index: &IndexName) -> Result<()> {
+        let found = if !self.options.backfill {
+            IndexStaging::LiveOnly
+        } else if matches!(self.sink.seeding(index).await?, sink::Seeding::Seeded) {
+            IndexStaging::Seeded
+        } else {
+            self.found_unseeded(index)
+        };
+        self.observer.on_index_staged(&self.name, index, found);
+        Ok(())
     }
 
     /// One outcome for every index of this sink, from what a staging
@@ -1997,7 +2004,7 @@ impl SinkEngine {
         // A stop that came while ensuring makes this staging ensure only too
         // (X21): nothing asked for, no restaging lane reopened.
         if self.stop.is_requested() {
-            let staging = self.staging(&seeded, &unensured, |_| IndexStaging::NotStaged);
+            let staging = self.staging(&seeded, &unensured, |index| self.found_unseeded(index));
             self.staged(started, &unensured, &staging);
             return Ok(());
         }

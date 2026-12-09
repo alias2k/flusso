@@ -162,11 +162,12 @@ fn a_backfilling_index_stays_backfilling_when_its_writes_go_unseen() {
     );
 }
 
-/// The review of #498, round 3, m1: a rebuild put back to detached (its lane
-/// writes what reads see again, with no seed) reads what it read before it
-/// read `rebuilding`.
+/// A rebuild put back to detached (its lane writes what reads see again,
+/// with no seed) reads no state remembered from before it read `rebuilding`
+/// (the review of #575, 4): the sink says nothing more of the index, and its
+/// lane's health shows it detached.
 #[test]
-fn a_rebuild_put_back_reads_what_it_read_before() {
+fn a_rebuild_put_back_reads_detached_not_what_it_read_before() {
     let (status, _) = status_over(&[primary()]);
     let observer = StatusObserver::new(Arc::clone(&status));
     observer.on_indexes_ensured(&primary(), 1);
@@ -179,7 +180,19 @@ fn a_rebuild_put_back_reads_what_it_read_before() {
     observer.on_index_writes_seen(&primary(), &users());
     assert_eq!(
         status.snapshot().indexes.get("users"),
-        Some(&IndexState::Seeded)
+        Some(&IndexState::Pending)
+    );
+    observer.on_lane_health(
+        &::stream::LaneKey::new(users(), primary()),
+        &engine::LaneHealth::Detached {
+            since: tokio::time::Instant::now(),
+            reason: "put back".to_owned(),
+            through: None,
+        },
+    );
+    assert_eq!(
+        status.snapshot().indexes.get("users"),
+        Some(&IndexState::Detached)
     );
 }
 
@@ -1720,7 +1733,7 @@ async fn the_status_reads_each_index_from_the_ingest_engine() {
 /// deployment's ingest: no `ingest.indexes` entry, no `GET
 /// /indexes/<name>/status` (which answers 404 for what `index_ingest` returns
 /// `None`), no reindex. The older `indexes.<name>` section keeps listing it,
-/// as it did before slice 7.
+/// as `disabled`, and no sink lists it (the review of #575, 1).
 #[tokio::test]
 async fn a_disabled_index_has_no_ingest_entry() {
     let sink = Arc::new(RecordingSink::seeded());
@@ -1749,9 +1762,15 @@ async fn a_disabled_index_has_no_ingest_entry() {
     );
     assert_eq!(entries, ["users"]);
     assert_eq!(status.index_names(), ["users"]);
+    let snapshot = status.snapshot();
+    assert_eq!(
+        snapshot.indexes.get("archive"),
+        Some(&IndexState::Disabled),
+        "the older indexes.<name> section lists it, as what the config says"
+    );
     assert!(
-        status.snapshot().indexes.contains_key("archive"),
-        "the older indexes.<name> section is unchanged"
+        !snapshot.sinks["primary"].indexes.contains_key("archive"),
+        "no sink maintains it, so none lists it"
     );
 }
 

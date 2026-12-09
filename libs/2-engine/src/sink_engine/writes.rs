@@ -4179,7 +4179,7 @@ impl<'a> Run<'a> {
                 // left would make a later reindex look outstanding.
                 Some((index, false, _)) => {
                     self.engine.forget_cut(&index);
-                    self.engine.attached_live_only(&index);
+                    self.engine.attached_without_backfill(&index).await?;
                 }
                 None => {}
             }

@@ -65,8 +65,11 @@ pub enum SinkPhase {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IndexState {
-    /// Its sink has not staged it: the sink is still starting, or set the
-    /// index aside (its lane reads `restaging`) and stages it again.
+    /// Its sink has not said what it found of it: the sink has not finished
+    /// its first staging, or the index's lane is staged again on its own
+    /// (it reads `restaging`: set aside by a staging, its target gone
+    /// mid-run) and that staging has not reported, or its rebuild was put
+    /// back and its lane not attached since.
     Pending,
     /// A snapshot is in flight for it.
     Backfilling,
@@ -86,6 +89,9 @@ pub enum IndexState {
     /// Its lane on the sink is detached: nothing of the index is written
     /// there until it is rebuilt or reattached.
     Detached,
+    /// The config disables it (`enabled = false`): no sink maintains it.
+    /// Only in the deployment's `indexes`, never in a sink's.
+    Disabled,
 }
 
 /// The live status of one deployment.
@@ -278,10 +284,8 @@ fn wall_clock(
 #[derive(Debug)]
 pub struct SinkStatus {
     phase: Mutex<SinkPhase>,
+    /// The indexes this sink maintains, each as the sink last reported it.
     indexes: Mutex<BTreeMap<IndexName, IndexState>>,
-    /// What each index read before it read `rebuilding`, for when its lane
-    /// writes what reads see again with no seed (a rebuild put back).
-    before_rebuilding: Mutex<BTreeMap<IndexName, IndexState>>,
     envelopes_applied: AtomicU64,
     batches: AtomicU64,
     documents_quarantined: AtomicU64,
@@ -300,7 +304,6 @@ impl SinkStatus {
                     .map(|index| (index.clone(), IndexState::Pending))
                     .collect(),
             ),
-            before_rebuilding: Mutex::new(BTreeMap::new()),
             envelopes_applied: AtomicU64::new(0),
             batches: AtomicU64::new(0),
             documents_quarantined: AtomicU64::new(0),
@@ -393,12 +396,20 @@ impl Status {
         }
     }
 
-    /// The indexes the ingest side builds: the enabled ones (slice 7). A
-    /// disabled index keeps its `indexes.<name>` entry and its place in each
-    /// sink's states, as before slice 7, but has no `ingest.indexes` entry,
+    /// The indexes the deployment maintains: the enabled ones. Every sink
+    /// tracks exactly these, and the ingest side builds them (slice 7). A
+    /// disabled index keeps its `indexes.<name>` entry, which reads
+    /// `disabled`, and has no entry in a sink's states or `ingest.indexes`,
     /// no per-index route or metric.
     pub fn with_ingest_indexes(mut self, indexes: impl IntoIterator<Item = IndexName>) -> Self {
         self.ingest = indexes.into_iter().collect();
+        for sink in self.sinks.values() {
+            *lock(&sink.indexes) = self
+                .ingest
+                .iter()
+                .map(|index| (index.clone(), IndexState::Pending))
+                .collect();
+        }
         self
     }
 
@@ -586,6 +597,18 @@ impl Status {
                     lanes.remove(lane);
                 }
             }
+        }
+        // A lane staged again on its own tells nothing of its index until
+        // that staging reports: what a staging found of it before is no
+        // longer known. `rebuilding` is not a staging's finding: the engine
+        // reports where it begins and ends (`mark_rebuilding`,
+        // `rebuilding_over`, a backfill asked, the seed).
+        if matches!(health, engine::LaneHealth::Restaging { .. })
+            && let Some(status) = self.sink(&lane.sink)
+            && let Some(shown) = lock(&status.indexes).get_mut(&lane.index)
+            && *shown != IndexState::Rebuilding
+        {
+            *shown = IndexState::Pending;
         }
         self.follow(&lane.sink);
     }
@@ -951,19 +974,9 @@ impl Status {
             Found::SetAside => IndexState::Pending,
             Found::Detached | Found::NotStaged => return,
         };
-        let mut map = lock(&status.indexes);
-        let Some(shown) = map.get_mut(index) else {
-            return;
-        };
-        let mut before = lock(&status.before_rebuilding);
-        if state == IndexState::Rebuilding {
-            if *shown != IndexState::Rebuilding {
-                before.insert(index.clone(), *shown);
-            }
-        } else {
-            before.remove(index);
+        if let Some(shown) = lock(&status.indexes).get_mut(index) {
+            *shown = state;
         }
-        *shown = state;
     }
 
     /// `index`'s lane on `sink` writes a copy reads don't see: it reads
@@ -971,41 +984,41 @@ impl Status {
     /// is put back ([`rebuilding_over`](Self::rebuilding_over)). A backfill
     /// already asked of it stays `backfilling`.
     pub(crate) fn mark_rebuilding(&self, sink: &SinkName, index: &IndexName) {
-        if let Some(status) = self.sink(sink) {
-            let mut map = lock(&status.indexes);
-            match map.get(index) {
-                Some(IndexState::Backfilling | IndexState::Rebuilding) => {}
-                before => {
-                    let before = before.cloned().unwrap_or(IndexState::Pending);
-                    lock(&status.before_rebuilding).insert(index.clone(), before);
-                    map.insert(index.clone(), IndexState::Rebuilding);
-                }
-            }
+        if let Some(status) = self.sink(sink)
+            && let Some(shown) = lock(&status.indexes).get_mut(index)
+            && *shown != IndexState::Backfilling
+        {
+            *shown = IndexState::Rebuilding;
         }
+        self.follow(sink);
     }
 
-    /// `index`'s lane on `sink` writes what reads see again: one that still
-    /// reads `rebuilding` reads what it read before.
+    /// `index`'s lane on `sink` writes what reads see again. With a seed,
+    /// the seed's own report follows. Without one the rebuild was put back
+    /// and the lane is taken detached: the sink says nothing more of the
+    /// index until the lane is attached again, so one that read `rebuilding`
+    /// reads `pending` under its lane's `detached`.
     pub(crate) fn rebuilding_over(&self, sink: &SinkName, index: &IndexName) {
-        if let Some(status) = self.sink(sink) {
-            let before = lock(&status.before_rebuilding).remove(index);
-            let mut map = lock(&status.indexes);
-            if map.get(index) == Some(&IndexState::Rebuilding) {
-                map.insert(index.clone(), before.unwrap_or(IndexState::Pending));
-            }
+        if let Some(status) = self.sink(sink)
+            && let Some(shown) = lock(&status.indexes).get_mut(index)
+            && *shown == IndexState::Rebuilding
+        {
+            *shown = IndexState::Pending;
         }
-        self.recompute_phase();
+        self.follow(sink);
     }
 
+    /// A backfill of `indexes` was asked of the ingest side for `sink`.
     pub(crate) fn mark_backfilling(&self, sink: &SinkName, indexes: &[IndexName]) {
         if let Some(status) = self.sink(sink) {
             let mut map = lock(&status.indexes);
             for index in indexes {
-                map.insert(index.clone(), IndexState::Backfilling);
+                if let Some(shown) = map.get_mut(index) {
+                    *shown = IndexState::Backfilling;
+                }
             }
-            *lock(&status.phase) = SinkPhase::Backfilling;
         }
-        self.recompute_phase();
+        self.follow(sink);
     }
 
     pub(crate) fn walk_recorded(&self, sink: &SinkName, index: &IndexName) {
@@ -1015,13 +1028,12 @@ impl Status {
     }
 
     pub(crate) fn mark_seeded(&self, sink: &SinkName, index: &IndexName) {
-        if let Some(status) = self.sink(sink) {
-            lock(&status.indexes).insert(index.clone(), IndexState::Seeded);
-            if self.following(sink, status) == SinkPhase::Live {
-                *lock(&status.phase) = SinkPhase::Live;
-            }
+        if let Some(status) = self.sink(sink)
+            && let Some(shown) = lock(&status.indexes).get_mut(index)
+        {
+            *shown = IndexState::Seeded;
         }
-        self.recompute_phase();
+        self.follow(sink);
     }
 
     pub(crate) fn mark_sink_failed(&self, sink: &SinkName) {
@@ -1239,7 +1251,11 @@ impl Status {
                 ]
                 .into_iter()
                 .find(|state| states.contains(state))
-                .unwrap_or(IndexState::Pending);
+                .unwrap_or(if self.tracks(index) {
+                    IndexState::Pending
+                } else {
+                    IndexState::Disabled
+                });
                 (index.as_ref().to_owned(), state)
             })
             .collect();
@@ -2711,6 +2727,169 @@ mod tests {
         assert_eq!(
             primary_reads(&status),
             (SinkPhase::Live, IndexState::Rebuilding, IndexState::Seeded)
+        );
+    }
+    fn restaging() -> engine::LaneHealth {
+        engine::LaneHealth::Restaging {
+            since: tokio::time::Instant::now(),
+            reason: "the index is gone".to_owned(),
+        }
+    }
+
+    /// The review of #575, 1: a disabled index is no sink's. It reads
+    /// `disabled`, a fact of the config, in the deployment's `indexes` and
+    /// has no entry in a sink's, where nothing would ever report it.
+    #[test]
+    fn a_disabled_index_reads_disabled_and_no_sink_tracks_it() {
+        use engine::Observer;
+        let archive = IndexName::try_new("archive").unwrap();
+        let status = Arc::new(
+            Status::new(
+                [archive.clone(), orders(), users()],
+                [sink("primary")],
+                Instant::now(),
+            )
+            .with_ingest_indexes([orders(), users()]),
+        );
+        let observer = crate::observer::StatusObserver::new(Arc::clone(&status));
+        let before = status.snapshot();
+        assert_eq!(before.indexes["archive"], IndexState::Disabled);
+        assert_eq!(before.indexes["users"], IndexState::Pending);
+        assert!(!before.sinks["primary"].indexes.contains_key("archive"));
+
+        observer.on_sink_started(
+            &sink("primary"),
+            &found(IndexStaging::Seeded, IndexStaging::Seeded),
+        );
+        observer.on_index_seeded(&sink("primary"), &archive);
+        observer.on_backfill_requested(&sink("primary"), std::slice::from_ref(&archive));
+        let after = status.snapshot();
+        assert_eq!(after.sinks["primary"].phase, SinkPhase::Live);
+        assert!(
+            !after.sinks["primary"]
+                .indexes
+                .values()
+                .any(|state| *state == IndexState::Pending),
+            "a staged sink holds no index nobody reported: {:?}",
+            after.sinks["primary"].indexes
+        );
+        assert!(!after.sinks["primary"].indexes.contains_key("archive"));
+        let json = serde_json::to_value(after).unwrap();
+        assert_eq!(json["indexes"]["archive"], "disabled");
+        assert_eq!(json["indexes"]["users"], "seeded");
+    }
+
+    /// The review of #575, 2: a lane staged again on its own (its target
+    /// went missing mid-run) says nothing of its index until that staging
+    /// reports. A backfill it cut no longer reads `backfilling`, nor holds
+    /// the sink's phase; a seeded index whose target is gone no longer reads
+    /// `seeded`.
+    #[test]
+    fn an_index_whose_lane_is_staged_again_reads_pending_until_that_staging_reports() {
+        use engine::Observer;
+        let (status, observer) = observed();
+        let primary = sink("primary");
+        observer.on_sink_started(
+            &primary,
+            &found(IndexStaging::Backfilling, IndexStaging::Seeded),
+        );
+        assert_eq!(primary_reads(&status).0, SinkPhase::Backfilling);
+
+        let users_lane = stream::LaneKey::new(users(), primary.clone());
+        observer.on_lane_health(&users_lane, &restaging());
+        assert_eq!(
+            primary_reads(&status),
+            (SinkPhase::Live, IndexState::Pending, IndexState::Seeded)
+        );
+        observer.on_lane_health(&users_lane, &engine::LaneHealth::Open);
+        assert_eq!(
+            primary_reads(&status),
+            (SinkPhase::Live, IndexState::Pending, IndexState::Seeded),
+            "a lane that opened without a report tells nothing of its index"
+        );
+        observer.on_backfill_requested(&primary, &[users()]);
+        observer.on_index_staged(&primary, &users(), IndexStaging::Backfilling);
+        assert_eq!(
+            primary_reads(&status),
+            (
+                SinkPhase::Backfilling,
+                IndexState::Backfilling,
+                IndexState::Seeded
+            )
+        );
+
+        let orders_lane = stream::LaneKey::new(orders(), primary.clone());
+        observer.on_lane_health(&orders_lane, &restaging());
+        assert_eq!(primary_reads(&status).2, IndexState::Pending);
+        observer.on_index_staged(&primary, &orders(), IndexStaging::Seeded);
+        assert_eq!(primary_reads(&status).2, IndexState::Seeded);
+
+        observer.on_index_writes_unseen(&primary, &orders());
+        observer.on_lane_health(&orders_lane, &restaging());
+        assert_eq!(
+            primary_reads(&status).2,
+            IndexState::Rebuilding,
+            "the engine says where a rebuild ends, a lane staged again does not"
+        );
+    }
+
+    /// The review of #575, 4: nothing is remembered to show later. A staging
+    /// that finds a rebuild where a backfill was shown reads `rebuilding`,
+    /// and the rebuild put back reads `pending` with the sink `live`, never
+    /// the `backfilling` the staging said is no longer asked.
+    #[test]
+    fn a_rebuild_put_back_never_reads_a_state_shown_before_it() {
+        use engine::Observer;
+        let (status, observer) = observed();
+        let primary = sink("primary");
+        observer.on_sink_started(
+            &primary,
+            &found(IndexStaging::Backfilling, IndexStaging::Seeded),
+        );
+        observer.on_sink_started(
+            &primary,
+            &found(IndexStaging::Rebuilding, IndexStaging::Seeded),
+        );
+        assert_eq!(
+            primary_reads(&status),
+            (SinkPhase::Live, IndexState::Rebuilding, IndexState::Seeded)
+        );
+        observer.on_index_writes_seen(&primary, &users());
+        assert_eq!(
+            primary_reads(&status),
+            (SinkPhase::Live, IndexState::Pending, IndexState::Seeded)
+        );
+        observer.on_lane_health(&stream::LaneKey::new(users(), primary.clone()), &detached());
+        assert_eq!(primary_reads(&status).1, IndexState::Detached);
+    }
+
+    /// A backfill asked while the sink still stages changes the index, not
+    /// the sink's phase: the sink follows its lanes only once it has staged.
+    #[test]
+    fn a_backfill_asked_during_a_staging_does_not_start_the_sink() {
+        use engine::Observer;
+        let (status, observer) = observed();
+        let primary = sink("primary");
+        observer.on_backfill_requested(&primary, &[users()]);
+        assert_eq!(
+            primary_reads(&status),
+            (
+                SinkPhase::Starting,
+                IndexState::Backfilling,
+                IndexState::Pending
+            )
+        );
+        observer.on_sink_started(
+            &primary,
+            &found(IndexStaging::Backfilling, IndexStaging::Seeded),
+        );
+        assert_eq!(primary_reads(&status).0, SinkPhase::Backfilling);
+        observer.on_engine_error(&engine::EngineId::Sink(primary.clone()), "down");
+        observer.on_index_seeded(&primary, &users());
+        assert_eq!(
+            primary_reads(&status).0,
+            SinkPhase::Failed,
+            "a seed reported by a failed sink does not start it"
         );
     }
 }

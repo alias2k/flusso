@@ -892,3 +892,89 @@ async fn an_index_staged_on_its_own_reports_what_it_found() {
         ]
     );
 }
+
+/// The review of #575, 5: a stop that comes while a staging ensures cuts it
+/// short after the sink was asked. It reports what it found of the indexes
+/// it reached, seeded or unseeded with no backfill asked, and sets the rest
+/// aside; none reads as not staged.
+#[tokio::test(start_paused = true)]
+async fn a_staging_a_stop_cuts_short_reports_what_it_had_found() {
+    let (staged, stagings) = observed(staged(
+        SlowSink::seeded((0..INDEXES).filter(|i| *i != 1).map(name)),
+        INDEXES,
+    ));
+    let stop = Stop::new();
+    let engine = staged.engine.with_stop(stop.clone());
+    let asked = tokio::spawn(async move {
+        tokio::time::sleep(CALL / 2).await;
+        stop.request();
+    });
+    engine.stage(Continuity::Resumed).await.unwrap();
+    asked.await.unwrap();
+
+    let reached = |i: usize| {
+        staged
+            .sink
+            .calls_for(&name(i))
+            .contains(&"seeded?".to_owned())
+    };
+    assert!(reached(1), "the unseeded index was reached before the stop");
+    assert!((0..INDEXES).any(|i| !reached(i)), "the stop cut it short");
+    assert_eq!(
+        stagings.last(),
+        each(|i| match i {
+            i if !reached(i) => IndexStaging::SetAside,
+            1 => IndexStaging::Unseeded,
+            _ => IndexStaging::Seeded,
+        })
+    );
+    assert!(
+        requests(&staged.stream).await.is_empty(),
+        "no backfill is asked under the stop"
+    );
+}
+
+/// The review of #575, 7: a lane whose target went missing is staged again
+/// by `restage`, which reports what it found: still seeded, a backfill
+/// asked for an index found unseeded, a backfill cut and asked again, and
+/// under the stop an unseeded index with nothing asked.
+#[tokio::test(start_paused = true)]
+async fn a_restage_reports_what_it_found_of_its_index() {
+    let (staged, stagings) = observed(staged(
+        SlowSink::seeded((0..INDEXES).filter(|i| ![3, 4].contains(i)).map(name)),
+        INDEXES,
+    ));
+    let stop = Stop::new();
+    let engine = staged.engine.with_stop(stop.clone());
+    let index = |i: usize| IndexName::try_new(name(i)).unwrap();
+    engine.stage(Continuity::Resumed).await.unwrap();
+    assert_eq!(
+        requests(&staged.stream).await,
+        [vec![name(3), name(4)]],
+        "the first staging asks for the two unseeded indexes"
+    );
+
+    engine.restage(&index(0)).await.unwrap();
+    staged.sink.seeded.lock().unwrap().remove(&name(1));
+    engine.restage(&index(1)).await.unwrap();
+    assert_eq!(requests(&staged.stream).await, [vec![name(1)]]);
+    engine.restage(&index(3)).await.unwrap();
+    assert_eq!(
+        requests(&staged.stream).await,
+        [vec![name(3)]],
+        "a restage cuts the backfill asked for the old target and asks again"
+    );
+    stop.request();
+    engine.restage(&index(4)).await.unwrap();
+    assert!(requests(&staged.stream).await.is_empty());
+
+    assert_eq!(
+        stagings.alone(),
+        [
+            (name(0), IndexStaging::Seeded),
+            (name(1), IndexStaging::Backfilling),
+            (name(3), IndexStaging::Backfilling),
+            (name(4), IndexStaging::Unseeded),
+        ]
+    );
+}

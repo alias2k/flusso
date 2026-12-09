@@ -418,7 +418,9 @@ pub trait Observer: std::fmt::Debug + Send + Sync {
 
     /// `index`'s lane on `sink` writes the copy reads see again, after an
     /// [`on_index_writes_unseen`](Self::on_index_writes_unseen): its rebuild
-    /// seeded, or put back onto the generation reads see.
+    /// seeded ([`on_index_seeded`](Self::on_index_seeded) follows), or put
+    /// back onto the generation reads see, after which its lane is reported
+    /// detached. It says the rebuild ended, not what the index is now.
     fn on_index_writes_seen(&self, sink: &SinkName, index: &IndexName) {
         let _ = (sink, index);
     }

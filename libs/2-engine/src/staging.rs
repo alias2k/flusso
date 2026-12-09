@@ -38,9 +38,10 @@ pub enum IndexStaging {
     /// Unseeded, its lane writing a copy reads don't see, and no backfill of
     /// it asked: a rebuild under way that this staging doesn't backfill.
     Rebuilding,
-    /// Unseeded on a sink that can be backfilled, and no backfill of it
-    /// asked: `--skip-backfill`, a staging under the stop, or a rebuild over
-    /// a gap that waits for the slot.
+    /// Found unseeded on a sink that can be backfilled, and no backfill of
+    /// it asked: `--skip-backfill`, a staging a stop cut short after it had
+    /// asked the sink, a lane staged again on its own under the stop, or a
+    /// rebuild over a gap that waits for the slot.
     Unseeded,
     /// The sink takes no backfill (`backfill = false`): it is never asked
     /// whether it holds a snapshot, and holds what is written from now on.
@@ -52,8 +53,9 @@ pub enum IndexStaging {
     /// [`LaneHealth::Restaging`](crate::LaneHealth::Restaging) and staged
     /// again on its own, which reports what it finds.
     SetAside,
-    /// This staging learned nothing of it: one under the stop, which ensures
-    /// and asks nothing, or never reached it.
+    /// Ensured, and the sink was not asked whether it is seeded: a staging
+    /// begun under the stop, which asks nothing. It learned nothing of the
+    /// index's state.
     NotStaged,
 }
 
