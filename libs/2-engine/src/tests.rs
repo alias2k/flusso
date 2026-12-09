@@ -1522,7 +1522,7 @@ impl Observer for RecordingObserver {
             .push(format!("built {}", stats.documents));
     }
 
-    fn on_sink_started(&self, sink: &SinkName) {
+    fn on_sink_started(&self, sink: &SinkName, _: &crate::SinkStaging) {
         self.events
             .lock()
             .unwrap()

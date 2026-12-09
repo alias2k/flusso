@@ -10,6 +10,7 @@ mod policy;
 mod progress;
 mod rereads;
 mod sink_engine;
+mod staging;
 mod stop;
 
 #[cfg(test)]
@@ -30,4 +31,5 @@ pub use rereads::{CapturePositions, Reread, RereadListener, Rereads, SourcePosit
 pub use sink_engine::{
     LaneHealth, ParkReason, ProbeOutcome, ReattachVerdict, Reply, SinkControl, SinkEngine,
 };
+pub use staging::{IndexStaging, SinkStaging};
 pub use stop::{Stop, drain_lanes};

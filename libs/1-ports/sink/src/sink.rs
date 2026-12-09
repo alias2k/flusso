@@ -234,9 +234,10 @@ pub struct RejectedDocument {
 /// engine honors regardless of adapter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SinkOptions {
-    /// Whether the sink is ever backfilled. `false` makes the sink engine treat
-    /// every index as seeded from the start, so the sink only ever receives
-    /// live changes — the opt-out for a stateless sink beside a stateful one.
+    /// Whether the sink is ever backfilled. `false` makes the sink engine ask
+    /// for no backfill and never ask whether an index is seeded, so the sink
+    /// only ever receives live changes: the opt-out for a stateless sink
+    /// beside a stateful one.
     pub backfill: bool,
 }
 

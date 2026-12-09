@@ -100,7 +100,11 @@ async fn serve_staged(
     );
     let observer = daemon::FenceObserver::new(fence.clone());
     events(&observer);
-    daemon::Observer::on_sink_started(&observer, &primary);
+    daemon::Observer::on_sink_started(
+        &observer,
+        &primary,
+        &daemon::SinkStaging::of([], |_| daemon::IndexStaging::NotStaged),
+    );
     let state = PublicState {
         status: Arc::new(Status::new([], [primary.clone()], Instant::now())),
         registry: None,

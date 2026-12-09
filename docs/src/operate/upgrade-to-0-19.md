@@ -476,9 +476,10 @@ Every other failure with one index restarts the ingest engine, as in 0.18. The w
 - **A reindex rebuilds a detached index** on a sink that can backfill.
 - **`flusso reattach <index> --sink <name> --accept-gap`**, new, with `POST /indexes/<name>/reattach`: reattaches one on a `backfill = false` sink, leaving a gap ([CLI](../reference/cli.md#reattach)).
 - **`flusso_lane_parked`** has no series for a detached lane.
-- **`rebuilding`**, a new index state in `/status` `indexes` and `sinks.<sink>.indexes`, beside `pending`, `backfilling` and `seeded`: a reindex whose staging is retried after it created the new generation (it read `seeded` before), or one left by a start with `--skip-backfill` ([the states](../reference/http.md#get-status)).
+- **`rebuilding`**, a new index state in `/status` `indexes` and `sinks.<sink>.indexes`, beside `pending`, `backfilling` and `seeded`: a reindex whose staging is retried after it created the new generation (it read `seeded` before), or one left by a start with `--skip-backfill` ([the states](../reference/http.md#index-states)).
+- **From 0.19.4, `unseeded`, `live_only`, `detached` and `disabled`**, four more index states there, and each index reads what its sink found of it (breaking for tooling that reads the states): [Index states say what each sink found](upgrade-to-0-20.md#index-states-say-what-each-sink-found).
 
-**Who is affected.** Nobody without detach records, except a sink switched to `backfill = false` before a reindex on it swapped. Tooling that matches `/status` index states should expect `rebuilding`. **What to do.** Nothing; the runbook is [Bring back a detached index](detached-index.md).
+**Who is affected.** Nobody without detach records, except a sink switched to `backfill = false` before a reindex on it swapped. Tooling that matches `/status` index states should expect `rebuilding`, and from 0.19.4 the four states above. **What to do.** Nothing; the runbook is [Bring back a detached index](detached-index.md).
 
 ## A reindex can be refused
 
