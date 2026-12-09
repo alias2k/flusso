@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use engine::{BuildStats, CommitStats};
+use engine::{BuildStats, CommitStats, IndexStaging};
 use futures::StreamExt;
 use futures::stream::{self, BoxStream};
 use kernel::{
@@ -29,6 +29,11 @@ fn users() -> IndexName {
 
 fn primary() -> SinkName {
     SinkName::try_new("primary").unwrap()
+}
+
+/// What a staging of a sink over `users` alone reports when it found `users`.
+fn found(users_found: IndexStaging) -> engine::SinkStaging {
+    engine::SinkStaging::of([&users()], |_| users_found)
 }
 
 fn commit(envelopes: usize) -> CommitStats {
@@ -73,7 +78,7 @@ fn a_detached_lane_or_a_gap_leaves_the_deployment_ready() {
     let (status, _progress) = status_over(&[primary()]);
     let observer = StatusObserver::new(Arc::clone(&status));
     observer.on_indexes_ensured(&primary(), 1);
-    observer.on_sink_started(&primary());
+    observer.on_sink_started(&primary(), &found(IndexStaging::Seeded));
     observer.on_live_started();
     assert!(status.is_ready());
     let lane = ::stream::LaneKey::new(users(), primary());
@@ -114,7 +119,7 @@ fn an_index_rebuilt_with_no_backfill_reads_rebuilding() {
         "the fence alone hears a rebuild announced before the marker moved"
     );
     observer.on_index_writes_unseen(&primary(), &users());
-    observer.on_sink_started(&primary());
+    observer.on_sink_started(&primary(), &found(IndexStaging::Rebuilding));
     observer.on_live_started();
     let snap = status.snapshot();
     assert_eq!(snap.indexes.get("users"), Some(&IndexState::Rebuilding));
@@ -157,11 +162,12 @@ fn a_backfilling_index_stays_backfilling_when_its_writes_go_unseen() {
     );
 }
 
-/// The review of #498, round 3, m1: a rebuild put back to detached (its lane
-/// writes what reads see again, with no seed) reads what it read before it
-/// read `rebuilding`.
+/// A rebuild put back to detached (its lane writes what reads see again,
+/// with no seed) reads no state remembered from before it read `rebuilding`
+/// (the review of #575, 4): the sink says nothing more of the index, and its
+/// lane's health shows it detached.
 #[test]
-fn a_rebuild_put_back_reads_what_it_read_before() {
+fn a_rebuild_put_back_reads_detached_not_what_it_read_before() {
     let (status, _) = status_over(&[primary()]);
     let observer = StatusObserver::new(Arc::clone(&status));
     observer.on_indexes_ensured(&primary(), 1);
@@ -174,7 +180,19 @@ fn a_rebuild_put_back_reads_what_it_read_before() {
     observer.on_index_writes_seen(&primary(), &users());
     assert_eq!(
         status.snapshot().indexes.get("users"),
-        Some(&IndexState::Seeded)
+        Some(&IndexState::Pending)
+    );
+    observer.on_lane_health(
+        &::stream::LaneKey::new(users(), primary()),
+        &engine::LaneHealth::Detached {
+            since: tokio::time::Instant::now(),
+            reason: "put back".to_owned(),
+            through: None,
+        },
+    );
+    assert_eq!(
+        status.snapshot().indexes.get("users"),
+        Some(&IndexState::Detached)
     );
 }
 
@@ -193,7 +211,7 @@ fn observer_drives_status_through_its_lifecycle() {
     // The sink engine stages: ensures its index, requests a backfill, follows.
     observer.on_indexes_ensured(&primary(), 1);
     observer.on_backfill_requested(&primary(), &[users()]);
-    observer.on_sink_started(&primary());
+    observer.on_sink_started(&primary(), &found(IndexStaging::Backfilling));
     observer.on_live_started();
     let snap = status.snapshot();
     assert_eq!(snap.phase, Phase::Backfilling);
@@ -394,16 +412,16 @@ fn status_tracks_each_sink_separately() {
     let observer = StatusObserver::new(Arc::clone(&status));
 
     // `audit` never backfills (`backfill = false`); `primary` seeds.
-    observer.on_sink_started(&audit);
+    observer.on_sink_started(&audit, &found(IndexStaging::LiveOnly));
     observer.on_backfill_requested(&primary(), &[users()]);
-    observer.on_sink_started(&primary());
+    observer.on_sink_started(&primary(), &found(IndexStaging::Backfilling));
     observer.on_live_started();
     let snap = status.snapshot();
     assert_eq!(snap.phase, Phase::Backfilling);
     assert_eq!(snap.sinks["audit"].phase, SinkPhase::Live);
     assert_eq!(
         snap.sinks["audit"].indexes.get("users"),
-        Some(&IndexState::Seeded)
+        Some(&IndexState::LiveOnly)
     );
     assert_eq!(snap.indexes.get("users"), Some(&IndexState::Backfilling));
 
@@ -451,7 +469,7 @@ fn status_tracks_each_sink_separately() {
         !status.is_ready(),
         "the failed sink still holds readiness back"
     );
-    observer.on_sink_started(&primary());
+    observer.on_sink_started(&primary(), &found(IndexStaging::NotStaged));
     assert!(status.is_ready());
 
     observer.on_engine_stopped(&EngineId::Ingest);
@@ -1396,6 +1414,8 @@ mod backoff;
 mod budget;
 mod committed;
 mod lanes;
+mod partly_seeded;
+mod restaged;
 mod roots;
 mod seed_blocked;
 mod staging;
@@ -1714,7 +1734,7 @@ async fn the_status_reads_each_index_from_the_ingest_engine() {
 /// deployment's ingest: no `ingest.indexes` entry, no `GET
 /// /indexes/<name>/status` (which answers 404 for what `index_ingest` returns
 /// `None`), no reindex. The older `indexes.<name>` section keeps listing it,
-/// as it did before slice 7.
+/// as `disabled`, and no sink lists it (the review of #575, 1).
 #[tokio::test]
 async fn a_disabled_index_has_no_ingest_entry() {
     let sink = Arc::new(RecordingSink::seeded());
@@ -1743,9 +1763,15 @@ async fn a_disabled_index_has_no_ingest_entry() {
     );
     assert_eq!(entries, ["users"]);
     assert_eq!(status.index_names(), ["users"]);
+    let snapshot = status.snapshot();
+    assert_eq!(
+        snapshot.indexes.get("archive"),
+        Some(&IndexState::Disabled),
+        "the older indexes.<name> section lists it, as what the config says"
+    );
     assert!(
-        status.snapshot().indexes.contains_key("archive"),
-        "the older indexes.<name> section is unchanged"
+        !snapshot.sinks["primary"].indexes.contains_key("archive"),
+        "no sink maintains it, so none lists it"
     );
 }
 

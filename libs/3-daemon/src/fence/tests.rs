@@ -196,6 +196,11 @@ impl Rig {
     }
 }
 
+/// A staging's report, which the fence does not read.
+fn staged() -> engine::SinkStaging {
+    engine::SinkStaging::of([], |_| engine::IndexStaging::NotStaged)
+}
+
 /// A fence over the `users` index of `sinks`, every sink staged.
 fn fence(sinks: &[&str]) -> Rig {
     fence_over(&["users"], sinks)
@@ -205,7 +210,7 @@ fn fence(sinks: &[&str]) -> Rig {
 fn fence_over(indexes: &[&str], sinks: &[&str]) -> Rig {
     let rig = fence_unstaged(indexes, sinks);
     for on in sinks {
-        rig.observer.on_sink_started(&sink(on));
+        rig.observer.on_sink_started(&sink(on), &staged());
     }
     rig
 }
@@ -799,7 +804,7 @@ async fn a_rebuild_after_a_fresh_source_vouches_for_nothing() {
     let observer = FenceObserver::new(fence.clone());
     observer.on_index_rebuilding(&sink("primary"), &index("users"));
     observer.on_backfill_requested(&sink("primary"), &[index("users")]);
-    observer.on_sink_started(&sink("primary"));
+    observer.on_sink_started(&sink("primary"), &staged());
     source.idle_to(40);
 
     assert_eq!(
@@ -906,7 +911,7 @@ async fn a_lane_is_vouched_for_once_its_sink_staged_it() {
     );
 
     observer.on_backfill_requested(&sink("primary"), &[index("orders")]);
-    observer.on_sink_started(&sink("primary"));
+    observer.on_sink_started(&sink("primary"), &staged());
     assert_eq!(
         fence
             .wait(&on_indexes("30", FenceLevel::Applied, &["users"]))
@@ -1076,7 +1081,7 @@ async fn a_lane_detached_before_the_start_answers_detached_at_once() {
     let rig = fence_unstaged(&["users", "orders"], &["primary"]);
     rig.observer.on_lane_health(&lane("primary"), &detached());
     rig.progress.detach(&lane("primary"));
-    rig.observer.on_sink_started(&sink("primary"));
+    rig.observer.on_sink_started(&sink("primary"), &staged());
     rig.source.close();
     assert_eq!(
         rig.fence
@@ -1088,7 +1093,7 @@ async fn a_lane_detached_before_the_start_answers_detached_at_once() {
     let rig = fence_unstaged(&["users", "orders"], &["primary"]);
     rig.observer.on_lane_health(&lane("primary"), &detached());
     rig.progress.detach(&lane("primary"));
-    rig.observer.on_sink_started(&sink("primary"));
+    rig.observer.on_sink_started(&sink("primary"), &staged());
     let orders = LaneKey::new(index("orders"), sink("primary"));
     let change = rig.source.emit(20);
     rig.progress
@@ -1374,7 +1379,7 @@ async fn a_reattached_lane_vouches_only_from_its_attach() {
     let rig = fence_unstaged(&["users"], &["primary"]);
     rig.observer
         .on_lane_gaps(&lane("primary"), &[gap(Some("10"), Some("20"))]);
-    rig.observer.on_sink_started(&sink("primary"));
+    rig.observer.on_sink_started(&sink("primary"), &staged());
     let change = rig.source.emit(40);
     rig.route(change);
     rig.applied("primary", change);
@@ -1676,7 +1681,7 @@ async fn a_stream_opened_past_the_counted_openings_vouches_for_nothing() {
     let at = rig.source.emit(10);
     rig.route(at);
     rig.applied("primary", at);
-    rig.observer.on_sink_started(&sink("primary"));
+    rig.observer.on_sink_started(&sink("primary"), &staged());
     let source = Arc::clone(&rig.source);
     let _stream = rereads.open(source.live()).await.unwrap();
     rereads.read(&lane("primary"), rereads.read_begins());
@@ -2224,7 +2229,7 @@ fn left_out() -> engine::LaneHealth {
 async fn a_lane_its_start_left_out_vouches_for_nothing_until_its_own_staging() {
     let rig = fence_unstaged(&["users"], &["primary"]);
     rig.observer.on_lane_health(&lane("primary"), &left_out());
-    rig.observer.on_sink_started(&sink("primary"));
+    rig.observer.on_sink_started(&sink("primary"), &staged());
     rig.source.idle_to(40);
     assert_eq!(
         rig.fence
@@ -2262,8 +2267,8 @@ async fn a_lane_its_start_left_out_vouches_for_nothing_until_its_own_staging() {
 async fn a_lane_its_start_left_out_is_served_once_its_staging_opens_it() {
     let rig = fence_unstaged(&["users"], &["primary"]);
     rig.observer.on_lane_health(&lane("primary"), &left_out());
-    rig.observer.on_sink_started(&sink("primary"));
-    rig.observer.on_sink_started(&sink("primary"));
+    rig.observer.on_sink_started(&sink("primary"), &staged());
+    rig.observer.on_sink_started(&sink("primary"), &staged());
     rig.source.idle_to(40);
     rig.observer
         .on_lane_health(&lane("primary"), &engine::LaneHealth::Open);
@@ -2281,7 +2286,7 @@ async fn a_lane_its_start_left_out_is_served_once_its_staging_opens_it() {
 async fn a_served_lane_staged_again_keeps_serving() {
     let rig = fence(&["primary"]);
     rig.observer.on_lane_health(&lane("primary"), &left_out());
-    rig.observer.on_sink_started(&sink("primary"));
+    rig.observer.on_sink_started(&sink("primary"), &staged());
     rig.source.idle_to(40);
     assert_eq!(
         rig.fence
@@ -2300,7 +2305,7 @@ async fn a_served_lane_staged_again_keeps_serving() {
 async fn a_restaging_report_after_the_sink_started_breaks_the_contract_and_vouches() {
     let rig = fence_unstaged(&["users"], &["primary"]);
     let gate = unread(&rig).await;
-    rig.observer.on_sink_started(&sink("primary"));
+    rig.observer.on_sink_started(&sink("primary"), &staged());
     rig.observer.on_lane_health(&lane("primary"), &left_out());
     rig.source.idle_to(40);
     let rereads = gate.inner.rereads.get().unwrap();
