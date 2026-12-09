@@ -198,6 +198,12 @@ jobs:
             echo "</ul>"
           } > site/schemas/index.html
 
+      # A schema naming a definition it does not hold is refused whole by
+      # taplo (issue #566). Releases already published that way are listed in
+      # the script and only warn; any other fails here, before the deploy.
+      - name: Check every published config schema loads
+        run: python3 .github/scripts/check-published-schemas.py site/schemas
+
       - uses: actions/configure-pages@v6
         with:
           enablement: true

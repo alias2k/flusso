@@ -182,7 +182,7 @@ class Graph(unittest.TestCase):
 
     def test_a_kernel_change_affects_every_crate_that_builds_on_it(self) -> None:
         affected = classify(m("libs/0-kernel/src/lib.rs")).affected
-        self.assertEqual(set(workspace().members) - affected, {"flusso-bench", "flusso-test-postgres"})
+        self.assertEqual(set(workspace().members) - affected, {"flusso-bench", "flusso-schema-check", "flusso-test-postgres"})
 
     def test_a_query_change_affects_the_query_train_and_what_reads_through_it(self) -> None:
         affected = classify(m("sdk/query/src/lib.rs")).affected

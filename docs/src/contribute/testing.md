@@ -171,11 +171,43 @@ git checkout libs/2-adapters/source-postgres/benches/fixtures/pgoutput.bin   # r
 
 - **Env-var tests are process-isolated.** The adapters' `config_env` tests mutate the override variables (`SOURCE_POSTGRES_CONNECTION_URL`, `<SINK>_OPENSEARCH_*`); nextest gives each test a process, and each test touches only variables named after its own sink. Under plain `cargo test` the Postgres one is a single sequential test for that reason.
 - **Format freeze.** `golden_lock.rs` and `compat.rs`; see [The config layer](config-layer.md#the-freeze).
-- **Generated artifacts.** A CLI unit test regenerates the `flusso.toml` editor schema and the adapters' Reference tables and fails when the committed copies differ; `just schema-gen` refreshes them. The derive's own error messages are pinned with trybuild in `libs/0-kernel/derive/tests/ui/`.
+- **Generated artifacts.** A CLI unit test regenerates the `flusso.toml` editor schema and the adapters' Reference tables and fails when the committed copies differ; `just schema-gen` refreshes them. What the schemas decide is checked apart: see [The editor schemas](#the-editor-schemas). The derive's own error messages are pinned with trybuild in `libs/0-kernel/derive/tests/ui/`.
 - **Fuzzing.** The one target drives the crate-private pgoutput decoder through the `fuzzing` feature. Contract: never panic on arbitrary bytes; `Err` is correct. Needs nightly and `cargo-fuzz`.
 - **Agent docs paths.** `apps/cli/tests/agent_docs_paths.rs` asserts every repo path named under `plugin/**` and `.claude/commands/**` exists.
 - **Designer.** A proptest round-trip (`apps/design/tests/roundtrip.rs`: random `IndexSchema` through codegen, parse, convert, identity) plus the CI job: Prettier, type-aware ESLint, an i18n completeness check, and a dist-drift guard that the committed SPA matches a fresh build.
 - **Trybuild UI tests** in `flusso-query-derive` compare exact compiler diagnostics, which is why `rust-toolchain.toml` pins the channel. Re-bless after a bump with `TRYBUILD=overwrite cargo test -p flusso-query-derive`.
+
+## The editor schemas
+
+Two schemas give editors completion and errors: `libs/1-config/config.schema.json` for `flusso.toml` (generated from the adapters' config structs) and `libs/1-config/index.schema.yml` for `*.schema.yml` (written by hand). An editor trusts them, so each must agree with what flusso loads. Two suites hold that, one per schema, over the shared `dev/schema-check` crate (`flusso-schema-check`, unpublished, a dev-dependency only):
+
+| Schema | Suite | Run it |
+| --- | --- | --- |
+| `config.schema.json` | `apps/cli/src/commands/schema_cmd/suite.rs` (beside the adapter registry) | `cargo nextest run -p flusso-cli -E 'test(~schema_cmd::suite::)'` |
+| `index.schema.yml` | `libs/1-config/tests/index_schema.rs` | `cargo nextest run -p flusso-config -E 'binary(index_schema)'` |
+
+Both take seconds and need no Docker. Each checks the same things:
+
+- **The schema loads.** It is valid draft-07, every `$ref` resolves inside it, and every `default` and example passes the sub-schema it sits in.
+- **It refuses nothing flusso accepts.** The suite walks the repository for every `.toml` (or `.yml`) file and every `toml` (or `yaml`) block in a Markdown file, keeps the ones flusso loads, and requires the schema to pass each. A file flusso refuses is no config and is skipped. The suite prints how many it kept and fails on none.
+- **It refuses what flusso refuses.** Every accepted document is changed in one place at a time: an unknown key at each level, each key removed, each value given another JSON type, an unknown `type` or enum token, a name in capitals or padded with spaces, a key that belongs to another field kind. flusso's verdict on the result is compared with the schema's.
+- **Every option is in it.** Each field of each adapter's config struct, and of each per-index options struct, is a property of the schema, and a secret passes as a literal and as `{ env = "VAR" }`. (`schema_drift.rs` does the same for the index schema's enumerated sets.)
+
+A mutation the two disagree on fails the test, with one exception each way, both listed in the suite with a reason:
+
+- `GAPS`: flusso refuses, the schema accepts. For a rule a schema states badly or not at all, such as a comparison between two numbers. An unknown key, a wrong type and a missing key are never listed: fix the schema.
+- `QUIRKS`: flusso loads, the schema refuses, and the schema is right. For input flusso reads by accident of its parser.
+
+An entry that matches nothing fails too, so neither list keeps a stale line. A property no accepted document sets has nothing to mutate, and the suite fails naming it: add it to a fixture (`apps/cli/tests/fixtures/schema/every-option.toml` for `flusso.toml`).
+
+When a suite fails, fix the schema: the generator (`schema_cmd.rs`), the doc comment or attribute on the adapter's struct, a kernel type's `JsonSchema` impl, or `index.schema.yml`. The file formats are frozen, so the loader isn't the thing to change. `SCHEMA_CHECK_SHOW_ALL=1` prints every disagreement instead of the first few.
+
+Two checks sit outside the suites:
+
+- **taplo.** The test parts export the accepted configs (`FLUSSO_SCHEMA_CORPUS_DIR`) and `.github/scripts/check-taplo.sh` lints them with a pinned `@taplo/cli` and the committed schema, then requires taplo to refuse a config with a made-up sink option. taplo refuses every file under a schema it can't load, which no Rust validator shows. The index schema has no such step: `yaml-language-server` has no lint command, only the editor protocol.
+- **Published copies.** `pages.yml` runs `.github/scripts/check-published-schemas.py` over the schema tree before it deploys: a release whose `config.schema.json` names a definition it doesn't hold fails the deploy. The releases published that way before the check (0.16.0 to 0.19.2) are listed in the script and only warn; they stay as their tags have them.
+
+A docs-only change doesn't run the suites, so a snippet the schema refuses is caught by the next change that builds `flusso-cli` or `flusso-config`.
 
 ## Alert rules and the chart
 

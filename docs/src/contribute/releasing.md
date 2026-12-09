@@ -37,7 +37,7 @@ To try it first, tick `dry-run`: the same run with nothing merged, tagged or upl
 
 The groups are `release-groups.toml`. A group's crates share one version and publish together; the groups share `major.minor` and patch on their own. Each crate owns its `version`; there's no shared `[workspace.package] version`. The derive is exact-pinned by `flusso-query` (`=x.y.z`), serde-style.
 
-`dev/search-api`, `dev/query-e2e`, `dev/query-manual`, `dev/bench` and `dev/test-postgres` are `publish = false` and in no group. The published crates take `dev/test-postgres` as a path-only dev-dependency, which `cargo publish` drops. The pre-0.16 names (`flusso-schema-core` and the rest) stay on crates.io at their last release; `scripts/tombstone-crates.sh` publishes a final pointer README under each (by hand, with a token).
+`dev/search-api`, `dev/query-e2e`, `dev/query-manual`, `dev/bench`, `dev/test-postgres` and `dev/schema-check` are `publish = false` and in no group. The published crates take `dev/test-postgres` and `dev/schema-check` as path-only dev-dependencies, which `cargo publish` drops. The pre-0.16 names (`flusso-schema-core` and the rest) stay on crates.io at their last release; `scripts/tombstone-crates.sh` publishes a final pointer README under each (by hand, with a token).
 
 ## The version rules
 
