@@ -257,3 +257,62 @@ fn a_mutated_index_schema_gets_the_verdict_flusso_gives_it() {
          libs/1-config/tests/fixtures/:\n{uncovered:#?}"
     );
 }
+
+/// Every name the pattern at `definition` and `loads` disagree on, among one
+/// of every character at the start, inside and at the end of a name, and
+/// names at the length cap.
+fn pattern_disagreements(definition: &str, loads: &dyn Fn(String) -> bool) -> Vec<String> {
+    let schema = schema();
+    let pointer = format!("/definitions/{definition}");
+    let positions = |c: char| [format!("{c}a"), format!("a{c}a"), format!("a{c}")];
+    (0..=u32::from(char::MAX))
+        .filter_map(char::from_u32)
+        .flat_map(positions)
+        .chain([
+            String::new(),
+            "a".repeat(63),
+            "a".repeat(64),
+            format!(" {} ", "A".repeat(63)),
+            "a1".to_owned(),
+            "1a".to_owned(),
+        ])
+        .filter(|name| {
+            let passes = schema
+                .accepts_at(&pointer, &json!(name))
+                .expect("the definition compiles");
+            passes != loads(name.clone())
+        })
+        .map(|name| format!("{name:?}"))
+        .collect()
+}
+
+#[test]
+fn the_identifier_pattern_accepts_exactly_the_names_the_loader_accepts() {
+    use kernel::DatabaseSchema;
+    use kernel::common::{ColumnName, TableName};
+
+    for definition in ["pg_identifier", "optional_pg_identifier", "column_name"] {
+        let disagreements = pattern_disagreements(definition, &|name| {
+            let column = ColumnName::try_new(name.clone()).is_ok();
+            assert_eq!(column, TableName::try_new(name.clone()).is_ok(), "{name:?}");
+            assert_eq!(
+                column,
+                DatabaseSchema::try_new(name.clone()).is_ok(),
+                "{name:?}"
+            );
+            column
+        });
+
+        assert!(disagreements.is_empty(), "{definition}: {disagreements:?}");
+    }
+}
+
+#[test]
+fn the_field_name_pattern_accepts_exactly_the_names_the_loader_accepts() {
+    use kernel::common::FieldName;
+
+    let disagreements =
+        pattern_disagreements("field_name", &|name| FieldName::try_new(name).is_ok());
+
+    assert!(disagreements.is_empty(), "{disagreements:?}");
+}

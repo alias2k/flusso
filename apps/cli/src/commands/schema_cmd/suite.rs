@@ -19,7 +19,8 @@
 //! `libs/1-config/tests/index_schema.rs`.
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use config::toml::ConfigToml;
 use kernel::ParseFrom;
@@ -52,10 +53,48 @@ const GAPS: &[Gap] = &[
                  keys, which draft-07 cannot state without `$data`.",
     },
     Gap {
-        pattern: "/definitions/Concurrency set:max_waiting=integer",
+        pattern: "/definitions/Backoff set:max_ms=number:*",
+        reason: "the same rule from the other key: a `max_ms` below `initial_ms`, or below its \
+                 default when it is not set.",
+    },
+    Gap {
+        pattern: "/definitions/Concurrency set:max_waiting*=*",
         reason: "`max_waiting` must be at least `max_waiting_per_index`: a rule between two keys.",
     },
+    Gap {
+        pattern: "* set:*=whole",
+        reason: "`batch_size = 10.0`: to JSON Schema a number with a zero fraction is an \
+                 integer, and the loader reads an integer only from one written without a \
+                 fraction.",
+    },
+    Gap {
+        pattern: "(root) lengthen:index",
+        reason: "two `[[index]]` entries with one name: `uniqueItems` compares whole entries, \
+                 so it would refuse only an entry repeated key for key.",
+    },
+    Gap {
+        pattern: "(root) remove:sinks",
+        reason: UNDECLARED_SINK,
+    },
+    Gap {
+        pattern: "(root) set:sinks=table",
+        reason: UNDECLARED_SINK,
+    },
+    Gap {
+        pattern: "/properties/sinks remove:*",
+        reason: UNDECLARED_SINK,
+    },
+    Gap {
+        pattern: "/definitions/IndexEntry add:sinks",
+        reason: UNDECLARED_SINK,
+    },
 ];
+
+/// Why no schema refuses `[index.sinks.<name>]` for a sink `[sinks]` does not
+/// declare, which is what removing or emptying `[sinks]`, or adding per-index
+/// options beside another set of sinks, leaves behind.
+const UNDECLARED_SINK: &str =
+    "which names `[index.sinks]` may hold is the set of keys of another table";
 
 /// Mutations flusso loads and the schema refuses, where the schema is right:
 /// what the loader should not accept. Changing the loader is its owner's
@@ -105,23 +144,66 @@ fn schema() -> Schema {
     Schema::draft07(document).expect("the config schema is draft-07")
 }
 
+/// The file every `[[index]]` entry is pointed at before the loader runs, so
+/// its verdict never turns on which schema files a config names.
+const STUB_SCHEMA: (&str, &str) = ("stub.schema.yml", "version: 1\ntable: stub\nfields: []\n");
+
 /// Why flusso refuses `text` as a `flusso.toml`, judged from the text alone:
 /// the parse, the adapters' validation, the checks `build`, `check` and `run`
-/// make of the tuning tables, and the loader's duplicate-index rule. Whether
-/// the schema files an index names exist is not the config's concern.
+/// make of the tuning tables, and the loader. Whether the schema files an
+/// index names exist is not the config's concern.
 fn accepts(text: &str) -> Result<(), String> {
     let draft = ConfigToml::try_parse(text).map_err(|error| error.to_string())?;
     adapters::validate_draft(&draft).map_err(|error| format!("{error:#}"))?;
-    let config = config::Config::from(draft.clone());
+    let config = config::Config::from(draft);
     let refused = |error: anyhow::Error| format!("{error:#}");
     daemon::backoff(&config).map_err(refused)?;
     daemon::index_budget_share(&config).map_err(refused)?;
     daemon::max_waiting(&config).map_err(refused)?;
     daemon::max_pending_documents(&config).map_err(refused)?;
-    let mut names = BTreeSet::new();
-    match draft.index.iter().find(|entry| !names.insert(&entry.name)) {
-        Some(entry) => Err(format!("duplicate index name `{}`", entry.name)),
-        None => Ok(()),
+    loads(text)
+}
+
+/// Why `config::load` refuses `text`, each `[[index]]` reading [`STUB_SCHEMA`].
+fn loads(text: &str) -> Result<(), String> {
+    let mut config: toml::Table = toml::from_str(text).map_err(|error| error.to_string())?;
+    let entries = config.get_mut("index").and_then(toml::Value::as_array_mut);
+    for entry in entries.into_iter().flatten() {
+        if let Some(entry) = entry.as_table_mut() {
+            entry.insert("schema".to_owned(), STUB_SCHEMA.0.into());
+        }
+    }
+    let directory = Scratch::new();
+    let path = directory.0.join("flusso.toml");
+    let text = toml::to_string(&config).expect("a parsed config is TOML");
+    std::fs::write(&path, text).expect("write the config");
+    std::fs::write(directory.0.join(STUB_SCHEMA.0), STUB_SCHEMA.1).expect("write the stub");
+    config::load(&path)
+        .map(|_| ())
+        .map_err(|error| format!("{:#}", anyhow::Error::from(error)))
+}
+
+/// A directory of its own under the system's temporary one, removed on drop.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let name = format!(
+            "flusso-schema-suite-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let directory = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&directory).expect("create a scratch directory");
+        Self(directory)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        // A directory left behind costs nothing a test should fail for.
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 

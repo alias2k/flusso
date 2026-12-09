@@ -173,7 +173,41 @@ pub(crate) fn assemble_config_schema() -> Value {
     if let Some(object) = root.as_object_mut() {
         object.insert("definitions".to_owned(), Value::Object(definitions));
     }
+    state_integer_ranges(&mut root);
     root
+}
+
+/// The largest value of each unsigned integer `format` narrower than what a
+/// TOML integer holds. The wider ones end past it, so they need no bound.
+const INTEGER_FORMAT_MAXIMA: &[(&str, u64)] = &[
+    ("uint8", u8::MAX as u64),
+    ("uint16", u16::MAX as u64),
+    ("uint32", u32::MAX as u64),
+];
+
+/// Gives every integer under `schema` the `maximum` of its `format`. A
+/// validator skips a `format` it does not know, so a `uint32` option would
+/// otherwise take a number the loader refuses.
+fn state_integer_ranges(schema: &mut Value) {
+    match schema {
+        Value::Object(object) => {
+            let maximum = object
+                .get("format")
+                .and_then(Value::as_str)
+                .and_then(|format| {
+                    INTEGER_FORMAT_MAXIMA
+                        .iter()
+                        .find(|(name, _)| *name == format)
+                })
+                .map(|(_, maximum)| *maximum);
+            if let Some(maximum) = maximum {
+                object.entry("maximum").or_insert_with(|| json!(maximum));
+            }
+            object.values_mut().for_each(state_integer_ranges);
+        }
+        Value::Array(items) => items.iter_mut().for_each(state_integer_ranges),
+        _ => {}
+    }
 }
 
 /// A reference to the sink-name definition the assembled schema carries.

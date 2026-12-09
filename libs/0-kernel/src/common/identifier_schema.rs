@@ -11,12 +11,13 @@ use schemars::{Schema, json_schema};
 /// Every spelling that trims and lowercases into an identifier of at most 63
 /// characters.
 ///
-/// - `[\s\u0085]` is what `str::trim` removes: Unicode `White_Space`. `\s`
-///   leaves out U+0085 in ECMAScript, the dialect editors read a pattern in.
-/// - `K` is the Kelvin sign, the one character outside ASCII that
+/// - The first and last classes are what `str::trim` removes: Unicode
+///   `White_Space`, one character or range at a time. `\s` is a different set
+///   in each engine a pattern is read by (ECMAScript's leaves out U+0085, an
+///   ASCII-only one leaves out U+3000), so it is never used.
+/// - `K` is the Kelvin sign, the one character outside ASCII that
 ///   `str::to_lowercase` turns into an ASCII letter (`k`).
-pub(crate) const SANITISED_IDENTIFIER: &str =
-    r"^[\s\u0085]*[A-Za-z_K][A-Za-z0-9_K]{0,62}[\s\u0085]*$";
+pub(crate) const SANITISED_IDENTIFIER: &str = r"^[\t\n\u000B\f\r \u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]*[A-Za-z_\u212A][A-Za-z0-9_\u212A]{0,62}[\t\n\u000B\f\r \u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]*$";
 
 /// The schema of a sanitised identifier, described as `what` ("An index name").
 pub(crate) fn identifier_schema(what: &str) -> Schema {

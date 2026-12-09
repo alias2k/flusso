@@ -104,6 +104,23 @@ impl Schema {
             .and_then(|validator| refusal(validator, instance)))
     }
 
+    /// Whether the sub-schema at `pointer` accepts `instance`, with no reason
+    /// built: for asking about more instances than a message could list.
+    ///
+    /// # Errors
+    ///
+    /// As [`refusal_at`](Self::refusal_at).
+    pub fn accepts_at(&self, pointer: &str, instance: &Value) -> Result<bool, String> {
+        let mut parts = self.parts.borrow_mut();
+        if !parts.contains_key(pointer) {
+            let validator = self.part(pointer)?;
+            parts.insert(pointer.to_owned(), validator);
+        }
+        Ok(parts
+            .get(pointer)
+            .is_some_and(|validator| validator.is_valid(instance)))
+    }
+
     fn part(&self, pointer: &str) -> Result<Validator, String> {
         let node = self
             .document
