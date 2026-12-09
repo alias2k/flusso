@@ -1,0 +1,23 @@
+[package]
+name = "flusso-schema-check"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "What the tests of flusso's two editor schemas share: a draft-07 validator, the corpus walk, and the mutations that compare a schema's verdict with the loader's. Not published: a dev-dependency only, which cargo drops from a published manifest."
+# Test tooling (like dev/test-postgres), not shipping code. Published crates
+# take it as a path-only dev-dependency, which `cargo publish` strips.
+publish = false
+
+[lib]
+name = "schema_check"
+
+[lints]
+workspace = true
+
+[dependencies]
+# No default features: they add an HTTP client to fetch remote schemas, and both
+# editor schemas resolve every reference inside themselves.
+jsonschema = { version = "0.65", default-features = false }
+serde_json.workspace = true

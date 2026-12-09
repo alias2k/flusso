@@ -20,6 +20,7 @@ members = [
   "dev/query-manual",
   "dev/bench",
   "dev/test-postgres",
+  "dev/schema-check",
 ]
 default-members = ["apps/cli"]
 resolver = "3"
@@ -210,3 +211,4 @@ design = { path = "apps/design", version = "0.20", package = "flusso-design" }
 # Unpublished test tooling: path-only (no `version`), so it may only be a
 # dev-dependency of a published crate, which `cargo publish` strips.
 test-postgres = { path = "dev/test-postgres", package = "flusso-test-postgres" }
+schema-check = { path = "dev/schema-check", package = "flusso-schema-check" }
