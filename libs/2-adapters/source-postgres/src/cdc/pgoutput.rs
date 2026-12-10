@@ -319,7 +319,7 @@ fn decode_tuple(cur: &mut Cursor<'_>) -> Result<Tuple, SourceError> {
             // binary value, if it ever appears, is rendered lossily.
             b't' | b'b' => {
                 let len = cur.i32_len()?;
-                Cell::Text(String::from_utf8_lossy(cur.take(len)?).into_owned())
+                Cell::Text(lossy_text(cur.take(len)?))
             }
             other => {
                 return Err(SourceError::Decode(format!(
@@ -404,9 +404,18 @@ impl<'a> Cursor<'a> {
             .position(|&b| b == 0)
             .ok_or_else(|| SourceError::Decode("pgoutput: unterminated cstring".into()))?;
         let text = rest.get(..nul).ok_or_else(|| truncated("cstring"))?;
-        let out = String::from_utf8_lossy(text).into_owned();
+        let out = lossy_text(text);
         self.pos += nul + 1;
         Ok(out)
+    }
+}
+
+/// `bytes` as text, invalid UTF-8 replaced. `str::from_utf8` checks ASCII a word
+/// at a time where `from_utf8_lossy` goes byte by byte, and this runs per cell.
+fn lossy_text(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_owned(),
+        Err(_) => String::from_utf8_lossy(bytes).into_owned(),
     }
 }
 
