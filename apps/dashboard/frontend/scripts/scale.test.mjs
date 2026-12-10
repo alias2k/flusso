@@ -13,7 +13,7 @@ import { health } from "../src/model/health.ts";
 import { cellKey, cellOperations, readMatrix } from "../src/model/matrix.ts";
 import { rowKey } from "../src/model/operation.ts";
 import { readStatus } from "../src/model/read.ts";
-import { arrange, FOLD_ABOVE, listRows, markedIndexes, sameRowView } from "../src/model/rows.ts";
+import { arrange, bodyLines, FOLD_ABOVE, FOLD_LINE, listRows, markedIndexes, sameRowView } from "../src/model/rows.ts";
 import { atScale, MIXED, runningIndex, scaledName, status, withLane, withSink, without } from "./fixtures.mjs";
 
 const RED_LANE = scaledName(120);
@@ -358,4 +358,26 @@ test("problems that can repeat have a group title in every locale", () => {
 test("the header counts problems per level", () => {
   assert.deepEqual(levelCounts(health({ kind: "ok", status: troubled() }, []).problems), { red: 2, amber: 2 });
   assert.deepEqual(levelCounts([]), { red: 0, amber: 0 });
+});
+
+test("a row keeps its key when it moves between the open rows and the folded ones", () => {
+  const s = troubled();
+  const before = arrange(listed(s), "");
+  assert.ok(before.folded.length > 0);
+  const moving = before.folded[0].index;
+  const keyOf = (lines) => lines.find((line) => line.row?.index === moving)?.key;
+  const folded = bodyLines(before, true);
+  s.ingest.indexes[moving] = { ...runningIndex(), state: "down" };
+  const after = arrange(listed(s), "");
+  assert.ok(after.open.some((row) => row.index === moving));
+  const opened = bodyLines(after, true);
+  assert.equal(keyOf(opened), keyOf(folded));
+  for (const lines of [folded, opened, bodyLines(after, false)]) {
+    const keys = lines.map((line) => line.key);
+    assert.equal(new Set(keys).size, keys.length);
+    assert.equal(lines.filter((line) => line.key === FOLD_LINE).length, 1);
+  }
+  assert.ok(!bodyLines(after, false).some((line) => line.row?.index === after.folded[0].index));
+  const fold = listed(status()).map((row) => ({ ...row, index: FOLD_LINE }));
+  assert.ok(bodyLines({ open: fold, folded: [] }, false).every((line) => line.key !== FOLD_LINE));
 });

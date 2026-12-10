@@ -1,5 +1,15 @@
 import { ArrowDown, ArrowUp, ChevronDown, ChevronRight, Lock, MoreHorizontal, X } from "lucide-react";
-import { memo, useCallback, useEffect, useMemo, useState, type MouseEvent, type ReactNode } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent,
+  type ReactNode,
+} from "react";
 import { Button } from "@flusso/ui/components/button";
 import { Input } from "@flusso/ui/components/input";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@flusso/ui/components/tooltip";
@@ -23,10 +33,11 @@ import {
   type IngestTag,
   type Waiting,
 } from "../model/matrix";
-import { menuSections } from "../model/menu";
+import { followMenu, menuKey, menuSections, type MenuAnchor } from "../model/menu";
 import { requestDone, rowKey, type Mark, type Target } from "../model/operation";
 import {
   arrange,
+  bodyLines,
   listRows,
   markedIndexes,
   nextSort,
@@ -40,18 +51,22 @@ import { operations, sessions, useMarks, useSession } from "../operations";
 import { HealthDot } from "./HealthDot";
 import { ConfirmDialog, LoginDialog } from "./OperationDialogs";
 import { span } from "./grid";
-import { RowMenu, type MenuAnchor } from "./RowMenu";
+import { RowMenu } from "./RowMenu";
 import { SinkCards } from "./SinkCards";
 import { WordText } from "./WordText";
 
 type Dialog = { kind: "login"; then: Target | null } | { kind: "confirm"; target: Target } | null;
 
-/// An open row menu: asked on `index`'s row, on `sink`'s cell or (`null`) elsewhere on it.
+/// An open row menu: asked on `index`'s row, on `sink`'s cell or (`null`) elsewhere on it. `serial`
+/// tells one opening from the next; `fromButton` says `returnTo` is the `⋯` it was opened from,
+/// which it follows (`followMenu`).
 interface OpenMenu {
+  serial: number;
   index: string;
   sink: string | null;
   anchor: MenuAnchor;
   returnTo: HTMLElement | null;
+  fromButton: boolean;
 }
 
 /// Open the row menu of `index` (on `sink`'s cell, or the row's own) from its `⋯` button.
@@ -75,6 +90,8 @@ export function Matrix({ name, view }: { name: string; view: InstanceView }) {
   const [unfolded, setUnfolded] = useState(false);
   const [sort, setSort] = useState<Sort | null>(null);
   const [menu, setMenu] = useState<OpenMenu | null>(null);
+  const openings = useRef(0);
+  const table = useRef<HTMLTableElement>(null);
 
   const samples = view.window.samples();
   const last = samples[samples.length - 1];
@@ -96,12 +113,16 @@ export function Matrix({ name, view }: { name: string; view: InstanceView }) {
 
   const signedIn = session.kind === "signedIn";
   const onMenu = useCallback<OnMenu>((index, sink, button) => {
-    const { left, top, width, height } = button.getBoundingClientRect();
+    const serial = ++openings.current;
     setMenu((was) =>
-      was?.returnTo === button ? null : { index, sink, anchor: { left, top, width, height }, returnTo: button },
+      was?.returnTo === button
+        ? null
+        : { serial, index, sink, anchor: boxOf(button), returnTo: button, fromButton: true },
     );
   }, []);
   const closeMenu = useCallback(() => setMenu(null), []);
+  const [shifts, setShifts] = useState(0);
+  const menuShifted = useCallback(() => setShifts((n) => n + 1), []);
   const shownMark = (key: string) => (done.has(key) ? undefined : marks.get(key));
   const sending = (index: string) => (sink: string | null) =>
     shownMark(sink === null ? rowKey(index) : cellKey(index, sink))?.kind === "sending";
@@ -114,12 +135,34 @@ export function Matrix({ name, view }: { name: string; view: InstanceView }) {
   // own when they return and take the focus from whatever has it then.
   const menuGone = menu !== null && menuShown.length === 0;
   useEffect(() => {
-    if (!menuGone) return;
-    const lost = document.activeElement === null || document.activeElement === document.body;
-    const back = menu?.returnTo;
-    if (lost && back?.isConnected) back.focus({ preventScroll: true });
+    if (!menuGone || menu === null) return;
+    if (focusLost()) {
+      if (menu.returnTo?.isConnected) menu.returnTo.focus({ preventScroll: true });
+      else landOnRow(table.current, menu.index);
+    }
     setMenu(null);
   }, [menuGone, menu]);
+  // A row can be mounted anew or moved while its menu is open: the menu follows the `⋯` with its
+  // key, or closes when none is left. Measured after each poll, change of the list or scroll the
+  // page made on its own, before paint.
+  useLayoutEffect(() => {
+    if (menu === null || !menu.fromButton || menu.returnTo === null) return;
+    const key = menuKey(menu.index, menu.sink);
+    const next = followMenu(
+      menu.returnTo,
+      menu.anchor,
+      (button) => button.isConnected,
+      () => table.current?.querySelector<HTMLElement>(`[data-menu-key="${CSS.escape(key)}"]`) ?? null,
+      boxOf,
+    );
+    if (next.kind === "stay") return;
+    if (next.kind === "close") {
+      if (focusLost()) landOnRow(table.current, menu.index);
+      setMenu(null);
+      return;
+    }
+    setMenu({ ...menu, anchor: next.anchor, returnTo: next.button });
+  }, [menu, rows, filter, sort, unfolded, shifts]);
   if (!matrix) return null;
 
   const send = (target: Target) => {
@@ -140,15 +183,17 @@ export function Matrix({ name, view }: { name: string; view: InstanceView }) {
     event.preventDefault();
     const focused = document.activeElement;
     setMenu({
+      serial: ++openings.current,
       index,
       sink,
       anchor: { left: event.clientX, top: event.clientY, width: 0, height: 0 },
       returnTo: focused instanceof HTMLElement && focused !== document.body ? focused : null,
+      fromButton: false,
     });
   };
-  const rowView = (row: ListedRow) => (
+  const rowView = (row: ListedRow, key: string) => (
     <MatrixRow
-      key={row.index}
+      key={key}
       instance={name}
       row={row}
       marks={[
@@ -207,7 +252,7 @@ export function Matrix({ name, view }: { name: string; view: InstanceView }) {
         <div
           className={cn("relative overflow-x-auto", stale && "opacity-60")} // colours: state fade
         >
-          <table className="w-full border-collapse text-sm">
+          <table ref={table} className="w-full border-collapse text-sm">
             <thead>
               <tr>
                 <SortHeader label={t("matrix.index")} sortKey="index" sort={sort} onSort={sortBy} />
@@ -227,33 +272,35 @@ export function Matrix({ name, view }: { name: string; view: InstanceView }) {
               </tr>
             </thead>
             <tbody onContextMenu={onContextMenu}>
-              {open.map(rowView)}
-              {folded.length > 0 && (
-                <tr>
-                  <td colSpan={matrix.columns.length + 5} className="border-b border-border px-2 py-1">
-                    <Button
-                      variant="ghost"
-                      size="xs"
-                      aria-expanded={unfolded}
-                      onClick={() => setUnfolded((was) => !was)}
-                      className="text-muted-foreground"
-                    >
-                      {unfolded ? <ChevronDown aria-hidden /> : <ChevronRight aria-hidden />}
-                      {t("matrix.folded", { count: folded.length })}
-                      <span className="text-foreground">
-                        {unfolded ? t("matrix.hideFolded") : t("matrix.showFolded")}
-                      </span>
-                    </Button>
-                  </td>
-                </tr>
+              {bodyLines({ open, folded }, unfolded).map((line) =>
+                line.row === null ? (
+                  <tr key={line.key}>
+                    <td colSpan={matrix.columns.length + 5} className="border-b border-border px-2 py-1">
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        aria-expanded={unfolded}
+                        onClick={() => setUnfolded((was) => !was)}
+                        className="text-muted-foreground"
+                      >
+                        {unfolded ? <ChevronDown aria-hidden /> : <ChevronRight aria-hidden />}
+                        {t("matrix.folded", { count: folded.length })}
+                        <span className="text-foreground">
+                          {unfolded ? t("matrix.hideFolded") : t("matrix.showFolded")}
+                        </span>
+                      </Button>
+                    </td>
+                  </tr>
+                ) : (
+                  rowView(line.row, line.key)
+                ),
               )}
-              {unfolded && folded.map(rowView)}
             </tbody>
           </table>
         </div>
         {menu !== null && menuShown.length > 0 && (
           <RowMenu
-            key={`${menu.index}/${menu.sink ?? ""}@${menu.anchor.left},${menu.anchor.top}`}
+            key={menu.serial}
             sections={menuShown}
             label={
               menu.sink === null
@@ -265,6 +312,7 @@ export function Matrix({ name, view }: { name: string; view: InstanceView }) {
             locked={!signedIn}
             onPick={ask}
             onClose={closeMenu}
+            onShift={menuShifted}
           />
         )}
         {dialog?.kind === "login" && (
@@ -383,6 +431,7 @@ const MatrixRow = memo(function MatrixRow({ instance, row, marks, onMenu }: RowP
         {row.reindexes && (
           <MenuButton
             label={t("matrix.rowMenu", { index: row.index })}
+            menuKey={menuKey(row.index, null)}
             busy={rowMark?.kind === "sending"}
             onOpen={(button) => onMenu(row.index, null, button)}
           />
@@ -444,6 +493,7 @@ function CellView({
         {offered.length > 0 && (
           <MenuButton
             label={t("matrix.cellMenu", { index: cell.index, sink: cell.sink })}
+            menuKey={menuKey(cell.index, cell.sink)}
             busy={mark?.kind === "sending"}
             onOpen={(button) => onMenu(cell.index, cell.sink, button)}
           />
@@ -612,9 +662,20 @@ function Until({ at }: { at: string }) {
 
 /// A `⋯` opening the row menu (`RowMenu`), disabled while its operation is being sent. It renders
 /// closed; the open menu sets its `aria-expanded` and `aria-controls`.
-function MenuButton({ label, busy, onOpen }: { label: string; busy: boolean; onOpen: (button: HTMLElement) => void }) {
+function MenuButton({
+  label,
+  menuKey,
+  busy,
+  onOpen,
+}: {
+  label: string;
+  menuKey: string;
+  busy: boolean;
+  onOpen: (button: HTMLElement) => void;
+}) {
   return (
     <Button
+      data-menu-key={menuKey}
       variant="ghost"
       size="icon-xs"
       aria-label={label}
@@ -678,4 +739,27 @@ function Elapsed({ since }: { since: number }) {
   const { t, lang } = useT();
   const now = useSecondTick().monotonic;
   return <span>{formatDuration(Math.max(0, Math.floor((now - since) / 1000)), lang, t)}</span>;
+}
+
+function boxOf(element: HTMLElement): MenuAnchor {
+  const { left, top, width, height } = element.getBoundingClientRect();
+  return { left, top, width, height };
+}
+
+/// Whether nothing holds the focus, or a menu does, which is about to go.
+function focusLost(): boolean {
+  const active = document.activeElement;
+  return active === null || active === document.body || active.closest('[role="menu"]') !== null;
+}
+
+/// Focus `index`'s row, else the table: where a menu whose `⋯` is gone hands the focus. The row or
+/// table takes the focus only until it moves on, so a click never focuses it.
+function landOnRow(table: HTMLTableElement | null, index: string) {
+  if (table === null) return;
+  const row = table.querySelector<HTMLElement>(`tr[data-index="${CSS.escape(index)}"]`) ?? table;
+  if (!row.hasAttribute("tabindex")) {
+    row.tabIndex = -1;
+    row.addEventListener("blur", () => row.removeAttribute("tabindex"), { once: true });
+  }
+  row.focus({ preventScroll: true });
 }

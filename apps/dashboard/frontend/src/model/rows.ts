@@ -17,6 +17,8 @@
 // - A row's `signature` holds only what the row shows or decides its operations with, so a poll
 //   re-renders only the rows whose data moved: never a lane's positions, which move with any WAL.
 //   `sameRowView` is the whole test a row re-renders by.
+// - The open rows, the fold line and the unfolded rows are one keyed list (`bodyLines`), so a row
+//   moving between the open and the folded ones keeps its element, its focus and its open menu.
 //
 //   const rows = listRows(readMatrix(status), health.problems, markedIndexes(marks));
 //   const { open, folded } = arrange(rows, filter, { by: "waiting", dir: "desc" });
@@ -172,6 +174,21 @@ function compare(a: ListedRow, b: ListedRow, sort: Sort): number {
     case "failures":
       return sign * ((a.failures?.count ?? 0) - (b.failures?.count ?? 0)) || byName;
   }
+}
+
+/// A line of the matrix's body: a row, or the line the settled rows fold behind.
+export type BodyLine = { key: string; row: ListedRow } | { key: typeof FOLD_LINE; row: null };
+
+/// The fold line's key, which no row's key (`JSON` text) can be.
+export const FOLD_LINE = "fold";
+
+/// The body's lines in order: the open rows, the fold line when rows fold, and the folded rows
+/// while unfolded. Each row is keyed by its index, whichever group holds it.
+export function bodyLines(arranged: Pick<Arranged, "open" | "folded">, unfolded: boolean): BodyLine[] {
+  const lines: BodyLine[] = arranged.open.map((row) => ({ key: JSON.stringify([row.index]), row }));
+  if (arranged.folded.length > 0) lines.push({ key: FOLD_LINE, row: null });
+  if (unfolded) for (const row of arranged.folded) lines.push({ key: JSON.stringify([row.index]), row });
+  return lines;
 }
 
 /// The rows `filter` keeps: in `sort`'s order with nothing folded, or, with no sort picked, as

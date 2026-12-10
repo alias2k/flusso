@@ -11,22 +11,16 @@ import {
 } from "@flusso/ui/components/dropdown-menu";
 import { cn } from "@flusso/ui/cn";
 import { useT } from "../i18n";
-import type { MenuSection } from "../model/menu";
+import type { MenuAnchor, MenuSection } from "../model/menu";
 import type { Target } from "../model/operation";
 
-/// Where the menu opens from, in viewport pixels: a `⋯` button's box, or the pointer of a
-/// right-click (no size).
-export interface MenuAnchor {
-  left: number;
-  top: number;
-  width: number;
-  height: number;
-}
+/// How long after the reader's input a scroll counts as theirs.
+const USER_SCROLL_MS = 1000;
 
 /// The matrix row's one menu, opened by a right-click on the row or a `⋯` button alike: its sections
 /// (`model/menu.ts`), each headed by its sink's or index's name, a separator between them, the whole
-/// named `label`. It opens at `anchor`, closes on Escape, a pick, a press outside or a scroll of the
-/// page (it would float away from its row), and hands the focus back to `returnTo` (the `⋯` pressed,
+/// named `label`. It opens at `anchor`, closes on Escape, a pick, a press outside or the reader
+/// scrolling the page (it would float away from its row), and hands the focus back to `returnTo` (the `⋯` pressed,
 /// or what had it before a right-click) unless something else took it meanwhile. A `⋯` that opened
 /// it says so (`aria-expanded`, `aria-controls`) while it is open, and a second press on it closes
 /// it. While signed out every operation is shown locked; picking one opens the login.
@@ -38,6 +32,7 @@ export function RowMenu({
   locked,
   onPick,
   onClose,
+  onShift,
 }: {
   sections: readonly MenuSection[];
   label: string;
@@ -46,6 +41,8 @@ export function RowMenu({
   locked: boolean;
   onPick: (target: Target) => void;
   onClose: () => void;
+  /// The page scrolled on its own: the menu's anchor may have moved.
+  onShift: () => void;
 }) {
   const { t } = useT();
   const id = useId();
@@ -69,18 +66,32 @@ export function RowMenu({
     const frame = requestAnimationFrame(() => {
       armed = true;
     });
+    // A scroll the reader makes follows their input; one the page makes (scroll anchoring as a
+    // problem appears above) doesn't, and only moves the `⋯`, which the menu then follows.
+    let input = -Infinity;
+    const inMenu = (target: EventTarget | null) =>
+      target instanceof Node && document.getElementById(id)?.contains(target) === true;
+    const onInput = (event: Event) => {
+      if (!inMenu(event.target)) input = performance.now();
+    };
     const onScroll = (event: Event) => {
-      if (!armed) return;
-      if (event.target instanceof Node && document.getElementById(id)?.contains(event.target)) return;
+      if (!armed || inMenu(event.target)) return;
+      if (performance.now() - input > USER_SCROLL_MS) {
+        onShift();
+        return;
+      }
       if (button?.isConnected) button.focus({ preventScroll: true });
       onClose();
     };
+    const inputs = ["wheel", "touchmove", "keydown", "pointerdown"] as const;
+    for (const kind of inputs) window.addEventListener(kind, onInput, { capture: true, passive: true });
     window.addEventListener("scroll", onScroll, { capture: true, passive: true });
     return () => {
       cancelAnimationFrame(frame);
+      for (const kind of inputs) window.removeEventListener(kind, onInput, { capture: true });
       window.removeEventListener("scroll", onScroll, { capture: true });
     };
-  }, [button, id, onClose]);
+  }, [button, id, onClose, onShift]);
 
   const insideReturnTo = (target: EventTarget | null) =>
     returnTo !== null && target instanceof Node && returnTo.contains(target);

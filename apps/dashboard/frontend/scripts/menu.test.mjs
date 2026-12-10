@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { menuSections } from "../src/model/menu.ts";
+import { followMenu, menuKey, menuSections } from "../src/model/menu.ts";
 import { openLane } from "./fixtures.mjs";
 
 const reindexable = (sink) => ({ index: "orders", sink, state: "seeded", liveOnly: false, lane: openLane() });
@@ -86,4 +86,53 @@ test("a target with an operation being sent offers nothing, as its button is dis
     menuSections(both, null, () => true),
     [],
   );
+});
+
+// --- following the `⋯` it was opened from ------------------------------------------------------
+
+const box = (top) => ({ left: 900, top, width: 24, height: 24 });
+const button = (key, top, connected = true) => ({ key, top, connected });
+const follow = (from, anchor, page) =>
+  followMenu(
+    from,
+    anchor,
+    (b) => b.connected,
+    () => page.find((b) => b.key === from.key) ?? null,
+    (b) => box(b.top),
+  );
+
+test("a menu whose `⋯` stays put stays", () => {
+  const b = button(menuKey("orders", "primary"), 300);
+  assert.deepEqual(follow(b, box(300), [b]), { kind: "stay" });
+});
+
+test("a menu moves with its `⋯` when the row moves, and to the new `⋯` when the row is mounted anew", () => {
+  const b = button(menuKey("orders", "primary"), 300);
+  assert.deepEqual(follow({ ...b, top: 120 }, box(300), []), {
+    kind: "move",
+    button: { ...b, top: 120 },
+    anchor: box(120),
+  });
+  const gone = { ...b, connected: false };
+  const fresh = button(b.key, 640);
+  assert.deepEqual(follow(gone, box(300), [button(menuKey("orders", null), 640), fresh]), {
+    kind: "move",
+    button: fresh,
+    anchor: box(640),
+  });
+});
+
+test("a menu whose `⋯` is gone from the page closes", () => {
+  const gone = { ...button(menuKey("orders", "primary"), 300), connected: false };
+  assert.deepEqual(follow(gone, box(300), [button(menuKey("orders", "audit"), 300)]), { kind: "close" });
+});
+
+test("a row's and each cell's `⋯` carry different keys", () => {
+  const keys = [
+    menuKey("orders", null),
+    menuKey("orders", "primary"),
+    menuKey("orders", "audit"),
+    menuKey("users", null),
+  ];
+  assert.equal(new Set(keys).size, keys.length);
 });
