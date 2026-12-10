@@ -565,7 +565,8 @@ exit 0'''
         code, calls, said = self.publish("flusso-kernel@0.19.1 flusso-config@0.19.1 flusso-engine@0.19.1",
                                          {"flusso-kernel": ("0.19.1", FAKE_SHA), "flusso-config": ("0.19.0", "f" * 40)})
         self.assertEqual(code, 0, said)
-        self.assertEqual(self.cargo(calls), ["cargo +1.95.0 publish --no-verify -p flusso-config -p flusso-engine"])
+        channel = workflows()[SHARED]["jobs"]["publish"]["env"]["RUST_CHANNEL"]
+        self.assertEqual(self.cargo(calls), [f"cargo +{channel} publish --no-verify -p flusso-config -p flusso-engine"])
         self.assertIn("skipped flusso-kernel 0.19.1: on crates.io already, from this commit", said)
 
     def test_everything_published_from_this_commit_calls_no_cargo(self) -> None:
