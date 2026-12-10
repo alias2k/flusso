@@ -61,8 +61,10 @@ COPY . .
 RUN cargo build --release --locked -p flusso-cli --no-default-features \
     && cp target/release/flusso /usr/local/bin/flusso
 
-# ---- runtime (the published image) ----
-FROM debian:bookworm-slim AS runtime
+# ---- flusso (the published image's contents) ----
+# Defined here so `demo` can build on it; `runtime`, the last stage, is this
+# image unchanged, so a bare `docker build .` builds it.
+FROM debian:bookworm-slim AS flusso
 
 # ca-certificates: the OS trust store, read for an `https://` OTLP endpoint (the
 # OpenSearch sink carries its own root bundle); a non-root system user to run as.
@@ -109,8 +111,8 @@ LABEL org.opencontainers.image.title="flusso" \
 FROM builder AS demo-lock
 RUN flusso build --config dev/flusso.toml --out /flusso.lock
 
-# ---- demo (runtime + baked dev lock; built by docker-compose.demo.yml) ----
-FROM runtime AS demo
+# ---- demo (the flusso image + baked dev lock; built by docker-compose.demo.yml) ----
+FROM flusso AS demo
 COPY --from=demo-lock /flusso.lock /app/flusso.lock
 
 # ---- dashboard page (the React SPA, built from the root npm workspace) ----
@@ -163,3 +165,7 @@ LABEL org.opencontainers.image.title="flusso-dashboard" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${REVISION}" \
       org.opencontainers.image.created="${CREATED}"
+
+# ---- runtime (the published `flusso` image; the default target) ----
+# Last, because a build with no `--target` builds the last stage.
+FROM flusso AS runtime
