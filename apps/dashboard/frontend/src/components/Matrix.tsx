@@ -1,13 +1,7 @@
 import { ArrowDown, ArrowUp, ChevronDown, ChevronRight, Lock, MoreHorizontal, X } from "lucide-react";
-import { memo, useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useState, type MouseEvent, type ReactNode } from "react";
 import { Button } from "@flusso/ui/components/button";
 import { Input } from "@flusso/ui/components/input";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from "@flusso/ui/components/dropdown-menu";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@flusso/ui/components/tooltip";
 import { cn } from "@flusso/ui/cn";
 import { formatDuration, formatInstant } from "../format";
@@ -27,26 +21,51 @@ import {
   type BackfillDetail,
   type Cell,
   type IngestTag,
-  type Operation,
   type Waiting,
 } from "../model/matrix";
+import { menuSections } from "../model/menu";
 import { requestDone, rowKey, type Mark, type Target } from "../model/operation";
-import { arrange, listRows, markedIndexes, nextSort, type ListedRow, type Sort, type SortKey } from "../model/rows";
+import {
+  arrange,
+  listRows,
+  markedIndexes,
+  nextSort,
+  sameRowView,
+  type ListedRow,
+  type Sort,
+  type SortKey,
+} from "../model/rows";
 import type { ScriptFailure } from "../model/status";
 import { operations, sessions, useMarks, useSession } from "../operations";
 import { HealthDot } from "./HealthDot";
 import { ConfirmDialog, LoginDialog } from "./OperationDialogs";
+import { span } from "./grid";
+import { RowMenu, type MenuAnchor } from "./RowMenu";
 import { SinkCards } from "./SinkCards";
 import { WordText } from "./WordText";
 
 type Dialog = { kind: "login"; then: Target | null } | { kind: "confirm"; target: Target } | null;
 
+/// An open row menu: asked on `index`'s row, on `sink`'s cell or (`null`) elsewhere on it.
+interface OpenMenu {
+  index: string;
+  sink: string | null;
+  anchor: MenuAnchor;
+  returnTo: HTMLElement | null;
+}
+
+/// Open the row menu of `index` (on `sink`'s cell, or the row's own) from its `⋯` button.
+type OnMenu = (index: string, sink: string | null, button: HTMLElement) => void;
+
 /// The sink cards, then the sinks × indexes matrix of one instance: what each sink found of each
 /// index, its lane when it isn't written as usual, what waits and failed on the ingest side, the
 /// index's state across sinks, and the reindex and reattach operations behind a per-instance
 /// login. Viewing needs no login; while signed out the operations are shown locked and open the
-/// login. Rows needing a look come first; with many indexes the settled ones fold behind one line
-/// (`model/rows.ts`), a name filter narrows the rows, and a click on a sortable header sorts them.
+/// login. The operations are in one menu (`RowMenu`), opened by a right-click on a row or its
+/// cells' and its own `⋯`. Rows needing a look come first; with many indexes the settled ones fold
+/// behind one line (`model/rows.ts`), a name filter narrows the rows, and a click on a sortable
+/// header sorts them. A row highlights on hover and while focus is inside it, by CSS alone, so
+/// neither re-renders it.
 export function Matrix({ name, view }: { name: string; view: InstanceView }) {
   const { t } = useT();
   const session = useSession(name);
@@ -55,6 +74,7 @@ export function Matrix({ name, view }: { name: string; view: InstanceView }) {
   const [filter, setFilter] = useState("");
   const [unfolded, setUnfolded] = useState(false);
   const [sort, setSort] = useState<Sort | null>(null);
+  const [menu, setMenu] = useState<OpenMenu | null>(null);
 
   const samples = view.window.samples();
   const last = samples[samples.length - 1];
@@ -75,10 +95,12 @@ export function Matrix({ name, view }: { name: string; view: InstanceView }) {
   }, [marks, samples]);
 
   const signedIn = session.kind === "signedIn";
-  const ask = useCallback(
-    (target: Target) => setDialog(signedIn ? { kind: "confirm", target } : { kind: "login", then: target }),
-    [signedIn],
-  );
+  const onMenu = useCallback<OnMenu>((index, sink, button) => {
+    const { left, top, width, height } = button.getBoundingClientRect();
+    setMenu((was) =>
+      was?.returnTo === button ? null : { index, sink, anchor: { left, top, width, height }, returnTo: button },
+    );
+  }, []);
   if (!matrix) return null;
 
   const send = (target: Target) => {
@@ -90,6 +112,29 @@ export function Matrix({ name, view }: { name: string; view: InstanceView }) {
   const { open, folded, matching, hidden } = arrange(rows, filter, sort);
   const sortBy = (key: SortKey) => setSort((was) => nextSort(was, key));
   const shownMark = (key: string) => (done.has(key) ? undefined : marks.get(key));
+  const sending = (index: string) => (sink: string | null) =>
+    shownMark(sink === null ? rowKey(index) : cellKey(index, sink))?.kind === "sending";
+  const sectionsOf = (index: string, sink: string | null) => {
+    const row = rows.find((row) => row.index === index);
+    return row ? menuSections(row, sink, sending(index)) : [];
+  };
+  const ask = (target: Target) => setDialog(signedIn ? { kind: "confirm", target } : { kind: "login", then: target });
+  const onContextMenu = (event: MouseEvent<HTMLTableSectionElement>) => {
+    if (!(event.target instanceof Element)) return;
+    const index = event.target.closest("tr[data-index]")?.getAttribute("data-index");
+    if (index === undefined || index === null) return;
+    const sink = event.target.closest("td[data-sink]")?.getAttribute("data-sink") ?? null;
+    if (sectionsOf(index, sink).length === 0) return;
+    event.preventDefault();
+    const focused = document.activeElement;
+    setMenu({
+      index,
+      sink,
+      anchor: { left: event.clientX, top: event.clientY, width: 0, height: 0 },
+      returnTo: focused instanceof HTMLElement && focused !== document.body ? focused : null,
+    });
+  };
+  const menuShown = menu === null ? [] : sectionsOf(menu.index, menu.sink);
   const rowView = (row: ListedRow) => (
     <MatrixRow
       key={row.index}
@@ -99,15 +144,17 @@ export function Matrix({ name, view }: { name: string; view: InstanceView }) {
         shownMark(rowKey(row.index)),
         ...row.cells.map((cell) => cell && shownMark(cellKey(row.index, cell.sink))),
       ]}
-      locked={!signedIn}
-      onAsk={ask}
+      onMenu={onMenu}
     />
   );
 
   return (
     <>
       <SinkCards columns={matrix.columns} />
-      <section aria-labelledby="matrix-title" className="rounded-lg border border-border bg-card p-4">
+      <section
+        aria-labelledby="matrix-title"
+        className={cn(span("full"), "min-w-0 rounded-lg border border-border bg-card p-4")}
+      >
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <h2 id="matrix-title" className="text-sm font-semibold">
             {t("matrix.title")}
@@ -163,13 +210,16 @@ export function Matrix({ name, view }: { name: string; view: InstanceView }) {
                 <th scope="col" className={HEADER}>
                   <span className={CAPS}>{t("matrix.allSinks")}</span>
                 </th>
+                <th scope="col" className={cn(HEADER, "w-0")}>
+                  <span className="sr-only">{t("matrix.operations")}</span>
+                </th>
               </tr>
             </thead>
-            <tbody>
+            <tbody onContextMenu={onContextMenu}>
               {open.map(rowView)}
               {folded.length > 0 && (
                 <tr>
-                  <td colSpan={matrix.columns.length + 4} className="border-b border-border px-2 py-1">
+                  <td colSpan={matrix.columns.length + 5} className="border-b border-border px-2 py-1">
                     <Button
                       variant="ghost"
                       size="xs"
@@ -190,6 +240,17 @@ export function Matrix({ name, view }: { name: string; view: InstanceView }) {
             </tbody>
           </table>
         </div>
+        {menu !== null && menuShown.length > 0 && (
+          <RowMenu
+            key={`${menu.index}/${menu.sink ?? ""}@${menu.anchor.left},${menu.anchor.top}`}
+            sections={menuShown}
+            anchor={menu.anchor}
+            returnTo={menu.returnTo}
+            locked={!signedIn}
+            onPick={ask}
+            onClose={() => setMenu(null)}
+          />
+        )}
         {dialog?.kind === "login" && (
           <LoginDialog
             instance={name}
@@ -261,88 +322,76 @@ interface RowProps {
   row: ListedRow;
   /// The row's own mark, then each cell's, in column order.
   marks: readonly (Mark | undefined | null)[];
-  locked: boolean;
-  onAsk: (target: Target) => void;
+  onMenu: OnMenu;
 }
 
-/// Re-rendered only when what the row shows changed: its signature, a mark, or the login.
-const MatrixRow = memo(
-  function MatrixRow({ instance, row, marks, locked, onAsk }: RowProps) {
-    const { t } = useT();
-    const [rowMark, ...cellMarks] = marks;
-    const flagged = row.standing === "red" || row.standing === "amber" ? row.standing : null;
-    return (
-      <tr className="align-top hover:bg-row-hover">
-        <th scope="row" className={cn(CELL, "text-left font-normal")}>
-          <div className="flex items-center gap-1 whitespace-nowrap">
-            {flagged && (
-              <>
-                <HealthDot level={flagged} />
-                <span className="sr-only">{t(LEVEL_KEY[flagged])}: </span>
-              </>
-            )}
-            <span className="font-medium">{row.index}</span>
-            {row.tags.map((tag) => (
-              <TagView key={tag.kind} tag={tag} />
-            ))}
-            {row.reindexes && (
-              <OperationMenu
-                label={t("matrix.rowMenu", { index: row.index })}
-                operations={["reindex"]}
-                locked={locked}
-                busy={rowMark?.kind === "sending"}
-                everySink
-                onPick={() => onAsk({ op: "reindex", index: row.index, sink: null })}
-              />
-            )}
-          </div>
-          <MarkLine instance={instance} markKey={rowKey(row.index)} mark={rowMark ?? undefined} />
-        </th>
-        {row.cells.map((cell, i) => (
-          <td key={cell?.sink ?? i} className={CELL}>
-            {cell && (
-              <CellView
-                instance={instance}
-                cell={cell}
-                mark={cellMarks[i] ?? undefined}
-                locked={locked}
-                onPick={(op) => onAsk({ op, index: row.index, sink: cell.sink })}
-              />
-            )}
-          </td>
-        ))}
-        <td className={cn(CELL, "whitespace-nowrap tabular-nums")}>
-          {row.waiting && <WaitingView waiting={row.waiting} />}
+/// Re-rendered only when what the row shows changed (`sameRowView`): its signature or a mark. Its
+/// highlight is CSS, and its menu lives in the matrix, so neither re-renders it.
+const MatrixRow = memo(function MatrixRow({ instance, row, marks, onMenu }: RowProps) {
+  const { t } = useT();
+  const [rowMark, ...cellMarks] = marks;
+  const flagged = row.standing === "red" || row.standing === "amber" ? row.standing : null;
+  return (
+    <tr data-index={row.index} className="align-top hover:bg-row-hover focus-within:bg-row-hover">
+      <th scope="row" className={cn(CELL, "text-left font-normal")}>
+        <div className="flex items-center gap-1 whitespace-nowrap">
+          {flagged && (
+            <>
+              <HealthDot level={flagged} />
+              <span className="sr-only">{t(LEVEL_KEY[flagged])}: </span>
+            </>
+          )}
+          <span className="font-medium">{row.index}</span>
+          {row.tags.map((tag) => (
+            <TagView key={tag.kind} tag={tag} />
+          ))}
+        </div>
+        <MarkLine instance={instance} markKey={rowKey(row.index)} mark={rowMark ?? undefined} />
+      </th>
+      {row.cells.map((cell, i) => (
+        <td key={cell?.sink ?? i} data-sink={cell?.sink} className={CELL}>
+          {cell && <CellView instance={instance} cell={cell} mark={cellMarks[i] ?? undefined} onMenu={onMenu} />}
         </td>
-        <td className={cn(CELL, "tabular-nums")}>{row.failures && <FailuresView failures={row.failures} />}</td>
-        <td className={cn(CELL, "whitespace-nowrap")}>
-          {row.state !== null && <StateWord state={row.state} />}
-          {row.backfill && <BackfillView detail={row.backfill} afterState={row.state !== null} />}
-        </td>
-      </tr>
-    );
-  },
-  (a, b) =>
-    a.row.signature === b.row.signature &&
-    a.instance === b.instance &&
-    a.locked === b.locked &&
-    a.onAsk === b.onAsk &&
-    a.marks.length === b.marks.length &&
-    a.marks.every((mark, i) => mark === b.marks[i]),
-);
+      ))}
+      <td className={cn(CELL, "whitespace-nowrap tabular-nums")}>
+        {row.waiting ? <WaitingView waiting={row.waiting} /> : <Zero />}
+      </td>
+      <td className={cn(CELL, "tabular-nums")}>
+        {row.failures && row.failures.count > 0 ? <FailuresView failures={row.failures} /> : <Zero />}
+      </td>
+      <td className={cn(CELL, "whitespace-nowrap")}>
+        {row.state !== null && <StateWord state={row.state} />}
+        {row.backfill && <BackfillView detail={row.backfill} afterState={row.state !== null} />}
+      </td>
+      <td className={cn(CELL, "w-0")}>
+        {row.reindexes && (
+          <MenuButton
+            label={t("matrix.rowMenu", { index: row.index })}
+            busy={rowMark?.kind === "sending"}
+            onOpen={(button) => onMenu(row.index, null, button)}
+          />
+        )}
+      </td>
+    </tr>
+  );
+}, sameRowView);
+
+/// A muted `0`, where nothing waits or failed.
+function Zero() {
+  const { lang } = useT();
+  return <span className="text-muted-foreground">{new Intl.NumberFormat(lang).format(0)}</span>;
+}
 
 function CellView({
   instance,
   cell,
   mark,
-  locked,
-  onPick,
+  onMenu,
 }: {
   instance: string;
   cell: Cell;
   mark: Mark | undefined;
-  locked: boolean;
-  onPick: (op: Operation) => void;
+  onMenu: OnMenu;
 }) {
   const { t, lang } = useT();
   if (cell.state === null) return <span className="text-muted-foreground">{t("matrix.notMaintained")}</span>;
@@ -354,13 +403,10 @@ function CellView({
       <div className="flex items-center gap-1 whitespace-nowrap">
         <StateWord state={cell.state} />
         {offered.length > 0 && (
-          <OperationMenu
+          <MenuButton
             label={t("matrix.cellMenu", { index: cell.index, sink: cell.sink })}
-            operations={offered}
-            locked={locked}
             busy={mark?.kind === "sending"}
-            everySink={false}
-            onPick={onPick}
+            onOpen={(button) => onMenu(cell.index, cell.sink, button)}
           />
         )}
         {queued > 0 && (
@@ -525,39 +571,19 @@ function Until({ at }: { at: string }) {
   return <>{t("allSinks.retryIn", { duration: formatDuration(left, lang, t) })}</>;
 }
 
-function OperationMenu({
-  label,
-  operations: offered,
-  locked,
-  busy,
-  everySink,
-  onPick,
-}: {
-  label: string;
-  operations: Operation[];
-  locked: boolean;
-  busy: boolean;
-  everySink: boolean;
-  onPick: (op: Operation) => void;
-}) {
-  const { t } = useT();
+/// A `⋯` opening the row menu (`RowMenu`), disabled while its operation is being sent.
+function MenuButton({ label, busy, onOpen }: { label: string; busy: boolean; onOpen: (button: HTMLElement) => void }) {
   return (
-    <DropdownMenu>
-      <DropdownMenuTrigger asChild>
-        <Button variant="ghost" size="icon-xs" aria-label={label} disabled={busy}>
-          <MoreHorizontal aria-hidden />
-        </Button>
-      </DropdownMenuTrigger>
-      <DropdownMenuContent align="start">
-        {offered.map((op) => (
-          <DropdownMenuItem key={op} className={cn(locked && "text-muted-foreground")} onSelect={() => onPick(op)}>
-            {locked && <Lock aria-hidden />}
-            {op === "reattach" ? t("op.reattach") : everySink ? t("op.reindexEverySink") : t("op.reindex")}
-            {locked && <span className="sr-only">{t("login.needed")}</span>}
-          </DropdownMenuItem>
-        ))}
-      </DropdownMenuContent>
-    </DropdownMenu>
+    <Button
+      variant="ghost"
+      size="icon-xs"
+      aria-label={label}
+      aria-haspopup="menu"
+      disabled={busy}
+      onClick={(event) => onOpen(event.currentTarget)}
+    >
+      <MoreHorizontal aria-hidden />
+    </Button>
   );
 }
 

@@ -26,13 +26,20 @@
     --chart-4: var(--pink-700);
     --chart-5: var(--yellow-700);
   }
+}
 
-  /* uPlot's legend and axes in the page's type, not its own. */
-  .uplot {
-    font-family: inherit;
-  }
-  .uplot .u-legend {
-    font-size: 0.75rem;
-    color: var(--muted);
-  }
+/* uPlot's legend and axes in the page's type, not its own. Unlayered, as uPlot's own stylesheet is
+   (imported by `LineChart`), so these win by specificity. */
+.uplot {
+  font-family: inherit;
+}
+/* The legend left-aligned under the plot, not centred. */
+.uplot .u-legend {
+  margin: 0;
+  font-size: 0.75rem;
+  text-align: left;
+  color: var(--muted);
+}
+.uplot .u-legend th {
+  font-weight: 400;
 }

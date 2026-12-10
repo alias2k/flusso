@@ -16,6 +16,7 @@
 //   that order and folds nothing; ties go by name.
 // - A row's `signature` holds only what the row shows or decides its operations with, so a poll
 //   re-renders only the rows whose data moved: never a lane's positions, which move with any WAL.
+//   `sameRowView` is the whole test a row re-renders by.
 //
 //   const rows = listRows(readMatrix(status), health.problems, markedIndexes(marks));
 //   const { open, folded } = arrange(rows, filter, { by: "waiting", dir: "desc" });
@@ -57,6 +58,28 @@ export interface ListedRow extends Row {
   reindexes: boolean;
   cells: readonly (Cell | null)[];
   signature: string;
+}
+
+/// What a matrix row is drawn from: its instance, its data, its own mark then each cell's, and the
+/// one callback its `⋯` buttons open the menu with.
+export interface RowView {
+  instance: string;
+  row: Pick<ListedRow, "signature">;
+  marks: readonly unknown[];
+  onMenu: unknown;
+}
+
+/// Whether a row drawn from `b` looks as one drawn from `a`, so it need not render again: the same
+/// signature, marks and callback. Nothing else reaches a row: its highlight is CSS, its menu and
+/// the login live in the matrix.
+export function sameRowView(a: RowView, b: RowView): boolean {
+  return (
+    a.row.signature === b.row.signature &&
+    a.instance === b.instance &&
+    a.onMenu === b.onMenu &&
+    a.marks.length === b.marks.length &&
+    a.marks.every((mark, i) => mark === b.marks[i])
+  );
 }
 
 /// The rows as listed, and the settled ones folded behind the summary line.

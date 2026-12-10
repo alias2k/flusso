@@ -6,6 +6,7 @@ import { formatDuration, formatInstant } from "../format";
 import { useT } from "../i18n";
 import { groupIsOpen, groupProblems, type ProblemGroup } from "../model/groups";
 import type { Problem } from "../model/health";
+import { span } from "./grid";
 import { summary } from "./summary";
 
 /// What needs a look on this instance, grouped by kind (`model/groups.ts`), each group coloured by
@@ -17,7 +18,7 @@ export function ProblemList({ problems }: { problems: Problem[] }) {
   return (
     <section
       aria-labelledby="problems-title"
-      className={cn("rounded-lg border bg-card p-4", red ? "border-danger-border" : "border-warn-border")}
+      className={cn(span("full"), "rounded-lg border bg-card p-4", red ? "border-danger-border" : "border-warn-border")}
     >
       <h2 id="problems-title" className="mb-3 text-sm font-semibold">
         {t("problems.title", { count: problems.length })}

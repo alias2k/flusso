@@ -157,6 +157,7 @@ export const it: Record<string, string> = {
   "matrix.perSecond": "{n}/s",
   "matrix.searchableGap": "Ritardo di ricerca",
   "matrix.notMaintained": "non su questo sink",
+  "matrix.operations": "Operazioni",
   "matrix.rowMenu": "Operazioni su {index}",
   "matrix.cellMenu": "Operazioni su {index} su {sink}",
   "matrix.filter": "Filtra gli indici per nome",

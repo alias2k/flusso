@@ -13,7 +13,7 @@ import { health } from "../src/model/health.ts";
 import { cellKey, cellOperations, readMatrix } from "../src/model/matrix.ts";
 import { rowKey } from "../src/model/operation.ts";
 import { readStatus } from "../src/model/read.ts";
-import { arrange, FOLD_ABOVE, listRows, markedIndexes } from "../src/model/rows.ts";
+import { arrange, FOLD_ABOVE, listRows, markedIndexes, sameRowView } from "../src/model/rows.ts";
 import { atScale, MIXED, runningIndex, scaledName, status, withLane, withSink, without } from "./fixtures.mjs";
 
 const RED_LANE = scaledName(120);
@@ -194,6 +194,45 @@ test("a row's signature holds across polls until its own data changes", () => {
   const now = new Map(after.map((row) => [row.index, row.signature]));
   const changed = before.filter((row) => row.signature !== now.get(row.index));
   assert.deepEqual(names(changed), [scaledName(5)]);
+});
+
+/// The props the matrix draws each row from, as `Matrix.tsx` builds them on every render.
+const views = (rows, onMenu, marks = new Map()) =>
+  rows.map((row) => ({
+    instance: "prod",
+    row,
+    marks: [marks.get(rowKey(row.index)), ...row.cells.map((cell) => cell && marks.get(cellKey(row.index, cell.sink)))],
+    onMenu,
+  }));
+
+test("a poll that changes nothing a row shows re-renders no row, and one that does re-renders only it", () => {
+  const onMenu = () => {};
+  const before = views(listed(atScale()), onMenu);
+  const same = views(listed(atScale()), onMenu);
+  assert.deepEqual(
+    before.filter((view, i) => !sameRowView(view, same[i])).map((view) => view.row.index),
+    [],
+  );
+  const after = views(listed(atScale({ lanes: { [scaledName(5)]: { health: "refused" } } })), onMenu);
+  const byIndex = new Map(after.map((view) => [view.row.index, view]));
+  assert.deepEqual(
+    before.filter((view) => !sameRowView(view, byIndex.get(view.row.index))).map((view) => view.row.index),
+    [scaledName(5)],
+  );
+});
+
+test("a mark re-renders only its row, and a new menu callback every row", () => {
+  const onMenu = () => {};
+  const rows = listed(atScale());
+  const before = views(rows, onMenu);
+  const mark = { kind: "sending", op: "reindex" };
+  const marked = views(rows, onMenu, new Map([[cellKey(scaledName(7), "primary"), mark]]));
+  assert.deepEqual(
+    before.filter((view, i) => !sameRowView(view, marked[i])).map((view) => view.row.index),
+    [scaledName(7)],
+  );
+  const rebuilt = views(rows, () => {});
+  assert.ok(before.every((view, i) => !sameRowView(view, rebuilt[i])));
 });
 
 test("positions moving on every lane change no row's signature", () => {

@@ -4,25 +4,34 @@ import "uplot/dist/uPlot.min.css";
 import { useT } from "../i18n";
 import { type Chart, PALETTE_SIZE } from "../model/charts";
 import { labelPlotArea } from "../model/plot";
+import { timeSplits, valueSplits, type ValueScale } from "../model/ticks";
 
 /// The plot's height, in rem, so it scales with the page's font size.
 const HEIGHT_REM = 10;
 
-/// The width of the value axis, in rem: room for a label such as `1,023.5 KiB`.
-const AXIS_REM = 4.5;
+/// The axis labels' font size, in rem.
+const AXIS_FONT_REM = 0.75;
+
+/// The space between an axis's labels and the plot, and around a value label, in rem.
+const AXIS_GAP_REM = 0.5;
+
+/// The least space between two value ticks, in rem.
+const VALUE_SPACE_REM = 2;
 
 /// How one chart shows its lines: each line's label, palette colour and dash pattern (`lineLook`),
-/// and how a value of its axis reads.
+/// how a value of its axis reads, and how that axis steps (`model/ticks.ts`).
 export interface LineStyle {
   labels: string[];
   colours: number[];
   dashes: (number[] | undefined)[];
   format: (value: number) => string;
+  scale: ValueScale;
 }
 
 /// A uPlot line chart of `chart`, sized to its container's width, in the page's theme. The plot is
 /// built again only when its lines, their style or the theme change; a new poll only hands it the
-/// new columns.
+/// new columns. Time is labelled `HH:mm:ss` in the reader's language, its ticks spaced by that
+/// label's width, so no two labels overlap and none is clipped.
 export function LineChart({ chart, style, label }: { chart: Chart; style: LineStyle; label: string }) {
   const { t, lang } = useT();
   const palette = usePalette();
@@ -32,9 +41,22 @@ export function LineChart({ chart, style, label }: { chart: Chart; style: LineSt
   const latest = useRef(data);
 
   const options = useMemo(() => {
-    const time = new Intl.DateTimeFormat(lang, { hour: "2-digit", minute: "2-digit" });
-    const instant = new Intl.DateTimeFormat(lang, { hour: "2-digit", minute: "2-digit", second: "2-digit" });
-    const axis = { stroke: palette.muted, grid: { stroke: palette.border, width: 1 }, ticks: { show: false } };
+    const instant = new Intl.DateTimeFormat(lang, {
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hourCycle: "h23",
+    });
+    const font = `${remToPixels(AXIS_FONT_REM)}px ${getComputedStyle(document.body).fontFamily}`;
+    const gap = remToPixels(AXIS_GAP_REM);
+    const timeWidth = Math.max(...WIDEST_INSTANTS.map((at) => textWidth(instant.format(at), font)));
+    const axis = {
+      font,
+      gap,
+      stroke: palette.muted,
+      grid: { stroke: palette.border, width: 1 },
+      ticks: { show: false },
+    };
     const opts: Omit<uPlot.Options, "width" | "height"> = {
       series: [
         { label: t("charts.time"), value: (_, v) => (v === null ? "–" : instant.format(v * 1000)) },
@@ -50,13 +72,16 @@ export function LineChart({ chart, style, label }: { chart: Chart; style: LineSt
       axes: [
         {
           ...axis,
-          values: (_, splits) => {
-            const step = (splits[1] ?? 0) - (splits[0] ?? 0);
-            const format = splits.length > 1 && step < 60 ? instant : time;
-            return splits.map((s) => format.format(s * 1000));
-          },
+          splits: (self, _, min, max) => timeSplits(min, max, plotSize(self).width, timeWidth, zoneOffset(min)),
+          values: (_, splits) => splits.map((s) => instant.format(s * 1000)),
         },
-        { ...axis, size: remToPixels(AXIS_REM), values: (_, splits) => splits.map((s) => style.format(s)) },
+        {
+          ...axis,
+          size: (_, values) => Math.ceil(Math.max(0, ...(values ?? []).map((v) => textWidth(v, font)))) + 2 * gap,
+          splits: (self, _, min, max) =>
+            valueSplits(min, max, plotSize(self).height, remToPixels(VALUE_SPACE_REM), style.scale),
+          values: (_, splits) => splits.map((s) => style.format(s)),
+        },
       ],
       cursor: { drag: { x: false, y: false } },
     };
@@ -89,6 +114,33 @@ export function LineChart({ chart, style, label }: { chart: Chart; style: LineSt
   }, [label, options]);
 
   return <div ref={host} className="w-full min-w-0" />;
+}
+
+/// Instants whose labels are as wide as any, in most fonts: every digit place at its widest.
+const WIDEST_INSTANTS = [
+  new Date(2000, 0, 1, 20, 58, 58),
+  new Date(2000, 0, 1, 0, 0, 0),
+  new Date(2000, 0, 1, 8, 48, 48),
+];
+
+/// The plot area's size in CSS pixels.
+function plotSize(self: uPlot): { width: number; height: number } {
+  return { width: self.bbox.width / uPlot.pxRatio, height: self.bbox.height / uPlot.pxRatio };
+}
+
+/// The reader's zone, in seconds east of UTC, at `at` (seconds since the epoch).
+function zoneOffset(at: number): number {
+  return -new Date(at * 1000).getTimezoneOffset() * 60;
+}
+
+let measure: CanvasRenderingContext2D | null = null;
+
+/// The width of `text` in `font`, in CSS pixels.
+function textWidth(text: string, font: string): number {
+  measure ??= document.createElement("canvas").getContext("2d");
+  if (!measure) return text.length * remToPixels(AXIS_FONT_REM);
+  measure.font = font;
+  return measure.measureText(text).width;
 }
 
 function remToPixels(rem: number): number {

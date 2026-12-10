@@ -3,10 +3,14 @@ import { formatBytes, formatDuration } from "../format";
 import { type Translate, useT } from "../i18n";
 import type { InstanceView } from "../monitor";
 import { type Chart, drainEta, flushLatency, inFlight, lineLook, slotLag, throughput } from "../model/charts";
+import type { ValueScale } from "../model/ticks";
+import { cn } from "@flusso/ui/cn";
 import { LineChart, type LineStyle } from "./LineChart";
+import { span } from "./grid";
 
 /// The instance's four live charts, drawn from its rolling window: throughput, changes in flight,
-/// slot lag with its drain ETA, and flush latency. Each sink keeps one colour across the charts.
+/// slot lag with its drain ETA, and flush latency, each on half the page grid. Each sink keeps one
+/// colour across the charts.
 export function Charts({ view }: { view: InstanceView }) {
   const { t, lang } = useT();
   const { window } = view;
@@ -36,12 +40,12 @@ export function Charts({ view }: { view: InstanceView }) {
   const metrics = view.metrics;
 
   return (
-    <section aria-label={t("charts.label")} className="grid gap-4 md:grid-cols-2">
+    <section aria-label={t("charts.label")} className="contents">
       <Card title={t("charts.throughput")}>
-        <Plot chart={charts.throughput} sinks={sinks} format={formats.rate} />
+        <Plot chart={charts.throughput} sinks={sinks} format={formats.rate} scale="real" />
       </Card>
       <Card title={t("charts.inFlight")}>
-        <Plot chart={charts.inFlight} sinks={sinks} format={formats.count} />
+        <Plot chart={charts.inFlight} sinks={sinks} format={formats.count} scale="whole" />
       </Card>
       <Card
         title={t("charts.slotLag")}
@@ -53,7 +57,7 @@ export function Charts({ view }: { view: InstanceView }) {
           )
         }
       >
-        <Plot chart={charts.slotLag} sinks={sinks} format={formats.bytes} />
+        <Plot chart={charts.slotLag} sinks={sinks} format={formats.bytes} scale="binary" />
       </Card>
       <Card
         title={t("charts.flushLatency")}
@@ -74,7 +78,7 @@ export function Charts({ view }: { view: InstanceView }) {
         ) : charts.flushLatency.lines.length === 0 ? (
           <Empty>{t("charts.noFlushes")}</Empty>
         ) : (
-          <Plot chart={charts.flushLatency} sinks={sinks} format={formats.seconds} />
+          <Plot chart={charts.flushLatency} sinks={sinks} format={formats.seconds} scale="real" />
         )}
       </Card>
     </section>
@@ -82,16 +86,32 @@ export function Charts({ view }: { view: InstanceView }) {
 }
 
 /// One chart, its lines labelled and coloured, each sink by its place in `sinks` (a JSON list of
-/// the window's sink names). The style is built again only when the lines change, so a poll that
-/// only adds values doesn't build the plot again.
-function Plot({ chart, sinks, format }: { chart: Chart; sinks: string; format: (value: number) => string }) {
+/// the window's sink names), its value axis stepping as `scale` says. The style is built again only
+/// when the lines change, so a poll that only adds values doesn't build the plot again.
+function Plot({
+  chart,
+  sinks,
+  format,
+  scale,
+}: {
+  chart: Chart;
+  sinks: string;
+  format: (value: number) => string;
+  scale: ValueScale;
+}) {
   const { t } = useT();
   const lines = JSON.stringify(chart.lines.map((line) => [line.key, line.sink]));
-  const style = useMemo(() => lineStyle(lines, sinks, format, t), [lines, sinks, format, t]);
+  const style = useMemo(() => lineStyle(lines, sinks, format, scale, t), [lines, sinks, format, scale, t]);
   return <LineChart chart={chart} style={style} label={style.labels.join(", ")} />;
 }
 
-function lineStyle(lines: string, sinks: string, format: (value: number) => string, t: Translate): LineStyle {
+function lineStyle(
+  lines: string,
+  sinks: string,
+  format: (value: number) => string,
+  scale: ValueScale,
+  t: Translate,
+): LineStyle {
   const order = JSON.parse(sinks) as (string | null)[];
   const parsed = JSON.parse(lines) as [string, string | null][];
   const looks = parsed.map(([key, sink], i) =>
@@ -102,12 +122,13 @@ function lineStyle(lines: string, sinks: string, format: (value: number) => stri
     colours: looks.map((look) => look.colour),
     dashes: looks.map((look) => look.dash),
     format,
+    scale,
   };
 }
 
 function Card({ title, note, children }: { title: string; note?: ReactNode; children: ReactNode }) {
   return (
-    <div className="min-w-0 rounded-lg border border-border bg-card p-4">
+    <div className={cn(span("half"), "min-w-0 rounded-lg border border-border bg-card p-4")}>
       <div className="mb-2 flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
         <h2 className="text-2xs tracking-caps text-muted-foreground uppercase">{title}</h2>
         {note && <p className="text-xs">{note}</p>}
