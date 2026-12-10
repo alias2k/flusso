@@ -28,7 +28,7 @@ config:
   create: true
   existingConfigMap: ""
   mountPath: /config
-  # The flusso instances the dashboard watches, in rail order. Each needs a
+  # The flusso instances the dashboard watches, in the page's menu order. Each needs a
   # unique `name` (the only part the page shows), the base URL of its public
   # surface (`/status`, `/metrics`) and of its private one (`/indexes` and the
   # operations; the page signs in to it per instance). The URLs are reached

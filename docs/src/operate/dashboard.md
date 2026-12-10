@@ -1,6 +1,6 @@
 # Watch several instances on the dashboard
 
-Run `flusso-dashboard`, point it at your flusso instances, and read their status, charts and problems on one page, with reindex and reattach a click away.
+Run `flusso-dashboard`, point it at one flusso or several, and read their status, charts and problems in the browser, with reindex and reattach a click away.
 
 ## When to use this
 
@@ -17,25 +17,37 @@ It doesn't replace Prometheus and the alerts ([Watch it run](watch-it-run.md)): 
 
    Without it the page still shows everything; signing in fails with *The login couldn't be checked*.
 
-2. **Write `dashboard.toml`.** One `[[instance]]` per flusso, each with the base URLs of its two surfaces as the dashboard's host reaches them (never the browser):
+2. **Name the instances.** Each has the base URLs of its two surfaces, as the dashboard's host reaches them (never the browser).
 
-   ```toml
-   [[instance]]
-   name = "prod"
-   public_url = "http://flusso-prod:9464"
-   private_url = "http://flusso-prod-private:9465"
+   - **One flusso** needs no file: its two URLs go in environment variables, in the next step. On Helm, use the chart's values instead.
+   - **Several** go in a `dashboard.toml`, one `[[instance]]` each:
 
-   [[instance]]
-   name = "staging"
-   public_url = "http://flusso-staging.staging.svc:9464"
-   private_url = "http://flusso-staging-private.staging.svc:9465"
-   ```
+     ```toml
+     [[instance]]
+     name = "prod"
+     public_url = "http://flusso-prod:9464"
+     private_url = "http://flusso-prod-private:9465"
 
-   Every key is in [Dashboard](../reference/dashboard.md#config-file).
+     [[instance]]
+     name = "staging"
+     public_url = "http://flusso-staging.staging.svc:9464"
+     private_url = "http://flusso-staging-private.staging.svc:9465"
+     ```
+
+   Every key and variable is in [Dashboard](../reference/dashboard.md#config-file).
 
 3. **Run it.** Pick one:
 
-   - **Docker**: mount the file over the image's `/config`:
+   - **Docker, one flusso**: give its two URLs. Here flusso is a container named `flusso` on the network `my-network`:
+
+     ```sh
+     docker run --rm -p 8080:8080 --network my-network \
+       -e FLUSSO_DASHBOARD_PUBLIC_URL=http://flusso:9464 \
+       -e FLUSSO_DASHBOARD_PRIVATE_URL=http://flusso:9465 \
+       alias2k/flusso-dashboard:X.Y.Z
+     ```
+
+   - **Docker, several**: mount the file over the image's `/config`:
 
      ```sh
      docker run --rm -p 8080:8080 \
@@ -43,7 +55,7 @@ It doesn't replace Prometheus and the alerts ([Watch it run](watch-it-run.md)): 
        alias2k/flusso-dashboard:X.Y.Z
      ```
 
-     Use the tag of the flusso it watches ([Ship with Docker](../deploy/docker.md#the-dashboard-image)).
+     Either way, use the tag of the flusso it watches ([Ship with Docker](../deploy/docker.md#the-dashboard-image)).
 
    - **Helm**: the `flusso-dashboard` chart renders the file from values:
 
@@ -64,22 +76,33 @@ It doesn't replace Prometheus and the alerts ([Watch it run](watch-it-run.md)): 
 
    - **From the repository**: `just dashboard` builds the page (needs Node) and serves it at `http://127.0.0.1:8080` against `just run`'s flusso (`apps/dashboard/dashboard.example.toml`). Or `docker compose --profile dashboard up -d --build dashboard` builds the image and serves it at `http://localhost:8081`, reaching the host's flusso as `host.docker.internal` (`dev/dashboard/dashboard.toml`), so that flusso must listen beyond loopback.
 
-4. **Verify.** `curl localhost:8080/healthz` answers `200`, and the log says `dashboard listening` with the instance names. Open the page: every instance in the rail gets a coloured dot within a few seconds. An instance that stays red with *Doesn't answer* has a URL the dashboard's host can't reach.
+4. **Verify.** `curl localhost:8080/healthz` answers `200`, and the log says `dashboard listening` with the instance names. Open the page: the dot beside the instance's name turns from grey to a colour within a few seconds. With several, click the name to see them all. An instance that stays red with *Doesn't answer* has a URL the dashboard's host can't reach.
 
 5. **Sign in where you need the operations.** Reading needs no login. On an instance's page, **Sign in** takes the user and password of that instance's private surface (`FLUSSO_ADMIN_USER`/`FLUSSO_ADMIN_PASSWORD`), one login per instance. It lasts as long as the tab: closing it signs out.
 
 ## Read the page
 
-The rail runs down the left; the selected instance's page fills the rest, its blocks on one grid (twelve columns on a wide screen, two on a tablet, one on a phone), top to bottom:
+A header runs across the top and stays put while the page scrolls below it. Both share one centred column, so a very wide screen leaves margins at the sides. The page's blocks sit on one grid (twelve columns on a wide screen, two on a tablet, one on a phone), top to bottom:
 
-- **The rail** lists the instances in the file's order, each with a dot: red, amber or green, grey until the first answer. The selected one is polled every 2 s, the rest every 10 s. The URL (`#/<instance>`) names the selected instance, so a link opens on it. The theme and language switches sit at its foot.
-- **The header** shows the phase, pid, uptime, slot lag and what pins it, the visibility wait, the applied and searchable positions, and engine errors with the last one. While the instance doesn't answer, it keeps the last answer, marked as such.
+- **The first card** starts with the health word (*Healthy*, *Needs a look* or *Unhealthy*) and how many red and amber problems there are. Below: the phase, pid, uptime, slot lag and what pins it, the visibility wait, the applied and searchable positions, and engine errors with the last one. While the instance doesn't answer, it keeps the last answer, marked as such.
 - **The problem list** says why the dot isn't green, red first, repeats grouped into one line. Each problem names what to look at: a lane, an index, a sink. The rules behind each colour are in [Health rules](../reference/dashboard.md#health-rules).
 - **The charts**, two to a row: throughput, changes in flight per sink, slot lag with a drain estimate, and flush latency p50/p99 per sink (from `/metrics`). Each sink keeps one colour across all four.
 - **The sink cards**, four to a row on a wide screen, two on a tablet: each sink's phase, changes in flight, write rate and searchable gap. A figure with nothing to show yet reads `none`.
 - **The matrix** ends the page, since it grows with the index count. See below.
 
 What a red or amber problem means for flusso, and what to do about it, is in the runbooks: [A lane is stalled](stalled-lane.md), [Handle rejected documents](rejected-documents.md), [Bring back a detached index](detached-index.md).
+
+### Switch instances
+
+The header holds the shown instance's name and its dot: red, amber or green, grey until the first answer. The language and theme switches are on the right.
+
+- **One instance**: the name is plain text, with nothing to open.
+- **Several**: the name is a button. It slides a menu in from the left: every instance in the file's order, with its dot and what's wrong (`2 red, 1 amber`, or `No problems`). The shown one has a check mark.
+- **Trouble elsewhere**: *2 others have problems* appears beside the name when other instances are red or amber, its dot in the worst colour among them. It opens the menu too.
+- **Closing the menu**: pick an instance, click outside, or press Escape or the `×`.
+- **Links**: the URL (`#/<instance>`) names the shown instance, so a link opens on it. Ctrl-click (⌘-click on a Mac) a menu row to open it in another tab.
+
+The shown instance is polled more often than the others ([Polling](../reference/dashboard.md#polling)), so another's dot may lag by some seconds.
 
 ### The charts
 
@@ -100,7 +123,7 @@ A row per index, a column per sink, then Waiting, Failed docs, All sinks and a l
 
 ### On a phone
 
-The rail becomes a bar above the page: the title, then the instances in one row that scrolls sideways, beside the theme and language switches. Every block takes the full width, in the order above, and Tab follows what is seen.
+The header keeps the instance's name and shortens the rest: no `flusso /` before it, a dot alone for the others' problems, and the language as its code. The menu works the same. Every block takes the full width, in the order above, and Tab follows what is seen.
 
 ## Reindex and reattach
 

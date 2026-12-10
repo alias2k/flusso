@@ -93,11 +93,11 @@ Prefer `secrets.existingSecret`: a password in `secrets.data` or `env` sits in p
 | `config.create` | `true` | Render `dashboard.toml` from `config.instances` (and `caFile`) into a ConfigMap. |
 | `config.existingConfigMap` | `""` | Mount your own ConfigMap instead, with `config.create: false`; it must hold a `dashboard.toml` key. Its `listen` and `assets` are ignored. Setting both, or neither, fails the chart. |
 | `config.mountPath` | `/config` | |
-| `config.instances` | one instance `flusso`: `http://flusso:9464`, `http://flusso-private:9465` | List of `{name, publicUrl, privateUrl}`: the file's [`[[instance]]`](dashboard.md#config-file) entries, in rail order. At least one. The default matches the flusso chart installed as release `flusso` with `http.privateInCluster` and `service.private.enabled`. |
+| `config.instances` | one instance `flusso`: `http://flusso:9464`, `http://flusso-private:9465` | List of `{name, publicUrl, privateUrl}`: the file's [`[[instance]]`](dashboard.md#config-file) entries, in the instance menu's order. At least one. The default matches the flusso chart installed as release `flusso` with `http.privateInCluster` and `service.private.enabled`. |
 | `caFile.existingSecret` | `""` | A Secret holding a private CA's PEM certificates; mounted read-only and written into the file as `ca_file`. Only with `config.create`. |
 | `caFile.key` | `ca.crt` | The Secret's key holding them. |
 | `caFile.mountPath` | `/etc/flusso-dashboard/ca` | |
-| `env` | `{RUST_LOG: info}` | Plain environment variables. |
+| `env` | `{RUST_LOG: info}` | Plain environment variables. Not the dashboard's [one-instance ones](dashboard.md#one-instance-no-file) (`FLUSSO_DASHBOARD_PUBLIC_URL`, `_PRIVATE_URL`, `_NAME`): the chart always mounts a config file, so the pod would refuse to start. Use `config.instances`. |
 | `envFrom` | `[]` | Extra ConfigMaps or Secrets. |
 | `extraVolumes`, `extraVolumeMounts` | `[]`, `[]` | E.g. a CA bundle for an `existingConfigMap`. |
 | `service.type` | `ClusterIP` | |

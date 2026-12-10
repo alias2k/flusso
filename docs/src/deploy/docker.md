@@ -73,7 +73,16 @@ flusso is going into a container. Two things get "compiled" and conflating them 
 
 ## The dashboard image
 
-The [dashboard](../operate/dashboard.md) ships as its own image, `alias2k/flusso-dashboard`, pushed with flusso's under the same tags. Take the tag of the flusso it watches. It needs only its config file, mounted at `/config/dashboard.toml`:
+The [dashboard](../operate/dashboard.md) ships as its own image, `alias2k/flusso-dashboard`, pushed with flusso's under the same tags. Take the tag of the flusso it watches. To watch one flusso it needs only that flusso's two URLs:
+
+```sh
+docker run --rm -p 8080:8080 --network my-network \
+  -e FLUSSO_DASHBOARD_PUBLIC_URL=http://flusso:9464 \
+  -e FLUSSO_DASHBOARD_PRIVATE_URL=http://flusso:9465 \
+  alias2k/flusso-dashboard:X.Y.Z
+```
+
+To watch several, mount a config file at `/config/dashboard.toml`, and leave those variables out:
 
 ```sh
 docker run --rm -p 8080:8080 \
@@ -81,8 +90,8 @@ docker run --rm -p 8080:8080 \
   alias2k/flusso-dashboard:X.Y.Z
 ```
 
-- **A private CA** goes in the same folder, named relative to the file: `-v "$PWD:/config:ro"` with `ca_file = "ca.pem"` in `dashboard.toml`.
-- **Under compose**, the instances are reached by service name (`public_url = "http://flusso:9464"`); the flusso service needs `--private-address 0.0.0.0:9465` for the operations.
+- **A private CA** goes in the same folder as the file, named relative to it: `-v "$PWD:/config:ro"` with `ca_file = "ca.pem"` in `dashboard.toml`. With no file, mount the CA alone: `-v "$PWD/ca.pem:/ca.pem:ro" -e FLUSSO_DASHBOARD_CA_FILE=/ca.pem`.
+- **Under compose**, the instances are reached by service name (`http://flusso:9464`); the flusso service needs `--private-address 0.0.0.0:9465` for the operations.
 - **Build it from the repository** with `docker build --target dashboard -t flusso-dashboard .`; the Node build of the page happens inside.
 
 What the image sets and runs as is in [Dashboard](../reference/dashboard.md#image).

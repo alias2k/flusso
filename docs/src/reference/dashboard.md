@@ -1,17 +1,17 @@
 # Dashboard
 
-Everything `flusso-dashboard` reads and serves: its config file, flags and variables, its routes, its image, and the rules behind the page's colours. The how-to is [Watch several instances on the dashboard](../operate/dashboard.md).
+Everything `flusso-dashboard` reads and serves: its config file, its flags and variables (enough on their own for one instance), its routes, its image, and the rules behind the page's colours. The how-to is [Watch several instances on the dashboard](../operate/dashboard.md).
 
 ## Config file
 
-`dashboard.toml`, TOML. Unknown keys are refused.
+`dashboard.toml`, TOML. Unknown keys are refused. Watching one flusso needs no file: see [One instance, no file](#one-instance-no-file).
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `listen` | string | `127.0.0.1:8080` | The address the server binds, `host:port`. Loopback by default, since the page drives reindexes: listening wider is the deployment's choice. |
 | `assets` | string | `dist` | The folder of the built page, relative to the config file. How its files are served is in [The page's files](#the-pages-files). |
 | `ca_file` | string | none | A PEM file of CA certificates an `https://` instance may be signed by, trusted beside the Mozilla root bundle (never the OS trust store). Relative to the config file. Read at start: a missing file, or one with no PEM certificate, stops the start. |
-| `[[instance]]` | list of table | — | The flusso instances, in rail order. At least one. |
+| `[[instance]]` | list of table | — | The flusso instances, in the instance menu's order. At least one. |
 | `instance.name` | string | — | The name the page shows and addresses the instance by. Non-empty, unique. The only part of an instance the page ever sees. |
 | `instance.public_url` | string | — | Base URL of the instance's [public surface](http.md) (`/status`, `/metrics`). |
 | `instance.private_url` | string | — | Base URL of its private surface (`/indexes`, reindex, reattach). |
@@ -22,12 +22,26 @@ Both URLs must be plain `http://` or `https://` bases: no query, no fragment, no
 
 | Flag | Variable | Default | Meaning |
 | --- | --- | --- | --- |
-| `--config` | `FLUSSO_DASHBOARD_CONFIG` | `dashboard.toml` | The config file. |
-| `--listen` | `FLUSSO_DASHBOARD_LISTEN` | the file's `listen` | Replaces `listen`. |
-| `--assets` | `FLUSSO_DASHBOARD_ASSETS` | the file's `assets` | Replaces `assets`. A relative path is taken from the working directory, not the config file's folder. |
+| `--config` | `FLUSSO_DASHBOARD_CONFIG` | `dashboard.toml` | The config file. A folder there, or nothing, counts as no file. |
+| `--listen` | `FLUSSO_DASHBOARD_LISTEN` | the file's `listen`, else `127.0.0.1:8080` | Replaces `listen`. |
+| `--assets` | `FLUSSO_DASHBOARD_ASSETS` | the file's `assets`, else `dist` | Replaces `assets`. A relative path is taken from the working directory, not the config file's folder. |
+| `--ca-file` | `FLUSSO_DASHBOARD_CA_FILE` | the file's `ca_file` | Replaces `ca_file`, or sets it with no file. A relative path is taken from the working directory. |
+| `--public-url` | `FLUSSO_DASHBOARD_PUBLIC_URL` | none | The one instance's `public_url`. |
+| `--private-url` | `FLUSSO_DASHBOARD_PRIVATE_URL` | none | The one instance's `private_url`. |
+| `--name` | `FLUSSO_DASHBOARD_NAME` | `flusso` | The one instance's `name`. |
 | — | `RUST_LOG` | `info` | Log filter, as for [flusso](environment.md#logging-and-telemetry). Logs go to stderr; `NO_COLOR` turns colour off. |
 
-A flag wins over its variable, both over the file. `--version` and `--help` print as usual. The server stops on `SIGINT` or `SIGTERM` once its open requests are answered.
+A flag wins over its variable, both over the file. An empty `FLUSSO_DASHBOARD_*` variable counts as unset. `--version` and `--help` print as usual. The server stops on `SIGINT` or `SIGTERM` once its open requests are answered.
+
+### One instance, no file
+
+`--public-url` and `--private-url` together make one instance, and no config file is read. The URLs follow the file's rules. The start is refused, with the reason in the log, when:
+
+- one URL is set without the other;
+- the name is set without the URLs;
+- `--name` is given an empty value;
+- both URLs are set and there is a config file too, at the `--config` path: remove one or the other;
+- there are no URLs and no config file.
 
 ## Routes
 
@@ -71,7 +85,7 @@ Every path outside `/healthz` and `/api` is read from `assets`:
 | Base | `gcr.io/distroless/cc-debian12:nonroot`: no shell, no OS trust store (none needed, see `ca_file`). Runs as uid/gid 65532. |
 | Entrypoint | `/usr/local/bin/flusso-dashboard` |
 | Port | `8080` |
-| Set in the image | `FLUSSO_DASHBOARD_CONFIG=/config/dashboard.toml`, `FLUSSO_DASHBOARD_LISTEN=0.0.0.0:8080`, `FLUSSO_DASHBOARD_ASSETS=/app/dist` (the page built into the image). So a mounted file's `listen` and `assets` are ignored. |
+| Set in the image | `FLUSSO_DASHBOARD_CONFIG=/config/dashboard.toml`, `FLUSSO_DASHBOARD_LISTEN=0.0.0.0:8080`, `FLUSSO_DASHBOARD_ASSETS=/app/dist` (the page built into the image). So a mounted file's `listen` and `assets` are ignored. Don't empty one: it then counts as unset. An empty `FLUSSO_DASHBOARD_LISTEN` falls back to loopback (unless a mounted file sets `listen`), and nothing outside the container reaches the server. |
 
 The crate is `flusso-dashboard` (`apps/dashboard`), `publish = false`: the image and the [Helm chart](helm-values.md#flusso-dashboard-chart) are how it ships.
 
@@ -84,7 +98,7 @@ The crate is `flusso-dashboard` (`apps/dashboard`), `publish = false`: the image
 
 ## Health rules
 
-Each instance is **red**, **amber** or **green**, from its latest poll and the window. The rail's dot, the header and the problem list read the same rules, so a problem has one level wherever it shows. Grey means no poll has answered or failed yet.
+Each instance is **red**, **amber** or **green**, from its latest poll and the window. The dots in the header and the instance menu, the page's first card and the problem list read the same rules, so a problem has one level wherever it shows. The first card says it in words: *Unhealthy*, *Needs a look* or *Healthy*. Grey (*Waiting for the first answer*) means no poll has answered or failed yet.
 
 **Red**:
 
