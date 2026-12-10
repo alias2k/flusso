@@ -276,3 +276,23 @@ test("every Tailwind colour names a token both themes set", () => {
       assert.doesNotMatch(resolved, /unset/, `${name}: ${value}`);
     }
 });
+
+test("every solid button's ink reads at AA on its hover surface in both themes", () => {
+  const buttons = [
+    ["--on-accent", "--accent-hover"],
+    ["--on-danger", "--error-hover"],
+    ["--bg", "--warn-hover"],
+  ];
+  for (const vars of [dark, light])
+    for (const [ink, hover] of buttons)
+      assert.ok(contrast(vars.get(ink), vars.get(hover)) >= 4.5, `${ink} on ${hover}`);
+});
+
+test("the dark destructive hover is the red step nearest the old one that white reads on at AA", () => {
+  const reds = Object.values(SCALES.red).filter((hex) => contrast(dark.get("--on-danger"), hex) >= 4.5);
+  const nearest = reds.reduce((best, hex) =>
+    deltaE(hex, SCALES.red[500]) < deltaE(best, SCALES.red[500]) ? hex : best,
+  );
+  assert.equal(dark.get("--error-hover"), nearest);
+  assert.notEqual(dark.get("--error-hover"), dark.get("--error"));
+});

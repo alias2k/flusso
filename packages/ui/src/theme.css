@@ -423,7 +423,7 @@
     --slate-tile: var(--slate-700);
     --ok: var(--emerald-400);
     --error: var(--red-400);
-    --error-hover: var(--red-500);
+    --error-hover: var(--red-600);
     --danger-solid: var(--red-700);
     --danger-surface: var(--red-950);
     --danger-surface-strong: var(--red-900);
@@ -435,7 +435,6 @@
     --warn-surface-strong: var(--gold-900);
     --warn-border: var(--gold-800);
     --warn-border-strong: var(--gold-600);
-    --warn-tile: var(--gold-900);
 
     /* The see-through colours: shadows and the modal overlay. */
     --overlay: rgb(0 0 0 / 0.5);
@@ -495,7 +494,6 @@
     --warn-surface-strong: var(--amber-200);
     --warn-border: var(--amber-300);
     --warn-border-strong: var(--amber-500);
-    --warn-tile: var(--neutral-300);
     --shadow-node: 0 0.25rem 0.875rem rgb(20 30 50 / 0.1);
   }
 

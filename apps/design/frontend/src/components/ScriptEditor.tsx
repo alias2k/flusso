@@ -4,7 +4,7 @@ import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirro
 import { bracketMatching, indentUnit } from "@codemirror/language";
 import { type Diagnostic, lintGutter, setDiagnostics } from "@codemirror/lint";
 import { EditorState } from "@codemirror/state";
-import { EditorView, highlightActiveLine, keymap, lineNumbers } from "@codemirror/view";
+import { EditorView, highlightActiveLine, highlightActiveLineGutter, keymap, lineNumbers } from "@codemirror/view";
 import type { ScriptErrorDto } from "../api";
 import { flussoTheme } from "./editorTheme";
 
@@ -41,6 +41,7 @@ export function ScriptEditor({
           closeBrackets(),
           bracketMatching(),
           highlightActiveLine(),
+          highlightActiveLineGutter(),
           indentUnit.of("  "),
           lintGutter(),
           keymap.of([indentWithTab, ...closeBracketsKeymap, ...defaultKeymap, ...historyKeymap]),

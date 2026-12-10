@@ -629,6 +629,7 @@
   .node-add .suggest:hover {
     border-color: var(--accent);
     background: var(--accent-surface-strong);
+    color: var(--accent-on-surface);
   }
 
   /* connection points as small kind-coloured dots */

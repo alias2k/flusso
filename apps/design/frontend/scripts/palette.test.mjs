@@ -5,7 +5,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { readThemeColours, themeVariables } from "@flusso/ui/palette";
+import { deltaE, readThemeColours, themeVariables } from "@flusso/ui/palette";
 
 const shared = readFileSync(new URL("../../../../packages/ui/src/theme.css", import.meta.url), "utf8");
 const designer = readFileSync(new URL("../src/index.css", import.meta.url), "utf8");
@@ -87,4 +87,23 @@ for (const theme of ["dark", "light"]) {
 
 test("the string hue is the warn hue in both themes", () => {
   for (const theme of ["dark", "light"]) assert.equal(vars[theme].get("--t-string"), vars[theme].get("--warn"));
+});
+
+/// `fg` laid over `bg` at `alpha`, in sRGB: the solid colour a see-through wash used to show.
+const wash = (fg, bg, alpha) =>
+  `#${[1, 3, 5]
+    .map((i) => parseInt(fg.slice(i, i + 2), 16) * alpha + parseInt(bg.slice(i, i + 2), 16) * (1 - alpha))
+    .map((c) => Math.round(c).toString(16).padStart(2, "0"))
+    .join("")}`;
+
+test("each light warm tint is the orange, amber or yellow step nearest the wash it replaces", () => {
+  const light = vars.light;
+  const warm = [...light].filter(([name]) => /^--(?:orange|amber|yellow)-\d+$/.test(name));
+  const nearest = (hex) => warm.reduce((best, step) => (deltaE(step[1], hex) < deltaE(best[1], hex) ? step : best))[1];
+  for (const [token, fg, bg, alpha] of [
+    ["--t-string-border", "--t-string", "--panel", 0.3],
+    ["--search-match", "--warn", "--panel-2", 0.25],
+    ["--search-match-current", "--warn", "--panel-2", 0.45],
+  ])
+    assert.equal(light.get(token), nearest(wash(light.get(fg), light.get(bg), alpha)), token);
 });
