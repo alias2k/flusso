@@ -536,7 +536,8 @@ Postgres wrote: a mapped number field is an item-level rejection `on_error` deci
   `codegen → parse → convert` identity — an ordinary test, caught by the nextest step (plus the
   `api.rs` integration test). (2) A
   `designer-frontend` CI job, run at the repo root over the **npm workspace** (root `package.json`
-  + `package-lock.json`: `packages/ui` and `apps/design/frontend`; every step covers both): `npm ci`,
+  + `package-lock.json`: every `packages/*` and every `apps/*/frontend`, picked up by glob in the
+  workspaces, the lint/format scripts, the ESLint `files` and the Prettier override; every step covers them): `npm ci`,
   a **Prettier** format check (`npm run format:check`, root `.prettierrc.json` scoped to the workspace:
   printWidth 120 / double quotes / semicolons / trailing-all; `just design-fmt [check]`;
   `eslint-config-prettier` is appended last so ESLint owns no formatting rules), **ESLint**
@@ -549,7 +550,8 @@ Postgres wrote: a mapped number field is an item-level rejection `on_error` deci
   designer uses exists in the `en` base catalog and every locale defines the same key set — so a
   feature can't ship UI without its translations; `packages/ui` ships no catalog, so it may use no
   key), `npm test` (`node --test scripts/*.test.mjs`: pure `src/model/` functions, run with
-  Node's type stripping, e.g. `model/recovery.ts`, the recovery notice's wording), then `npm run build` + a `git diff` guard that the committed
+  Node's type stripping, e.g. `model/recovery.ts`, the recovery notice's wording), `npm run typecheck`
+  (each workspace against its own tsconfig, so an atom no app imports is still checked), then `npm run build` + a `git diff` guard that the committed
   `apps/design/dist/` matches a fresh Vite build (the embedded SPA must not drift). There is **no**
   browser e2e — the UI is validated by dogfooding; the `designer-frontend` build/lint guards plus the
   Rust round-trip are the automated net.

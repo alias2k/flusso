@@ -640,6 +640,12 @@ jobs:
         if: steps.change.outputs.run != 'false'
         run: npm test
 
+      # Every workspace on its own tsconfig: the shared package's atoms are
+      # checked even where no app imports them yet.
+      - name: Type-check every workspace
+        if: steps.change.outputs.run != 'false'
+        run: npm run typecheck
+
       # The built SPA is committed to `apps/design/dist/` so the Rust crate
       # (rust-embed) builds with no Node toolchain. Rebuild it from source and
       # fail if it drifts from what's committed — a reproducible `npm ci` + Vite

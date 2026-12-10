@@ -14,8 +14,6 @@
   "aliases": {
     "components": "@flusso/ui/components",
     "utils": "@flusso/ui/cn",
-    "ui": "@flusso/ui/components",
-    "lib": "@flusso/ui",
-    "hooks": "@flusso/ui/hooks"
+    "ui": "@flusso/ui/components"
   }
 }

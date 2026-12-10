@@ -163,6 +163,7 @@ export const it: Record<string, string> = {
   "common.remove": "rimuovi",
   "common.clear": "Cancella",
   "common.close": "Chiudi",
+  "common.closeDialog": "Chiudi la finestra",
   "common.column": "colonna",
   "common.noMatch": "Nessun risultato",
   "common.useValue": 'Usa "{v}"',

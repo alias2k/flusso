@@ -15,7 +15,7 @@ export default tseslint.config(
   // Type-checked rules need the TS program: each file is checked against its
   // workspace's tsconfig (src is in it).
   {
-    files: ["packages/*/src/**/*.{ts,tsx}", "apps/design/frontend/src/**/*.{ts,tsx}"],
+    files: ["packages/*/src/**/*.{ts,tsx}", "apps/*/frontend/src/**/*.{ts,tsx}"],
     extends: [
       js.configs.recommended,
       ...tseslint.configs.recommendedTypeChecked,

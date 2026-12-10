@@ -2198,6 +2198,7 @@ function DiffModal({
     <Dialog open onOpenChange={(open) => !open && onCancel()}>
       <DialogContent
         className="flex h-[92vh] w-[96vw] max-w-none flex-col sm:max-w-none"
+        closeLabel={t("common.closeDialog")}
         aria-label={t("diff.aria")}
         onKeyDown={onDialogKey}
         onEscapeKeyDown={(e) => {
@@ -2561,6 +2562,7 @@ function NewIndex({
       <Dialog open={open} onOpenChange={(o) => (o ? onOpenChange(true) : reset())}>
         <DialogContent
           className="sm:max-w-md"
+          closeLabel={t("common.closeDialog")}
           onKeyDown={(e) => {
             if (e.key !== "Enter") return;
             // React events bubble through the tree even from a portalled popover,

@@ -4,16 +4,17 @@
   "type": "module",
   "description": "The npm workspace of flusso's web frontends: the shared UI package and the apps built on it.",
   "workspaces": [
-    "packages/ui",
-    "apps/design/frontend"
+    "packages/*",
+    "apps/*/frontend"
   ],
   "scripts": {
-    "format": "prettier --write package.json eslint.config.js packages/ui apps/design/frontend",
-    "format:check": "prettier --check package.json eslint.config.js packages/ui apps/design/frontend",
-    "lint": "eslint eslint.config.js packages/ui apps/design/frontend",
-    "lint:fix": "eslint eslint.config.js packages/ui apps/design/frontend --fix",
+    "format": "prettier --write package.json eslint.config.js packages apps/*/frontend",
+    "format:check": "prettier --check package.json eslint.config.js packages apps/*/frontend",
+    "lint": "eslint eslint.config.js packages apps/*/frontend",
+    "lint:fix": "eslint eslint.config.js packages apps/*/frontend --fix",
     "check:i18n": "npm run check:i18n --workspaces --if-present",
     "test": "npm test --workspaces --if-present",
+    "typecheck": "npm run typecheck --workspaces --if-present",
     "build": "npm run build --workspaces --if-present"
   },
   "devDependencies": {

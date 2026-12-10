@@ -1,7 +1,7 @@
 {
   "overrides": [
     {
-      "files": ["package.json", "eslint.config.js", "packages/**", "apps/design/frontend/**"],
+      "files": ["package.json", "eslint.config.js", "packages/**", "apps/*/frontend/**"],
       "options": {
         "printWidth": 120,
         "semi": true,

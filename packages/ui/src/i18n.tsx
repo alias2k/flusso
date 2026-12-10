@@ -131,10 +131,14 @@ function initialLang({ languages, base, storageKey }: I18nConfig): string {
 }
 
 /// Provides `useT()` to the tree, in the language last chosen (or `config.base`).
+/// `t` changes only with the language, the storage key, or the identity of the
+/// active or base catalog, so `config` itself may be a fresh object each render.
 export function I18nProvider({ config, children }: { config: I18nConfig; children: ReactNode }) {
   const [lang, setLangState] = useState(() => initialLang(config));
+  const { storageKey } = config;
+  const active = config.catalogs[lang];
+  const fallback = config.catalogs[config.base];
   const value = useMemo<I18n>(() => {
-    const { catalogs, base, storageKey } = config;
     const setLang = (next: string) => {
       setLangState(next);
       try {
@@ -143,9 +147,9 @@ export function I18nProvider({ config, children }: { config: I18nConfig; childre
         /* private mode — language just won't persist */
       }
     };
-    const t: Translate = (key, vars = {}) => format(catalogs[lang]?.[key] ?? catalogs[base]?.[key] ?? key, vars, lang);
+    const t: Translate = (key, vars = {}) => format(active?.[key] ?? fallback?.[key] ?? key, vars, lang);
     return { lang, setLang, t };
-  }, [config, lang]);
+  }, [active, fallback, storageKey, lang]);
   return <I18nContext.Provider value={value}>{children}</I18nContext.Provider>;
 }
 

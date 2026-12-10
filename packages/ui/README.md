@@ -22,6 +22,11 @@ Add `"@flusso/ui": "*"` to the app's dependencies, add the app to the root `pack
 ```
 
 Give the app its own catalogs (each app owns its namespaces) and wrap it in `I18nProvider`.
+The `config` object may be built inline, but each catalog object must keep its identity across renders (import it from a module, don't build it while rendering): `t`, and with it every `useT()` consumer, is rebuilt when the active or base catalog changes identity.
 The package holds no strings and nothing app-specific; an app's own tokens go in its own `@theme inline` block.
 
 Rules for what goes here (rem not px, custom values as `@theme` tokens) are in the repository's `CLAUDE.md`.
+
+## Adding an atom
+
+Run `npx shadcn@latest add <atom>` in `packages/ui`: `components.json` sends it to `src/components/`, importing `cn` from `@flusso/ui/cn` (the aliases resolve through this package's `tsconfig.json` paths).

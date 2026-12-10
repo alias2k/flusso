@@ -16,7 +16,8 @@
     "./check-i18n": "./scripts/check-i18n.mjs"
   },
   "scripts": {
-    "check:i18n": "node scripts/check-i18n.mjs"
+    "check:i18n": "node scripts/check-i18n.mjs",
+    "typecheck": "tsc -p ."
   },
   "dependencies": {
     "class-variance-authority": "^0.7.1",
