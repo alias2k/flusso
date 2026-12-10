@@ -16,7 +16,7 @@ Before the first deployment anywhere other than a laptop. The private surface (`
 
    In Kubernetes, put both in the Secret the chart mounts with `envFrom`.
 
-2. **Leave the bind address on localhost.** The default bind is correct for production. The public surface is the one that needs `0.0.0.0` for scrapes and probes; the private one doesn't.
+2. **Leave the bind address on localhost.** The default bind is correct for production. The public surface is the one that needs `0.0.0.0` for scrapes and probes; the private one doesn't, unless the [dashboard](dashboard.md) runs reindexes and reattaches from elsewhere in the cluster (see below).
 
 3. **Reach it through a tunnel.** From the host, the client subcommands already point at the local private surface. From outside, forward the port:
 
@@ -30,6 +30,7 @@ Before the first deployment anywhere other than a laptop. The private surface (`
 ## Options and variations
 
 - **Expose it deliberately** only behind something that adds TLS and its own authentication (an ingress with client certificates, a service mesh). The surface itself speaks plain HTTP with Basic auth. When that TLS uses a private CA, give the client subcommands its bundle: `flusso indexes --server https://flusso.internal --ca-file ca.pem` (see [`indexes`](../reference/cli.md#indexes)).
+- **Open it to the dashboard only.** The dashboard passes the browser's login through to the private surface, so that surface must be reachable from the dashboard's pod: the Helm chart's `http.privateInCluster` and `service.private.enabled` ([values](../reference/helm-values.md#flusso-chart)). Then restrict who reaches the private Service with a NetworkPolicy ([example](dashboard.md#restrict-the-private-service)).
 - **The public surface is read-only** and unauthenticated by design: `/status` reveals counters and the last error string, nothing more. Gate it by network if that's sensitive.
 - **Credential checks are constant-time** on both user and password.
 

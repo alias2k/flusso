@@ -9,6 +9,8 @@
 
 Each surface answers `404` for the other's routes.
 
+The [dashboard](dashboard.md#routes) reads both surfaces for a browser, through a proxy that forwards a fixed subset of these routes and holds no credentials.
+
 Bind addresses: `--public-address` / `--private-address`, then `FLUSSO_PUBLIC_ADDRESS` / `FLUSSO_PRIVATE_ADDRESS`, then `[server]` in `flusso.toml`, then the default. Credentials: `--admin-user` / `--admin-password` or `FLUSSO_ADMIN_USER` / `FLUSSO_ADMIN_PASSWORD`, defaulting to `admin` / `flusso`. They are never config keys. A warning is logged on every start while the password is the default. Both listeners are bound before the pipeline starts, so a bad address fails fast; a serve-loop error is logged and never stops the pipeline.
 
 ## GET /healthz

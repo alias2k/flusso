@@ -1,0 +1,135 @@
+# Watch several instances on the dashboard
+
+Run `flusso-dashboard`, point it at your flusso instances, and read their status, charts and problems on one page, with reindex and reattach a click away.
+
+## When to use this
+
+Several flussos (prod, staging, a few tenants) and nobody wants to `curl /status` each one, or one flusso with hundreds of indexes where a terminal can't show what needs a look. The dashboard is a small server and a page: the server forwards the page's calls to each instance's HTTP surfaces and holds no credentials; the page polls, charts and judges.
+
+It doesn't replace Prometheus and the alerts ([Watch it run](watch-it-run.md)): it keeps 15 minutes in the browser's memory, alerts nobody, and sees nothing while no tab is open.
+
+## Steps
+
+1. **Make the private surface reachable, if you want the operations.** Reading needs only each instance's public surface. Reindex and reattach go to the private one, which flusso binds to `127.0.0.1` by default, so the dashboard's host must reach it:
+
+   - **Helm**: on the flusso chart, put the admin password in a Secret, then set `http.privateInCluster: true` and `service.private.enabled: true`. The private surface is then the Service `<fullname>-private` on 9465. The chart refuses it while the password may be the default ([the rule](../reference/helm-values.md#the-admin-password-rule)).
+   - **Elsewhere**: `--private-address 0.0.0.0:9465` (or `FLUSSO_PRIVATE_ADDRESS`) with `FLUSSO_ADMIN_PASSWORD` set ([Secure the private surface](private-surface.md)).
+
+   Without it the page still shows everything; signing in fails with *The login couldn't be checked*.
+
+2. **Write `dashboard.toml`.** One `[[instance]]` per flusso, each with the base URLs of its two surfaces as the dashboard's host reaches them (never the browser):
+
+   ```toml
+   [[instance]]
+   name = "prod"
+   public_url = "http://flusso-prod:9464"
+   private_url = "http://flusso-prod-private:9465"
+
+   [[instance]]
+   name = "staging"
+   public_url = "http://flusso-staging.staging.svc:9464"
+   private_url = "http://flusso-staging-private.staging.svc:9465"
+   ```
+
+   Every key is in [Dashboard](../reference/dashboard.md#config-file).
+
+3. **Run it.** Pick one:
+
+   - **Docker**: mount the file over the image's `/config`:
+
+     ```sh
+     docker run --rm -p 8080:8080 \
+       -v "$PWD/dashboard.toml:/config/dashboard.toml:ro" \
+       alias2k/flusso-dashboard:X.Y.Z
+     ```
+
+     Use the tag of the flusso it watches ([Ship with Docker](../deploy/docker.md#the-dashboard-image)).
+
+   - **Helm**: the `flusso-dashboard` chart renders the file from values:
+
+     ```yaml
+     config:
+       instances:
+         - name: prod
+           publicUrl: http://flusso-prod:9464
+           privateUrl: http://flusso-prod-private:9465
+     ```
+
+     ```sh
+     helm install dashboard ./deploy/helm/flusso-dashboard \
+       --namespace flusso --create-namespace -f dashboard-values.yaml
+     ```
+
+     The default instance list matches a flusso release named `flusso` with the private Service on. Every value is in [Helm chart values](../reference/helm-values.md#flusso-dashboard-chart).
+
+   - **From the repository**: `just dashboard` builds the page (needs Node) and serves it at `http://127.0.0.1:8080` against `just run`'s flusso (`apps/dashboard/dashboard.example.toml`). Or `docker compose --profile dashboard up -d --build dashboard` builds the image and serves it at `http://localhost:8081`, reaching the host's flusso as `host.docker.internal` (`dev/dashboard/dashboard.toml`), so that flusso must listen beyond loopback.
+
+4. **Verify.** `curl localhost:8080/healthz` answers `200`, and the log says `dashboard listening` with the instance names. Open the page: every instance in the rail gets a coloured dot within a few seconds. An instance that stays red with *Doesn't answer* has a URL the dashboard's host can't reach.
+
+5. **Sign in where you need the operations.** Reading needs no login. On an instance's page, **Sign in** takes the user and password of that instance's private surface (`FLUSSO_ADMIN_USER`/`FLUSSO_ADMIN_PASSWORD`), one login per instance. It lasts as long as the tab: closing it signs out.
+
+## Read the page
+
+- **The rail** lists the instances in the file's order, each with a dot: red, amber or green, grey until the first answer. The selected one is polled every 2 s, the rest every 10 s. The URL (`#/<instance>`) names the selected instance, so a link opens on it.
+- **The header** shows the phase, pid, uptime, slot lag and what pins it, the visibility wait, the applied and searchable positions, and engine errors with the last one.
+- **The problem list** says why the dot isn't green, red first, repeats grouped into one line. Each problem names what to look at: a lane, an index, a sink. The rules behind each colour are in [Health rules](../reference/dashboard.md#health-rules).
+- **The charts** cover the last 15 minutes: throughput, changes in flight per sink, slot lag with a drain estimate, and flush latency p50/p99 per sink (from `/metrics`). A restart of flusso shows as a gap. The window lives in the tab: a reload starts it empty.
+- **The matrix** has a row per index and a column per sink: what each sink holds of each index ([index states](../reference/http.md#index-states)) and its lane's health when it isn't `open`. Rows needing a look come first; past 10 rows the settled ones fold behind one line, so a deployment of hundreds of indexes shows the few that matter. The filter narrows by name and counts the troubled rows it hides.
+
+What a red or amber problem means for flusso, and what to do about it, is in the runbooks: [A lane is stalled](stalled-lane.md), [Handle rejected documents](rejected-documents.md), [Bring back a detached index](detached-index.md).
+
+## Reindex and reattach
+
+Both are in a cell's menu (one sink) or a row's menu (every sink), signed in. Each asks for confirmation first.
+
+- **Reindex** rebuilds the index into a new generation on the sink and backfills it; reads stay on the old one until it is seeded ([Reindex without downtime](reindex.md)). The menu leaves it out where flusso would skip it, such as a rebuild already under way.
+- **Reattach** shows only on a detached lane of a sink with `backfill = false`, which can't rebuild. It accepts the gap: what changed while detached never reaches the index, and the confirmation says since when ([Bring back a detached index](detached-index.md)).
+
+The cell shows the request until `/status` shows the operation done. A sink flusso skipped shows its reason on its own cell. A `401` signs the instance out: sign in again.
+
+## Options and variations
+
+- **https instances.** flusso's listeners speak plain HTTP, so an `https://` URL means a TLS proxy or mesh in front of them. The dashboard verifies it against the Mozilla roots, plus `ca_file` for a private CA (the chart's `caFile.existingSecret`).
+- **Several replicas** work: the server keeps no state.
+- **Logs** go to stderr; an instance that times out or can't be reached is logged as a warning. `RUST_LOG` sets the filter.
+
+## Security
+
+- **The dashboard holds no credentials.** The browser sends the Basic auth header with each operation; the proxy forwards it untouched and adds none. The password is kept in the tab's `sessionStorage`, never in a cookie or `localStorage`.
+- **Basic auth travels in plain text** between the dashboard and a `http://` instance. Inside one cluster that is often accepted; otherwise make the instances `https://` (`ca_file` for a private CA).
+- **The page has no login of its own.** Anyone who reaches it reads every instance's status, the last error strings included. Keep the Service internal, or put the chart's ingress behind your controller's authentication.
+- **Whoever reaches the private Service with the password can reindex**, dashboard or not. Restrict it to the dashboard (below), and keep the password in a Secret, not in values.
+
+### Restrict the private Service
+
+With a CNI that enforces NetworkPolicies, admit only the dashboard's pods to flusso's private port. This allows everything else on the public one (probes, Prometheus):
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: flusso-private-from-dashboard
+  namespace: flusso
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: flusso
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: flusso-dashboard
+      ports:
+        - port: 9465
+    - ports:
+        - port: 9464
+```
+
+Add a `namespaceSelector` beside the `podSelector` when the dashboard runs in another namespace.
+
+## Related
+
+- [Dashboard](../reference/dashboard.md): config, flags, routes, image, health rules.
+- [Helm chart values](../reference/helm-values.md): both charts.
+- [Watch it run](watch-it-run.md): Prometheus, Grafana and alerts.

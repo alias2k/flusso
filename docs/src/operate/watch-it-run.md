@@ -53,4 +53,5 @@ flusso is running and you want to know whether it's keeping up, what it's done, 
 ## Related
 
 - [Metrics](../reference/metrics.md), [HTTP endpoints](../reference/http.md).
+- [Watch several instances on the dashboard](dashboard.md) for a page over several flussos.
 - [Handle rejected documents](rejected-documents.md) when the quarantine alert fires.
