@@ -12,6 +12,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@flusso/ui/components/t
 import { cn } from "@flusso/ui/cn";
 import { formatDuration, formatInstant } from "../format";
 import { useT } from "../i18n";
+import { useSecondTick } from "../tick";
 import type { InstanceView } from "../monitor";
 import { LEVEL_KEY } from "../model/health";
 import {
@@ -279,6 +280,9 @@ const MatrixRow = memo(
               </>
             )}
             <span className="font-medium">{row.index}</span>
+            {row.tags.map((tag) => (
+              <TagView key={tag.kind} tag={tag} />
+            ))}
             {row.reindexes && (
               <OperationMenu
                 label={t("matrix.rowMenu", { index: row.index })}
@@ -289,9 +293,6 @@ const MatrixRow = memo(
                 onPick={() => onAsk({ op: "reindex", index: row.index, sink: null })}
               />
             )}
-            {row.tags.map((tag) => (
-              <TagView key={tag.kind} tag={tag} />
-            ))}
           </div>
           <MarkLine instance={instance} markKey={rowKey(row.index)} mark={rowMark ?? undefined} />
         </th>
@@ -314,7 +315,7 @@ const MatrixRow = memo(
         <td className={cn(CELL, "tabular-nums")}>{row.failures && <FailuresView failures={row.failures} />}</td>
         <td className={cn(CELL, "whitespace-nowrap")}>
           {row.state !== null && <StateWord state={row.state} />}
-          {row.backfill && <BackfillView detail={row.backfill} />}
+          {row.backfill && <BackfillView detail={row.backfill} afterState={row.state !== null} />}
         </td>
       </tr>
     );
@@ -478,40 +479,43 @@ function FailuresView({ failures }: { failures: ScriptFailure }) {
 }
 
 /// The detail a backfill adds after the state across sinks: a retry's countdown, or that it
-/// waits for the index to restart. A backfill that runs adds nothing to `backfilling`.
-function BackfillView({ detail }: { detail: BackfillDetail }) {
+/// waits for the index to restart. A backfill that runs adds nothing to `backfilling`. The
+/// separator goes only after a state word.
+function BackfillView({ detail, afterState }: { detail: BackfillDetail; afterState: boolean }) {
   const { t } = useT();
+  const separator = afterState ? " · " : null;
   switch (detail.kind) {
     case "walking":
       return null;
     case "retrying":
       return (
         <span className="text-muted-foreground">
-          {" · "}
+          {separator}
           {detail.retryAt === null ? t("allSinks.retrying") : <Until at={detail.retryAt} />}
         </span>
       );
     case "waiting":
-      return <span className="text-muted-foreground"> · {t("allSinks.waitsForIndex")}</span>;
+      return (
+        <span className="text-muted-foreground">
+          {separator}
+          {t("allSinks.waitsForIndex")}
+        </span>
+      );
     case "unknown":
       return (
         <span className="text-muted-foreground">
-          {" · "}
+          {separator}
           <WordText word={{ unknown: detail.word }} />
         </span>
       );
   }
 }
 
-/// "retry in 30s" until `at` (RFC 3339), then "retry due", ticking every second on its own so the
+/// "retry in 30s" until `at` (RFC 3339), then "retry due", ticking on the page's one clock so the
 /// row doesn't re-render for it.
 function Until({ at }: { at: string }) {
   const { t, lang } = useT();
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, []);
+  const now = useSecondTick().wall;
   const due = new Date(at).getTime();
   if (Number.isNaN(due)) return <>{t("allSinks.retrying")}</>;
   const left = Math.ceil((due - now) / 1000);
@@ -600,13 +604,9 @@ function Note({ children }: { children: ReactNode }) {
   return <div className="mt-1 flex items-center gap-1 text-xs text-accent2">{children}</div>;
 }
 
-/// The time since `since` (ms, `performance.now()`), ticking every second.
+/// The time since `since` (ms, `performance.now()`), ticking on the page's one clock.
 function Elapsed({ since }: { since: number }) {
   const { t, lang } = useT();
-  const [now, setNow] = useState(() => performance.now());
-  useEffect(() => {
-    const timer = setInterval(() => setNow(performance.now()), 1000);
-    return () => clearInterval(timer);
-  }, []);
+  const now = useSecondTick().monotonic;
   return <span>{formatDuration(Math.max(0, Math.floor((now - since) / 1000)), lang, t)}</span>;
 }

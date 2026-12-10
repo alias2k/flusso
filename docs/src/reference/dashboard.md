@@ -111,7 +111,7 @@ The page ends with one card per sink, then the matrix: one row per index; a colu
 
 | Column | Shows | From |
 | --- | --- | --- |
-| Index | The name and its menu. A tag after the name when the ingest side is unusual, none otherwise: `down` (hover: the last live failure and the live restarts), `exempt` or `frozen`, `held: budget` or `held: lane`, `not working` (left out when `down`). | `ingest.indexes.<index>`: `state`, `last_error.live`, `restarts.live`, `exemption`, `held_by`, `working` |
+| Index | The name, then its tags, then its menu. A tag when the ingest side is unusual, none otherwise: `down` (hover: the last live failure and the live restarts), `exempt` or `frozen`, `held: budget` or `held: lane`, `not working` (left out when `down`). | `ingest.indexes.<index>`: `state`, `last_error.live`, `restarts.live`, `exemption`, `held_by`, `working` |
 | One per sink | The sink's [index state](http.md#index-states) and its menu; `N queued` while the lane holds items not written yet; the lane's health when it isn't `open`, with its stall and reason. | `sinks.<name>.indexes.<index>`, `sinks.<name>.lanes.<index>`: `outstanding`, `health`, `stall_seconds`, `reason` |
 | Waiting | Documents not yet built and how long the oldest change has waited, e.g. `1,204 · 12s`. Blank until the oldest change has waited a whole second: under steady writes documents wait a few milliseconds, which would flicker. | `ingest.indexes.<index>`: `documents_waiting`, `backlog_seconds` |
 | Failed docs | Documents that failed to build (hover: the last one's id, field, message and time). Blank at 0. | `script_failures.<index>` |
@@ -119,7 +119,7 @@ The page ends with one card per sink, then the matrix: one row per index; a colu
 
 `seeded`, `live only` and `disabled` are muted; `unseeded` and `detached` show at warning strength; every other state at full strength, so what isn't settled stands out. A flusso that doesn't send a field shows nothing for it.
 
-- **Row order.** Red rows first, then amber (a problem naming the index), then busy rows (backfilling, rebuilding, an operation pending, a sink with a problem of its own, an ingest tag, something in Waiting), then settled rows (seeded or live only with every lane `open`, or disabled). By name within each.
+- **Row order.** Red rows first, then amber (a problem naming the index), then busy rows (backfilling, rebuilding, an operation pending, a sink with a problem of its own, an ingest tag other than `held`, something in Waiting), then settled rows (seeded or live only with every lane `open`, or disabled). By name within each. A `held` tag shows but moves no row: a healthy sink at its limit holds its builder now and then, and a row unfolding with each hold would make the list jump.
 - **Folding.** Past 10 matching rows, the settled ones fold behind one line, when at least two would. The name filter counts the red and amber rows it hides.
 - **Sorting.** A click on Index, Waiting or Failed docs sorts every matching row by it: names A to Z first, numbers largest first; a second click reverses, a third goes back to the default order. Waiting sorts by documents, then by seconds. Ties go by name. While a sort is on, nothing folds.
 - **Reindex** is offered on every lane of a sink that can backfill, except where flusso would [skip it](http.md#a-reindex-that-is-skipped): a rebuild starting, running on an open lane, or parked on its seed (`seed_blocked`). A row's menu reindexes on every sink.

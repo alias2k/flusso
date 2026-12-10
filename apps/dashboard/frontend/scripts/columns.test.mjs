@@ -147,6 +147,18 @@ test("a row with a tag or waiting documents isn't settled, so it isn't folded", 
   assert.deepEqual(names(open), [scaledName(8), scaledName(9)]);
 });
 
+test("a held row stays folded, and holds coming and going move no row", () => {
+  const held = {};
+  for (let n = 0; n < 149; n += 5) held[scaledName(n)] = { held_by: n % 2 ? "lane" : "budget" };
+  const before = arrange(listed(withIngest({})), "");
+  const after = arrange(listed(withIngest(held)), "");
+  assert.ok(after.folded.some((row) => row.index === scaledName(0) && row.tags.length === 1));
+  assert.deepEqual(names(after.open), names(before.open));
+  assert.deepEqual(names(after.folded), names(before.folded));
+  const standings = (rows) => rows.map((row) => [row.index, row.standing]);
+  assert.deepEqual(standings(listed(withIngest(held))), standings(listed(withIngest({}))));
+});
+
 test("a header click sorts one way, then the other, then back to the default order", () => {
   assert.deepEqual(nextSort(null, "index"), { by: "index", dir: "asc" });
   assert.deepEqual(nextSort({ by: "index", dir: "asc" }, "index"), { by: "index", dir: "desc" });

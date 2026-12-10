@@ -4,8 +4,9 @@
 // - Each row stands where its worst problem puts it (`health`'s problems naming its index): red,
 //   then amber; then `busy` rows, with no problem of their own but not settled (an index still
 //   backfilling, a rebuild, an operation's mark, a cell on a sink with a problem of its own: failed,
-//   quarantining, in a phase this page doesn't know; an ingest tag; documents waiting); then
-//   `settled` rows: the index disabled, or seeded or live only with every lane written as usual.
+//   quarantining, in a phase this page doesn't know; an ingest tag other than `held`, which comes
+//   and goes as a healthy sink paces its builder; documents waiting); then `settled` rows: the
+//   index disabled, or seeded or live only with every lane written as usual.
 //   Within a standing, rows go by name.
 // - The name filter keeps the rows whose name holds it, ignoring case and surrounding spaces, and
 //   counts the red and amber rows it hides.
@@ -97,7 +98,7 @@ export function listRows(matrix: Matrix, problems: readonly Problem[], marked: R
     const cells = matrix.columns.map(({ sink }) => matrix.cells.get(cellKey(index, sink)) ?? null);
     const quietCell = (cell: Cell) =>
       cell.state === null || (settled(cell.state, cell.lane) === true && !troubledSinks.has(cell.sink));
-    const ingestQuiet = row.tags.length === 0 && row.waiting === null;
+    const ingestQuiet = row.tags.every((tag) => tag.kind === "held") && row.waiting === null;
     const quiet =
       state === "disabled" ||
       ((state === null || state === "seeded" || state === "live_only") &&
