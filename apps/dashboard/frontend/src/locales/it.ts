@@ -106,7 +106,7 @@ export const it: Record<string, string> = {
   "header.unknown": "sconosciuto",
   "header.errors": "Errori del motore",
   "header.lastError": "Ultimo errore del motore",
-  "header.countRed": "{count, plural, one {# critico} other {# critici}}",
+  "header.countRed": "{count, plural, one {# problema critico} other {# problemi critici}}",
   "header.countAmber": "{count, plural, one {# avviso} other {# avvisi}}",
 
   // problems
@@ -165,7 +165,7 @@ export const it: Record<string, string> = {
   "matrix.noMatch": "Nessun indice corrisponde",
   "matrix.folded": "{count, plural, one {# indice a posto} other {# indici a posto}}",
   "matrix.hiddenTroubled":
-    "{count, plural, one {# da controllare nascosto dal filtro} other {# da controllare nascosti dal filtro}}",
+    "{count, plural, one {# indice da controllare è nascosto dal filtro} other {# indici da controllare sono nascosti dal filtro}}",
   "matrix.showFolded": "Mostra",
   "matrix.hideFolded": "Nascondi",
 

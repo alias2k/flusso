@@ -17,7 +17,7 @@
 //   const { open, folded } = arrange(rows, filter);
 
 import type { Problem } from "./health.ts";
-import { cellKey, rowReindexes, type Cell, type Matrix } from "./matrix.ts";
+import { cellKey, laneTroubled, rowReindexes, type Cell, type Matrix } from "./matrix.ts";
 import { settled } from "./operation.ts";
 
 /// Where a row stands, in the order the matrix lists them.
@@ -94,12 +94,14 @@ function signature(state: string | null, standing: Standing, reindexes: boolean,
   const shown = cells.map((cell) => {
     if (cell === null) return null;
     const lane = cell.lane;
+    // An open lane's stall ticks under steady writes but is never shown; a troubled one's is
+    // shown to the second.
+    const stall = laneTroubled(lane) && lane.stall_seconds !== undefined ? Math.round(lane.stall_seconds) : null;
     return [
+      cell.sink,
       cell.state,
       cell.liveOnly,
-      lane === null
-        ? null
-        : [lane.health, lane.stall_seconds, lane.reason, lane.rebuilding, lane.attaching, lane.seed_blocked],
+      lane === null ? null : [lane.health, stall, lane.reason, lane.rebuilding, lane.attaching, lane.seed_blocked],
     ];
   });
   return JSON.stringify([state, standing, reindexes, shown]);

@@ -190,8 +190,9 @@ test("a disabled index folds with the settled rows", () => {
 
 test("a row's signature holds across polls until its own data changes", () => {
   const before = listed(atScale());
-  const after = listed(atScale({ lanes: { [scaledName(5)]: { stall_seconds: 3 } } }));
-  const changed = before.filter((row, i) => row.signature !== after[i].signature);
+  const after = listed(atScale({ lanes: { [scaledName(5)]: { health: "refused" } } }));
+  const now = new Map(after.map((row) => [row.index, row.signature]));
+  const changed = before.filter((row) => row.signature !== now.get(row.index));
   assert.deepEqual(names(changed), [scaledName(5)]);
 });
 
@@ -217,7 +218,6 @@ test("what a row shows or decides with changes its signature", () => {
   const base = signature({});
   for (const lane of [
     { health: "refused" },
-    { stall_seconds: 12 },
     { reason: "why" },
     { rebuilding: 1 },
     { attaching: true },
@@ -226,6 +226,16 @@ test("what a row shows or decides with changes its signature", () => {
     assert.notEqual(signature(lane), base, JSON.stringify(lane));
   }
   assert.notEqual(signature({ health: "refused" }), signature({ health: "blocked" }));
+  assert.equal(signature({ stall_seconds: 12 }), base, "an open lane's stall is never shown");
+  assert.notEqual(signature({ health: "refused", stall_seconds: 12 }), signature({ health: "refused" }));
+  const renamed = atScale();
+  renamed.sinks.renamed = renamed.sinks.primary;
+  delete renamed.sinks.primary;
+  assert.notEqual(
+    listed(renamed).find((row) => row.index === scaledName(5)).signature,
+    base,
+    "a renamed sink reaches the cell menus",
+  );
   const red = (patch) => {
     const s = twoSinks("live");
     const name = scaledName(5);

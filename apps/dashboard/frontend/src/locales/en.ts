@@ -163,7 +163,7 @@ export const en: Record<string, string> = {
   "matrix.noMatch": "No index matches",
   "matrix.folded": "{count, plural, one {# index settled} other {# indexes settled}}",
   "matrix.hiddenTroubled":
-    "{count, plural, one {# needing a look hidden by the filter} other {# needing a look hidden by the filter}}",
+    "{count, plural, one {# index needing a look is hidden by the filter} other {# indexes needing a look are hidden by the filter}}",
   "matrix.showFolded": "Show",
   "matrix.hideFolded": "Hide",
 
