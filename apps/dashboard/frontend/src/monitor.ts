@@ -1,9 +1,13 @@
 // The poll loops: one per instance, outside React, each with its own rolling window.
 //
-// The selected instance is polled every 2 s, `/status` and `/metrics` at once; the others every
-// 10 s, `/status` only. The `/metrics` answer is read into the sample (`MetricsPoll`) and the text
-// dropped; a failed one shows on the charts alone, never in the instance's health. A loop waits
-// for its answer before scheduling the next poll, so one slow instance never stacks requests.
+// The selected instance is polled every 2 s, the others every 10 s. A loop waits for its
+// `/status` answer before scheduling the next poll, so one slow instance never stacks requests.
+//
+// Beside a `/status` poll of the selected instance, `/metrics` is asked once no earlier `/metrics`
+// request of that instance is still out. It never holds the status back: the status lands as soon
+// as it answers, and the `/metrics` answer (`MetricsPoll`, the text dropped) is put on that poll's
+// sample when it arrives, and kept as the view's latest. A failed one shows on the charts alone,
+// never in the instance's health.
 // While the tab is hidden nothing is polled; on return every instance is polled at once.
 //
 // Components subscribe to one instance (`useInstance`) and get a new `InstanceView` only when that
@@ -17,7 +21,7 @@ import { health, type Health } from "./model/health.ts";
 import { parseFlushDurations, type MetricsPoll } from "./model/metrics.ts";
 import { readStatus } from "./model/read.ts";
 import type { Poll } from "./model/status.ts";
-import { RollingWindow } from "./model/window.ts";
+import { RollingWindow, type Sample } from "./model/window.ts";
 
 export const SELECTED_EVERY_MS = 2000;
 export const OTHERS_EVERY_MS = 10_000;
@@ -28,6 +32,8 @@ export interface InstanceView {
   poll: Poll;
   health: Health;
   window: RollingWindow;
+  /// The latest `/metrics` answer, absent until one arrived.
+  metrics?: MetricsPoll;
 }
 
 interface Loop {
@@ -35,6 +41,14 @@ interface Loop {
   listeners: Set<() => void>;
   timer: ReturnType<typeof setTimeout> | null;
   request: AbortController | null;
+  metricsRequest: AbortController | null;
+}
+
+/// One poll: the sample its `/status` answer landed as, and its `/metrics` answer, whichever
+/// comes first.
+interface Round {
+  sample?: Sample;
+  metrics?: MetricsPoll;
 }
 
 /// Every instance's poll loop.
@@ -54,6 +68,7 @@ export class Monitor {
         listeners: new Set(),
         timer: null,
         request: null,
+        metricsRequest: null,
       });
     }
   }
@@ -74,6 +89,8 @@ export class Monitor {
       this.clearTimer(loop);
       loop.request?.abort();
       loop.request = null;
+      loop.metricsRequest?.abort();
+      loop.metricsRequest = null;
     }
   }
 
@@ -118,15 +135,14 @@ export class Monitor {
     const request = new AbortController();
     loop.request = request;
     const timeout = setTimeout(() => request.abort(), REQUEST_TIMEOUT_MS);
-    const [answer, metrics] = await Promise.all([
-      fetchStatus(name, request.signal),
-      name === this.selected ? fetchMetrics(name, request.signal) : undefined,
-    ]);
+    const round: Round = {};
+    if (name === this.selected && !loop.metricsRequest) void this.pollMetrics(name, loop, round);
+    const answer = await fetchStatus(name, request.signal);
     clearTimeout(timeout);
     if (loop.request !== request) return;
     loop.request = null;
     if (!this.running) return;
-    this.land(loop, answer, metrics);
+    this.land(loop, answer, round);
     if (!document.hidden) {
       const every = name === this.selected ? SELECTED_EVERY_MS : OTHERS_EVERY_MS;
       loop.timer = setTimeout(() => {
@@ -136,22 +152,39 @@ export class Monitor {
     }
   }
 
-  private land(loop: Loop, poll: Poll, metrics: MetricsPoll | undefined): void {
-    const window = loop.view.window;
-    let pushed = false;
+  private async pollMetrics(name: string, loop: Loop, round: Round): Promise<void> {
+    const request = new AbortController();
+    loop.metricsRequest = request;
+    const timeout = setTimeout(() => request.abort(), REQUEST_TIMEOUT_MS);
+    const metrics = await fetchMetrics(name, request.signal);
+    clearTimeout(timeout);
+    if (loop.metricsRequest !== request) return;
+    loop.metricsRequest = null;
+    if (!this.running) return;
+    round.metrics = metrics;
+    if (round.sample) loop.view.window.attach(round.sample, metrics);
+    loop.view = { ...loop.view, metrics };
+    this.notify(loop);
+  }
+
+  private land(loop: Loop, poll: Poll, round: Round): void {
+    const { window, metrics } = loop.view;
+    let sample: Sample | undefined;
     try {
-      if (poll.kind === "ok") {
-        window.push(performance.now(), poll.status, Date.now(), metrics);
-        pushed = true;
-      }
-      loop.view = { poll, health: health(poll, window.series()), window };
+      if (poll.kind === "ok") sample = window.push(performance.now(), poll.status, Date.now(), round.metrics);
+      loop.view = { poll, health: health(poll, window.series()), window, metrics };
+      round.sample = sample;
     } catch (error) {
       // A sample kept here would be read by every later judgement: as the first of its series
       // it would break each one until it left the window.
-      if (pushed) window.dropNewest();
+      if (sample) window.dropNewest();
       const unreadable: Poll = { kind: "unreadable", field: null, error: messageOf(error) };
-      loop.view = { poll: unreadable, health: health(unreadable, []), window };
+      loop.view = { poll: unreadable, health: health(unreadable, []), window, metrics };
     }
+    this.notify(loop);
+  }
+
+  private notify(loop: Loop): void {
     for (const listener of loop.listeners) listener();
   }
 

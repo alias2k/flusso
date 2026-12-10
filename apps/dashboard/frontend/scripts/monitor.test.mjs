@@ -222,3 +222,118 @@ test("metrics turned off or failing leave the instance healthy and say so on the
   assert.equal(monitor.view("a").health.level, "green");
   monitor.stop();
 });
+
+/// A request that never answers: it ends only when its signal aborts, as `fetch` does.
+const hung = (signal) =>
+  new Promise((_, reject) => signal.addEventListener("abort", () => reject(new Error("aborted"))));
+
+const metricsCalls = () => globalThis.fetch.mock.calls.filter((call) => isMetrics(call.arguments[0]));
+
+test("a hung /metrics holds back neither the status, the next poll nor a stop", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  globalThis.document = { hidden: false, addEventListener() {}, removeEventListener() {} };
+  globalThis.fetch = mock.fn(async (url, { signal }) =>
+    isMetrics(url) ? hung(signal) : { ok: true, status: 200, json: async () => status() },
+  );
+  t.after(() => {
+    delete globalThis.document;
+    delete globalThis.fetch;
+  });
+
+  const monitor = new Monitor(["a"]);
+  monitor.select("a");
+  monitor.start();
+  await settle();
+  assert.equal(monitor.view("a").poll.kind, "ok");
+  assert.equal(monitor.view("a").window.samples().length, 1);
+
+  t.mock.timers.tick(SELECTED_EVERY_MS - 1);
+  await settle();
+  assert.equal(statusPolls(), 1);
+  t.mock.timers.tick(1);
+  await settle();
+  assert.equal(statusPolls(), 2);
+  assert.equal(monitor.view("a").window.samples().length, 2);
+  assert.equal(metricsCalls().length, 1, "no second /metrics while the first is out");
+
+  const metricsSignal = metricsCalls()[0].arguments[1].signal;
+  assert.equal(metricsSignal.aborted, false);
+  monitor.stop();
+  assert.equal(metricsSignal.aborted, true);
+});
+
+test("a stop aborts both requests in flight", async (t) => {
+  globalThis.document = { hidden: false, addEventListener() {}, removeEventListener() {} };
+  globalThis.fetch = mock.fn(async (_url, { signal }) => hung(signal));
+  t.after(() => {
+    delete globalThis.document;
+    delete globalThis.fetch;
+  });
+
+  const monitor = new Monitor(["a"]);
+  monitor.select("a");
+  monitor.start();
+  await settle();
+  const signals = globalThis.fetch.mock.calls.map((call) => call.arguments[1].signal);
+  assert.equal(signals.length, 2);
+  monitor.stop();
+  assert.deepEqual(
+    signals.map((s) => s.aborted),
+    [true, true],
+  );
+});
+
+test("a /metrics answer arriving after its status is put on that poll's sample", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let answer;
+  const text = 'flusso_flush_duration_seconds_count{sink="primary"} 7\n';
+  serveWithMetrics(
+    t,
+    () =>
+      new Promise((resolve) => {
+        answer = () => resolve({ ok: true, status: 200, text: async () => text });
+      }),
+  );
+
+  const monitor = new Monitor(["a"]);
+  monitor.select("a");
+  monitor.start();
+  await settle();
+  const before = monitor.view("a");
+  const samplesBefore = before.window.samples();
+  assert.equal(samplesBefore[0].metrics, undefined);
+
+  answer();
+  await settle();
+  const after = monitor.view("a");
+  const metrics = { kind: "ok", flush: { primary: { buckets: [], count: 7, sum: 0 } } };
+  assert.notEqual(after, before, "a new view, so the page renders again");
+  assert.notEqual(after.window.samples(), samplesBefore, "a new samples list, so the charts read again");
+  assert.deepEqual(after.window.samples()[0].metrics, metrics);
+  assert.deepEqual(after.metrics, metrics);
+  monitor.stop();
+});
+
+test("the latest /metrics answer is kept while /status keeps failing", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  globalThis.document = { hidden: false, addEventListener() {}, removeEventListener() {} };
+  globalThis.fetch = mock.fn(async (url) =>
+    isMetrics(url) ? metricsDisabled : { ok: false, status: 502, json: async () => ({ error: "bad gateway" }) },
+  );
+  t.after(() => {
+    delete globalThis.document;
+    delete globalThis.fetch;
+  });
+
+  const monitor = new Monitor(["a"]);
+  monitor.select("a");
+  monitor.start();
+  await settle();
+  t.mock.timers.tick(SELECTED_EVERY_MS);
+  await settle();
+
+  assert.equal(monitor.view("a").poll.kind, "down");
+  assert.equal(monitor.view("a").window.samples().length, 0);
+  assert.deepEqual(monitor.view("a").metrics, { kind: "disabled" });
+  monitor.stop();
+});

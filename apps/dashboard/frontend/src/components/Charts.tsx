@@ -2,7 +2,7 @@ import { type ReactNode, useMemo } from "react";
 import { formatBytes, formatDuration } from "../format";
 import { type Translate, useT } from "../i18n";
 import type { InstanceView } from "../monitor";
-import { type Chart, drainEta, flushLatency, inFlight, latestMetrics, slotLag, throughput } from "../model/charts";
+import { type Chart, drainEta, flushLatency, inFlight, slotLag, throughput } from "../model/charts";
 import { LineChart, type LineStyle } from "./LineChart";
 
 /// The instance's four live charts, drawn from its rolling window: throughput, changes in flight,
@@ -11,17 +11,16 @@ export function Charts({ view }: { view: InstanceView }) {
   const { t, lang } = useT();
   const { window } = view;
   const samples = window.samples();
-  const charts = useMemo(() => {
-    const series = window.series();
-    return {
+  const charts = useMemo(
+    () => ({
       throughput: throughput(samples),
       inFlight: inFlight(samples),
       slotLag: slotLag(samples),
       flushLatency: flushLatency(samples),
-      eta: drainEta(series),
-      metrics: latestMetrics(series),
-    };
-  }, [samples, window]);
+      eta: drainEta(window.series()),
+    }),
+    [samples, window],
+  );
 
   const sinks = JSON.stringify(charts.inFlight.lines.map((line) => line.sink));
   const formats = useMemo(() => {
@@ -34,7 +33,7 @@ export function Charts({ view }: { view: InstanceView }) {
         v >= 1 ? formatDuration(v, lang, t) : t("unit.milliseconds", { n: number.format(v * 1000) }),
     };
   }, [lang, t]);
-  const metrics = charts.metrics;
+  const metrics = view.metrics;
 
   return (
     <section aria-label={t("charts.label")} className="grid gap-4 md:grid-cols-2">

@@ -15,7 +15,7 @@
 //
 //   const chart = throughput(window.samples()); // { x, lines: [{ key, sink, values }] }
 
-import { flushQuantile, type MetricsPoll } from "./metrics.ts";
+import { flushQuantile } from "./metrics.ts";
 import type { Status } from "./status.ts";
 import type { Sample } from "./window.ts";
 
@@ -137,16 +137,6 @@ export function flushLatency(samples: readonly Sample[]): Chart {
     { key: "chart.p99", sink, values: column(points, quantile(sink, 0.99)) },
   ]);
   return { x, lines };
-}
-
-/// The newest `/metrics` poll in the window's latest series, or `undefined` while none went with
-/// a sample yet (the instance was just selected).
-export function latestMetrics(series: readonly Sample[]): MetricsPoll | undefined {
-  for (let i = series.length - 1; i >= 0; i--) {
-    const metrics = series[i]?.metrics;
-    if (metrics) return metrics;
-  }
-  return undefined;
 }
 
 /// Seconds until the slot lag clears at its current rate, as the `flusso:backlog_drain_eta_seconds`

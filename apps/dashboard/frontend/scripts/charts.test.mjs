@@ -9,7 +9,6 @@ import {
   drainEta,
   flushLatency,
   inFlight,
-  latestMetrics,
   slotLag,
   throughput,
 } from "../src/model/charts.ts";
@@ -115,15 +114,6 @@ test("the flush counters starting over at a restart draw a gap in the latency", 
   const chart = flushLatency(window.samples());
 
   assert.deepEqual(chart.lines[0].values, [null, null, null, 0.05]);
-});
-
-test("the latest metrics poll is the newest one a sample carries", () => {
-  const window = new RollingWindow();
-  assert.equal(latestMetrics(window.series()), undefined);
-  window.push(0, run(1, 100, 0), 0, { kind: "disabled" });
-  window.push(2000, run(1, 102, 0), 2000);
-
-  assert.deepEqual(latestMetrics(window.series()), { kind: "disabled" });
 });
 
 /// The latest series of a window whose lag was `lags[i]` at `i × 15 s`.

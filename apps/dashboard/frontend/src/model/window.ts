@@ -24,8 +24,8 @@ export const WINDOW_MS = 15 * 60 * 1000;
 export const WINDOW_CAPACITY = 600;
 
 /// One poll's answer, numbered by the series it belongs to: `at` on a monotonic clock (ms), `wall`
-/// the wall-clock time it landed (ms since the epoch). `metrics` is the `/metrics` poll that went
-/// with it, absent while the instance wasn't the selected one.
+/// the wall-clock time it landed (ms since the epoch). `metrics` is the `/metrics` answer asked
+/// beside it, absent while none was asked or it hasn't arrived.
 export interface Sample {
   at: number;
   wall: number;
@@ -83,6 +83,17 @@ export class RollingWindow {
     while (this.size > 0 && (this.at(0)?.at ?? at) < at - this.span) this.dropOldest();
     this.cached = null;
     return sample;
+  }
+
+  /// Put `metrics` on `sample`, the `/metrics` answer that arrived after it landed; nothing once
+  /// it left the window.
+  attach(sample: Sample, metrics: MetricsPoll): void {
+    for (let i = this.size - 1; i >= 0; i--) {
+      if (this.at(i) !== sample) continue;
+      this.ring[(this.head + i) % this.ring.length] = { ...sample, metrics };
+      this.cached = null;
+      return;
+    }
   }
 
   /// Take back the newest sample, as if it never landed: the health rules couldn't read it.
