@@ -123,7 +123,7 @@ export function ConfirmDialog({
           </DialogDescription>
         </DialogHeader>
         {reattach && (
-          <p className="rounded-md bg-warn/15 px-3 py-2 text-sm text-warn">
+          <p className="rounded-md bg-warn-surface px-3 py-2 text-sm text-warn">
             {since === undefined
               ? t("confirm.gap", vars)
               : t("confirm.gapSince", { ...vars, time: formatInstant(since, lang) })}

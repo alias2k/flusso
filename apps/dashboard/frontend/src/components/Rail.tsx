@@ -47,7 +47,7 @@ function RailItem({ monitor, name, current }: { monitor: Monitor; name: string; 
         aria-current={current ? "page" : undefined}
         title={t(LEVEL_KEY[level])}
         className={cn(
-          "flex items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-accent",
+          "flex items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-row-hover",
           current && "bg-accent font-medium",
         )}
       >

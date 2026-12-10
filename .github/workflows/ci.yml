@@ -636,7 +636,8 @@ jobs:
 
       # Pure frontend logic (src/model/: the recovery notice's wording, when a
       # name box applies its name, the rename chips) under Node's own test
-      # runner, which strips the types.
+      # runner, which strips the types; and the shared palette, with its
+      # no-transparency check over every app (packages/ui/scripts).
       - name: Test the frontend model
         if: steps.change.outputs.run != 'false'
         run: npm test
@@ -709,10 +710,11 @@ jobs:
         run: npm run check:i18n -w apps/dashboard/frontend
 
       # The pure model (src/model/: health, the rolling window, rates, LSNs,
-      # problems) under Node's own test runner, which strips the types.
+      # problems) under Node's own test runner, which strips the types; and
+      # the shared palette, with its no-transparency check over every app.
       - name: Test the frontend model
         if: steps.change.outputs.run != 'false'
-        run: npm test -w apps/dashboard/frontend
+        run: npm test -w apps/dashboard/frontend -w packages/ui
 
       - name: Type-check
         if: steps.change.outputs.run != 'false'

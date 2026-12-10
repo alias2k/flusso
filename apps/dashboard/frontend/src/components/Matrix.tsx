@@ -270,7 +270,7 @@ const MatrixRow = memo(
     const [rowMark, ...cellMarks] = marks;
     const flagged = row.standing === "red" || row.standing === "amber" ? row.standing : null;
     return (
-      <tr className="align-top">
+      <tr className="align-top hover:bg-row-hover">
         <th scope="row" className={cn(CELL, "text-left font-normal")}>
           <div className="flex items-center gap-1 whitespace-nowrap">
             {flagged && (
@@ -589,7 +589,7 @@ function MarkLine({ instance, markKey, mark }: { instance: string; markKey: stri
       );
     case "failed":
       return (
-        <div role="alert" className="mt-1 rounded-md bg-destructive/15 px-2 py-1 text-xs text-destructive">
+        <div role="alert" className="mt-1 rounded-md bg-danger-surface px-2 py-1 text-xs text-destructive">
           <div className="flex items-center justify-between gap-1">
             <span className="font-medium">{t(mark.key)}</span>
             {dismiss}

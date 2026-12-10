@@ -19,7 +19,7 @@ function yamlValue(v: string): ReactNode {
 export function yamlLine(line: string): ReactNode {
   const trimmed = line.trimStart();
   const indent = line.slice(0, line.length - trimmed.length);
-  if (trimmed.startsWith("#")) return <span className="text-muted-foreground/60 italic">{line}</span>;
+  if (trimmed.startsWith("#")) return <span className="text-subtle-foreground italic">{line}</span>;
 
   let bullet = "";
   let rest = trimmed;

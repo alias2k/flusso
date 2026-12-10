@@ -5,14 +5,15 @@ import { Slot } from "radix-ui";
 import { cn } from "../cn";
 
 const buttonVariants = cva(
-  "inline-flex shrink-0 cursor-pointer items-center justify-center gap-2 rounded-md text-sm font-medium whitespace-nowrap transition-all outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:pointer-events-none disabled:opacity-50 aria-invalid:border-destructive aria-invalid:ring-destructive/20 dark:aria-invalid:ring-destructive/40 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
+  "inline-flex shrink-0 cursor-pointer items-center justify-center gap-2 rounded-md text-sm font-medium whitespace-nowrap transition-all outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-focus disabled:pointer-events-none disabled:opacity-50 aria-invalid:border-destructive aria-invalid:ring-danger-border dark:aria-invalid:ring-danger-border [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
   {
     variants: {
       variant: {
         // the flusso vibe: brand gradient = the signature Save button
         default:
           "bg-[linear-gradient(90deg,var(--accent),var(--accent-2))] text-primary-foreground font-semibold hover:brightness-110",
-        destructive: "bg-destructive text-white hover:bg-destructive/90 focus-visible:ring-destructive/20",
+        destructive:
+          "bg-destructive text-destructive-foreground hover:bg-destructive-hover focus-visible:ring-danger-border",
         outline: "border border-border bg-card hover:border-primary",
         // panel-2 + hairline border, accent border on hover = the plain button
         secondary: "bg-secondary border border-border text-foreground hover:border-primary",

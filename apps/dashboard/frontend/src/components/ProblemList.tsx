@@ -17,7 +17,7 @@ export function ProblemList({ problems }: { problems: Problem[] }) {
   return (
     <section
       aria-labelledby="problems-title"
-      className={cn("rounded-lg border bg-card p-4", red ? "border-destructive/40" : "border-warn/40")}
+      className={cn("rounded-lg border bg-card p-4", red ? "border-danger-border" : "border-warn-border")}
     >
       <h2 id="problems-title" className="mb-3 text-sm font-semibold">
         {t("problems.title", { count: problems.length })}
@@ -28,7 +28,7 @@ export function ProblemList({ problems }: { problems: Problem[] }) {
             key={group.key}
             className={cn(
               "min-w-0 border-l-2 pl-3 text-sm",
-              group.level === "red" ? "border-destructive/60" : "border-warn/60",
+              group.level === "red" ? "border-danger-border-strong" : "border-warn-border-strong",
             )}
           >
             <span className="sr-only">{t(group.level === "red" ? "level.red" : "level.amber")}: </span>

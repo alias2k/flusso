@@ -35,7 +35,7 @@ function Node({ node }: { node: DocumentNode }) {
     return (
       <div
         className={cn(
-          "my-1.5 overflow-hidden rounded-md border border-border border-l-2 bg-secondary/30",
+          "my-1.5 overflow-hidden rounded-md border border-border border-l-2 bg-panel-soft",
           nested ? "border-l-kind-has_many" : "border-l-kind-object",
         )}
       >
@@ -87,12 +87,12 @@ function Node({ node }: { node: DocumentNode }) {
       </span>
       <span
         className={cn(
-          "justify-self-start rounded border border-current/30 bg-current/5 px-1.5 py-0.5 font-mono text-2xs whitespace-nowrap",
+          "justify-self-start rounded border border-type-border px-1.5 py-0.5 font-mono text-2xs whitespace-nowrap",
           typeClass(node.type),
         )}
       >
         {node.type}
-        {suffix && <span className="opacity-60">{suffix}</span>}
+        {suffix && <span className="text-muted-foreground">{suffix}</span>}
       </span>
       {stored}
     </div>
@@ -149,7 +149,7 @@ export function Preview({
         </div>
       )}
       {left.length > 0 && (
-        <div className="mx-3 mt-3 rounded-md border border-warn/30 bg-warn/10 px-3 py-2 text-xs text-warn">
+        <div className="mx-3 mt-3 rounded-md border border-warn-border bg-warn-surface px-3 py-2 text-xs text-warn">
           {t("preview.leftOut", { list: left.join(", ") })}
         </div>
       )}
@@ -161,7 +161,7 @@ export function Preview({
             type="button"
             onClick={() => setTab(tb.id)}
             className={cn(
-              "-mb-px flex cursor-pointer items-center gap-1.5 rounded-sm border-b-2 px-2.5 py-1.5 text-xs transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/60",
+              "-mb-px flex cursor-pointer items-center gap-1.5 rounded-sm border-b-2 px-2.5 py-1.5 text-xs transition-colors outline-none focus-visible:ring-2 focus-visible:ring-focus",
               tab === tb.id
                 ? "border-primary text-foreground"
                 : "border-transparent text-muted-foreground hover:text-foreground",
@@ -169,7 +169,7 @@ export function Preview({
           >
             {tb.label}
             {tb.badge ? (
-              <span className="rounded-full bg-warn/20 px-1.5 text-3xs font-semibold text-warn tabular-nums">
+              <span className="rounded-full bg-warn-surface-strong px-1.5 text-3xs font-semibold text-warn tabular-nums">
                 {tb.badge}
               </span>
             ) : null}
@@ -181,7 +181,7 @@ export function Preview({
         {tab === "document" && (
           <>
             {diagCount > 0 && (
-              <div className="mb-3 rounded-md border border-warn/30 bg-warn/5 p-2">
+              <div className="mb-3 rounded-md border border-warn-border bg-warn-surface p-2">
                 {diagnostics?.map((d, i) => (
                   <div
                     key={i}
@@ -331,7 +331,7 @@ function ScriptFailure({ failure }: { failure: ScriptErrorDto }) {
   const { t } = useT();
   const gutter = String(failure.line ?? "");
   return (
-    <div className="mb-2 rounded-md border border-destructive/40 bg-destructive/5 p-2 text-xs">
+    <div className="mb-2 rounded-md border border-danger-border bg-danger-surface p-2 text-xs">
       <p className="text-destructive">
         <strong>{t("preview.scriptFailed", { field: failure.field })}</strong> {failure.message}
       </p>

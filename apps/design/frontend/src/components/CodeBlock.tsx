@@ -6,7 +6,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@flusso/ui/components/t
 
 /// Shared style for the small corner action buttons over a code block.
 const CORNER =
-  "grid size-7 cursor-pointer place-items-center rounded-md border border-border bg-secondary/80 text-muted-foreground backdrop-blur transition-colors hover:text-foreground disabled:opacity-50";
+  "grid size-7 cursor-pointer place-items-center rounded-md border border-border bg-secondary text-muted-foreground backdrop-blur transition-colors hover:text-foreground disabled:opacity-50";
 
 /// A highlighted code block reusing the `pre.yaml` surface, with copy (and an
 /// optional refresh) pinned to its top-right corner. Lines are joined by

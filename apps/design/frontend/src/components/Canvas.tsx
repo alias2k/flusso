@@ -184,7 +184,7 @@ export function Canvas() {
 }
 
 // Active-toggle styling: a pressed toggle (lock, minimap) reads clearly as "on".
-const TOGGLE_ON = "border-primary bg-primary/15 text-primary hover:bg-primary/20";
+const TOGGLE_ON = "border-primary bg-accent-surface text-primary hover:bg-accent-surface-strong";
 
 /// Layout & node controls, bottom-left: one collapse⟷expand-all toggle (colours
 /// when the whole graph is collapsed), re-tidy the layout, and lock node

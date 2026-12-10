@@ -12,19 +12,19 @@
   /* The chart lines' colours, read by the canvas itself (`LineChart`), each readable on the card
      in either theme. */
   :root {
-    --chart-1: #34d399;
-    --chart-2: #22d3ee;
-    --chart-3: #a78bfa;
-    --chart-4: #f472b6;
-    --chart-5: #fbbf24;
+    --chart-1: var(--emerald-400);
+    --chart-2: var(--cyan-400);
+    --chart-3: var(--violet-400);
+    --chart-4: var(--pink-400);
+    --chart-5: var(--amber-400);
   }
 
   :root[data-theme="light"] {
-    --chart-1: #047857;
-    --chart-2: #0e7490;
-    --chart-3: #6d28d9;
-    --chart-4: #be185d;
-    --chart-5: #a16207;
+    --chart-1: var(--emerald-700);
+    --chart-2: var(--cyan-700);
+    --chart-3: var(--violet-700);
+    --chart-4: var(--pink-700);
+    --chart-5: var(--yellow-700);
   }
 
   /* uPlot's legend and axes in the page's type, not its own. */

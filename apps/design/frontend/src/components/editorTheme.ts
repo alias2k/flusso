@@ -18,7 +18,7 @@ export const flussoTheme = EditorView.theme({
     {
       backgroundColor: "var(--selection)",
     },
-  ".cm-activeLine": { backgroundColor: "color-mix(in srgb, var(--panel-3) 45%, transparent)" },
+  ".cm-activeLine": { backgroundColor: "var(--panel-3)" },
   ".cm-gutters": {
     backgroundColor: "var(--panel-2)",
     color: "var(--muted)",
@@ -29,8 +29,8 @@ export const flussoTheme = EditorView.theme({
   ".cm-panels": { backgroundColor: "var(--panel)", color: "var(--fg)" },
   ".cm-panels.cm-panels-bottom": { borderTop: "0.0625rem solid var(--border)" },
   ".cm-panel input, .cm-panel button, .cm-panel label": { fontFamily: "inherit" },
-  ".cm-searchMatch": { backgroundColor: "color-mix(in srgb, var(--warn) 25%, transparent)" },
-  ".cm-searchMatch.cm-searchMatch-selected": { backgroundColor: "color-mix(in srgb, var(--warn) 45%, transparent)" },
+  ".cm-searchMatch": { backgroundColor: "var(--warn-surface-strong)" },
+  ".cm-searchMatch.cm-searchMatch-selected": { backgroundColor: "var(--warn-border)" },
   ".cm-foldPlaceholder": { background: "var(--panel-3)", border: "none", color: "var(--muted)" },
   ".cm-foldGutter .cm-gutterElement": {
     display: "flex",
@@ -63,11 +63,11 @@ export const flussoTheme = EditorView.theme({
   ".cm-lint-marker-error": {
     content: "none",
     backgroundColor: "var(--error)",
-    boxShadow: "0 0 0 0.1875rem color-mix(in srgb, var(--error) 22%, transparent)",
+    boxShadow: "0 0 0 0.1875rem var(--danger-surface-strong)",
   },
   ".cm-lint-marker-warning": {
     content: "none",
     backgroundColor: "var(--warn)",
-    boxShadow: "0 0 0 0.1875rem color-mix(in srgb, var(--warn) 22%, transparent)",
+    boxShadow: "0 0 0 0.1875rem var(--warn-surface-strong)",
   },
 });

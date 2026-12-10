@@ -43,12 +43,12 @@ export function HeaderStrip({ name, view }: { name: string; view: InstanceView }
       {(counts.red > 0 || counts.amber > 0) && (
         <p className="mt-2 flex flex-wrap gap-2 text-xs">
           {counts.red > 0 && (
-            <span className="rounded-md bg-destructive/15 px-2 py-0.5 text-destructive">
+            <span className="rounded-md bg-danger-surface px-2 py-0.5 text-destructive">
               {t("header.countRed", { count: counts.red })}
             </span>
           )}
           {counts.amber > 0 && (
-            <span className="rounded-md bg-warn/15 px-2 py-0.5 text-warn">
+            <span className="rounded-md bg-warn-surface px-2 py-0.5 text-warn">
               {t("header.countAmber", { count: counts.amber })}
             </span>
           )}

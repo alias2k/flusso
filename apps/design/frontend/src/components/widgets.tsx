@@ -65,7 +65,7 @@ export function GlowDot({ className }: { className?: string }) {
       className={cn("inline-block size-2.5 shrink-0 rounded-full", className)}
       style={{
         background: "conic-gradient(from 90deg, var(--accent), var(--accent-2), var(--accent))",
-        boxShadow: "0 0 0 0.1875rem var(--accent-soft)",
+        boxShadow: "0 0 0 0.1875rem var(--accent-surface)",
       }}
     />
   );
@@ -83,7 +83,7 @@ export function Block({ variant, title, children }: { variant: "src" | "doc"; ti
     <div
       className={cn(
         "blk mt-1 rounded-lg border border-l-2 border-border p-3 first:mt-0",
-        src ? "src bg-string/10 border-l-string" : "doc bg-card border-l-primary",
+        src ? "src border-l-string" : "doc bg-card border-l-primary",
       )}
     >
       <div
@@ -120,7 +120,7 @@ export function RemoveButton({ label, onClick }: { label: string; onClick: () =>
     <Button
       variant="ghost"
       size="icon-sm"
-      className="shrink-0 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+      className="shrink-0 text-muted-foreground hover:bg-danger-surface hover:text-destructive"
       aria-label={label}
       onClick={onClick}
     >
@@ -162,7 +162,7 @@ export function Drawer({
         <span className="text-2xs font-bold uppercase tracking-caps-wide text-slate">{title}</span>
         {count !== undefined && <span className="count ml-auto font-mono text-2xs text-muted-foreground">{count}</span>}
       </summary>
-      <div className="border-t border-border bg-slate/5 p-3">{children}</div>
+      <div className="border-t border-border bg-panel-soft p-3">{children}</div>
     </details>
   );
 }
@@ -616,7 +616,7 @@ export function Combobox({
           type="button"
           title={valueRefused ?? undefined}
           className={cn(
-            "flex w-full cursor-pointer items-center justify-between gap-2 rounded-md border border-border bg-secondary px-2.5 py-1 text-sm whitespace-nowrap transition-colors outline-none hover:border-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50",
+            "flex w-full cursor-pointer items-center justify-between gap-2 rounded-md border border-border bg-secondary px-2.5 py-1 text-sm whitespace-nowrap transition-colors outline-none hover:border-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-focus",
             valueRefused && "border-destructive",
             className,
           )}
@@ -625,7 +625,7 @@ export function Combobox({
             {selected?.label ?? value ?? ""}
             {!selected && !value && <span className="text-muted-foreground">{placeholder}</span>}
           </span>
-          <ChevronDownIcon className="size-3.5 shrink-0 opacity-50" />
+          <ChevronDownIcon className="size-3.5 shrink-0 text-muted-foreground" />
         </button>
       </PopoverTrigger>
       <PopoverContent className="w-(--radix-popover-trigger-width) max-w-[92vw] p-0">

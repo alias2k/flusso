@@ -14,10 +14,12 @@
 @import "@xyflow/react/dist/style.css" layer(reactflow);
 
 /* The designer's own palette tokens, beside the shared ones in
-   `@flusso/ui/theme.css`: the type-string hue, the six relation-kind hues, and
-   the save review's diff shades. */
+   `@flusso/ui/theme.css`: the type-string hue, the border of a type chip (set
+   by its `.t-*` class), the six relation-kind hues, and the save review's diff
+   shades. Each is a scale step of the shared palette. */
 @theme inline {
-  --color-string: var(--string);
+  --color-string: var(--t-string);
+  --color-type-border: var(--type-border);
   --color-kind-root: var(--k-root);
   --color-kind-object: var(--k-object);
   --color-kind-belongs_to: var(--k-belongs_to);
@@ -58,60 +60,93 @@
    px ÷ 16 (e.g. 0.5rem = 8px). Keep new sizes in rem; reach for px only for a
    true 1-device-pixel hairline if one is ever genuinely needed. */
   :root {
-    /* diff shades — dark theme. Tailwind green/red scale (a dark 950 row wash,
-       an 800 word-level highlight, a 400/500 foreground) — real shades, not
-       opacity blends of the accents. */
-    --diff-add-bg: #052e16; /* green-950 */
-    --diff-add-strong: #166534; /* green-800 */
-    --diff-add-fg: #4ade80; /* green-400 */
-    --diff-add-num: #22c55e; /* green-500 */
-    --diff-del-bg: #450a0a; /* red-950 */
-    --diff-del-strong: #991b1b; /* red-800 */
-    --diff-del-fg: #f87171; /* red-400 */
-    --diff-del-num: #ef4444; /* red-500 */
+    /* diff shades — dark theme: a dark 950 row wash, an 800 word-level
+       highlight, a 400/500 foreground. */
+    --diff-add-bg: var(--green-950);
+    --diff-add-strong: var(--green-800);
+    --diff-add-fg: var(--green-400);
+    --diff-add-num: var(--green-500);
+    --diff-del-bg: var(--red-950);
+    --diff-del-strong: var(--red-800);
+    --diff-del-fg: var(--red-400);
+    --diff-del-num: var(--red-500);
 
     /* relation-kind hues — one per kind (match theme.ts edgeColor).
      root: its own warm hue. object: neutral slate — not a relation.
      the four joins share a cool blue→green band so a relation reads at a
      glance, stepped through it (blue → sky → teal → green) so each join
-     stands apart while staying in the family. */
-    --k-root: #fb923c; /* orange */
-    --k-object: #94a3b8; /* slate */
-    --k-belongs_to: #60a5fa; /* blue */
-    --k-has_one: #38bdf8; /* sky */
-    --k-has_many: #2dd4bf; /* teal */
-    --k-many_to_many: #22c55e; /* green */
+     stands apart while staying in the family. Each has a surface (a node
+     header) and a border (a search chip) of its own hue; root and object, which
+     tag search groups, a tile too (the group's glyph). */
+    --k-root: var(--orange-400);
+    --k-root-surface: var(--orange-950);
+    --k-root-border: var(--orange-900);
+    --k-root-tile: var(--orange-900);
+    --k-object: var(--slate-400);
+    --k-object-surface: var(--slate-surface);
+    --k-object-border: var(--slate-border);
+    --k-object-tile: var(--slate-tile);
+    --k-belongs_to: var(--blue-400);
+    --k-belongs_to-surface: var(--blue-950);
+    --k-belongs_to-border: var(--blue-900);
+    --k-has_one: var(--sky-400);
+    --k-has_one-surface: var(--sky-950);
+    --k-has_one-border: var(--sky-800);
+    --k-has_many: var(--teal-400);
+    --k-has_many-surface: var(--teal-950);
+    --k-has_many-border: var(--teal-800);
+    --k-many_to_many: var(--green-500);
+    --k-many_to_many-surface: var(--green-950);
+    --k-many_to_many-border: var(--green-900);
 
-    /* field-type hues */
-    --t-string: #e2b15e;
-    --t-number: #60a5fa;
-    --t-temporal: #c084fc;
-    --t-bool: #2dd4bf;
-    --t-uuid: #f472b6;
-    --t-geo: #fb7185;
-    --t-other: #8a93a3;
+    /* field-type hues, each with the border of its type chip */
+    --t-string: var(--gold-400);
+    --t-string-border: var(--gold-900);
+    --t-number: var(--blue-400);
+    --t-number-border: var(--blue-900);
+    --t-temporal: var(--purple-400);
+    --t-temporal-border: var(--purple-900);
+    --t-bool: var(--teal-400);
+    --t-bool-border: var(--teal-900);
+    --t-uuid: var(--pink-400);
+    --t-uuid-border: var(--pink-900);
+    --t-geo: var(--rose-400);
+    --t-geo-border: var(--rose-900);
+    --t-other: var(--neutral-400);
+    --t-other-border: var(--slate-700);
+
+    --toast-error: var(--red-300);
+    /* a type chip's border; each `.t-*` class sets its own */
+    --type-border: var(--border);
   }
 
   .t-string {
     color: var(--t-string);
+    --type-border: var(--t-string-border);
   }
   .t-number {
     color: var(--t-number);
+    --type-border: var(--t-number-border);
   }
   .t-temporal {
     color: var(--t-temporal);
+    --type-border: var(--t-temporal-border);
   }
   .t-bool {
     color: var(--t-bool);
+    --type-border: var(--t-bool-border);
   }
   .t-uuid {
     color: var(--t-uuid);
+    --type-border: var(--t-uuid-border);
   }
   .t-geo {
     color: var(--t-geo);
+    --type-border: var(--t-geo-border);
   }
   .t-other {
     color: var(--t-other);
+    --type-border: var(--t-other-border);
   }
 
   /* relation-kind text colours (match the "Kinds" legend), for the kind pickers */
@@ -200,10 +235,10 @@
     align-items: center;
     gap: 0.5rem;
     font-size: 0.75rem;
-    color: var(--slate, #94a3b8);
+    color: var(--slate);
     background: var(--panel-2);
     border: 0.0625rem solid var(--border);
-    border-left: 0.125rem solid var(--slate, #94a3b8);
+    border-left: 0.125rem solid var(--slate);
     border-radius: 0.5rem;
     padding: 0.5625rem 0.6875rem;
     margin-bottom: 0.25rem;
@@ -243,7 +278,7 @@
   }
   .src-col-tag.notnull {
     color: var(--accent);
-    border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
+    border-color: var(--accent-border);
   }
 
   pre.yaml {
@@ -274,7 +309,6 @@
      the square header fill shows through the rounded corners ("fake rounded"). */
     overflow: hidden;
     font-size: 0.75rem;
-    box-shadow: 0 0.125rem 0.625rem rgba(0, 0, 0, 0.25);
   }
   /* Dots straddle the node edge at its vertical centre. Handles are direct
    children of the static `.flow-node`, so their containing block is React Flow's
@@ -511,10 +545,10 @@
   .col-row.sel {
     position: relative;
     z-index: 1;
-    background: color-mix(in srgb, var(--accent) 13%, var(--panel-2));
+    background: var(--accent-surface);
     box-shadow:
-      0 0 0 0.0625rem color-mix(in srgb, var(--accent) 45%, transparent),
-      0 0.25rem 0.75rem rgba(0, 0, 0, 0.4);
+      0 0 0 0.0625rem var(--accent-border),
+      var(--shadow-raised);
   }
   .col-from {
     color: var(--muted);
@@ -526,49 +560,57 @@
      Buttons now (Canvas.tsx). */
 
   /* ── flow polish ─────────────────────────────────────────────────────────── */
-  /* Each node carries its kind colour (--kc): an inset left stripe + a tinted
-   header gradient, so root / object / to-one / to-many read at a glance. */
+  /* Each node carries its kind colour (--kc) and that hue's surface
+   (--kc-surface): an inset left stripe + a header fading from the surface into
+   the card, so root / object / to-one / to-many read at a glance. */
   .flow-node {
     --kc: var(--muted);
+    --kc-surface: var(--panel-3);
     border-radius: 0.75rem;
     box-shadow:
       inset 0.1875rem 0 0 var(--kc),
-      0 0.625rem 1.875rem rgba(0, 0, 0, 0.42);
+      var(--shadow-node);
     transition: box-shadow 0.15s ease;
   }
   .flow-node.kind-root {
     --kc: var(--k-root);
+    --kc-surface: var(--k-root-surface);
   }
   .flow-node.kind-object {
     --kc: var(--k-object);
+    --kc-surface: var(--k-object-surface);
   }
   .flow-node.kind-belongs_to {
     --kc: var(--k-belongs_to);
+    --kc-surface: var(--k-belongs_to-surface);
   }
   .flow-node.kind-has_one {
     --kc: var(--k-has_one);
+    --kc-surface: var(--k-has_one-surface);
   }
   .flow-node.kind-has_many {
     --kc: var(--k-has_many);
+    --kc-surface: var(--k-has_many-surface);
   }
   .flow-node.kind-many_to_many {
     --kc: var(--k-many_to_many);
+    --kc-surface: var(--k-many_to_many-surface);
   }
   .flow-node.selected {
     border-color: var(--kc);
     box-shadow:
       inset 0.1875rem 0 0 var(--kc),
       0 0 0 0.125rem var(--kc),
-      0 0.75rem 2rem rgba(0, 0, 0, 0.5);
+      var(--shadow-node-selected);
   }
   .flow-node header {
-    background: linear-gradient(180deg, color-mix(in srgb, var(--kc) 16%, transparent), transparent);
+    background: linear-gradient(180deg, var(--kc-surface), var(--panel));
   }
 
   /* FK suggestions as accent pills */
   .node-add .suggest {
     border-radius: 62.4375rem;
-    background: var(--accent-soft);
+    background: var(--accent-surface);
     border: 0.0625rem solid transparent;
     color: var(--accent);
     transition:
@@ -577,7 +619,7 @@
   }
   .node-add .suggest:hover {
     border-color: var(--accent);
-    background: color-mix(in srgb, var(--accent) 22%, transparent);
+    background: var(--accent-surface-strong);
   }
 
   /* connection points as small kind-coloured dots */
@@ -606,11 +648,11 @@
   /* ── feedback (group B) ─────────────────────────────────────────────────── */
   /* validation diagnostics highlighted on the node rows + a count badge */
   .col-row.diag-error {
-    background: rgba(248, 113, 113, 0.16);
+    background: var(--danger-surface);
     box-shadow: inset 0.125rem 0 0 var(--error);
   }
   .col-row.diag-warning {
-    background: rgba(224, 179, 65, 0.16);
+    background: var(--warn-surface);
     box-shadow: inset 0.125rem 0 0 var(--warn);
   }
   .issue-badge {
@@ -652,7 +694,7 @@
     border-radius: 0.5rem;
     font-size: 0.8125rem;
     cursor: pointer;
-    box-shadow: 0 0.5rem 1.5rem rgba(0, 0, 0, 0.45);
+    box-shadow: var(--shadow-toast);
     border: 0.0625rem solid var(--border);
     background: var(--panel-2);
     color: var(--text);
@@ -662,7 +704,7 @@
   }
   .toast.error {
     border-color: var(--error);
-    color: #fca5a5;
+    color: var(--toast-error);
   }
 
   /* ── node column ergonomics (group C) ───────────────────────────────────── */
@@ -732,36 +774,51 @@
   /* ── polish (group G) ───────────────────────────────────────────────────── */
   /* light theme: override the neutral palette; the kind/type hues carry over. */
   :root[data-theme="light"] {
-    /* diff shades — light theme. Tailwind green/red scale (a 100 row wash, a 200
-       word-level highlight, a 600/700 foreground). */
-    --diff-add-bg: #dcfce7; /* green-100 */
-    --diff-add-strong: #bbf7d0; /* green-200 */
-    --diff-add-fg: #15803d; /* green-700 */
-    --diff-add-num: #16a34a; /* green-600 */
-    --diff-del-bg: #fee2e2; /* red-100 */
-    --diff-del-strong: #fecaca; /* red-200 */
-    --diff-del-fg: #b91c1c; /* red-700 */
-    --diff-del-num: #dc2626; /* red-600 */
+    /* diff shades — light theme: a 100 row wash, a 200 word-level highlight, a
+       600/700 foreground. */
+    --diff-add-bg: var(--green-100);
+    --diff-add-strong: var(--green-200);
+    --diff-add-fg: var(--green-700);
+    --diff-add-num: var(--green-600);
+    --diff-del-bg: var(--red-100);
+    --diff-del-strong: var(--red-200);
+    --diff-del-fg: var(--red-700);
+    --diff-del-num: var(--red-600);
+
+    /* the kind hues carry over; their surfaces and borders are light steps */
+    --k-root-surface: var(--orange-100);
+    --k-root-border: var(--orange-200);
+    --k-root-tile: var(--orange-200);
+    --k-belongs_to-surface: var(--blue-50);
+    --k-belongs_to-border: var(--blue-200);
+    --k-has_one-surface: var(--sky-100);
+    --k-has_one-border: var(--sky-200);
+    --k-has_many-surface: var(--teal-100);
+    --k-has_many-border: var(--teal-200);
+    --k-many_to_many-surface: var(--green-100);
+    --k-many_to_many-border: var(--green-200);
 
     /* field-type hues — the dark-mode pastels wash out on white, so drop to the
        600/700 rows (same families) for readable type labels in light mode. */
-    --t-string: #b45309; /* amber-700 */
-    --t-number: #2563eb; /* blue-600 */
-    --t-temporal: #9333ea; /* purple-600 */
-    --t-bool: #0f766e; /* teal-700 */
-    --t-uuid: #be185d; /* pink-700 */
-    --t-geo: #e11d48; /* rose-600 */
-    --t-other: #475569; /* slate-600 */
+    --t-string: var(--amber-700);
+    --t-string-border: var(--amber-200);
+    --t-number: var(--blue-600);
+    --t-number-border: var(--blue-200);
+    --t-temporal: var(--purple-600);
+    --t-temporal-border: var(--purple-300);
+    --t-bool: var(--teal-700);
+    --t-bool-border: var(--teal-200);
+    --t-uuid: var(--pink-700);
+    --t-uuid-border: var(--pink-300);
+    --t-geo: var(--rose-600);
+    --t-geo-border: var(--rose-200);
+    --t-other: var(--slate-600);
+    --t-other-border: var(--slate-300);
   }
   :root[data-theme="light"] .flow-node {
     box-shadow:
       inset 0.1875rem 0 0 var(--kc),
-      0 0.25rem 0.875rem rgba(20, 30, 50, 0.1);
-  }
-  /* The aggregate-op badge is amber-on-panel; that amber is tuned for dark and
-     is too faint on the light panel, so darken just this label in light mode. */
-  :root[data-theme="light"] .col-row .leaf-kind {
-    color: #b45309; /* amber-700 */
+      var(--shadow-node);
   }
 
   /* ── catalog browser (item 7) — layout is Tailwind now (CatalogBrowser.tsx) ── */

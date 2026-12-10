@@ -13,10 +13,13 @@
     "./i18n": "./src/i18n.tsx",
     "./theme": "./src/theme.ts",
     "./theme.css": "./src/theme.css",
-    "./check-i18n": "./scripts/check-i18n.mjs"
+    "./check-i18n": "./scripts/check-i18n.mjs",
+    "./palette": "./scripts/palette.mjs"
   },
   "scripts": {
     "check:i18n": "node scripts/check-i18n.mjs",
+    "check:colours": "node scripts/check-colours.mjs",
+    "test": "node --test scripts/*.test.mjs",
     "typecheck": "tsc -p ."
   },
   "dependencies": {

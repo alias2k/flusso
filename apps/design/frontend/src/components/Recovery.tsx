@@ -218,7 +218,7 @@ export function RecoveryNotice({ recovery, onDismiss }: { recovery: SaveRecovery
   const lines = noticeLines(t, recovery, (ms) => new Date(ms).toLocaleString(lang));
   if (lines.length === 0) return null;
   return (
-    <div role="status" className="banner warn flex items-center gap-3 bg-warn/10 px-4 py-2 text-xs text-warn">
+    <div role="status" className="banner warn flex items-center gap-3 bg-warn-surface px-4 py-2 text-xs text-warn">
       <div className="flex-1 space-y-1">
         {lines.map((line) => (
           <p key={line.key}>{line.text}</p>
