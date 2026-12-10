@@ -671,7 +671,11 @@ stage builds `-p flusso-dashboard` on the same cooked dependency layer (`cooked`
 so a file's `listen`/`assets` are overridden). `docker.yml` pushes it beside `flusso` on the same
 `flusso-cli-v*` tags (docker-image.yml's `target`/`image` inputs; the digest artifacts and gha cache
 scope are per target), and `prerelease.yml` beside flusso's under the `nightly`/`X.Y-rc` tags (its
-`publish` waits for both); the dashboard is in no release group, so it rides the cli train. Its logs
+`publish` waits for flusso's image only); the dashboard is in no release group, so it rides the cli
+train: its chart's `appVersion` (the image tag it runs) is `flusso-cli`'s version, moved by
+`release_groups.set_version` with the cli (the bump, the cut) and held there by the version rules
+(`problems`; guard `test_dashboard_chart_version.py`). Its image's OCI title and description are its
+own (docker-image.yml's `labels` input; flusso's image passes none). Its logs
 carry no ANSI codes unless stderr is a terminal and `NO_COLOR` is unset. The base
 compose has a `dashboard` service behind the `dashboard` profile (`docker compose --profile dashboard
 up -d --build dashboard`, `:8081`, `dev/dashboard/dashboard.toml`, the host flusso via
@@ -733,10 +737,14 @@ surface. Postgres/OpenSearch are external, not deployed by the chart. See its `R
 The private surface listens on `127.0.0.1` in the pod unless `http.privateInCluster` (then
 `0.0.0.0` and a container port `private`); `service.private.enabled` adds a second Service,
 `<fullname>-private` on `service.private.port` (9465), refused by the chart without
-`http.privateInCluster`; both default off.
+`http.privateInCluster`; both default off. `http.privateInCluster` is refused until the chart sees an
+admin password other than `flusso` (`env.FLUSSO_ADMIN_PASSWORD` first, as Kubernetes takes `env` over
+`envFrom`; else `secrets.existingSecret` or an `envFrom` source, trusted unseen; else
+`secrets.data.FLUSSO_ADMIN_PASSWORD` under `secrets.create`). Both charts' pods run under the
+`RuntimeDefault` seccomp profile.
 The dashboard has its own chart, `deploy/helm/flusso-dashboard/` (one dashboard watches several
 flussos): Deployment + Service + a ConfigMap rendering `dashboard.toml` from `config.instances`
-(or `config.existingConfigMap`), an optional Ingress, an optional CA Secret mounted for `ca_file`
+(or `config.existingConfigMap`, refused beside `config.create`; every instance field rendered as a TOML string), an optional Ingress, an optional CA Secret mounted for `ca_file`
 (`caFile.existingSecret`), probes on `GET /healthz`; its default instance's `privateUrl` is
 `http://flusso-private:9465`, the flusso chart's private Service for a release named `flusso`. CI's `alert rules + chart` job
 (`check-alerts.sh`) lints both charts.
@@ -4333,7 +4341,9 @@ Two CI guards in the `designer-frontend` job enforce this and will fail the buil
   `[dist.github-custom-runners]` sets `macos-15`/`macos-15-intel`), and its `workflow_dispatch` (`tag`)
   attaches binaries to an existing release. A libs fix reaches the docker/dist binaries only via a
   cli release: land a `fix(cli): adopt …` commit appending to `apps/cli/ADOPTIONS.md` (the binaries
-  build in-tree from the tag, so they carry the line's libs). Tests: `test_release_groups.py`,
+  build in-tree from the tag, so they carry the line's libs). A dashboard-only fix (`apps/dashboard`,
+  `flusso-dashboard`, in no group) needs the same: the dashboard image is built only on a
+  `flusso-cli-v*` tag, so without an adopt commit nothing releases it. Tests: `test_release_groups.py`,
   `test_release_bump.py`, `test_check_release_trains.py`, `test_workflow_python.py`,
   `test_release_workflows.py` (CI's `scripts` job, which installs `python3-yaml`; independent of the
   machine's git identity). `test_release_workflows.py` reads workflows with PyYAML through
