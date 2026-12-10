@@ -31,7 +31,7 @@
     "@radix-ui/react-slot": "^1.5.0",
     "@radix-ui/react-tooltip": "^1.4.1",
     "@replit/codemirror-vim": "^6.4.0",
-    "@xyflow/react": "^12.12.1",
+    "@xyflow/react": "^13.1.0",
     "lucide-react": "^1.89.0",
     "minisearch": "^7.2.0",
     "pluralize": "^8.0.0",
