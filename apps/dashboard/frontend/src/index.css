@@ -1,0 +1,9 @@
+/* The dashboard's one stylesheet: Tailwind, the shared flusso palette, and the dashboard's own
+   tokens. */
+@import "tailwindcss";
+@import "@flusso/ui/theme.css";
+
+/* The health colours: red and amber are the shared error and warn hues; green is the palette's ok. */
+@theme inline {
+  --color-ok: var(--ok);
+}

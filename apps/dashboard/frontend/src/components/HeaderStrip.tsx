@@ -1,0 +1,95 @@
+import type { ReactNode } from "react";
+import { formatBytes, formatDuration } from "../format";
+import { useT } from "../i18n";
+import type { InstanceView } from "../monitor";
+import { lsnBytes } from "../model/lsn";
+import { LEVEL_KEY } from "../model/health";
+import { HealthDot } from "./HealthDot";
+
+/// Who the instance is and where it stands: health, phase, process, slot, and positions. While the
+/// instance doesn't answer, the last answer is shown, marked as such.
+export function HeaderStrip({ name, view }: { name: string; view: InstanceView }) {
+  const { t, lang } = useT();
+  const { poll, health } = view;
+  const samples = view.window.samples();
+  const last = samples[samples.length - 1];
+  const status = poll.kind === "ok" ? poll.status : last?.status;
+  const stale = poll.kind !== "ok" && last !== undefined;
+  const none = <span className="text-muted-foreground">{t("header.none")}</span>;
+
+  const pinned = status?.pinned_by
+    ? status.pinned_by.sink === null
+      ? t("header.pinnedBacklog", { index: status.pinned_by.index })
+      : t("header.pinnedLane", { index: status.pinned_by.index, sink: status.pinned_by.sink })
+    : null;
+  const trails = status ? lsnBytes(status.applied_position, status.searchable_position) : null;
+
+  return (
+    <section aria-label={t("header.label")} className="rounded-lg border border-border bg-card p-4">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+        <HealthDot level={health.level} className="size-3" />
+        <span className="text-lg font-semibold">{name}</span>
+        <span className="text-sm text-muted-foreground">{t(LEVEL_KEY[health.level])}</span>
+        {stale && last && (
+          <span className="text-xs text-warn">
+            {t("header.lastAnswer", { time: new Date(last.at).toLocaleTimeString(lang) })}
+          </span>
+        )}
+      </div>
+      {health.reasons.length > 0 && (
+        <ul className="mt-2 flex flex-wrap gap-2">
+          {health.reasons.map((reason, i) => (
+            <li
+              key={i}
+              className={
+                reason.level === "red"
+                  ? "rounded-md bg-destructive/15 px-2 py-0.5 text-xs text-destructive"
+                  : "rounded-md bg-warn/15 px-2 py-0.5 text-xs text-warn"
+              }
+            >
+              {t(reason.key, reason.vars)}
+            </li>
+          ))}
+        </ul>
+      )}
+      {status ? (
+        <dl className={`mt-4 grid grid-cols-2 gap-x-6 gap-y-3 md:grid-cols-4 ${stale ? "opacity-60" : ""}`}>
+          <Item label={t("header.phase")}>
+            <code>{status.phase}</code>
+          </Item>
+          <Item label={t("header.pid")}>{status.pid}</Item>
+          <Item label={t("header.uptime")}>{formatDuration(status.uptime_seconds, lang)}</Item>
+          <Item label={t("header.slotLag")}>
+            {status.slot_lag_bytes === null ? none : formatBytes(status.slot_lag_bytes, lang)}
+          </Item>
+          <Item label={t("header.pinnedBy")}>{pinned ?? none}</Item>
+          <Item label={t("header.visibilityWait")}>
+            {status.visibility_wait_seconds === null ? none : formatDuration(status.visibility_wait_seconds, lang)}
+          </Item>
+          <Item label={t("header.applied")}>
+            {status.applied_position === null ? none : <code>{status.applied_position}</code>}
+          </Item>
+          <Item label={t("header.searchable")}>
+            {status.searchable_position === null ? none : <code>{status.searchable_position}</code>}
+            {trails !== null && trails > 0 && (
+              <div className="text-xs text-muted-foreground">
+                {t("header.trails", { bytes: formatBytes(trails, lang) })}
+              </div>
+            )}
+          </Item>
+        </dl>
+      ) : (
+        poll.kind === "waiting" && <p className="mt-4 text-sm text-muted-foreground">{t("header.waiting")}</p>
+      )}
+    </section>
+  );
+}
+
+function Item({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div className="min-w-0">
+      <dt className="text-2xs tracking-caps text-muted-foreground uppercase">{label}</dt>
+      <dd className="truncate text-sm">{children}</dd>
+    </div>
+  );
+}

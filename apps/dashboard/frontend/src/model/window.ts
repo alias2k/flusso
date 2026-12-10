@@ -1,0 +1,101 @@
+// The rolling window: the last 15 minutes of one instance's `/status`, in memory only.
+//
+// Samples sit in a ring of fixed capacity, oldest first, so a long session never grows it. A
+// restart of the instance (a new `pid`, or `uptime_seconds` going down) starts a new **series**:
+// counters begin again from zero, so rates and growth are read within the latest series only,
+// and a chart draws a gap between two.
+//
+//   const window = new RollingWindow();
+//   window.push(Date.now(), status);
+//   rate(window.series(), (s) => s.changes_captured); // changes per second, or null
+
+import type { Status } from "./status.ts";
+
+/// How far back the window reaches.
+export const WINDOW_MS = 15 * 60 * 1000;
+
+/// Room for the whole window at the fastest poll (2 s), with slack for the extra polls a click or
+/// a returning tab asks for.
+export const WINDOW_CAPACITY = 600;
+
+/// One poll's answer, numbered by the series it belongs to.
+export interface Sample {
+  at: number;
+  series: number;
+  status: Status;
+}
+
+/// Whether `next` comes from another run of flusso than `prev`.
+export function breaks(prev: Status, next: Status): boolean {
+  return next.pid !== prev.pid || next.uptime_seconds < prev.uptime_seconds;
+}
+
+/// The bounded ring of samples.
+export class RollingWindow {
+  private readonly ring: (Sample | undefined)[];
+  private readonly span: number;
+  private head = 0;
+  private size = 0;
+  private latestSeries = 0;
+  private cached: readonly Sample[] | null = null;
+
+  constructor(capacity = WINDOW_CAPACITY, span = WINDOW_MS) {
+    this.ring = new Array<Sample | undefined>(capacity);
+    this.span = span;
+  }
+
+  /// Add the answer polled at `at` (ms), drop what fell out of the window, and return the sample.
+  push(at: number, status: Status): Sample {
+    const last = this.at(this.size - 1);
+    if (last && breaks(last.status, status)) this.latestSeries++;
+    const sample: Sample = { at, series: this.latestSeries, status };
+    if (this.size === this.ring.length) this.dropOldest();
+    this.ring[(this.head + this.size) % this.ring.length] = sample;
+    this.size++;
+    while (this.size > 0 && (this.at(0)?.at ?? at) < at - this.span) this.dropOldest();
+    this.cached = null;
+    return sample;
+  }
+
+  /// Every sample in the window, oldest first.
+  samples(): readonly Sample[] {
+    if (this.cached === null) {
+      const out: Sample[] = [];
+      for (let i = 0; i < this.size; i++) {
+        const sample = this.at(i);
+        if (sample) out.push(sample);
+      }
+      this.cached = out;
+    }
+    return this.cached;
+  }
+
+  /// The samples of the latest series, oldest first.
+  series(): readonly Sample[] {
+    const all = this.samples();
+    const last = all[all.length - 1];
+    if (!last) return all;
+    let first = all.length - 1;
+    while (first > 0 && all[first - 1]?.series === last.series) first--;
+    return all.slice(first);
+  }
+
+  private at(i: number): Sample | undefined {
+    return i < 0 || i >= this.size ? undefined : this.ring[(this.head + i) % this.ring.length];
+  }
+
+  private dropOldest(): void {
+    this.ring[this.head] = undefined;
+    this.head = (this.head + 1) % this.ring.length;
+    this.size--;
+  }
+}
+
+/// How fast `pick` grew per second from the first to the last of `samples` (one series), or `null`
+/// with fewer than two samples or no time between them.
+export function rate(samples: readonly Sample[], pick: (status: Status) => number): number | null {
+  const first = samples[0];
+  const last = samples[samples.length - 1];
+  if (!first || !last || last.at <= first.at) return null;
+  return (pick(last.status) - pick(first.status)) / ((last.at - first.at) / 1000);
+}

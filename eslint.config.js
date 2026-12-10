@@ -52,6 +52,7 @@ export default tseslint.config(
       "packages/ui/src/components/**/*.tsx",
       "packages/ui/src/i18n.tsx",
       "apps/design/frontend/src/i18n.tsx",
+      "apps/dashboard/frontend/src/i18n.tsx",
       "apps/design/frontend/src/state.tsx",
     ],
     rules: { "react-refresh/only-export-components": "off" },

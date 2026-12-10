@@ -29,3 +29,6 @@ node_modules/
 !/apps/design/src/commit/fixtures/**/.flusso-save.*
 !/apps/design/src/commit/fixtures/**/.*.flusso-save.*
 __pycache__/
+
+# The dashboard's built page (apps/dashboard/frontend → npm run build): built for the release, never committed
+/apps/dashboard/dist/

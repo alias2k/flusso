@@ -128,6 +128,14 @@ design-fmt check="":
 design-i18n:
     npm run check:i18n
 
+# Build the dashboard page, then serve it at http://127.0.0.1:8080 watching the dev stack's
+# flusso (start it with `just run` in another terminal: public 9464, private 9465). The config is
+# apps/dashboard/dashboard.example.toml; the built page (apps/dashboard/dist) is never committed.
+dashboard:
+    npm install
+    npm run build -w apps/dashboard/frontend
+    cargo run -p flusso-dashboard -- --config apps/dashboard/dashboard.example.toml
+
 # Measure the designer's backend test coverage (unit + integration + property).
 # Needs cargo-llvm-cov: `cargo install cargo-llvm-cov` + `rustup component add llvm-tools-preview`.
 coverage:

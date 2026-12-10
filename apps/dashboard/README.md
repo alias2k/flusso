@@ -44,6 +44,10 @@ variable, and both over the file.
   is a `502` with a JSON reason, an unknown instance a `404`.
 - Any other path is served from `assets`, `index.html` answering a path no
   file matches. The page is not embedded: building the server needs no Node.
+- The page's source is `frontend/`; `npm run build -w apps/dashboard/frontend`
+  (at the repository root) writes it to `dist/`, which is never committed.
+  `just dashboard` builds it and serves it against the dev stack, with
+  `dashboard.example.toml`.
 
 The binary stops on SIGINT or SIGTERM once the open requests are answered.
 Not published to crates.io.

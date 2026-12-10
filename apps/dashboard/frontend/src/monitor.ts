@@ -1,0 +1,174 @@
+// The poll loops: one per instance, outside React, each with its own rolling window.
+//
+// The selected instance is polled every 2 s, the others every 10 s (`/status` only). A loop waits
+// for its answer before scheduling the next poll, so one slow instance never stacks requests.
+// While the tab is hidden nothing is polled; on return every instance is polled at once.
+//
+// Components subscribe to one instance (`useInstance`) and get a new `InstanceView` only when that
+// instance's poll lands, so a poll re-renders that instance's dot and page, nothing else.
+
+import { useSyncExternalStore } from "react";
+import { health, type Health } from "./model/health";
+import { problems, type Problem } from "./model/problems";
+import type { Poll, Status } from "./model/status";
+import { RollingWindow } from "./model/window";
+
+export const SELECTED_EVERY_MS = 2000;
+export const OTHERS_EVERY_MS = 10_000;
+const REQUEST_TIMEOUT_MS = 5000;
+
+/// What the UI shows of one instance, replaced as a whole on every poll.
+export interface InstanceView {
+  poll: Poll;
+  health: Health;
+  problems: Problem[];
+  window: RollingWindow;
+}
+
+interface Loop {
+  view: InstanceView;
+  listeners: Set<() => void>;
+  timer: ReturnType<typeof setTimeout> | null;
+  request: AbortController | null;
+}
+
+/// Every instance's poll loop.
+export class Monitor {
+  private readonly loops = new Map<string, Loop>();
+  private selected: string | null = null;
+  private running = false;
+
+  constructor(names: readonly string[]) {
+    for (const name of names) {
+      this.loops.set(name, {
+        view: {
+          poll: { kind: "waiting" },
+          health: health({ kind: "waiting" }, []),
+          problems: [],
+          window: new RollingWindow(),
+        },
+        listeners: new Set(),
+        timer: null,
+        request: null,
+      });
+    }
+  }
+
+  /// Start polling every instance, and follow the tab's visibility.
+  start(): void {
+    if (this.running) return;
+    this.running = true;
+    document.addEventListener("visibilitychange", this.onVisibility);
+    if (!document.hidden) this.pollAll();
+  }
+
+  /// Stop every loop and drop the requests in flight.
+  stop(): void {
+    this.running = false;
+    document.removeEventListener("visibilitychange", this.onVisibility);
+    for (const loop of this.loops.values()) {
+      this.clearTimer(loop);
+      loop.request?.abort();
+      loop.request = null;
+    }
+  }
+
+  /// Poll `name` at the fast rate from now on, at once if it isn't being polled already.
+  select(name: string): void {
+    if (this.selected === name) return;
+    this.selected = name;
+    const loop = this.loops.get(name);
+    if (loop && this.running && !document.hidden && !loop.request) {
+      this.clearTimer(loop);
+      void this.poll(name, loop);
+    }
+  }
+
+  subscribe(name: string, listener: () => void): () => void {
+    const loop = this.loops.get(name);
+    loop?.listeners.add(listener);
+    return () => loop?.listeners.delete(listener);
+  }
+
+  view(name: string): InstanceView | undefined {
+    return this.loops.get(name)?.view;
+  }
+
+  private readonly onVisibility = () => {
+    if (document.hidden) {
+      for (const loop of this.loops.values()) this.clearTimer(loop);
+    } else {
+      this.pollAll();
+    }
+  };
+
+  private pollAll(): void {
+    for (const [name, loop] of this.loops) {
+      if (loop.request) continue;
+      this.clearTimer(loop);
+      void this.poll(name, loop);
+    }
+  }
+
+  private async poll(name: string, loop: Loop): Promise<void> {
+    const request = new AbortController();
+    loop.request = request;
+    const timeout = setTimeout(() => request.abort(), REQUEST_TIMEOUT_MS);
+    const answer = await fetchStatus(name, request.signal);
+    clearTimeout(timeout);
+    if (loop.request !== request) return;
+    loop.request = null;
+    if (!this.running) return;
+    this.land(loop, answer);
+    if (!document.hidden) {
+      const every = name === this.selected ? SELECTED_EVERY_MS : OTHERS_EVERY_MS;
+      loop.timer = setTimeout(() => {
+        loop.timer = null;
+        void this.poll(name, loop);
+      }, every);
+    }
+  }
+
+  private land(loop: Loop, poll: Poll): void {
+    const window = loop.view.window;
+    if (poll.kind === "ok") window.push(Date.now(), poll.status);
+    loop.view = { poll, health: health(poll, window.series()), problems: problems(poll), window };
+    for (const listener of loop.listeners) listener();
+  }
+
+  private clearTimer(loop: Loop): void {
+    if (loop.timer !== null) clearTimeout(loop.timer);
+    loop.timer = null;
+  }
+}
+
+async function fetchStatus(name: string, signal: AbortSignal): Promise<Poll> {
+  try {
+    const response = await fetch(`/api/instances/${encodeURIComponent(name)}/status`, { signal, cache: "no-store" });
+    if (!response.ok) return { kind: "down", error: await failure(response) };
+    return { kind: "ok", status: (await response.json()) as Status };
+  } catch (error) {
+    if (signal.aborted) return { kind: "down", error: null };
+    return { kind: "down", error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/// The dashboard's or flusso's own words for a failed call: `reason`, else `error`, else the status.
+async function failure(response: Response): Promise<string> {
+  const head = `HTTP ${response.status}`;
+  try {
+    const body = (await response.json()) as { reason?: unknown; error?: unknown };
+    const words = typeof body.reason === "string" ? body.reason : typeof body.error === "string" ? body.error : null;
+    return words ? `${head}: ${words}` : head;
+  } catch {
+    return head;
+  }
+}
+
+/// One instance's view, re-rendering the caller only when that instance's poll lands.
+export function useInstance(monitor: Monitor, name: string): InstanceView | undefined {
+  return useSyncExternalStore(
+    (listener) => monitor.subscribe(name, listener),
+    () => monitor.view(name),
+  );
+}

@@ -1,0 +1,29 @@
+{
+  "name": "flusso-dashboard-frontend",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -b && vite build",
+    "preview": "vite preview",
+    "check:i18n": "node scripts/check-i18n.mjs",
+    "test": "node --test scripts/*.test.mjs",
+    "typecheck": "tsc -b"
+  },
+  "dependencies": {
+    "@flusso/ui": "*",
+    "lucide-react": "^1.70.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.2.1",
+    "tailwindcss": "^4.3.1",
+    "typescript": "^6.0.3",
+    "vite": "^8.3.6"
+  }
+}

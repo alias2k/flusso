@@ -110,6 +110,15 @@ class Placement(unittest.TestCase):
         self.assertEqual({p for p, _ in self.place("plugin/skills/flusso-query/maps.md").tests},
                          {"flusso-cli", "flusso-config", "flusso-query-manual"})
 
+    def test_the_dashboard_frontend_is_no_part_of_its_crate(self) -> None:
+        # Inside `apps/dashboard`, but the crate serves the built page from disk and never reads it.
+        place = self.place("apps/dashboard/frontend/src/App.tsx")
+        self.assertFalse(place.everything or place.crates or place.tests, place)
+        self.assertIn("flusso-dashboard", self.place("apps/dashboard/src/proxy.rs").crates)
+
+    def test_a_dashboard_frontend_change_runs_only_the_dashboard_job(self) -> None:
+        self.assertEqual(ran(classify(m("apps/dashboard/frontend/src/model/health.ts"))), {"dashboard"})
+
     def test_files_no_crate_reads(self) -> None:
         for path in ("LICENSE", ".gitignore", "dev/load.sql", "Dockerfile", "justfile",
                      ".github/scripts/test_change_class.py", "scripts/tombstone-crates.sh"):
@@ -165,6 +174,13 @@ class PathRules(unittest.TestCase):
         ("designer", "eslint.config.js"): "eslint.config.js",
         ("designer", ".prettierrc.json"): ".prettierrc.json",
         ("designer", ".prettierignore"): ".prettierignore",
+        ("dashboard", "apps/dashboard/frontend/**"): "apps/dashboard/frontend/src/App.tsx",
+        ("dashboard", "packages/**"): "packages/ui/src/cn.ts",
+        ("dashboard", "package.json"): "package.json",
+        ("dashboard", "package-lock.json"): "package-lock.json",
+        ("dashboard", "eslint.config.js"): "eslint.config.js",
+        ("dashboard", ".prettierrc.json"): ".prettierrc.json",
+        ("dashboard", ".prettierignore"): ".prettierignore",
         ("manual", "docs/**"): "docs/src/SUMMARY.md",
         ("manual", "**.md"): "plugin/README.md",
         ("manual", "**.rs"): "libs/0-kernel/src/lib.rs",
@@ -259,6 +275,7 @@ class Jobs(unittest.TestCase):
         "fuzz": ("libs/0-kernel/src/lib.rs", "sdk/query/src/lib.rs"),
         "bench": ("libs/2-script/src/lib.rs", "sdk/query/src/lib.rs"),
         "designer": ("apps/design/frontend/src/App.tsx", "apps/design/Cargo.toml"),
+        "dashboard": ("apps/dashboard/frontend/src/App.tsx", "apps/design/frontend/src/App.tsx"),
         "manual": ("docs/src/SUMMARY.md", "apps/design/frontend/src/App.tsx"),
         "scripts": (".github/scripts/test_change_class.py", "docs/src/SUMMARY.md"),
         "alerts": ("dev/prometheus/rules/flusso.rules.yml", "libs/0-kernel/src/lib.rs"),

@@ -1,6 +1,6 @@
 # @flusso/ui
 
-The UI library flusso's web apps share: the designer (`apps/design/frontend`) today, the dashboard next.
+The UI library flusso's web apps share: the designer (`apps/design/frontend`) and the dashboard (`apps/dashboard/frontend`).
 Private, never published, consumed as TypeScript source through the npm workspace at the repository root (no build step).
 
 | Import                         | What it is                                                                                                                                                  |

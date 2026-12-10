@@ -1,0 +1,11 @@
+# A dashboard watching the dev stack's flusso, as `just run` starts it (public surface on 9464,
+# private on 9465). `just dashboard` builds the page into `dist/` beside this file and serves it
+# at http://127.0.0.1:8080. The keys are in README.md.
+
+listen = "127.0.0.1:8080"
+assets = "dist"
+
+[[instance]]
+name = "dev"
+public_url = "http://127.0.0.1:9464"
+private_url = "http://127.0.0.1:9465"

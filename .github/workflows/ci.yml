@@ -662,3 +662,63 @@ jobs:
             git --no-pager diff --stat -- apps/design/dist
             exit 1
           fi
+
+  dashboard-frontend:
+    name: dashboard SPA (lint + tests + build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+
+      # Runs only when what it checks changed (change_class.py); otherwise
+      # every step below is skipped and the job is green, with why in its
+      # summary.
+      - name: Changed?
+        id: change
+        uses: ./.github/actions/change-class
+        with:
+          job: dashboard
+
+      - name: Install Node
+        if: steps.change.outputs.run != 'false'
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      # The dashboard frontend is one member of the npm workspace at the repo
+      # root; it builds on the shared UI package, whose own lint and format
+      # the designer job checks.
+      - name: Install deps
+        if: steps.change.outputs.run != 'false'
+        run: npm ci
+
+      - name: Format check
+        if: steps.change.outputs.run != 'false'
+        run: npx prettier --check apps/dashboard/frontend
+
+      - name: Lint
+        if: steps.change.outputs.run != 'false'
+        run: npx eslint apps/dashboard/frontend --max-warnings 0
+
+      - name: Check translations are complete
+        if: steps.change.outputs.run != 'false'
+        run: npm run check:i18n -w apps/dashboard/frontend
+
+      # The pure model (src/model/: health, the rolling window, rates, LSNs,
+      # problems) under Node's own test runner, which strips the types.
+      - name: Test the frontend model
+        if: steps.change.outputs.run != 'false'
+        run: npm test -w apps/dashboard/frontend
+
+      - name: Type-check
+        if: steps.change.outputs.run != 'false'
+        run: npm run typecheck -w apps/dashboard/frontend
+
+      # The page is built for the release and never committed, so there is
+      # no drift to check: only that it builds.
+      - name: Build the SPA
+        if: steps.change.outputs.run != 'false'
+        run: npm run build -w apps/dashboard/frontend
