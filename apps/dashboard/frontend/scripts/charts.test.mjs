@@ -11,6 +11,7 @@ import {
   inFlight,
   slotLag,
   throughput,
+  lineLook,
 } from "../src/model/charts.ts";
 import { parseFlushDurations } from "../src/model/metrics.ts";
 import { RollingWindow } from "../src/model/window.ts";
@@ -149,4 +150,13 @@ test("the drain ETA fits only the last two minutes, so an old rise doesn't hide 
   const eta = drainEta(lagSeries([...rising, ...falling]));
 
   assert.ok(eta !== null && Math.abs(eta - 108 * 15) < 1e-6, `${eta}`);
+});
+
+test("every sink's line looks unlike every other, past the palette too", () => {
+  const looks = [];
+  for (let slot = 0; slot < 21; slot++) for (const dashed of [false, true]) looks.push(lineLook(slot, dashed));
+  const seen = new Set(looks.map((look) => JSON.stringify(look)));
+  assert.equal(seen.size, looks.length);
+  assert.deepEqual(lineLook(0, false), { colour: 0, dash: undefined });
+  assert.deepEqual(lineLook(5, false).colour, 0);
 });

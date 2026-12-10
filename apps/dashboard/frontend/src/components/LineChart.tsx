@@ -2,10 +2,7 @@ import { useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import uPlot from "uplot";
 import "uplot/dist/uPlot.min.css";
 import { useT } from "../i18n";
-import type { Chart } from "../model/charts";
-
-/// How many `--chart-*` colours the palette holds; lines past it take them again.
-const PALETTE_SIZE = 5;
+import { type Chart, PALETTE_SIZE } from "../model/charts";
 
 /// The plot's height, in rem, so it scales with the page's font size.
 const HEIGHT_REM = 10;
@@ -13,12 +10,12 @@ const HEIGHT_REM = 10;
 /// The width of the value axis, in rem: room for a label such as `1,023.5 KiB`.
 const AXIS_REM = 4.5;
 
-/// How one chart shows its lines: each line's label and colour slot, whether it is dashed, and how
-/// a value of its axis reads.
+/// How one chart shows its lines: each line's label, palette colour and dash pattern (`lineLook`),
+/// and how a value of its axis reads.
 export interface LineStyle {
   labels: string[];
   colours: number[];
-  dashed: boolean[];
+  dashes: (number[] | undefined)[];
   format: (value: number) => string;
 }
 
@@ -42,9 +39,9 @@ export function LineChart({ chart, style, label }: { chart: Chart; style: LineSt
         { label: t("charts.time"), value: (_, v) => (v === null ? "–" : instant.format(v * 1000)) },
         ...style.labels.map((label, i) => ({
           label,
-          stroke: palette.lines[(style.colours[i] ?? i) % PALETTE_SIZE],
+          stroke: palette.lines[style.colours[i] ?? 0],
           width: 1.5,
-          dash: style.dashed[i] ? [4, 4] : undefined,
+          dash: style.dashes[i],
           value: (_: uPlot, v: number | null) => (v === null ? "–" : style.format(v)),
         })),
       ],

@@ -139,6 +139,20 @@ export function flushLatency(samples: readonly Sample[]): Chart {
   return { x, lines };
 }
 
+/// How many `--chart-*` colours the palette holds.
+export const PALETTE_SIZE = 5;
+
+/// The palette colour and dash pattern of the line in colour slot `slot` (0 for `captured`, then
+/// one per sink), `dashed` for a second line of the same slot (p99 beside p50). A slot past the
+/// palette takes its colours again with a pattern no earlier round uses: solid lines turn dotted,
+/// sparser each round, and dashed ones take longer dashes, so no two lines of a chart look alike.
+export function lineLook(slot: number, dashed: boolean): { colour: number; dash: number[] | undefined } {
+  const round = Math.floor(slot / PALETTE_SIZE);
+  const colour = slot % PALETTE_SIZE;
+  if (dashed) return { colour, dash: [4 + 4 * round, 4] };
+  return { colour, dash: round === 0 ? undefined : [1, 1 + 2 * round] };
+}
+
 /// Seconds until the slot lag clears at its current rate, as the `flusso:backlog_drain_eta_seconds`
 /// recording rule reads it: the latest lag over its least-squares slope across the last two
 /// minutes of `series` (one series). `null` unless the lag is above `DRAIN_FLOOR_BYTES` and

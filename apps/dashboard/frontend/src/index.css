@@ -8,17 +8,9 @@
   --color-ok: var(--ok);
 }
 
-/* The chart lines' colours, one per line in order (the canvas reads `--chart-*` itself), each
-   readable on the card in either theme. */
-@theme inline {
-  --color-chart-1: var(--chart-1);
-  --color-chart-2: var(--chart-2);
-  --color-chart-3: var(--chart-3);
-  --color-chart-4: var(--chart-4);
-  --color-chart-5: var(--chart-5);
-}
-
 @layer components {
+  /* The chart lines' colours, read by the canvas itself (`LineChart`), each readable on the card
+     in either theme. */
   :root {
     --chart-1: #34d399;
     --chart-2: #22d3ee;

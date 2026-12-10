@@ -2,7 +2,7 @@ import { type ReactNode, useMemo } from "react";
 import { formatBytes, formatDuration } from "../format";
 import { type Translate, useT } from "../i18n";
 import type { InstanceView } from "../monitor";
-import { type Chart, drainEta, flushLatency, inFlight, slotLag, throughput } from "../model/charts";
+import { type Chart, drainEta, flushLatency, inFlight, lineLook, slotLag, throughput } from "../model/charts";
 import { LineChart, type LineStyle } from "./LineChart";
 
 /// The instance's four live charts, drawn from its rolling window: throughput, changes in flight,
@@ -94,10 +94,13 @@ function Plot({ chart, sinks, format }: { chart: Chart; sinks: string; format: (
 function lineStyle(lines: string, sinks: string, format: (value: number) => string, t: Translate): LineStyle {
   const order = JSON.parse(sinks) as (string | null)[];
   const parsed = JSON.parse(lines) as [string, string | null][];
+  const looks = parsed.map(([key, sink], i) =>
+    lineLook(sink === null ? 0 : order.indexOf(sink) + 1 || i + 1, key === "chart.p99"),
+  );
   return {
     labels: parsed.map(([key, sink]) => t(key, { sink: sink ?? "" })),
-    colours: parsed.map(([, sink], i) => (sink === null ? 0 : order.indexOf(sink) + 1 || i + 1)),
-    dashed: parsed.map(([key]) => key === "chart.p99"),
+    colours: looks.map((look) => look.colour),
+    dashes: looks.map((look) => look.dash),
     format,
   };
 }
