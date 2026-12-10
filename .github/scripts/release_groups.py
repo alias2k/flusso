@@ -93,6 +93,11 @@ import urllib.request  # noqa: E402
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 GROUPS_FILE = "release-groups.toml"
 DEFAULT_BRANCH = "main"
+# The dashboard image is built from the cli's release tags and tagged with its version, so the
+# dashboard chart's `appVersion` (the image tag it runs by default) moves with `flusso-cli`.
+DASHBOARD_CHART = "deploy/helm/flusso-dashboard/Chart.yaml"
+DASHBOARD_RIDES_ON = "flusso-cli"
+APP_VERSION = re.compile(r'(?m)^(appVersion:[ \t]*)"?([^"\s]*)"?[ \t]*$')
 LINE_BRANCH = re.compile(r"^release/(?P<major>0|[1-9]\d*)\.(?P<minor>0|[1-9]\d*)$")
 # The crate whose GitHub release carries the binaries; only its release may be "latest".
 BINARY_CRATE = "flusso-cli"
@@ -430,6 +435,16 @@ def problems(
                 f"`release/{line_text(newest)}` is the newest line, so `{default_branch}` holds "
                 f"{newest[0]}.{newest[1] + 1}.*, but: {', '.join(off)}; bump `{default_branch}` to "
                 f"{newest[0]}.{newest[1] + 1}.0 (a major release changes this rule first)"
+            )
+    chart = root / DASHBOARD_CHART
+    if chart.is_file() and DASHBOARD_RIDES_ON in workspace:
+        cli = workspace[DASHBOARD_RIDES_ON].version
+        held = APP_VERSION.search(chart.read_text())
+        if held is None or held.group(2) != cli:
+            found.append(
+                f"{DASHBOARD_CHART}'s appVersion is {held.group(2) if held else 'missing'}, but "
+                f"{DASHBOARD_RIDES_ON} is {cli}: the dashboard image is tagged with the cli's version, "
+                f"so set appVersion to \"{cli}\""
             )
     return found
 
@@ -1312,7 +1327,8 @@ def missing_binaries(plan: dict, assets: list[str]) -> list[str]:
 
 
 def set_version(root: pathlib.Path, crate_name: str, new: str) -> list[pathlib.Path]:
-    """Write `new` as the crate's version: its manifest, its `Cargo.lock` entry and every exact pin on it.
+    """Write `new` as the crate's version: its manifest, its `Cargo.lock` entry and every exact pin on it,
+    and for `flusso-cli` the dashboard chart's `appVersion`.
 
     Returns the files changed. Minor-precision requirements (`"0.19"`) are left alone, so a patch
     never touches the crates that depend on this one.
@@ -1353,6 +1369,14 @@ def set_version(root: pathlib.Path, crate_name: str, new: str) -> list[pathlib.P
             path.write_text(updated)
             if path not in changed:
                 changed.append(path)
+
+    chart = root / DASHBOARD_CHART
+    if crate_name == DASHBOARD_RIDES_ON and chart.is_file():
+        text = chart.read_text()
+        updated = APP_VERSION.sub(rf'\g<1>"{new}"', text, count=1)
+        if updated != text:
+            chart.write_text(updated)
+            changed.append(chart)
     return changed
 
 
