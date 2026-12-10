@@ -142,7 +142,8 @@
       sans-serif;
   }
 
-  /* Light theme: the neutral surfaces and the selection wash. */
+  /* Light theme: the neutral surfaces, the selection wash, and an amber dark enough to read as
+     text on a white card (about 5:1). */
   :root[data-theme="light"] {
     --bg: #f5f7fa;
     --panel: #ffffff;
@@ -153,6 +154,7 @@
     --muted: #5c6573;
     --accent-soft: rgba(16, 185, 129, 0.16);
     --selection: rgba(16, 185, 129, 0.28);
+    --warn: #b45309;
   }
 
   body {
