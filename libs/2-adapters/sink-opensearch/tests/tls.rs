@@ -324,8 +324,12 @@ fn https_trusts_the_pinned_bundle_and_ca_file_under_either_crypto_provider() {
             trusting_sink_writes_over_https(&base, "secure_off", Trust::Off).await;
             assert!(rustls::crypto::CryptoProvider::get_default().is_none());
 
-            rustls::crypto::ring::default_provider()
-                .install_default()
+            #[expect(
+                deprecated,
+                reason = "pgwire-replication installs ring as the process default"
+            )]
+            let ring = rustls::crypto::ring::default_provider();
+            ring.install_default()
                 .expect("no provider is installed yet in this process");
             verifying_sink_refuses_the_certificate(&base, "secure_ring").await;
             trusting_sink_writes_over_https(&base, "secure_ring", Trust::CaFile(&ca_file)).await;
