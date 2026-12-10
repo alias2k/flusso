@@ -610,29 +610,27 @@ jobs:
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: apps/design/frontend/package-lock.json
+          cache-dependency-path: package-lock.json
 
+      # One npm workspace at the repo root: the shared UI package (packages/ui)
+      # and the designer frontend. Every step below runs over both.
       - name: Install deps
         if: steps.change.outputs.run != 'false'
-        working-directory: apps/design/frontend
         run: npm ci
 
       - name: Format check
         if: steps.change.outputs.run != 'false'
-        working-directory: apps/design/frontend
         run: npm run format:check
 
       - name: Lint
         if: steps.change.outputs.run != 'false'
-        working-directory: apps/design/frontend
         run: npm run lint -- --max-warnings 0
 
       # Every `t("…")` string the UI uses must have a key in the English base
       # catalog, and every locale must define the same key set — so a new feature
-      # can't ship UI without its translations. See scripts/check-i18n.mjs.
+      # can't ship UI without its translations. See packages/ui/scripts/check-i18n.mjs.
       - name: Check translations are complete
         if: steps.change.outputs.run != 'false'
-        working-directory: apps/design/frontend
         run: npm run check:i18n
 
       # Pure frontend logic (src/model/: the recovery notice's wording, when a
@@ -640,7 +638,6 @@ jobs:
       # runner, which strips the types.
       - name: Test the frontend model
         if: steps.change.outputs.run != 'false'
-        working-directory: apps/design/frontend
         run: npm test
 
       # The built SPA is committed to `apps/design/dist/` so the Rust crate
@@ -649,14 +646,13 @@ jobs:
       # build yields identical (content-hashed) output for the same source.
       - name: Build the SPA
         if: steps.change.outputs.run != 'false'
-        working-directory: apps/design/frontend
         run: npm run build
 
       - name: Check the committed dist is up to date
         if: steps.change.outputs.run != 'false'
         run: |
           if ! git diff --quiet -- apps/design/dist; then
-            echo "::error::apps/design/dist is stale — run 'npm --prefix apps/design/frontend ci && npm --prefix apps/design/frontend run build' and commit the result."
+            echo "::error::apps/design/dist is stale — run 'npm ci && npm run build' at the repo root and commit the result."
             git --no-pager diff --stat -- apps/design/dist
             exit 1
           fi

@@ -3,8 +3,8 @@ import { Copy, Plug, Plus, Search, Terminal } from "lucide-react";
 import type { AdapterDescription, ConfigToml, IndexEntry } from "../api";
 import { useT } from "../i18n";
 import { LABEL } from "../styles";
-import { Button } from "@/components/ui/button";
-import { cn } from "@/lib/utils";
+import { Button } from "@flusso/ui/components/button";
+import { cn } from "@flusso/ui/cn";
 import { useAdapters } from "../model/adapters";
 import { defaultSchemaPath, indexName } from "../model/indexRows";
 import { identifierProblem } from "../model/names";
@@ -21,7 +21,7 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
-} from "@/components/ui/dialog";
+} from "@flusso/ui/components/dialog";
 
 type Sink = Record<string, unknown>;
 

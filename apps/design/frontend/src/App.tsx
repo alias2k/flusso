@@ -1,6 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useDesignStore, useCanUndo, useCanRedo, undo, redo, type Doc } from "./store/design";
-import { useUiStore } from "./store/ui";
+import { THEME_KEY, useUiStore } from "./store/ui";
+import { applyTheme } from "@flusso/ui/theme";
 import {
   ChevronRight,
   CircleAlert,
@@ -58,13 +59,13 @@ import { ConfigPanel } from "./components/ConfigPanel";
 import { Icon } from "./components/Icon";
 import { Inspector } from "./components/Inspector";
 import { Preview } from "./components/Preview";
-import { Switch } from "@/components/ui/switch";
+import { Switch } from "@flusso/ui/components/switch";
 
 // CodeMirror (+ the vim extension) is a chunk of its own — loaded only when
 // Code mode actually opens, so the canvas app doesn't pay for it.
 const CodeView = lazy(() => import("./components/CodeView").then((m) => ({ default: m.CodeView })));
-import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
+import { Button } from "@flusso/ui/components/button";
+import { Checkbox } from "@flusso/ui/components/checkbox";
 import {
   Dialog,
   DialogContent,
@@ -72,20 +73,20 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
-} from "@/components/ui/dialog";
+} from "@flusso/ui/components/dialog";
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuRadioGroup,
   DropdownMenuRadioItem,
   DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
-import { Drawer, DrawerClose, DrawerContent, DrawerHeader, DrawerTitle } from "@/components/ui/drawer";
-import { Kbd, KbdGroup } from "@/components/ui/kbd";
-import { Label } from "@/components/ui/label";
+} from "@flusso/ui/components/dropdown-menu";
+import { Drawer, DrawerClose, DrawerContent, DrawerHeader, DrawerTitle } from "@flusso/ui/components/drawer";
+import { Kbd, KbdGroup } from "@flusso/ui/components/kbd";
+import { Label } from "@flusso/ui/components/label";
 import { Hint } from "./components/Hint";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { cn } from "@/lib/utils";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@flusso/ui/components/tooltip";
+import { cn } from "@flusso/ui/cn";
 import { Combobox, Field, GlowDot, Text } from "./components/widgets";
 import { LANGS, useT, type Translate } from "./i18n";
 // Type-only: erased at compile time, so it doesn't pull the yaml package into
@@ -349,14 +350,7 @@ export default function App() {
   const setDiffs = useUiStore((s) => s.setDiffs);
   const setBrowseCatalog = useUiStore((s) => s.setBrowseCatalog);
 
-  useEffect(() => {
-    document.documentElement.dataset.theme = theme;
-    try {
-      localStorage.setItem("flusso-design.theme", theme);
-    } catch {
-      /* storage disabled */
-    }
-  }, [theme]);
+  useEffect(() => applyTheme(theme, THEME_KEY), [theme]);
 
   // Auto-dismiss toasts; one that asks for a choice, or says why something
   // failed, stays longer.

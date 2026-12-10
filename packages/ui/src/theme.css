@@ -1,0 +1,164 @@
+/* The flusso look, shared by every flusso web app: the palette, the shadcn
+   tokens mapped onto it, the dark-first theme switch, and app-wide basics
+   (scrollbars, text selection, reduced motion, the page background).
+
+   Import it after Tailwind's own layers (`theme, base, components, utilities`):
+     @import "tailwindcss";
+     @import "@flusso/ui/theme.css";
+   An app adds its own tokens in its own `@theme inline` block. */
+@import "tw-animate-css";
+
+/* Tailwind scans the shared components for their classes. */
+@source "./components";
+
+/* App-wide thin, themed scrollbars (unlayered, so they apply everywhere). Webkit
+   gets the styled track/thumb; Firefox the `scrollbar-*` shorthands. Colours are
+   the palette tokens, so they follow the light/dark theme. Engines without either
+   fall back to their native bar — fine. */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--panel-3) transparent;
+}
+*::-webkit-scrollbar {
+  width: 0.5rem;
+  height: 0.5rem;
+}
+*::-webkit-scrollbar-track,
+*::-webkit-scrollbar-corner {
+  background: transparent;
+}
+*::-webkit-scrollbar-thumb {
+  background-color: var(--panel-3);
+  border-radius: 9999px;
+}
+*::-webkit-scrollbar-thumb:hover {
+  background-color: var(--slate);
+}
+
+/* App-wide text selection: a brand-emerald wash (follows --primary), so
+   selecting anywhere reads as flusso green instead of the dim browser default.
+   Background only — syntax colours in code blocks stay legible under the tint.
+   Unlayered, so it wins over library defaults. */
+::selection {
+  background-color: var(--selection);
+}
+
+/* The app is dark-first and signals theme via `html[data-theme=dark|light]`
+   (set by `applyTheme` in `theme.ts`). Bind Tailwind's `dark:` variant to that so shadcn's dark
+   styles apply by default and flip off under the light theme. */
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
+:root {
+  --radius: 0.5rem;
+}
+
+/* Respect the OS "reduce motion" setting — kill animations/transitions (also
+   makes overlay entrance instant, which keeps interactions snappy). */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* Map shadcn's token names straight onto the flusso palette (the `:root`
+   below), so there's one source of truth and the light/dark switch flows
+   through for free. `inline` means utilities reference the flusso
+   var directly. shadcn's `--primary` is our brand emerald; its `--accent` is a
+   subtle hover surface (panel-3), NOT the brand colour — so we never shadow
+   the flusso `--accent`/`--border`/`--muted` the legacy CSS relies on. */
+@theme inline {
+  --color-background: var(--bg);
+  --color-foreground: var(--text);
+  --color-card: var(--panel);
+  --color-card-foreground: var(--text);
+  --color-popover: var(--panel-2);
+  --color-popover-foreground: var(--text);
+  --color-primary: var(--accent);
+  --color-primary-foreground: #04140e;
+  --color-secondary: var(--panel-2);
+  --color-secondary-foreground: var(--text);
+  --color-muted: var(--panel-2);
+  --color-muted-foreground: var(--muted);
+  --color-accent: var(--panel-3);
+  --color-accent-foreground: var(--text);
+  --color-destructive: var(--error);
+  --color-destructive-foreground: #ffffff;
+  --color-border: var(--border);
+  --color-input: var(--border);
+  --color-ring: var(--accent-2);
+
+  /* flusso-specific palette as tokens (so utilities use them, never arbitrary
+     [var(--x)]): the cyan "flow" accent, the slate used by expert/neutral bits,
+     and the warn amber. */
+  --color-accent2: var(--accent-2);
+  --color-slate: var(--slate);
+  --color-warn: var(--warn);
+
+  /* the bespoke small sizes the dense UI uses (10px / 11px at the 16px root) */
+  --text-2xs: 0.6875rem;
+  --text-3xs: 0.625rem;
+
+  /* uppercase-label letterspacing: `caps` for small field/table labels,
+     `caps-wide` for section/block headings */
+  --tracking-caps: 0.05em;
+  --tracking-caps-wide: 0.08em;
+
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+}
+
+/* Sizing is in `rem`, never `px` — so the whole UI scales with the browser
+   font-size / zoom. Keep new sizes in rem. */
+@layer components {
+  /* The palette, dark by default. */
+  :root {
+    --bg: #0a0d12;
+    --panel: #12161d;
+    --panel-2: #1a1f29;
+    --panel-3: #232a36;
+    --border: #262d3a;
+    --text: #e4e8ef;
+    --muted: #8a93a3;
+    --accent: #10b981; /* emerald */
+    --accent-2: #06b6d4; /* cyan — the "flow" partner */
+    --accent-soft: rgba(16, 185, 129, 0.14);
+    --selection: rgba(16, 185, 129, 0.35); /* brand-emerald text-selection wash */
+    --slate: #94a3b8;
+    --error: #f87171;
+    --warn: #e0b341;
+    --ok: #34d399;
+    font-family:
+      ui-sans-serif,
+      system-ui,
+      -apple-system,
+      "Segoe UI",
+      Roboto,
+      sans-serif;
+  }
+
+  /* Light theme: the neutral surfaces and the selection wash. */
+  :root[data-theme="light"] {
+    --bg: #f5f7fa;
+    --panel: #ffffff;
+    --panel-2: #eef1f5;
+    --panel-3: #e2e7ee;
+    --border: #d3d9e2;
+    --text: #1b2230;
+    --muted: #5c6573;
+    --accent-soft: rgba(16, 185, 129, 0.16);
+    --selection: rgba(16, 185, 129, 0.28);
+  }
+
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-size: 0.875rem;
+  }
+}

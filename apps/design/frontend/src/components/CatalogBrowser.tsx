@@ -5,7 +5,7 @@ import { useT } from "../i18n";
 import { typeClass } from "../theme";
 import { NO_PW_MANAGER } from "../styles";
 import { PanelTitle } from "./widgets";
-import { cn } from "@/lib/utils";
+import { cn } from "@flusso/ui/cn";
 
 const JunctionBadge = ({ label }: { label: string }) => (
   <span className="shrink-0 rounded-full border border-kind-many_to_many/40 bg-kind-many_to_many/15 px-1.5 py-0.5 text-3xs font-bold tracking-wide text-kind-many_to_many uppercase">

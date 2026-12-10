@@ -15,9 +15,16 @@ import {
 import { type Doc, useDesignStore } from "../store/design";
 import { useUiStore } from "../store/ui";
 import { GlowDot } from "./widgets";
-import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
-import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
-import { Kbd } from "@/components/ui/kbd";
+import {
+  Command,
+  CommandEmpty,
+  CommandGroup,
+  CommandInput,
+  CommandItem,
+  CommandList,
+} from "@flusso/ui/components/command";
+import { Dialog, DialogContent, DialogTitle } from "@flusso/ui/components/dialog";
+import { Kbd } from "@flusso/ui/components/kbd";
 
 const CAT_ICON: Partial<Record<SearchCategory, ComponentType<{ className?: string }>>> = {
   action: Zap,

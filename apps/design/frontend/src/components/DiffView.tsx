@@ -12,7 +12,7 @@ import {
   type MSeg,
   type Row,
 } from "../model/diff";
-import { cn } from "@/lib/utils";
+import { cn } from "@flusso/ui/cn";
 
 /// A git-style diff of one file, as a pane. Line-level add/remove highlighting
 /// with old/new line-number gutters, inline word diff for small edits, long

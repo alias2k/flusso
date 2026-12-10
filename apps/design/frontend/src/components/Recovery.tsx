@@ -1,4 +1,4 @@
-import { Button } from "@/components/ui/button";
+import { Button } from "@flusso/ui/components/button";
 import type { BlockedProblem, FileHolds, HandStep, JournalCause, JournalReport, SaveRecovery } from "../api";
 import { useT, type Translate } from "../i18n";
 import { noticeLines, routeLeads } from "../model/recovery";

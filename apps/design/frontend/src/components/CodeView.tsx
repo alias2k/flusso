@@ -41,12 +41,12 @@ import { useT } from "../i18n";
 import { anchorFieldPath, anchorParseError, anchorRootKey, type ParseErrorInfo } from "../model/anchors";
 import { formatYaml } from "../model/format";
 import { LABEL } from "../styles";
-import { Button } from "@/components/ui/button";
-import { Kbd, KbdGroup } from "@/components/ui/kbd";
-import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable";
+import { Button } from "@flusso/ui/components/button";
+import { Kbd, KbdGroup } from "@flusso/ui/components/kbd";
+import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@flusso/ui/components/resizable";
 import { Hint } from "./Hint";
 import { flussoTheme } from "./editorTheme";
-import { cn } from "@/lib/utils";
+import { cn } from "@flusso/ui/cn";
 
 // `basicSetup`, unbundled — identical set, but with our own fold gutter: the
 // stock marker is a raw `⌄` text glyph on its baseline, which reads as a typo

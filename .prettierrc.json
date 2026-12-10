@@ -1,0 +1,14 @@
+{
+  "overrides": [
+    {
+      "files": ["package.json", "eslint.config.js", "packages/**", "apps/design/frontend/**"],
+      "options": {
+        "printWidth": 120,
+        "semi": true,
+        "singleQuote": false,
+        "trailingComma": "all",
+        "tabWidth": 2
+      }
+    }
+  ]
+}

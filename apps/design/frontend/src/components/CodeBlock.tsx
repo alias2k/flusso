@@ -2,7 +2,7 @@ import { Check, Copy, RefreshCw, TextSelect } from "lucide-react";
 import { Fragment, useRef, useState } from "react";
 import { useT } from "../i18n";
 import { jsonLine, yamlLine } from "./highlight";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@flusso/ui/components/tooltip";
 
 /// Shared style for the small corner action buttons over a code block.
 const CORNER =

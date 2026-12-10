@@ -3,7 +3,7 @@ import type { AdapterDescription } from "../api";
 import { useT } from "../i18n";
 import { hasRoundedInteger, parseJson } from "../model/exact";
 import { LABEL } from "../styles";
-import { cn } from "@/lib/utils";
+import { cn } from "@flusso/ui/cn";
 import { Check, Drawer, Field, Num, Select, Text } from "./widgets";
 
 // The designer renders every source/stream/sink form from the adapter's own

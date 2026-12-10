@@ -15,10 +15,17 @@ import { kindColorClass, typeClass } from "../theme";
 import { Hint } from "./Hint";
 import { Icon } from "./Icon";
 import { Select, Text } from "./widgets";
-import { Checkbox } from "@/components/ui/checkbox";
-import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { cn } from "@/lib/utils";
+import { Checkbox } from "@flusso/ui/components/checkbox";
+import {
+  Command,
+  CommandEmpty,
+  CommandGroup,
+  CommandInput,
+  CommandItem,
+  CommandList,
+} from "@flusso/ui/components/command";
+import { Popover, PopoverContent, PopoverTrigger } from "@flusso/ui/components/popover";
+import { cn } from "@flusso/ui/cn";
 import { sqlName, trimmed } from "../model/names";
 import { siblingNames } from "../model/selection";
 import { keepsNameDraft, settleNameDraft, useNameDraft } from "./nameDraft";

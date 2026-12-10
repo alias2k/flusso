@@ -159,6 +159,12 @@ class PathRules(unittest.TestCase):
     CASES = {
         ("designer", "apps/design/frontend/**"): "apps/design/frontend/src/App.tsx",
         ("designer", "apps/design/dist/**"): "apps/design/dist/index.html",
+        ("designer", "packages/**"): "packages/ui/src/cn.ts",
+        ("designer", "package.json"): "package.json",
+        ("designer", "package-lock.json"): "package-lock.json",
+        ("designer", "eslint.config.js"): "eslint.config.js",
+        ("designer", ".prettierrc.json"): ".prettierrc.json",
+        ("designer", ".prettierignore"): ".prettierignore",
         ("manual", "docs/**"): "docs/src/SUMMARY.md",
         ("manual", "**.md"): "plugin/README.md",
         ("manual", "**.rs"): "libs/0-kernel/src/lib.rs",
@@ -809,6 +815,8 @@ NOT_READS = {
     ("libs/2-adapters/sink-opensearch/tests/document_ids.rs", "docs"): "a key of an OpenSearch response",
     ("libs/2-adapters/source-postgres/src/cdc/capture.rs", "plugin"): "a column of pg_replication_slots",
     ("sdk/query-derive/tests/boundary.rs", "dev"): "a cargo profile name",
+    ("sdk/query/src/path.rs", "packages"): "a nested field's name in a document path",
+    ("sdk/query/src/tests.rs", "packages"): "a nested field's name in a document path",
 }
 # Bare names a source uses as a file name of its own (a default, or one a test writes in a temp
 # dir), never a path: only the exact literal is exempt, so `../../flusso.lock` is still checked.

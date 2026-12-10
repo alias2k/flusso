@@ -23,7 +23,7 @@ flusso design --config flusso.toml
 - `preview`: schema to mapping and document tree.
 - `api`: the JSON operations, project, adapters (the registered adapter descriptions the forms render from), catalog, test-connection, parse, preview, validate, sample, diff, save.
 - `server`: the axum router serving the API and the embedded SPA.
-- `frontend/`: Vite + React + TypeScript; React Flow canvas, Tailwind v4 + shadcn. Built to `dist/` and embedded with `rust-embed`; rebuild with `npm --prefix frontend ci && npm --prefix frontend run build`. Localized through `frontend/src/i18n.tsx` with per-language catalogs in `frontend/src/locales/` (English base, Italian), an ICU MessageFormat evaluator, and a CI check that every key exists in every locale.
+- `frontend/`: Vite + React + TypeScript; React Flow canvas, Tailwind v4 + shadcn, on the shared UI package `packages/ui` (the atoms, the palette, `cn`, the `t()` translator). Both are members of the npm workspace at the repository root. Built to `dist/` and embedded with `rust-embed`; rebuild from the repository root with `npm ci && npm run build`. Localized through `frontend/src/i18n.tsx` with per-language catalogs in `frontend/src/locales/` (English base, Italian), the shared ICU MessageFormat evaluator, and a CI check that every key exists in every locale.
 
 ## Learn more
 

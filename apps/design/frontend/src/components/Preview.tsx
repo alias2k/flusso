@@ -4,8 +4,8 @@ import type { DiagnosticDto, DocumentNode, PreviewResponse, SampleResponse, Scri
 import { useT } from "../i18n";
 import { diagnosticPath, stopNote } from "../model/issues";
 import { typeClass } from "../theme";
-import { Button } from "@/components/ui/button";
-import { cn } from "@/lib/utils";
+import { Button } from "@flusso/ui/components/button";
+import { cn } from "@flusso/ui/cn";
 import { CodeBlock } from "./CodeBlock";
 import { Text } from "./widgets";
 

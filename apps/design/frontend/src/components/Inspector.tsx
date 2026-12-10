@@ -36,8 +36,8 @@ import { effectiveTable, fieldAtPath, joinOf, nodeFields, pathLabels } from "../
 import { useDesign } from "../state";
 import { LABEL } from "../styles";
 import { drasticTypeChange, typeClass } from "../theme";
-import { Button } from "@/components/ui/button";
-import { cn } from "@/lib/utils";
+import { Button } from "@flusso/ui/components/button";
+import { cn } from "@flusso/ui/cn";
 import { Hint } from "./Hint";
 import { settleNameDraft, useNameDraft } from "./nameDraft";
 import { useFieldNameRefusal, useRenameProblemText } from "./nameRefusal";

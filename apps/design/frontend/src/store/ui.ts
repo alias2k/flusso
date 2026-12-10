@@ -2,6 +2,7 @@
 // apart from the edited document (the design store) and out of undo/redo.
 
 import { create } from "zustand";
+import { storedTheme, type Theme } from "@flusso/ui/theme";
 import type { OpDiff } from "../api";
 
 export interface Toast {
@@ -21,13 +22,7 @@ export interface Seed {
   base?: string;
 }
 
-const initialTheme = (): "dark" | "light" => {
-  try {
-    return (localStorage.getItem("flusso-design.theme") as "dark" | "light") || "dark";
-  } catch {
-    return "dark";
-  }
-};
+export const THEME_KEY = "flusso-design.theme";
 
 const initialVim = (): boolean => {
   try {
@@ -46,7 +41,7 @@ const initialAutoFormat = (): boolean => {
 };
 
 interface UiState {
-  theme: "dark" | "light";
+  theme: Theme;
   leftOpen: boolean;
   drawer: boolean;
   error: string;
@@ -101,7 +96,7 @@ export interface NameDraft {
 }
 
 export const useUiStore = create<UiState>()((set) => ({
-  theme: initialTheme(),
+  theme: storedTheme(THEME_KEY),
   leftOpen: true,
   drawer: false,
   error: "",

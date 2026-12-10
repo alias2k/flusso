@@ -7,13 +7,15 @@ import reactRefresh from "eslint-plugin-react-refresh";
 import tseslint from "typescript-eslint";
 import prettier from "eslint-config-prettier";
 
+// One config for the npm workspace: the shared UI package and the apps on it.
 export default tseslint.config(
-  { ignores: ["dist", "node_modules"] },
-  // The SPA: type-aware ("production grade") lint — recommended + stylistic
-  // type-checked sets, plus React hooks + Fast-Refresh. Type-checked rules need
-  // the TS program, so point the parser at the project (src is in tsconfig).
+  { ignores: ["**/dist", "**/node_modules"] },
+  // The SPAs and the shared package: type-aware ("production grade") lint —
+  // recommended + stylistic type-checked sets, plus React hooks + Fast-Refresh.
+  // Type-checked rules need the TS program: each file is checked against its
+  // workspace's tsconfig (src is in it).
   {
-    files: ["src/**/*.{ts,tsx}"],
+    files: ["packages/*/src/**/*.{ts,tsx}", "apps/design/frontend/src/**/*.{ts,tsx}"],
     extends: [
       js.configs.recommended,
       ...tseslint.configs.recommendedTypeChecked,
@@ -46,7 +48,12 @@ export default tseslint.config(
   // primitives ship their cva variants; the context modules export providers +
   // hooks): Fast Refresh doesn't fully apply, so silence that one rule.
   {
-    files: ["src/components/ui/**/*.tsx", "src/i18n.tsx", "src/state.tsx"],
+    files: [
+      "packages/ui/src/components/**/*.tsx",
+      "packages/ui/src/i18n.tsx",
+      "apps/design/frontend/src/i18n.tsx",
+      "apps/design/frontend/src/state.tsx",
+    ],
     rules: { "react-refresh/only-export-components": "off" },
   },
   // The canvas is a pointer-driven node-graph editor (React Flow owns canvas-
@@ -55,7 +62,7 @@ export default tseslint.config(
   // would create nested-interactive a11y bugs. Click-to-select stays a pointer
   // affordance here; switch off the element-interaction rules for these two.
   {
-    files: ["src/components/Canvas.tsx", "src/components/DocNodeView.tsx"],
+    files: ["apps/design/frontend/src/components/Canvas.tsx", "apps/design/frontend/src/components/DocNodeView.tsx"],
     rules: {
       "jsx-a11y/click-events-have-key-events": "off",
       "jsx-a11y/no-static-element-interactions": "off",
@@ -65,7 +72,7 @@ export default tseslint.config(
   // Node-side bits (build/config, the i18n checker) aren't in the TS project, so
   // they get the non-type-checked recommended set + node globals.
   {
-    files: ["scripts/**/*.mjs", "*.config.{js,ts}"],
+    files: ["**/scripts/**/*.mjs", "**/*.config.{js,ts}"],
     extends: [js.configs.recommended, ...tseslint.configs.recommended],
     languageOptions: { ecmaVersion: 2022, globals: globals.node },
   },

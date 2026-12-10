@@ -100,30 +100,33 @@ design: up
 
 # Hot-reload dev for the designer UI: runs the backend (JSON API on :7700) plus
 # the Vite dev server (the SPA with HMR, proxying /api → :7700). Edit anything
-# under apps/design/frontend/src and the browser updates instantly — open the
-# URL Vite prints (default http://localhost:5173). Ctrl-C stops both.
+# under apps/design/frontend/src or packages/ui/src and the browser updates
+# instantly — open the URL Vite prints (default http://localhost:5173). Ctrl-C
+# stops both.
 design-dev: up
     #!/usr/bin/env bash
     set -euo pipefail
     cargo run -- design --config {{config}} --no-open &
     backend=$!
     trap 'kill $backend 2>/dev/null || true' EXIT
-    cd apps/design/frontend && npm install && npm run dev
+    npm install && npm run dev -w apps/design/frontend
 
-# Lint the designer frontend (ESLint: TypeScript + react-hooks + react-refresh).
-# `just design-lint fix` auto-fixes what it can.
+# Lint the designer frontend and the shared UI package (ESLint: TypeScript +
+# react-hooks + react-refresh). `just design-lint fix` auto-fixes what it can.
 design-lint fix="":
-    cd apps/design/frontend && npm run {{ if fix == "fix" { "lint:fix" } else { "lint" } }}
+    npm run {{ if fix == "fix" { "lint:fix" } else { "lint" } }}
 
-# Format the designer frontend with Prettier. `just design-fmt check` only
-# checks (what CI runs); bare `just design-fmt` rewrites in place.
+# Format the designer frontend and the shared UI package with Prettier.
+# `just design-fmt check` only checks (what CI runs); bare `just design-fmt`
+# rewrites in place.
 design-fmt check="":
-    cd apps/design/frontend && npm run {{ if check == "check" { "format:check" } else { "format" } }}
+    npm run {{ if check == "check" { "format:check" } else { "format" } }}
 
 # Check the designer's translations are complete (every UI string has a key in
-# every locale catalog). Run after adding/changing any designer UI string.
+# every locale catalog) and the shared UI package uses no key. Run after
+# adding/changing any designer UI string.
 design-i18n:
-    cd apps/design/frontend && npm run check:i18n
+    npm run check:i18n
 
 # Measure the designer's backend test coverage (unit + integration + property).
 # Needs cargo-llvm-cov: `cargo install cargo-llvm-cov` + `rustup component add llvm-tools-preview`.

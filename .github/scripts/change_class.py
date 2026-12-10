@@ -209,12 +209,30 @@ NOTHING_RUST = (
     "dev/changes.sql",  # `just` recipes and the compose stack's init, no crate reads them
     "dev/load.sql",
     "dev/postgres/init/**",  # beyond RUST_READS
+    # The npm workspace beside the designer frontend: the designer job's (PATH_JOBS); the crate
+    # embeds only the built dist.
+    "packages/**",
+    "package.json",
+    "package-lock.json",
+    "eslint.config.js",
+    ".prettierrc.json",
+    ".prettierignore",
 )
 
 # Jobs a path starts on its own, beyond the crates it affects.
 PATH_JOBS = {
-    # The SPA job builds from the frontend (npm files included) and compares the committed dist.
-    "designer": ("apps/design/frontend/**", "apps/design/dist/**"),
+    # The SPA job builds from the npm workspace (the frontend, the shared UI package, the root npm
+    # files) and compares the committed dist.
+    "designer": (
+        "apps/design/frontend/**",
+        "apps/design/dist/**",
+        "packages/**",
+        "package.json",
+        "package-lock.json",
+        "eslint.config.js",
+        ".prettierrc.json",
+        ".prettierignore",
+    ),
     # What the manual job's link check greps for deep links into the manual.
     "manual": ("docs/**", "**.md", "**.rs", "**.toml", "**.yml", "**.yaml"),
     "scripts": (

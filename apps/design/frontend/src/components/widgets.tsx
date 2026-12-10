@@ -19,14 +19,20 @@ import { typeClass } from "../theme";
 import { sqlName } from "../model/names";
 import { useSqlNameRefusal } from "./nameRefusal";
 import { ValueTargetContext } from "./valueTarget";
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { Checkbox } from "@/components/ui/checkbox";
-import { Command, CommandEmpty, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
-import { Label } from "@/components/ui/label";
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { Select as SelectRoot, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { cn } from "@/lib/utils";
+import { Button } from "@flusso/ui/components/button";
+import { Input } from "@flusso/ui/components/input";
+import { Checkbox } from "@flusso/ui/components/checkbox";
+import { Command, CommandEmpty, CommandInput, CommandItem, CommandList } from "@flusso/ui/components/command";
+import { Label } from "@flusso/ui/components/label";
+import { Popover, PopoverContent, PopoverTrigger } from "@flusso/ui/components/popover";
+import {
+  Select as SelectRoot,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@flusso/ui/components/select";
+import { cn } from "@flusso/ui/cn";
 
 /// A panel title (the top heading of a settings panel). Renders an `<h2>`.
 export function PanelTitle({ children, className }: { children: ReactNode; className?: string }) {
