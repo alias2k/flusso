@@ -3,12 +3,14 @@
 // - Time (x): the step is the shortest of `TIME_STEPS` that leaves each label its width plus
 //   `LABEL_GAP` (in CSS pixels); ticks sit on whole steps of the reader's clock (`offset`, the
 //   zone's seconds east of UTC), and a tick whose label would run past either end of the plot is
-//   dropped.
+//   dropped. When that leaves fewer than two labels on a plot wide enough for two, the axis shows
+//   its first and last instants instead, each moved inward until its label fits.
 // - Values (y): the step is the shortest "nice" one leaving `space` pixels between ticks. A `real`
 //   series steps by 1, 2 or 5 times a power of ten; a `whole` one (counts) never below 1, so a label
 //   never repeats ("1" twice); a `binary` one (bytes) the same below 1 KiB, then by 1, 2, 5, 10, 20,
 //   50, 100, 200 or 500 of the largest binary unit it holds, so each label is a whole number of
-//   its unit.
+//   its unit. A `resolution` floors the step at the smallest difference the labels can show, so
+//   `0.1/s` never appears twice.
 //
 //   timeSplits(0, 900, 320, 52); // [300, 600]: every 5 minutes, both ends' labels would clip
 //   valueSplits(0, 2.2, 160, 32, "binary"); // [0, 1, 2]
@@ -43,13 +45,16 @@ export function timeSplits(min: number, max: number, width: number, labelWidth: 
     const x = (at - min) * pixels;
     if (x >= half && x <= width - half) splits.push(at);
   }
-  return splits;
+  if (splits.length >= 2) return splits;
+  const first = Math.ceil(min + half / pixels);
+  const last = Math.floor(max - half / pixels);
+  return (last - first) * pixels >= labelWidth + LABEL_GAP ? [first, last] : splits;
 }
 
 /// The value step for `range` drawn over `length` pixels with at least `space` pixels per step.
-export function valueStep(range: number, length: number, space: number, scale: ValueScale): number {
+export function valueStep(range: number, length: number, space: number, scale: ValueScale, resolution = 0): number {
   const need = length > 0 && range > 0 ? (space * range) / length : 1;
-  if (scale === "real") return niceStep(need);
+  if (scale === "real") return Math.max(resolution, niceStep(need));
   if (scale === "whole" || need <= 512) return Math.max(1, niceStep(need));
   const unit = 1024 ** Math.floor(Math.log(need) / Math.log(1024));
   const times = BINARY_TIMES.find((m) => m * unit >= need);
@@ -65,10 +70,18 @@ function niceStep(need: number): number {
   return times * power;
 }
 
-/// The value ticks between `min` and `max` on an axis `length` pixels long.
-export function valueSplits(min: number, max: number, length: number, space: number, scale: ValueScale): number[] {
-  if (!(max >= min)) return [];
-  const step = valueStep(max - min, length, space, scale);
+/// The value ticks between `min` and `max` on an axis `length` pixels long; none before the axis
+/// has a length. `resolution` is the smallest step a `real` axis's labels tell apart.
+export function valueSplits(
+  min: number,
+  max: number,
+  length: number,
+  space: number,
+  scale: ValueScale,
+  resolution = 0,
+): number[] {
+  if (!(max >= min) || !(length > 0)) return [];
+  const step = valueStep(max - min, length, space, scale, resolution);
   const splits: number[] = [];
   const end = max + step * 1e-9;
   for (let i = Math.ceil(min / step - 1e-9); i * step <= end; i++) splits.push(Number((i * step).toPrecision(12)));

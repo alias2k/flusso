@@ -26,6 +26,8 @@ export interface LineStyle {
   dashes: (number[] | undefined)[];
   format: (value: number) => string;
   scale: ValueScale;
+  /// The smallest step a `real` axis takes: the smallest difference `format` shows.
+  resolution: number;
 }
 
 /// A uPlot line chart of `chart`, sized to its container's width, in the page's theme. The plot is
@@ -79,7 +81,7 @@ export function LineChart({ chart, style, label }: { chart: Chart; style: LineSt
           ...axis,
           size: (_, values) => Math.ceil(Math.max(0, ...(values ?? []).map((v) => textWidth(v, font)))) + 2 * gap,
           splits: (self, _, min, max) =>
-            valueSplits(min, max, plotSize(self).height, remToPixels(VALUE_SPACE_REM), style.scale),
+            valueSplits(min, max, plotSize(self).height, remToPixels(VALUE_SPACE_REM), style.scale, style.resolution),
           values: (_, splits) => splits.map((s) => style.format(s)),
         },
       ],

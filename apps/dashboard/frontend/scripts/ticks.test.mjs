@@ -44,6 +44,18 @@ test("the time step is the shortest that fits, and ticks sit on the reader's clo
   for (const at of timeSplits(0, 7200, 400, 52, offset)) assert.equal((at + offset) % timeStep(7200, 400, 52), 0);
 });
 
+test("a plot wide enough for two time labels shows two, its first and last instants moved inward", () => {
+  for (const width of [120, 136, 150, 200]) {
+    for (const min of [1_765_000_000, 1_765_000_007, 1_765_000_123]) {
+      const splits = timeSplits(min, min + 900, width, 52, 3600);
+      assert.equal(splits.length, 2, JSON.stringify({ width, min, splits }));
+    }
+  }
+  const min = 1_765_000_007;
+  assert.deepEqual(timeSplits(min, min + 900, 120, 52), [min + 195, min + 705]);
+  assert.equal(timeSplits(min, min + 900, 110, 52).length <= 1, true);
+});
+
 test("an empty or one-instant axis has no time ticks", () => {
   assert.deepEqual(timeSplits(10, 10, 300, 52), []);
   assert.deepEqual(timeSplits(10, 20, 0, 52), []);
@@ -87,4 +99,22 @@ test("value ticks leave their space between them, and a real series steps below 
     }
   }
   assert.deepEqual(valueSplits(0, 0.3, 160, 32, "real"), [0, 0.1, 0.2, 0.3]);
+});
+
+test("a real series steps no finer than its labels show, so no rate label repeats", () => {
+  const rate = (v) => `${count.format(v)}/s`;
+  for (const max of [0.02, 0.11, 0.3, 0.9, 1.7, 12, 940]) {
+    for (const length of [60, 130, 160, 400]) {
+      const labels = valueSplits(0, max, length, 32, "real", 0.1).map(rate);
+      assert.equal(new Set(labels).size, labels.length, JSON.stringify({ max, length, labels }));
+    }
+  }
+  assert.deepEqual(valueSplits(0, 0.11, 130, 32, "real", 0.1), [0, 0.1]);
+});
+
+test("an axis with no length yet has no value ticks", () => {
+  for (const scale of ["real", "whole", "binary"]) {
+    assert.deepEqual(valueSplits(0, 5e7, 0, 32, scale), []);
+    assert.deepEqual(valueSplits(0, 5e7, Number.NaN, 32, scale), []);
+  }
 });

@@ -42,7 +42,7 @@ export function Charts({ view }: { view: InstanceView }) {
   return (
     <section aria-label={t("charts.label")} className="contents">
       <Card title={t("charts.throughput")}>
-        <Plot chart={charts.throughput} sinks={sinks} format={formats.rate} scale="real" />
+        <Plot chart={charts.throughput} sinks={sinks} format={formats.rate} scale="real" resolution={0.1} />
       </Card>
       <Card title={t("charts.inFlight")}>
         <Plot chart={charts.inFlight} sinks={sinks} format={formats.count} scale="whole" />
@@ -78,7 +78,7 @@ export function Charts({ view }: { view: InstanceView }) {
         ) : charts.flushLatency.lines.length === 0 ? (
           <Empty>{t("charts.noFlushes")}</Empty>
         ) : (
-          <Plot chart={charts.flushLatency} sinks={sinks} format={formats.seconds} scale="real" />
+          <Plot chart={charts.flushLatency} sinks={sinks} format={formats.seconds} scale="real" resolution={0.0001} />
         )}
       </Card>
     </section>
@@ -86,22 +86,28 @@ export function Charts({ view }: { view: InstanceView }) {
 }
 
 /// One chart, its lines labelled and coloured, each sink by its place in `sinks` (a JSON list of
-/// the window's sink names), its value axis stepping as `scale` says. The style is built again only
+/// the window's sink names), its value axis stepping as `scale` says and no finer than `resolution`,
+/// the smallest difference `format` shows. The style is built again only
 /// when the lines change, so a poll that only adds values doesn't build the plot again.
 function Plot({
   chart,
   sinks,
   format,
   scale,
+  resolution = 0,
 }: {
   chart: Chart;
   sinks: string;
   format: (value: number) => string;
   scale: ValueScale;
+  resolution?: number;
 }) {
   const { t } = useT();
   const lines = JSON.stringify(chart.lines.map((line) => [line.key, line.sink]));
-  const style = useMemo(() => lineStyle(lines, sinks, format, scale, t), [lines, sinks, format, scale, t]);
+  const style = useMemo(
+    () => lineStyle(lines, sinks, format, scale, resolution, t),
+    [lines, sinks, format, scale, resolution, t],
+  );
   return <LineChart chart={chart} style={style} label={style.labels.join(", ")} />;
 }
 
@@ -110,6 +116,7 @@ function lineStyle(
   sinks: string,
   format: (value: number) => string,
   scale: ValueScale,
+  resolution: number,
   t: Translate,
 ): LineStyle {
   const order = JSON.parse(sinks) as (string | null)[];
@@ -123,6 +130,7 @@ function lineStyle(
     dashes: looks.map((look) => look.dash),
     format,
     scale,
+    resolution,
   };
 }
 
