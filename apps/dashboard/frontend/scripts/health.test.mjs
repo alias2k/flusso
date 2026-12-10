@@ -7,7 +7,7 @@ import { test } from "node:test";
 
 import { en } from "../src/locales/en.ts";
 import { it as italian } from "../src/locales/it.ts";
-import { health, LAG_RISES } from "../src/model/health.ts";
+import { health, LAG_RISES, phaseShown } from "../src/model/health.ts";
 import { RollingWindow } from "../src/model/window.ts";
 import { runningIndex, status, withLane, withSink, without } from "./fixtures.mjs";
 
@@ -165,15 +165,24 @@ test("a visibility wait is amber", () => {
   assert.deepEqual(h.problems[0].vars, { seconds: 6 });
 });
 
-test("a slot lag that rose at every change is amber; one that fell once is not", () => {
-  const lags = (...values) => values.map((v) => status({ slot_lag_bytes: v }));
-  const rising = lags(100, 100, 200, 200, 300, 400);
+/// The health after polls 2 s apart whose slot lags are `values`, the last one current.
+const lagsOf = (...values) => {
+  const polls = values.map((v) => status({ slot_lag_bytes: v }));
+  return judge(polls.at(-1), polls.slice(0, -1));
+};
+
+test("a slot lag that rose at every change is amber", () => {
   assert.equal(LAG_RISES, 3);
-  assert.deepEqual(keys(judge(rising.at(-1), rising.slice(0, -1))), ["health.lagGrowing"]);
-  const fell = lags(100, 200, 150, 300, 400, 500);
-  assert.equal(judge(fell.at(-1), fell.slice(0, -1)).level, "green");
-  const short = lags(null, 100, 200, 300);
-  assert.equal(judge(short.at(-1), short.slice(0, -1)).level, "green");
+  assert.deepEqual(keys(lagsOf(100, 100, 200, 200, 300, 400)), ["health.lagGrowing"]);
+  assert.equal(lagsOf(null, 100, 200, 300).level, "green");
+});
+
+test("a fall ends the growing streak, and rises after it count anew", () => {
+  assert.deepEqual(keys(lagsOf(500, 100, 200, 300, 400)), ["health.lagGrowing"]);
+  assert.deepEqual(keys(lagsOf(100, 50, 100, 50, 100, 200, 300)), ["health.lagGrowing"], "a sawtooth, then 3 rises");
+  assert.equal(lagsOf(100, 50, 100, 50, 100, 200).level, "green", "a sawtooth, then 2 rises");
+  assert.equal(lagsOf(100, 200, 300, 400, 350).level, "green", "rises, then a fall");
+  assert.equal(lagsOf(100, 200, 150, 300, 400).level, "green", "two rises since the fall");
 });
 
 /// The health after one poll every 2 s, the slot lag at `lag(seconds)`.
@@ -229,6 +238,64 @@ test("a restaging, attaching or rebuilding lane is amber", () => {
   assert.equal(judge(withLane({ attaching: true })).level, "amber");
 });
 
+test("a retrying backfill is amber, with its error and when it retries", () => {
+  const error = { message: 'relation "orders" does not exist', at: "2026-12-10T10:00:00Z" };
+  const retrying = {
+    ...runningIndex(),
+    last_error: { live: null, backfill: error },
+    backfill: { state: "retrying", retry_at: "2026-12-10T10:00:30Z" },
+  };
+  const h = judge(status({ ingest: { indexes: { orders: retrying } } }));
+  assert.equal(h.level, "amber");
+  assert.deepEqual(h.problems, [
+    {
+      level: "amber",
+      key: "health.backfillRetrying",
+      vars: { index: "orders" },
+      kind: "backfillRetrying",
+      index: "orders",
+      retryAt: "2026-12-10T10:00:30Z",
+      error,
+    },
+  ]);
+  const walking = { ...runningIndex(), backfill: { state: "walking", sinks: ["primary"] } };
+  assert.equal(judge(status({ ingest: { indexes: { orders: walking } } })).level, "green");
+});
+
+test("a phase or lane health this dashboard doesn't know is amber, naming the word", () => {
+  const phase = judge(status({ phase: "hibernating" }));
+  assert.equal(phase.level, "amber");
+  assert.deepEqual(phase.problems, [
+    {
+      level: "amber",
+      key: "health.unknownPhase",
+      vars: { word: "hibernating" },
+      kind: "unknownState",
+      word: "hibernating",
+      sink: null,
+      index: null,
+    },
+  ]);
+  const sink = judge(withSink({ phase: "draining" }));
+  assert.deepEqual(keys(sink), ["health.unknownSinkPhase"]);
+  assert.deepEqual(sink.problems[0].vars, { word: "draining", sink: "primary" });
+  const lane = judge(withLane({ health: "throttled" }));
+  assert.deepEqual(keys(lane), ["health.unknownLane"]);
+  assert.deepEqual(lane.problems[0].vars, { word: "throttled", sink: "primary", index: "users" });
+  assert.equal(lane.level, "amber");
+});
+
+test("the header shows a known phase by its catalog key, and an unknown one as its raw word", () => {
+  assert.deepEqual(phaseShown("live"), { key: "phase.live" });
+  assert.deepEqual(phaseShown("hibernating"), { unknown: "hibernating" });
+  assert.ok("header.unknown" in en && "header.unknown" in italian);
+});
+
+test("errors that didn't grow in the window, and a last error, leave the health green", () => {
+  const s = status({ errors: 4, last_error: "sink primary: connection refused" });
+  assert.equal(judge(s, [s]).level, "green");
+});
+
 test("a sink with no enabled index has no lanes, and is read as having none", () => {
   const s = status();
   const withoutLanes = without(s.sinks.primary, "lanes");
@@ -259,6 +326,10 @@ test("every problem's key and state words are in every catalog", () => {
     judge(withLane({ health: "detached" })),
     judge(withLane({ health: "restaging", attaching: true, rebuilding: 1 })),
     judge(status({ script_failures: { a: { count: 1, last: null } } })),
+    judge(status({ phase: "hibernating" })),
+    judge(withSink({ phase: "draining" })),
+    judge(withLane({ health: "throttled" })),
+    judge(status({ ingest: { indexes: { orders: { ...runningIndex(), backfill: { state: "retrying" } } } } })),
     judge(...((xs) => [xs.at(-1), xs.slice(0, -1)])([1, 2, 3, 4].map((v) => status({ slot_lag_bytes: v })))),
   ];
   const used = cases.flatMap((h) => h.problems.flatMap((p) => [p.key, ...Object.values(p.words ?? {})]));

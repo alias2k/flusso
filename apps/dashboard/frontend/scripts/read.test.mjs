@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { readStatus } from "../src/model/read.ts";
-import { status, withLane, withSink, without } from "./fixtures.mjs";
+import { runningIndex, status, withLane, withSink, without } from "./fixtures.mjs";
 
 test("the manual's healthy example reads as it is", () => {
   const s = status();
@@ -25,6 +25,30 @@ test("what flusso omits may be absent, and what it writes null may be null", () 
   assert.equal(readStatus(s), s);
   const lane = withLane({ health: "refused", reason: "r", stall_seconds: 4, rebuilding: 1, attaching: true });
   assert.equal(readStatus(lane), lane);
+});
+
+test("every field the health rules read on an index's ingest state is checked", () => {
+  const index = (patch) => status({ ingest: { indexes: { orders: { ...runningIndex(), ...patch } } } });
+  const failure = { message: "m", at: "2026-12-10T10:00:00Z" };
+  const retrying = index({
+    state: "down",
+    down_since: "2026-12-10T10:00:00Z",
+    last_error: { live: failure, backfill: failure },
+    backfill: { state: "retrying", retry_at: "2026-12-10T10:00:30Z" },
+  });
+  assert.equal(readStatus(retrying), retrying);
+  const misfit = (patch) => readStatus(index(patch)).misfit;
+  const missing = (key) => readStatus(status({ ingest: { indexes: { orders: without(runningIndex(), key) } } })).misfit;
+  assert.equal(missing("last_error"), "ingest.indexes.orders.last_error");
+  assert.equal(misfit({ state: "down", last_error: { backfill: null } }), "ingest.indexes.orders.last_error.live");
+  assert.equal(
+    misfit({ last_error: { live: null, backfill: { at: "x" } } }),
+    "ingest.indexes.orders.last_error.backfill",
+  );
+  assert.equal(misfit({ down_since: 5 }), "ingest.indexes.orders.down_since");
+  assert.equal(missing("backfill"), "ingest.indexes.orders.backfill");
+  assert.equal(misfit({ backfill: {} }), "ingest.indexes.orders.backfill.state");
+  assert.equal(misfit({ backfill: { state: "retrying", retry_at: 1 } }), "ingest.indexes.orders.backfill.retry_at");
 });
 
 test("a misfit names the first field out of shape", () => {

@@ -34,6 +34,10 @@ export const en: Record<string, string> = {
   "health.scriptFailures": "{count, plural, one {# document} other {# documents}} of {index} failed to build",
   "health.laneAttaching": "{index} on {sink} waits to be attached",
   "health.laneRebuilding": "{index} on {sink} is being rebuilt",
+  "health.backfillRetrying": "The backfill of {index} failed; flusso retries it",
+  "health.unknownPhase": "Unknown state {word}",
+  "health.unknownSinkPhase": "Sink {sink} is in an unknown state {word}",
+  "health.unknownLane": "{index} on {sink} is in an unknown state {word}",
 
   // flusso's state words
   "phase.starting": "starting",
@@ -74,6 +78,9 @@ export const en: Record<string, string> = {
   "header.applied": "Applied",
   "header.searchable": "Searchable",
   "header.trails": "{bytes} behind applied",
+  "header.unknown": "unknown",
+  "header.errors": "Engine errors",
+  "header.lastError": "Last engine error",
 
   // problems
   "problems.title": "{count, plural, one {# problem} other {# problems}}",
@@ -81,6 +88,7 @@ export const en: Record<string, string> = {
   "problem.notAnObject": "The answer isn't a JSON object.",
   "problem.unreadableField": "{field} isn't as flusso writes it.",
   "problem.downSince": "Down since {time}",
+  "problem.retryAt": "Retries at {time}",
   "problem.lastError": "Last engine error",
   "problem.quarantinedNote": 'Dropped under on_error = "skip".',
   "problem.stalled": "nothing written for {duration}",

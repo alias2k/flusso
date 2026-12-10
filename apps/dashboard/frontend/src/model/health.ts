@@ -6,8 +6,9 @@
 //   is `failed`; an index's ingest is `down`; `errors` grew within the window;
 //   `documents_quarantined` > 0; a lane is `refused`, `blocked` or detached.
 // - amber: the phase is `starting`, `backfilling` or `stopping`; `visibility_wait_seconds` is set;
-//   the slot lag keeps growing (`lagGrows`); a script failure exists; a lane is `restaging`,
-//   attaching or rebuilding.
+//   the slot lag keeps growing (`lagGrows`); a script failure exists; an index's backfill is
+//   retrying; a lane is `restaging`, attaching or rebuilding; the deployment's or a sink's phase,
+//   or a lane's health, is a word this dashboard doesn't know (a newer flusso's): never read as fine.
 // - green: no problem. `unknown` only until the first poll answers or fails.
 //
 // Each problem carries a catalog key and its values (`summary`), so the UI translates it; values
@@ -15,7 +16,7 @@
 //
 //   const { level, problems } = health(poll, window.series());
 
-import type { IndexFailure, Lane, LaneHealth, Phase, Poll, ScriptFailure, Status } from "./status.ts";
+import type { IndexFailure, Lane, LaneHealth, Phase, Poll, ScriptFailure, SinkPhase, Status } from "./status.ts";
 import type { Sample } from "./window.ts";
 
 export type Level = "red" | "amber" | "green" | "unknown";
@@ -46,6 +47,23 @@ export const LANE_KEY: Record<LaneHealth, string> = {
   detached: "lane.detached",
 };
 
+/// Whether `phase` is a deployment phase this dashboard knows.
+export function knownPhase(phase: string): phase is Phase {
+  return Object.keys(PHASE_KEY).includes(phase);
+}
+
+/// How the header shows `phase`: its catalog key, or the raw word of a phase this dashboard
+/// doesn't know (shown beside a translated "unknown").
+export function phaseShown(phase: string): { key: string } | { unknown: string } {
+  return knownPhase(phase) ? { key: PHASE_KEY[phase] } : { unknown: phase };
+}
+
+const SINK_PHASES: readonly string[] = ["starting", "backfilling", "live", "failed", "stopped"] satisfies SinkPhase[];
+
+function knownLaneHealth(health: string): health is LaneHealth {
+  return Object.keys(LANE_KEY).includes(health);
+}
+
 /// What a problem is about, with what the problems list shows of it.
 export type Detail =
   | { kind: "unreachable"; error: string | null }
@@ -53,6 +71,8 @@ export type Detail =
   | { kind: "phase"; phase: Phase }
   | { kind: "sinkFailed"; sink: string }
   | { kind: "indexDown"; index: string; since: string | null; error: IndexFailure | null }
+  | { kind: "backfillRetrying"; index: string; retryAt: string | null; error: IndexFailure | null }
+  | { kind: "unknownState"; word: string; sink: string | null; index: string | null }
   | { kind: "errorsGrew"; count: number; lastError: string | null }
   | { kind: "quarantined"; sink: string; count: number }
   | {
@@ -183,6 +203,12 @@ function redProblems(status: Status, series: readonly Sample[]): Problem[] {
 
 function amberProblems(status: Status, series: readonly Sample[]): Problem[] {
   const out: Problem[] = [];
+  if (!knownPhase(status.phase)) {
+    out.push(unknownState("health.unknownPhase", status.phase, null, null));
+  }
+  for (const [sink, s] of Object.entries(status.sinks)) {
+    if (!SINK_PHASES.includes(s.phase)) out.push(unknownState("health.unknownSinkPhase", s.phase, sink, null));
+  }
   if (BUSY_PHASES.includes(status.phase)) {
     out.push({
       level: "amber",
@@ -197,6 +223,18 @@ function amberProblems(status: Status, series: readonly Sample[]): Problem[] {
     out.push({ level: "amber", key: "health.visibilityWait", vars: { seconds }, kind: "visibilityWait", seconds });
   }
   if (lagGrows(series)) out.push({ level: "amber", key: "health.lagGrowing", kind: "lagGrowing" });
+  for (const [index, ingest] of Object.entries(status.ingest.indexes)) {
+    if (ingest.backfill?.state !== "retrying") continue;
+    out.push({
+      level: "amber",
+      key: "health.backfillRetrying",
+      vars: { index },
+      kind: "backfillRetrying",
+      index,
+      retryAt: ingest.backfill.retry_at ?? null,
+      error: ingest.last_error.backfill,
+    });
+  }
   for (const [index, failures] of Object.entries(status.script_failures ?? {})) {
     if (failures.count > 0) {
       out.push({
@@ -210,6 +248,7 @@ function amberProblems(status: Status, series: readonly Sample[]): Problem[] {
     }
   }
   for (const [sink, index, lane] of lanes(status)) {
+    if (!knownLaneHealth(lane.health)) out.push(unknownState("health.unknownLane", lane.health, sink, index));
     if (lane.health === "restaging") {
       out.push(laneProblem("amber", index, sink, "restaging", lane.reason ?? null, lane.stall_seconds ?? null));
     }
@@ -237,6 +276,18 @@ function amberProblems(status: Status, series: readonly Sample[]): Problem[] {
   return out;
 }
 
+function unknownState(key: string, word: string, sink: string | null, index: string | null): Problem {
+  return {
+    level: "amber",
+    key,
+    vars: { word, ...(sink === null ? {} : { sink }), ...(index === null ? {} : { index }) },
+    kind: "unknownState",
+    word,
+    sink,
+    index,
+  };
+}
+
 function laneProblem(
   level: "red" | "amber",
   index: string,
@@ -259,9 +310,9 @@ function laneProblem(
   };
 }
 
-/// Whether the slot lag keeps growing: at least `LAG_RISES` rises, each to a new value, with no
-/// fall anywhere in the series, counted since the lag last held one value for longer than
-/// `LAG_FLAT_MS` (a value held that long is flat and ends the streak; rises after it start anew).
+/// Whether the slot lag keeps growing: at least `LAG_RISES` rises in a row, each to a new value.
+/// A fall ends the streak, and so does one value held longer than `LAG_FLAT_MS` (it is flat);
+/// rises after either start a new streak.
 export function lagGrows(series: readonly Sample[]): boolean {
   let previous: number | null = null;
   let since = 0;
@@ -274,8 +325,7 @@ export function lagGrows(series: readonly Sample[]): boolean {
       continue;
     }
     if (previous !== null) {
-      if (lag < previous) return false;
-      rises++;
+      rises = lag < previous ? 0 : rises + 1;
     }
     previous = lag;
     since = at;

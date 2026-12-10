@@ -133,7 +133,7 @@ export class Monitor {
   private land(loop: Loop, poll: Poll): void {
     const window = loop.view.window;
     try {
-      if (poll.kind === "ok") window.push(Date.now(), poll.status);
+      if (poll.kind === "ok") window.push(performance.now(), poll.status, Date.now());
       loop.view = { poll, health: health(poll, window.series()), window };
     } catch (error) {
       const unreadable: Poll = { kind: "unreadable", field: null, error: messageOf(error) };

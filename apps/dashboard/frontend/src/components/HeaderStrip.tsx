@@ -3,7 +3,7 @@ import { formatBytes, formatDuration } from "../format";
 import { useT } from "../i18n";
 import type { InstanceView } from "../monitor";
 import { lsnBytes } from "../model/lsn";
-import { LEVEL_KEY, PHASE_KEY } from "../model/health";
+import { LEVEL_KEY, phaseShown } from "../model/health";
 import { HealthDot } from "./HealthDot";
 import { summary } from "./summary";
 
@@ -23,6 +23,7 @@ export function HeaderStrip({ name, view }: { name: string; view: InstanceView }
       ? t("header.pinnedBacklog", { index: status.pinned_by.index })
       : t("header.pinnedLane", { index: status.pinned_by.index, sink: status.pinned_by.sink })
     : null;
+  const phase = status ? phaseShown(status.phase) : null;
   const trails = status ? lsnBytes(status.applied_position, status.searchable_position) : null;
 
   return (
@@ -33,7 +34,7 @@ export function HeaderStrip({ name, view }: { name: string; view: InstanceView }
         <span className="text-sm text-muted-foreground">{t(LEVEL_KEY[health.level])}</span>
         {stale && last && (
           <span className="text-xs text-warn">
-            {t("header.lastAnswer", { time: new Date(last.at).toLocaleTimeString(lang) })}
+            {t("header.lastAnswer", { time: new Date(last.wall).toLocaleTimeString(lang) })}
           </span>
         )}
       </div>
@@ -55,7 +56,15 @@ export function HeaderStrip({ name, view }: { name: string; view: InstanceView }
       )}
       {status ? (
         <dl className={`mt-4 grid grid-cols-2 gap-x-6 gap-y-3 md:grid-cols-4 ${stale ? "opacity-60" : ""}`}>
-          <Item label={t("header.phase")}>{t(PHASE_KEY[status.phase])}</Item>
+          <Item label={t("header.phase")}>
+            {phase && "key" in phase ? (
+              t(phase.key)
+            ) : (
+              <>
+                <code>{phase?.unknown}</code> <span className="text-warn">({t("header.unknown")})</span>
+              </>
+            )}
+          </Item>
           <Item label={t("header.pid")}>{status.pid}</Item>
           <Item label={t("header.uptime")}>{formatDuration(status.uptime_seconds, lang, t)}</Item>
           <Item label={t("header.slotLag")}>
@@ -76,6 +85,13 @@ export function HeaderStrip({ name, view }: { name: string; view: InstanceView }
               </div>
             )}
           </Item>
+          <Item label={t("header.errors")}>{status.errors}</Item>
+          {status.last_error !== null && (
+            <div className="col-span-2 min-w-0 md:col-span-4">
+              <dt className="text-2xs tracking-caps text-muted-foreground uppercase">{t("header.lastError")}</dt>
+              <dd className="text-sm break-words">{status.last_error}</dd>
+            </div>
+          )}
         </dl>
       ) : (
         poll.kind === "waiting" && <p className="mt-4 text-sm text-muted-foreground">{t("header.waiting")}</p>

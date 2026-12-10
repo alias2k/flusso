@@ -35,6 +35,10 @@ export const it: Record<string, string> = {
     "{count, plural, one {# documento} other {# documenti}} di {index} non {count, plural, one {è stato costruito} other {sono stati costruiti}}",
   "health.laneAttaching": "{index} su {sink} attende di essere riattaccato",
   "health.laneRebuilding": "{index} su {sink} è in ricostruzione",
+  "health.backfillRetrying": "Il backfill di {index} è fallito; flusso lo riprova",
+  "health.unknownPhase": "Stato sconosciuto {word}",
+  "health.unknownSinkPhase": "Il sink {sink} è in uno stato sconosciuto {word}",
+  "health.unknownLane": "{index} su {sink} è in uno stato sconosciuto {word}",
 
   // le parole di stato di flusso
   "phase.starting": "avvio",
@@ -75,6 +79,9 @@ export const it: Record<string, string> = {
   "header.applied": "Applicato",
   "header.searchable": "Ricercabile",
   "header.trails": "{bytes} dietro l'applicato",
+  "header.unknown": "sconosciuto",
+  "header.errors": "Errori del motore",
+  "header.lastError": "Ultimo errore del motore",
 
   // problems
   "problems.title": "{count, plural, one {# problema} other {# problemi}}",
@@ -82,6 +89,7 @@ export const it: Record<string, string> = {
   "problem.notAnObject": "La risposta non è un oggetto JSON.",
   "problem.unreadableField": "{field} non è come lo scrive flusso.",
   "problem.downSince": "Fermo dalle {time}",
+  "problem.retryAt": "Riprova alle {time}",
   "problem.lastError": "Ultimo errore del motore",
   "problem.quarantinedNote": 'Scartati con on_error = "skip".',
   "problem.stalled": "niente scritto da {duration}",

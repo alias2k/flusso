@@ -69,8 +69,17 @@ const sink = (item: Record<string, unknown>, at: string) =>
   firstMisfit(item, at, { phase: string, documents_quarantined: number }) ??
   ("lanes" in item ? firstInMap(item.lanes, `${at}lanes`, lane) : null);
 
+const indexFailure: Check = (v) => isObject(v) && string(v.message) && string(v.at);
+
 const ingestIndex = (item: Record<string, unknown>, at: string) =>
-  firstMisfit(item, at, { state: string }, { down_since: string });
+  firstMisfit(item, at, { state: string, last_error: object, backfill: nullable(object) }, { down_since: string }) ??
+  firstMisfit(item.last_error as Record<string, unknown>, `${at}last_error.`, {
+    live: nullable(indexFailure),
+    backfill: nullable(indexFailure),
+  }) ??
+  (item.backfill === null
+    ? null
+    : firstMisfit(item.backfill as Record<string, unknown>, `${at}backfill.`, { state: string }, { retry_at: string }));
 
 const scriptFailure = (item: Record<string, unknown>, at: string) =>
   firstMisfit(item, at, { count: number, last: nullable(object) });

@@ -68,6 +68,16 @@ function ProblemItem({ problem }: { problem: Problem }) {
           {problem.error !== null && <Detail>{problem.error.message}</Detail>}
         </>
       );
+    case "backfillRetrying":
+      return (
+        <>
+          {title}
+          {problem.retryAt !== null && (
+            <Note>{t("problem.retryAt", { time: formatInstant(problem.retryAt, lang) })}</Note>
+          )}
+          {problem.error !== null && <Detail>{problem.error.message}</Detail>}
+        </>
+      );
     case "errorsGrew":
       return (
         <>

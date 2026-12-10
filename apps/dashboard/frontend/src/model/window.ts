@@ -6,8 +6,11 @@
 // counters begin again from zero, so rates and growth are read within the latest series only,
 // and a chart draws a gap between two.
 //
+// Every time between samples is read off a monotonic clock (`at`), so a jump of the wall clock
+// can't fake a restart, a rate or a flat lag; the wall clock (`wall`) is only shown.
+//
 //   const window = new RollingWindow();
-//   window.push(Date.now(), status);
+//   window.push(performance.now(), status, Date.now());
 //   rate(window.series(), (s) => s.changes_captured); // changes per second, or null
 
 import type { Status } from "./status.ts";
@@ -19,9 +22,11 @@ export const WINDOW_MS = 15 * 60 * 1000;
 /// a returning tab asks for.
 export const WINDOW_CAPACITY = 600;
 
-/// One poll's answer, numbered by the series it belongs to.
+/// One poll's answer, numbered by the series it belongs to: `at` on a monotonic clock (ms), `wall`
+/// the wall-clock time it landed (ms since the epoch).
 export interface Sample {
   at: number;
+  wall: number;
   series: number;
   status: Status;
 }
@@ -56,11 +61,12 @@ export class RollingWindow {
     this.span = span;
   }
 
-  /// Add the answer polled at `at` (ms), drop what fell out of the window, and return the sample.
-  push(at: number, status: Status): Sample {
+  /// Add the answer that landed at `at` (ms, monotonic) and `wall` (ms since the epoch; tests that
+  /// keep one clock leave it out), drop what fell out of the window, and return the sample.
+  push(at: number, status: Status, wall = at): Sample {
     const last = this.at(this.size - 1);
     if (last && breaks(last.status, status, (at - last.at) / 1000)) this.latestSeries++;
-    const sample: Sample = { at, series: this.latestSeries, status };
+    const sample: Sample = { at, wall, series: this.latestSeries, status };
     if (this.size === this.ring.length) this.dropOldest();
     this.ring[(this.head + this.size) % this.ring.length] = sample;
     this.size++;

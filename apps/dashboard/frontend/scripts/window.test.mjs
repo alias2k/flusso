@@ -117,3 +117,20 @@ test("the difference of two LSNs is in bytes, across the 4 GiB boundary too", ()
   assert.equal(lsnBytes(null, "0/10"), null);
   assert.equal(lsnBytes("0/10", "not an lsn"), null);
 });
+
+test("the time between samples is read off the monotonic clock, never the wall clock", () => {
+  const window = new RollingWindow();
+  window.push(0, status({ pid: 1, uptime_seconds: 100, changes_captured: 0 }), 1_000);
+  window.push(2000, status({ pid: 1, uptime_seconds: 102, changes_captured: 100 }), 3_601_000);
+  assert.deepEqual(
+    window.samples().map((s) => [s.series, s.wall]),
+    [
+      [0, 1_000],
+      [0, 3_601_000],
+    ],
+  );
+  assert.equal(
+    rate(window.series(), (s) => s.changes_captured),
+    50,
+  );
+});
