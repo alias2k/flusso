@@ -8,19 +8,32 @@
 {{- fail "service.private.enabled needs http.privateInCluster: the private surface is bound to 127.0.0.1 in the pod otherwise" }}
 {{- end }}
 {{- if .Values.http.privateInCluster }}
-{{- /* Kubernetes takes `env` over `envFrom`, and a later `envFrom` source over an earlier one: the chart's secret comes first, `.Values.envFrom` after it. A source whose contents the chart can't see is trusted. */ -}}
+{{- /* What flusso reads, first to last: `--admin-password` in run.extraArgs, then `env`, then `envFrom` (a later source over an earlier one: the chart's secret comes first, `.Values.envFrom` after it). A value the chart can see is judged even when a later source could replace it; a source whose contents the chart can't see is trusted. */ -}}
 {{- $env := .Values.env | default dict }}
 {{- $data := .Values.secrets.data | default dict }}
+{{- $args := .Values.run.extraArgs | default list }}
+{{- $chartSecret := and .Values.secrets.create (not .Values.secrets.existingSecret) }}
 {{- $seen := "" }}
 {{- $where := "" }}
-{{- if hasKey $env "FLUSSO_ADMIN_PASSWORD" }}
+{{- range $i, $arg := $args }}
+{{- $arg = toString $arg }}
+{{- if hasPrefix "--admin-password=" $arg }}
+{{- $seen = trimPrefix "--admin-password=" $arg }}
+{{- $where = "run.extraArgs --admin-password" }}
+{{- else if and (eq $arg "--admin-password") (lt (add1 $i) (len $args)) }}
+{{- $seen = toString (index $args (add1 $i)) }}
+{{- $where = "run.extraArgs --admin-password" }}
+{{- end }}
+{{- end }}
+{{- if $where }}
+{{- else if hasKey $env "FLUSSO_ADMIN_PASSWORD" }}
 {{- $seen = toString (get $env "FLUSSO_ADMIN_PASSWORD") }}
 {{- $where = "env.FLUSSO_ADMIN_PASSWORD" }}
-{{- else if or .Values.envFrom .Values.secrets.existingSecret }}
-{{- $seen = "trusted" }}
-{{- else if and .Values.secrets.create (hasKey $data "FLUSSO_ADMIN_PASSWORD") }}
+{{- else if and $chartSecret (hasKey $data "FLUSSO_ADMIN_PASSWORD") }}
 {{- $seen = toString (get $data "FLUSSO_ADMIN_PASSWORD") }}
 {{- $where = "secrets.data.FLUSSO_ADMIN_PASSWORD" }}
+{{- else if or .Values.envFrom .Values.secrets.existingSecret }}
+{{- $seen = "trusted" }}
 {{- end }}
 {{- if eq $seen "" }}
 {{- if $where }}

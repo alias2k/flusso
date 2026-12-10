@@ -738,13 +738,14 @@ The private surface listens on `127.0.0.1` in the pod unless `http.privateInClus
 `0.0.0.0` and a container port `private`); `service.private.enabled` adds a second Service,
 `<fullname>-private` on `service.private.port` (9465), refused by the chart without
 `http.privateInCluster`; both default off. `http.privateInCluster` is refused until the chart sees an
-admin password other than `flusso` (`env.FLUSSO_ADMIN_PASSWORD` first, as Kubernetes takes `env` over
-`envFrom`; else `secrets.existingSecret` or an `envFrom` source, trusted unseen; else
-`secrets.data.FLUSSO_ADMIN_PASSWORD` under `secrets.create`). Both charts' pods run under the
+admin password other than `flusso`, judging the first place flusso reads it: `--admin-password` in
+`run.extraArgs`, else `env.FLUSSO_ADMIN_PASSWORD` (Kubernetes takes `env` over `envFrom`), else
+`secrets.data.FLUSSO_ADMIN_PASSWORD` when the chart creates the Secret (judged even beside an `envFrom`
+that might replace it), else `secrets.existingSecret` or an `envFrom` source, trusted unseen. Both charts' pods run under the
 `RuntimeDefault` seccomp profile.
 The dashboard has its own chart, `deploy/helm/flusso-dashboard/` (one dashboard watches several
 flussos): Deployment + Service + a ConfigMap rendering `dashboard.toml` from `config.instances`
-(or `config.existingConfigMap`, refused beside `config.create`; every instance field rendered as a TOML string), an optional Ingress, an optional CA Secret mounted for `ca_file`
+(or `config.existingConfigMap`, refused beside `config.create`; every instance field must be YAML text, a bool or number refused with "quote it", and is rendered as a TOML string), an optional Ingress, an optional CA Secret mounted for `ca_file`
 (`caFile.existingSecret`), probes on `GET /healthz`; its default instance's `privateUrl` is
 `http://flusso-private:9465`, the flusso chart's private Service for a release named `flusso`. CI's `alert rules + chart` job
 (`check-alerts.sh`) lints both charts.

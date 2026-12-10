@@ -15,11 +15,17 @@ data:
     {{- with .Values.caFile.existingSecret }}
     ca_file = {{ printf "%s/%s" $.Values.caFile.mountPath $.Values.caFile.key | toString | toJson }}
     {{- end }}
-    {{- range .Values.config.instances }}
+    {{- range $instance := .Values.config.instances }}
+    {{- range $key := list "name" "publicUrl" "privateUrl" }}
+    {{- $value := get $instance $key }}
+    {{- if not (or (kindIs "string" $value) (kindIs "invalid" $value)) }}
+    {{- fail (printf "config.instances: %s %v is read by YAML as a %s, not text; quote it" $key $value (kindOf $value)) }}
+    {{- end }}
+    {{- end }}
 
     [[instance]]
-    name = {{ required "each config.instances entry needs a name" .name | toString | toJson }}
-    public_url = {{ required "each config.instances entry needs a publicUrl" .publicUrl | toString | toJson }}
-    private_url = {{ required "each config.instances entry needs a privateUrl" .privateUrl | toString | toJson }}
+    name = {{ required "each config.instances entry needs a name" .name | toJson }}
+    public_url = {{ required "each config.instances entry needs a publicUrl" .publicUrl | toJson }}
+    private_url = {{ required "each config.instances entry needs a privateUrl" .privateUrl | toJson }}
     {{- end }}
 {{- end }}

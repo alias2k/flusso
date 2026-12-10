@@ -62,9 +62,13 @@ secrets:
 
 The chart refuses `http.privateInCluster` until it knows the private surface won't answer to the default `admin`/`flusso`:
 
-- `env.FLUSSO_ADMIN_PASSWORD`, if set, decides (Kubernetes takes `env` over `envFrom`): empty or `flusso` is refused.
+It judges the first place flusso reads the password from, in flusso's own order:
+
+- `--admin-password` in `run.extraArgs`, if given, decides: empty or `flusso` is refused.
+- Otherwise `env.FLUSSO_ADMIN_PASSWORD`, if set, decides (Kubernetes takes `env` over `envFrom`).
+- Otherwise, when the chart creates the Secret (`secrets.create`, no `secrets.existingSecret`) and `secrets.data` holds `FLUSSO_ADMIN_PASSWORD`, that value decides, even beside an `envFrom` source that might replace it.
 - Otherwise a Secret the chart can't read is trusted: `secrets.existingSecret`, or any `envFrom` source. Make sure it holds `FLUSSO_ADMIN_PASSWORD`; the pod logs a warning when it runs on the default.
-- Otherwise `secrets.create` must carry `FLUSSO_ADMIN_PASSWORD` in `secrets.data`, not empty and not `flusso`.
+- Otherwise the chart refuses: nothing sets a password.
 
 Prefer `secrets.existingSecret`: a password in `secrets.data` or `env` sits in plain text in your values file and in the release Helm stores.
 
