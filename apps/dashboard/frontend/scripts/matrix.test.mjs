@@ -472,14 +472,10 @@ test("every field the matrix reads is checked as flusso writes it", () => {
   assert.equal(readStatus(withSink({ searchable_position: undefined })).misfit, "sinks.primary.searchable_position");
   assert.equal(readStatus(withSink({ backfill: null })).misfit, "sinks.primary.backfill");
   assert.equal(readStatus(withLane({ seed_blocked: "yes" })).misfit, "sinks.primary.lanes.users.seed_blocked");
-  assert.equal(
-    readStatus(withSink({ lanes: { users: without(openLane(), "seed_blocked") } })).misfit,
-    "sinks.primary.lanes.users.seed_blocked",
-  );
-  assert.equal(
-    readStatus({ ...status(), sinks: { primary: without(status().sinks.primary, "backfill") } }).misfit,
-    "sinks.primary.backfill",
-  );
+  const older = withSink({ lanes: { users: without(openLane(), "seed_blocked") } });
+  assert.equal(readStatus(older), older);
+  const noBackfill = { ...status(), sinks: { primary: without(status().sinks.primary, "backfill") } };
+  assert.equal(readStatus(noBackfill), noBackfill);
   const nulls = withSink({ applied_position: null, searchable_position: null });
   assert.equal(readStatus(nulls), nulls);
 });

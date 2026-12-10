@@ -12,8 +12,8 @@ process.exit(
   checkI18n({
     sources: [src],
     locales: join(src, "locales"),
-    // The health problems, level names, flusso's state words, units, chart lines and the
-    // operations' errors are looked up by key, not by a literal t("…").
-    indirect: [/["']((?:health|level|phase|lane|unit|chart|state|op)\.[a-zA-Z]+)["']/g],
+    // The health problems and their group titles, level names, flusso's state words, units,
+    // chart lines and the operations' errors are looked up by key, not by a literal t("…").
+    indirect: [/["']((?:health|groups|level|phase|lane|unit|chart|state|op)\.[a-zA-Z]+)["']/g],
   }),
 );

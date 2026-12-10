@@ -1,6 +1,7 @@
 // Reading a `/status` answer: the JSON becomes a `Status` only when every field the dashboard
 // reads has the shape flusso writes (absent where flusso omits it, null where it writes null), so
-// the health rules never meet a document they would throw on. Anything else is a misfit naming
+// the health rules never meet a document they would throw on. A flusso older than
+// `sinks.<name>.backfill` and `lanes.<index>.seed_blocked` writes neither, and still reads. Anything else is a misfit naming
 // the first field out of shape (`""`: the answer isn't a JSON object at all).
 //
 //   const read = readStatus(await response.json());
@@ -68,20 +69,24 @@ const lane = (item: Record<string, unknown>, at: string) =>
   firstMisfit(
     item,
     at,
-    { health: string, outstanding: number, seed_blocked: boolean },
-    { stall_seconds: number, reason: string, rebuilding: number, attaching: boolean },
+    { health: string, outstanding: number },
+    { stall_seconds: number, reason: string, rebuilding: number, attaching: boolean, seed_blocked: boolean },
   );
 
 const sink = (item: Record<string, unknown>, at: string) =>
-  firstMisfit(item, at, {
-    phase: string,
-    backfill: boolean,
-    documents_quarantined: number,
-    changes_committed: number,
-    changes_in_flight: number,
-    applied_position: nullable(string),
-    searchable_position: nullable(string),
-  }) ??
+  firstMisfit(
+    item,
+    at,
+    {
+      phase: string,
+      documents_quarantined: number,
+      changes_committed: number,
+      changes_in_flight: number,
+      applied_position: nullable(string),
+      searchable_position: nullable(string),
+    },
+    { backfill: boolean },
+  ) ??
   firstNonString(item.indexes, `${at}indexes`) ??
   ("lanes" in item ? firstInMap(item.lanes, `${at}lanes`, lane) : null);
 

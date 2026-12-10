@@ -32,8 +32,9 @@ export interface Lane {
   reason?: string;
   rebuilding?: number;
   attaching?: boolean;
-  /// Whether the lane is `blocked` on its seed (the old generation can't leave the aliases).
-  seed_blocked: boolean;
+  /// Whether the lane is `blocked` on its seed (the old generation can't leave the aliases);
+  /// absent from an older flusso, read as `false`.
+  seed_blocked?: boolean;
   gaps?: Gap[];
   backfill_checkpoints?: number;
 }
@@ -41,8 +42,9 @@ export interface Lane {
 /// `sinks.<name>`.
 export interface Sink {
   phase: SinkPhase;
-  /// Whether flusso ever backfills the sink: `false` for a `backfill = false` sink.
-  backfill: boolean;
+  /// Whether flusso ever backfills the sink: `false` for a `backfill = false` sink; absent from
+  /// an older flusso.
+  backfill?: boolean;
   indexes: Record<string, string>;
   changes_committed: number;
   changes_in_flight: number;

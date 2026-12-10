@@ -1,11 +1,15 @@
-import type { ReactNode } from "react";
+import { ChevronDown, ChevronRight } from "lucide-react";
+import { useState, type ReactNode } from "react";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@flusso/ui/components/collapsible";
 import { cn } from "@flusso/ui/cn";
 import { formatDuration, formatInstant } from "../format";
 import { useT } from "../i18n";
+import { groupProblems, type ProblemGroup } from "../model/groups";
 import type { Problem } from "../model/health";
 import { summary } from "./summary";
 
-/// What needs a look on this instance, each coloured by its level; nothing at all when nothing does.
+/// What needs a look on this instance, grouped by kind (`model/groups.ts`), each group coloured by
+/// its level; nothing at all when nothing does.
 export function ProblemList({ problems }: { problems: Problem[] }) {
   const { t } = useT();
   if (problems.length === 0) return null;
@@ -19,21 +23,51 @@ export function ProblemList({ problems }: { problems: Problem[] }) {
         {t("problems.title", { count: problems.length })}
       </h2>
       <ul className="flex flex-col gap-3">
-        {problems.map((problem, i) => (
+        {groupProblems(problems).map((group) => (
           <li
-            key={i}
+            key={group.key}
             className={cn(
               "min-w-0 border-l-2 pl-3 text-sm",
-              problem.level === "red" ? "border-destructive/60" : "border-warn/60",
+              group.level === "red" ? "border-destructive/60" : "border-warn/60",
             )}
           >
-            <span className="sr-only">{t(problem.level === "red" ? "level.red" : "level.amber")}: </span>
-            <ProblemItem problem={problem} />
+            <span className="sr-only">{t(group.level === "red" ? "level.red" : "level.amber")}: </span>
+            {group.title === null ? <ProblemItems problems={group.problems} /> : <Group group={group} />}
           </li>
         ))}
       </ul>
     </section>
   );
+}
+
+/// A group's title with its size, and its problems below it, open or folded.
+function Group({ group }: { group: ProblemGroup }) {
+  const { t } = useT();
+  const [open, setOpen] = useState(group.open);
+  if (group.title === null) return null;
+  const words = Object.fromEntries(Object.entries(group.title.words).map(([name, key]) => [name, t(key)]));
+  return (
+    <Collapsible open={open} onOpenChange={setOpen}>
+      <CollapsibleTrigger className="flex items-center gap-1 text-left font-medium">
+        {open ? <ChevronDown aria-hidden className="size-4" /> : <ChevronRight aria-hidden className="size-4" />}
+        {t(group.title.key, { ...group.title.vars, ...words })}
+        <span className="ml-1 text-xs font-normal text-muted-foreground">
+          {open ? t("problems.hide") : t("problems.show")}
+        </span>
+      </CollapsibleTrigger>
+      <CollapsibleContent className="mt-2 flex flex-col gap-2 pl-5">
+        <ProblemItems problems={group.problems} />
+      </CollapsibleContent>
+    </Collapsible>
+  );
+}
+
+function ProblemItems({ problems }: { problems: Problem[] }) {
+  return problems.map((problem, i) => (
+    <div key={i} className="min-w-0">
+      <ProblemItem problem={problem} />
+    </div>
+  ));
 }
 
 function ProblemItem({ problem }: { problem: Problem }) {

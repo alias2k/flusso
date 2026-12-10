@@ -4,11 +4,12 @@ import { useT } from "../i18n";
 import type { InstanceView } from "../monitor";
 import { lsnBytes } from "../model/lsn";
 import { LEVEL_KEY, phaseShown } from "../model/health";
+import { levelCounts } from "../model/groups";
 import { HealthDot } from "./HealthDot";
-import { summary } from "./summary";
 
-/// Who the instance is and where it stands: health, phase, process, slot, and positions. While the
-/// instance doesn't answer, the last answer is shown, marked as such.
+/// Who the instance is and where it stands: health, its problems counted per level (the problems
+/// list below has them), phase, process, slot, and positions. While the instance doesn't answer,
+/// the last answer is shown, marked as such.
 export function HeaderStrip({ name, view }: { name: string; view: InstanceView }) {
   const { t, lang } = useT();
   const { poll, health } = view;
@@ -24,6 +25,7 @@ export function HeaderStrip({ name, view }: { name: string; view: InstanceView }
       : t("header.pinnedLane", { index: status.pinned_by.index, sink: status.pinned_by.sink })
     : null;
   const phase = status ? phaseShown(status.phase) : null;
+  const counts = levelCounts(health.problems);
   const trails = status ? lsnBytes(status.applied_position, status.searchable_position) : null;
 
   return (
@@ -38,21 +40,19 @@ export function HeaderStrip({ name, view }: { name: string; view: InstanceView }
           </span>
         )}
       </div>
-      {health.problems.length > 0 && (
-        <ul className="mt-2 flex flex-wrap gap-2">
-          {health.problems.map((problem, i) => (
-            <li
-              key={i}
-              className={
-                problem.level === "red"
-                  ? "rounded-md bg-destructive/15 px-2 py-0.5 text-xs text-destructive"
-                  : "rounded-md bg-warn/15 px-2 py-0.5 text-xs text-warn"
-              }
-            >
-              {summary(t, problem)}
-            </li>
-          ))}
-        </ul>
+      {(counts.red > 0 || counts.amber > 0) && (
+        <p className="mt-2 flex flex-wrap gap-2 text-xs">
+          {counts.red > 0 && (
+            <span className="rounded-md bg-destructive/15 px-2 py-0.5 text-destructive">
+              {t("header.countRed", { count: counts.red })}
+            </span>
+          )}
+          {counts.amber > 0 && (
+            <span className="rounded-md bg-warn/15 px-2 py-0.5 text-warn">
+              {t("header.countAmber", { count: counts.amber })}
+            </span>
+          )}
+        </p>
       )}
       {status ? (
         <dl className={`mt-4 grid grid-cols-2 gap-x-6 gap-y-3 md:grid-cols-4 ${stale ? "opacity-60" : ""}`}>

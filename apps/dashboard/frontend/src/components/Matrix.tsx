@@ -1,6 +1,7 @@
-import { Lock, MoreHorizontal, X } from "lucide-react";
-import { useEffect, useState, type ReactNode } from "react";
+import { ChevronDown, ChevronRight, Lock, MoreHorizontal, X } from "lucide-react";
+import { memo, useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Button } from "@flusso/ui/components/button";
+import { Input } from "@flusso/ui/components/input";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -11,13 +12,13 @@ import { cn } from "@flusso/ui/cn";
 import { formatBytes, formatDuration } from "../format";
 import { useT } from "../i18n";
 import type { InstanceView } from "../monitor";
+import { LEVEL_KEY } from "../model/health";
 import {
   cellKey,
   cellOperations,
   laneShown,
   laneTroubled,
   readMatrix,
-  rowReindexes,
   stateShown,
   type Cell,
   type Column,
@@ -25,8 +26,9 @@ import {
   type Word,
 } from "../model/matrix";
 import { requestDone, rowKey, type Mark, type Target } from "../model/operation";
-import type { Sample } from "../model/window";
+import { arrange, listRows, markedIndexes, type ListedRow } from "../model/rows";
 import { operations, sessions, useMarks, useSession } from "../operations";
+import { HealthDot } from "./HealthDot";
 import { ConfirmDialog, LoginDialog } from "./OperationDialogs";
 
 type Dialog = { kind: "login"; then: Target | null } | { kind: "confirm"; target: Target } | null;
@@ -34,11 +36,15 @@ type Dialog = { kind: "login"; then: Target | null } | { kind: "confirm"; target
 /// The sinks × indexes matrix of one instance: what each sink found of each index, its lane when
 /// it isn't written as usual, and the reindex and reattach operations behind a per-instance login.
 /// Viewing needs no login; while signed out the operations are shown locked and open the login.
+/// Rows needing a look come first; with many indexes the settled ones fold behind one line
+/// (`model/rows.ts`), and a name filter narrows the rows.
 export function Matrix({ name, view }: { name: string; view: InstanceView }) {
   const { t } = useT();
   const session = useSession(name);
   const marks = useMarks(name);
   const [dialog, setDialog] = useState<Dialog>(null);
+  const [filter, setFilter] = useState("");
+  const [unfolded, setUnfolded] = useState(false);
 
   const samples = view.window.samples();
   const last = samples[samples.length - 1];
@@ -47,17 +53,45 @@ export function Matrix({ name, view }: { name: string; view: InstanceView }) {
   }, [name, view.window, last?.at]);
   const status = view.poll.kind === "ok" ? view.poll.status : last?.status;
   const stale = view.poll.kind !== "ok";
-  const matrix = status ? readMatrix(status, view.window.series()) : null;
-  if (!matrix) return null;
+  const matrix = useMemo(() => (status ? readMatrix(status, view.window.series()) : null), [status, view.window]);
+  const rows = useMemo(
+    () => (matrix ? listRows(matrix, view.health.problems, markedIndexes(marks)) : []),
+    [matrix, view.health, marks],
+  );
+  const done = useMemo(() => {
+    const keys = new Set<string>();
+    for (const [key, mark] of marks) if (mark.kind === "requested" && requestDone(mark.request, samples)) keys.add(key);
+    return keys;
+  }, [marks, samples]);
 
   const signedIn = session.kind === "signedIn";
-  const ask = (target: Target) => setDialog(signedIn ? { kind: "confirm", target } : { kind: "login", then: target });
+  const ask = useCallback(
+    (target: Target) => setDialog(signedIn ? { kind: "confirm", target } : { kind: "login", then: target }),
+    [signedIn],
+  );
+  if (!matrix) return null;
+
   const send = (target: Target) => {
     setDialog(null);
     void operations.run(name, target, matrix.cells).then((answer) => {
       if (answer.kind === "signedOut") setDialog({ kind: "login", then: target });
     });
   };
+  const { open, folded, matching } = arrange(rows, filter);
+  const shownMark = (key: string) => (done.has(key) ? undefined : marks.get(key));
+  const rowView = (row: ListedRow) => (
+    <MatrixRow
+      key={row.index}
+      instance={name}
+      row={row}
+      marks={[
+        shownMark(rowKey(row.index)),
+        ...row.cells.map((cell) => cell && shownMark(cellKey(row.index, cell.sink))),
+      ]}
+      locked={!signedIn}
+      onAsk={ask}
+    />
+  );
 
   return (
     <section aria-labelledby="matrix-title" className="rounded-lg border border-border bg-card p-4">
@@ -81,6 +115,21 @@ export function Matrix({ name, view }: { name: string; view: InstanceView }) {
           )}
         </div>
       </div>
+      <div className="mb-3 flex flex-wrap items-center gap-2">
+        <Input
+          type="search"
+          value={filter}
+          onChange={(event) => setFilter(event.target.value)}
+          aria-label={t("matrix.filter")}
+          placeholder={t("matrix.filterPlaceholder")}
+          className="max-w-xs"
+        />
+        {filter.trim() !== "" && (
+          <span role="status" className="text-xs text-muted-foreground">
+            {matching === 0 ? t("matrix.noMatch") : t("matrix.matching", { count: matching })}
+          </span>
+        )}
+      </div>
       <div className={cn("overflow-x-auto", stale && "opacity-60")}>
         <table className="w-full border-collapse text-sm">
           <thead>
@@ -94,45 +143,27 @@ export function Matrix({ name, view }: { name: string; view: InstanceView }) {
             </tr>
           </thead>
           <tbody>
-            {matrix.rows.map((row) => (
-              <tr key={row.index} className="align-top">
-                <th scope="row" className="border-b border-border p-2 text-left font-normal">
-                  <div className="flex items-center gap-1">
-                    <span className="font-medium">{row.index}</span>
-                    {rowReindexes(matrix, row.index) && (
-                      <OperationMenu
-                        label={t("matrix.rowMenu", { index: row.index })}
-                        operations={["reindex"]}
-                        locked={!signedIn}
-                        busy={marks.get(rowKey(row.index))?.kind === "sending"}
-                        everySink
-                        onPick={() => ask({ op: "reindex", index: row.index, sink: null })}
-                      />
-                    )}
-                  </div>
-                  {row.state !== null && <WordText word={stateShown(row.state)} className="text-xs" />}
-                  <MarkLine instance={name} markKey={rowKey(row.index)} mark={marks.get(rowKey(row.index))} />
-                </th>
-                {matrix.columns.map(({ sink }) => {
-                  const key = cellKey(row.index, sink);
-                  const cell = matrix.cells.get(key);
-                  return (
-                    <td key={sink} className="border-b border-border p-2">
-                      {cell && (
-                        <CellView
-                          instance={name}
-                          cell={cell}
-                          mark={marks.get(key)}
-                          samples={samples}
-                          locked={!signedIn}
-                          onPick={(op) => ask({ op, index: row.index, sink })}
-                        />
-                      )}
-                    </td>
-                  );
-                })}
+            {open.map(rowView)}
+            {folded.length > 0 && (
+              <tr>
+                <td colSpan={matrix.columns.length + 1} className="border-b border-border p-2">
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    aria-expanded={unfolded}
+                    onClick={() => setUnfolded((was) => !was)}
+                    className="text-muted-foreground"
+                  >
+                    {unfolded ? <ChevronDown aria-hidden /> : <ChevronRight aria-hidden />}
+                    {t("matrix.folded", { count: folded.length })}
+                    <span className="text-foreground">
+                      {unfolded ? t("matrix.hideFolded") : t("matrix.showFolded")}
+                    </span>
+                  </Button>
+                </td>
               </tr>
-            ))}
+            )}
+            {unfolded && folded.map(rowView)}
           </tbody>
         </table>
       </div>
@@ -167,6 +198,71 @@ export function Matrix({ name, view }: { name: string; view: InstanceView }) {
     </section>
   );
 }
+
+interface RowProps {
+  instance: string;
+  row: ListedRow;
+  /// The row's own mark, then each cell's, in column order.
+  marks: readonly (Mark | undefined | null)[];
+  locked: boolean;
+  onAsk: (target: Target) => void;
+}
+
+/// Re-rendered only when what the row shows changed: its signature, a mark, or the login.
+const MatrixRow = memo(
+  function MatrixRow({ instance, row, marks, locked, onAsk }: RowProps) {
+    const { t } = useT();
+    const [rowMark, ...cellMarks] = marks;
+    const flagged = row.standing === "red" || row.standing === "amber" ? row.standing : null;
+    return (
+      <tr className="align-top">
+        <th scope="row" className="border-b border-border p-2 text-left font-normal">
+          <div className="flex items-center gap-1">
+            {flagged && (
+              <>
+                <HealthDot level={flagged} />
+                <span className="sr-only">{t(LEVEL_KEY[flagged])}: </span>
+              </>
+            )}
+            <span className="font-medium">{row.index}</span>
+            {row.reindexes && (
+              <OperationMenu
+                label={t("matrix.rowMenu", { index: row.index })}
+                operations={["reindex"]}
+                locked={locked}
+                busy={rowMark?.kind === "sending"}
+                everySink
+                onPick={() => onAsk({ op: "reindex", index: row.index, sink: null })}
+              />
+            )}
+          </div>
+          {row.state !== null && <WordText word={stateShown(row.state)} className="text-xs" />}
+          <MarkLine instance={instance} markKey={rowKey(row.index)} mark={rowMark ?? undefined} />
+        </th>
+        {row.cells.map((cell, i) => (
+          <td key={cell?.sink ?? i} className="border-b border-border p-2">
+            {cell && (
+              <CellView
+                instance={instance}
+                cell={cell}
+                mark={cellMarks[i] ?? undefined}
+                locked={locked}
+                onPick={(op) => onAsk({ op, index: row.index, sink: cell.sink })}
+              />
+            )}
+          </td>
+        ))}
+      </tr>
+    );
+  },
+  (a, b) =>
+    a.row.signature === b.row.signature &&
+    a.instance === b.instance &&
+    a.locked === b.locked &&
+    a.onAsk === b.onAsk &&
+    a.marks.length === b.marks.length &&
+    a.marks.every((mark, i) => mark === b.marks[i]),
+);
 
 function ColumnHeader({ column }: { column: Column }) {
   const { t, lang } = useT();
@@ -203,14 +299,12 @@ function CellView({
   instance,
   cell,
   mark,
-  samples,
   locked,
   onPick,
 }: {
   instance: string;
   cell: Cell;
   mark: Mark | undefined;
-  samples: readonly Sample[];
   locked: boolean;
   onPick: (op: Operation) => void;
 }) {
@@ -253,7 +347,7 @@ function CellView({
           )}
         </div>
       )}
-      <MarkLine instance={instance} markKey={cellKey(cell.index, cell.sink)} mark={mark} samples={samples} />
+      <MarkLine instance={instance} markKey={cellKey(cell.index, cell.sink)} mark={mark} />
     </div>
   );
 }
@@ -306,18 +400,8 @@ function OperationMenu({
 }
 
 /// What a cell or row shows of its operation: sending, requested with the time since, or why it
-/// failed. A request `/status` shows done is not shown, and the matrix takes it from the store.
-function MarkLine({
-  instance,
-  markKey,
-  mark,
-  samples = [],
-}: {
-  instance: string;
-  markKey: string;
-  mark: Mark | undefined;
-  samples?: readonly Sample[];
-}) {
+/// failed. The matrix hands no request `/status` shows done, and takes it from the store.
+function MarkLine({ instance, markKey, mark }: { instance: string; markKey: string; mark: Mark | undefined }) {
   const { t } = useT();
   if (!mark) return null;
   const dismiss = (
@@ -334,7 +418,6 @@ function MarkLine({
     case "sending":
       return <Note>{t("op.sending")}</Note>;
     case "requested":
-      if (requestDone(mark.request, samples)) return null;
       return (
         <Note>
           <span role="status">

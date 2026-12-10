@@ -11,6 +11,7 @@
 //   would skip; a rebuild whose lane is parked or restaging for another reason keeps the offer,
 //   since a reindex detaches it again and rebuilds;
 // - reattach: only on a detached lane of a sink whose `backfill` is `false`, not already attaching.
+//   A sink that doesn't say (an older flusso) offers no reattach, and the reindex as above.
 //
 //   const matrix = readMatrix(status);
 //   cellOperations(matrix.cells.get(cellKey("users", "primary")));
@@ -63,7 +64,7 @@ export interface Cell {
   state: string | null;
   /// The lane, absent while the sink has none for the index (still starting, or no lanes at all).
   lane: Lane | null;
-  /// Whether the sink has `backfill = false`.
+  /// Whether the sink has `backfill = false`; `false` too when it doesn't say.
   liveOnly: boolean;
 }
 
@@ -120,7 +121,7 @@ export function readMatrix(status: Status, series: readonly Sample[] = []): Matr
         sink: name,
         state: sink.indexes[index] ?? null,
         lane,
-        liveOnly: !sink.backfill,
+        liveOnly: sink.backfill === false,
       });
     }
   }
@@ -160,7 +161,7 @@ export function laneTroubled(lane: Lane | null): lane is Lane {
 /// is detached again and rebuilt.
 function rebuildUnderWay(lane: Lane | null): boolean {
   if (lane?.attaching === true) return true;
-  return lane?.rebuilding !== undefined && (lane.health === "open" || lane.seed_blocked);
+  return lane?.rebuilding !== undefined && (lane.health === "open" || lane.seed_blocked === true);
 }
 
 /// The operations a cell offers, in the order its menu lists them.
