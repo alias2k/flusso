@@ -29,8 +29,9 @@ note: expected this to be `()`
 note: required by a bound in `flusso_query::FlussoRoot::query`
   --> $WORKSPACE/sdk/query/src/search.rs
    |
+   | pub trait FlussoRoot: FlussoScope + DeserializeOwned {
+...
    |     fn query() -> Search<Self>
-   |        ----- required by a bound in this associated function
    |     where
    |         Self: FlussoRoot<Context = ()>,
    |                          ^^^^^^^^^^^^ required by this bound in `FlussoRoot::query`

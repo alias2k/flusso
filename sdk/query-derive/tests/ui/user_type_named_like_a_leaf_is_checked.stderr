@@ -21,14 +21,14 @@ help: the trait `FlussoValueMeta` is not implemented for `Date`
              f32
            and $N others
 
-error[E0599]: no associated item named `__flusso_check` found for struct `Date` in the current scope
+error[E0599]: no associated function or constant named `__flusso_check` found for struct `Date` in the current scope
   --> tests/ui/user_type_named_like_a_leaf_is_checked.rs:16:14
    |
  7 | struct Date {
-   | ----------- associated item `__flusso_check` not found for this struct
+   | ----------- associated function or constant `__flusso_check` not found for this struct
 ...
 16 |     billing: Date,
-   |              ^^^^ associated item not found in `Date`
+   |              ^^^^ associated function or constant not found in `Date`
 
 error[E0277]: `Date` cannot be used as a document field type
   --> tests/ui/user_type_named_like_a_leaf_is_checked.rs:22:11
@@ -53,11 +53,11 @@ help: the trait `FlussoValueMeta` is not implemented for `Date`
              f32
            and $N others
 
-error[E0599]: no associated item named `__flusso_check` found for struct `Date` in the current scope
+error[E0599]: no associated function or constant named `__flusso_check` found for struct `Date` in the current scope
   --> tests/ui/user_type_named_like_a_leaf_is_checked.rs:22:11
    |
  7 | struct Date {
-   | ----------- associated item `__flusso_check` not found for this struct
+   | ----------- associated function or constant `__flusso_check` not found for this struct
 ...
 22 |     rest: Date,
-   |           ^^^^ associated item not found in `Date`
+   |           ^^^^ associated function or constant not found in `Date`

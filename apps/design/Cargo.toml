@@ -6,7 +6,6 @@ license.workspace = true
 repository.workspace = true
 description = "flusso visual schema designer: introspect Postgres, author *.schema.yml + flusso.toml, preview the document."
 authors.workspace = true
-homepage.workspace = true
 keywords.workspace = true
 categories = ["database", "development-tools"]
 readme.workspace = true

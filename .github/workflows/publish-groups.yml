@@ -179,7 +179,7 @@ jobs:
     env:
       # rust-toolchain.toml's channel, set here so cargo runs as `cargo +<channel>`
       # and nothing in the checkout picks the toolchain; a guard test keeps the two equal.
-      RUST_CHANNEL: "1.95.0"
+      RUST_CHANNEL: "1.100.1"
     steps:
       - uses: actions/checkout@v7
         with:

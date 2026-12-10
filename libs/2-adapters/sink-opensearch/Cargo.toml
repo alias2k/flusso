@@ -6,7 +6,6 @@ license.workspace = true
 repository.workspace = true
 description = "OpenSearch sink for flusso: bulk writes, mappings, seeding, and reindex."
 authors.workspace = true
-homepage.workspace = true
 keywords.workspace = true
 categories = ["database"]
 readme.workspace = true

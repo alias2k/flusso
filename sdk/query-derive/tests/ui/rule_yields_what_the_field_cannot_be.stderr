@@ -21,6 +21,8 @@ help: the trait `IntoOutcome<{float}>` is not implemented for `RuleNumber<flusso
 note: required by a bound in `RulesBuilder::<T>::otherwise`
   --> $WORKSPACE/sdk/query/src/rules/list.rs
    |
+   | impl<T> RulesBuilder<T> {
+...
    |     pub fn otherwise(self, outcome: impl IntoOutcome<T>) -> Rules<T> {
    |                                          ^^^^^^^^^^^^^^ required by this bound in `RulesBuilder::<T>::otherwise`
    = note: this error originates in the macro `stored_outcome` (in Nightly builds, run with -Z macro-backtrace for more info)
@@ -45,6 +47,8 @@ help: the trait `FlussoValue<flusso_query::kind::Keyword>` is not implemented fo
 note: required by a bound in `RulesBuilder::<T>::otherwise`
   --> $WORKSPACE/sdk/query/src/rules/list.rs
    |
+   | impl<T> RulesBuilder<T> {
+...
    |     pub fn otherwise(self, outcome: impl IntoOutcome<T>) -> Rules<T> {
    |                                          ^^^^^^^^^^^^^^ required by this bound in `RulesBuilder::<T>::otherwise`
 
@@ -59,20 +63,22 @@ error[E0277]: `RuleKeyword<flusso_query::rules::Array>` cannot be what a `Rules<
    = help: the trait `IntoOutcome<std::string::String>` is not implemented for `RuleKeyword<flusso_query::rules::Array>`
    = note: yield a `std::string::String`, or the handle of a stored field of the matching kind
    = note: a field that can be missing reads as `Option<…>` (or as the plain type after `.assume_present()`), and an array field as `Vec<…>`
-help: the following other types implement trait `IntoOutcome<T>`
+help: `RuleKeyword<flusso_query::rules::Array>` implements trait `IntoOutcome<T>`
   --> $WORKSPACE/sdk/query/src/rules/list.rs
    |
    |         impl<V: FlussoValue<$kind>> IntoOutcome<$target> for $handle<$($number,)? $presence> {
    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
    |         |
-   |         `RuleKeyword<flusso_query::rules::Array>` implements `IntoOutcome<Vec<V>>`
-   |         `RuleKeyword<flusso_query::rules::Array>` implements `IntoOutcome<std::option::Option<Vec<V>>>`
+   |         `IntoOutcome<Vec<V>>`
+   |         `IntoOutcome<std::option::Option<Vec<V>>>`
 ...
    | stored_outcome!(RuleKeyword, kind::Keyword);
    | ------------------------------------------- in this macro invocation
 note: required by a bound in `RulesBuilder::<T>::otherwise`
   --> $WORKSPACE/sdk/query/src/rules/list.rs
    |
+   | impl<T> RulesBuilder<T> {
+...
    |     pub fn otherwise(self, outcome: impl IntoOutcome<T>) -> Rules<T> {
    |                                          ^^^^^^^^^^^^^^ required by this bound in `RulesBuilder::<T>::otherwise`
    = note: this error originates in the macro `stored_outcome` (in Nightly builds, run with -Z macro-backtrace for more info)

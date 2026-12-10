@@ -6,14 +6,14 @@ error[E0277]: `i64` is not a valid value for a `flusso_query::kind::Text` field
   |
   = help: the trait `FlussoValue<flusso_query::kind::Text>` is not implemented for `i64`
   = note: use a built-in leaf type, or a type with `#[derive(FlussoValue)]` of the matching kind
-help: the following other types implement trait `FlussoValue<K>`
+help: `i64` implements trait `FlussoValue<K>`
  --> $WORKSPACE/sdk/query/src/handles/mod.rs
   |
   |     ($kind:path: $($ty:ty),+ $(,)?) => { $(impl FlussoValue<$kind> for $ty {})+ };
   |                                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
   |                                            |
-  |                                            `i64` implements `FlussoValue<flusso_query::kind::Decimal>`
-  |                                            `i64` implements `FlussoValue<flusso_query::kind::Long>`
+  |                                            `FlussoValue<flusso_query::kind::Decimal>`
+  |                                            `FlussoValue<flusso_query::kind::Long>`
 ...
   | number_values!(kind::Long: i8, i16, i32, i64);
   | --------------------------------------------- in this macro invocation

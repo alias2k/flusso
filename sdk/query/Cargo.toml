@@ -6,7 +6,6 @@ license.workspace = true
 repository.workspace = true
 description = "Backend-neutral OpenSearch/Elasticsearch query client for flusso indexes."
 authors.workspace = true
-homepage.workspace = true
 keywords.workspace = true
 categories = ["database"]
 readme.workspace = true

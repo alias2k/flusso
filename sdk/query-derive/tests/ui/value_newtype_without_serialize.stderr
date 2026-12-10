@@ -27,7 +27,6 @@ note: required for `Email` to implement `FlussoValue<flusso_query::kind::Keyword
    |                              ----------- type parameter would need to implement `FlussoValue<flusso_query::kind::Keyword>`
  7 | struct Email(String);
    |        ^^^^^
-   = help: consider manually implementing `FlussoValue<flusso_query::kind::Keyword>` to avoid undesired bounds
 note: required by a bound in `__assert_field_value`
   --> tests/ui/value_newtype_without_serialize.rs:13:12
    |

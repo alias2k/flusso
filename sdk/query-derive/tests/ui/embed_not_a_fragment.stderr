@@ -21,11 +21,11 @@ help: the trait `FlussoValueMeta` is not implemented for `Plain`
              f64
            and $N others
 
-error[E0599]: no associated item named `__flusso_check` found for struct `Plain` in the current scope
+error[E0599]: no associated function or constant named `__flusso_check` found for struct `Plain` in the current scope
   --> tests/ui/embed_not_a_fragment.rs:15:13
    |
  7 | struct Plain {
-   | ------------ associated item `__flusso_check` not found for this struct
+   | ------------ associated function or constant `__flusso_check` not found for this struct
 ...
 15 |     orders: Vec<Plain>,
-   |             ^^^ associated item not found in `Plain`
+   |             ^^^ associated function or constant not found in `Plain`

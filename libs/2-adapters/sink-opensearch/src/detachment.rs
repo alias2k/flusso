@@ -449,30 +449,29 @@ impl OpensearchSink {
             )));
         }
         Ok(docs
-            .chunks_exact(3)
+            .as_chunks()
+            .0
+            .iter()
             .zip(&ids)
-            .map(|(docs, [marker_id, record_id, stuck_id])| {
-                let [marker, record, stuck] = docs else {
-                    return Batched::Failed(SinkError::Read(format!(
-                        "{context}: expected 3 documents"
-                    )));
-                };
-                let kept = (|| {
-                    Ok(Kept {
-                        marker: found(marker, marker_id, context)?,
-                        record: found(record, record_id, context)?,
-                        stuck: found(stuck, stuck_id, context)?,
-                    })
-                })()
-                .map_err(as_read);
-                match kept {
-                    Ok(kept) => Batched::Kept(Box::new(kept)),
-                    Err(refused) if crate::generations::shard_not_ready(&refused) => {
-                        Batched::NotReady(refused)
+            .map(
+                |([marker, record, stuck], [marker_id, record_id, stuck_id])| {
+                    let kept = (|| {
+                        Ok(Kept {
+                            marker: found(marker, marker_id, context)?,
+                            record: found(record, record_id, context)?,
+                            stuck: found(stuck, stuck_id, context)?,
+                        })
+                    })()
+                    .map_err(as_read);
+                    match kept {
+                        Ok(kept) => Batched::Kept(Box::new(kept)),
+                        Err(refused) if crate::generations::shard_not_ready(&refused) => {
+                            Batched::NotReady(refused)
+                        }
+                        Err(refused) => Batched::Failed(refused),
                     }
-                    Err(refused) => Batched::Failed(refused),
-                }
-            })
+                },
+            )
             .collect())
     }
 

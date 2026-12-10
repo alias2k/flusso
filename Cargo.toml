@@ -29,11 +29,8 @@ resolver = "3"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/alias2k/flusso"
-homepage = "https://github.com/alias2k/flusso"
 authors = ["Alias2k"]
-description = "Keep OpenSearch in sync with Postgres from declarative config."
 keywords = ["postgres", "opensearch", "cdc", "search", "replication"]
-categories = ["database", "command-line-utilities"]
 readme = "README.md"
 
 [profile.release]

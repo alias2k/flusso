@@ -9,8 +9,9 @@ error[E0271]: expected `phase` to return `Rules<bool>`, but it returns `Rules<St
 note: required by a bound in `ComputationBuilder::<'_, C>::rules`
   --> $WORKSPACE/sdk/query/src/rules/computation.rs
    |
+   | impl<C> ComputationBuilder<'_, C> {
+...
    |     pub fn rules<T, F>(mut self, key: &str, build: F) -> Self
-   |            ----- required by a bound in this associated function
 ...
    |         F: FnOnce(&C) -> Rules<T>,
    |                          ^^^^^^^^ required by this bound in `ComputationBuilder::<'_, C>::rules`
@@ -24,8 +25,9 @@ error[E0271]: expected `days_left` to return `i64`, but it returns `String`
 note: required by a bound in `ComputationBuilder::<'_, C>::computed`
   --> $WORKSPACE/sdk/query/src/rules/computation.rs
    |
+   | impl<C> ComputationBuilder<'_, C> {
+...
    |     pub fn computed<I, T, F>(mut self, key: &str, compute: F) -> Self
-   |            -------- required by a bound in this associated function
 ...
    |         F: Fn(&I, &C) -> T + Send + Sync + 'static,
    |                          ^ required by this bound in `ComputationBuilder::<'_, C>::computed`

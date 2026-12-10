@@ -6,7 +6,6 @@ license.workspace = true
 repository.workspace = true
 description = "Daemon that assembles and runs the flusso pipeline from a Config."
 authors.workspace = true
-homepage.workspace = true
 keywords.workspace = true
 categories = ["database"]
 readme.workspace = true
