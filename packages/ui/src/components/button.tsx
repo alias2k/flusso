@@ -13,7 +13,7 @@ const buttonVariants = cva(
         default:
           "bg-[linear-gradient(90deg,var(--accent),var(--accent-2))] text-primary-foreground font-semibold hover:brightness-110",
         destructive:
-          "bg-destructive text-destructive-foreground hover:bg-destructive-hover focus-visible:ring-danger-border",
+          "bg-danger-solid text-destructive-foreground hover:bg-destructive-hover focus-visible:ring-danger-border",
         outline: "border border-border bg-card hover:border-primary",
         // panel-2 + hairline border, accent border on hover = the plain button
         secondary: "bg-secondary border border-border text-foreground hover:border-primary",

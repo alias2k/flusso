@@ -288,6 +288,17 @@ test("every solid button's ink reads at AA on its hover surface in both themes",
       assert.ok(contrast(vars.get(ink), vars.get(hover)) >= 4.5, `${ink} on ${hover}`);
 });
 
+test("every solid button's ink reads at AA on its resting surface in both themes", () => {
+  const buttons = [
+    ["--on-accent", "--accent"],
+    ["--on-danger", "--danger-solid"],
+    ["--bg", "--warn"],
+  ];
+  for (const vars of [dark, light])
+    for (const [ink, surface] of buttons)
+      assert.ok(contrast(vars.get(ink), vars.get(surface)) >= 4.5, `${ink} on ${surface}`);
+});
+
 test("the dark destructive hover is the red step nearest the old one that white reads on at AA", () => {
   const reds = Object.values(SCALES.red).filter((hex) => contrast(dark.get("--on-danger"), hex) >= 4.5);
   const nearest = reds.reduce((best, hex) =>
