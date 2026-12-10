@@ -659,8 +659,10 @@ bakes no config and no secrets; you mount a `flusso.toml`/`flusso.lock` and pass
 or bake a lock into a child image). It builds the CLI with `-p flusso-cli
 --no-default-features`, which **drops the visual designer** (`flusso design`) — the `design`
 Cargo feature (default-on for a host install) pulls in the `flusso-design` crate + embedded
-SPA, none of which a server image needs. It also defines a `demo` target that extends that
-runtime with the repo's dev config compiled into `/app/flusso.lock` — that target is what the
+SPA, none of which a server image needs. `runtime` is the **last stage**, so a bare
+`docker build .` builds it: the image's contents are the `flusso` stage and `runtime` is
+`FROM flusso` with nothing added, so stages after it (demo, dashboard) can't become the default.
+It also defines a `demo` target that extends that `flusso` stage with the repo's dev config compiled into `/app/flusso.lock` — that target is what the
 demo compose builds. A **`dashboard` target** is the dashboard image (`alias2k/flusso-dashboard`):
 a Node stage runs `npm ci` over the root workspace and builds `apps/dashboard/frontend`, a Rust
 stage builds `-p flusso-dashboard` on the same cooked dependency layer (`cooked`), and a distroless
@@ -668,7 +670,9 @@ stage builds `-p flusso-dashboard` on the same cooked dependency layer (`cooked`
 `/config/dashboard.toml` (`FLUSSO_DASHBOARD_LISTEN=0.0.0.0:8080`/`_ASSETS=/app/dist` set in the image,
 so a file's `listen`/`assets` are overridden). `docker.yml` pushes it beside `flusso` on the same
 `flusso-cli-v*` tags (docker-image.yml's `target`/`image` inputs; the digest artifacts and gha cache
-scope are per target); the dashboard is in no release group, so it rides the cli train. The base
+scope are per target), and `prerelease.yml` beside flusso's under the `nightly`/`X.Y-rc` tags (its
+`publish` waits for both); the dashboard is in no release group, so it rides the cli train. Its logs
+carry no ANSI codes unless stderr is a terminal and `NO_COLOR` is unset. The base
 compose has a `dashboard` service behind the `dashboard` profile (`docker compose --profile dashboard
 up -d --build dashboard`, `:8081`, `dev/dashboard/dashboard.toml`, the host flusso via
 `host.docker.internal` like Prometheus); `just dashboard` stays the host workflow on `:8080`.
@@ -726,10 +730,15 @@ replication slot → `replicas: 1`, enforced; `Recreate` strategy), config via C
 (`config.flussoToml` + `config.schemas`, `--config`-mounted) and secrets via `envFrom`,
 plus a Service, optional Prometheus-Operator `ServiceMonitor`, and probes on the HTTP
 surface. Postgres/OpenSearch are external, not deployed by the chart. See its `README.md`.
+The private surface listens on `127.0.0.1` in the pod unless `http.privateInCluster` (then
+`0.0.0.0` and a container port `private`); `service.private.enabled` adds a second Service,
+`<fullname>-private` on `service.private.port` (9465), refused by the chart without
+`http.privateInCluster`; both default off.
 The dashboard has its own chart, `deploy/helm/flusso-dashboard/` (one dashboard watches several
 flussos): Deployment + Service + a ConfigMap rendering `dashboard.toml` from `config.instances`
 (or `config.existingConfigMap`), an optional Ingress, an optional CA Secret mounted for `ca_file`
-(`caFile.existingSecret`), probes on `GET /healthz`. CI's `alert rules + chart` job
+(`caFile.existingSecret`), probes on `GET /healthz`; its default instance's `privateUrl` is
+`http://flusso-private:9465`, the flusso chart's private Service for a release named `flusso`. CI's `alert rules + chart` job
 (`check-alerts.sh`) lints both charts.
 
 ## Workspace lints are strict — they fail the build
@@ -4141,7 +4150,7 @@ Two CI guards in the `designer-frontend` job enforce this and will fail the buil
 | The Postgres image tests and benches start (default tag, `FLUSSO_TEST_PG_TAG`, `Pinned` exceptions, `Container`) + its guard | `dev/test-postgres/` (`flusso-test-postgres`, `publish = false`, path-only dev-dependency), `.github/scripts/check-postgres-image.py` + `test_check_postgres_image.py`, `docs/src/contribute/testing.md` ("Which Postgres") |
 | Benchmarks: scenario harness, in-process + Docker benches, CI gate + history | `dev/bench/` (`flusso-bench`: `src/main.rs` phases, `scenario.rs` mixes, `scale.rs` presets, `startup.rs` time to `live`, `flusso.rs` child process, `scenarios/`), `libs/2-engine/benches/{engine,pipeline}.rs`, `libs/2-adapters/source-postgres/benches/{pgoutput,resolve,postgres,cases,review}.rs` + `tests/record_pgoutput.rs`, `libs/2-adapters/sink-opensearch/benches/{render,opensearch}.rs`, `.github/workflows/bench.yml`, `.github/scripts/bench-*.{py,sh}`, `.github/scripts/review-ab*.{sh,py}` (`just review-ab`, `review-digest`, `review-plans`; the two review modes' harness is `benches/review.rs`, over `cases.rs`'s roots), `docs/src/contribute/benchmarks.md`, ADR 0006 |
 | Releasing: groups, version rules, the "Release a line" and "Cut a release line" buttons, publish on a group tag, the bump PR, nightly/candidates, "latest" | `release-groups.toml`, `.github/scripts/release_groups.py` (+ `release_history.py`, `check-release-trains.py`, `release-bump.py`, `workflow_text.py`, PyYAML, for the guard tests), `.github/workflows/{release-line,cut-line,publish-groups,publish,release-pr,prerelease,docker,docker-image,release}.yml`, `docs/src/contribute/releasing.md`, `RELEASING.md` (one-time setup) |
-| Registry image / containerized demo | `Dockerfile` (`runtime` target = config-less registry image; `demo` target = + baked dev lock; `dashboard` target = the dashboard image, distroless, page built in a Node stage), `.github/workflows/docker.yml` + `docker-image.yml` (both images on `flusso-cli-v*`), `docker-compose.yml`'s `dashboard` service (profile `dashboard`, `dev/dashboard/dashboard.toml`), `docker-compose.demo.yml` (override adding the `flusso` service, built from the `demo` target), `.dockerignore`; user-facing shipping recipes in `docs/src/deploy/docker.md` |
+| Registry image / containerized demo | `Dockerfile` (`runtime` target, the last stage = config-less registry image; `demo` target = + baked dev lock; `dashboard` target = the dashboard image, distroless, page built in a Node stage), `.github/workflows/docker.yml` + `docker-image.yml` (both images on `flusso-cli-v*`; `prerelease.yml` for nightly/rc), `docker-compose.yml`'s `dashboard` service (profile `dashboard`, `dev/dashboard/dashboard.toml`), `docker-compose.demo.yml` (override adding the `flusso` service, built from the `demo` target), `.dockerignore`; user-facing shipping recipes in `docs/src/deploy/docker.md` |
 | Kubernetes deploy (Helm charts) | `deploy/helm/flusso/` — `Chart.yaml`, `values.yaml`, `templates/`, `README.md`; the dashboard's `deploy/helm/flusso-dashboard/` (same layout, plus `ingress.yaml`); both linted by `.github/scripts/check-alerts.sh` |
 | Agent-facing docs (the Claude plugin + internal commands) | `plugin/` — `ARCHITECTURE.md` is the contract (one corpus/three consumers, who owns which meaning, the self-containment rule), `skills/*/SKILL.md` the knowledge corpus (`flusso-query` discloses `migration.md`/`options.md`/`maps.md`/`read-time.md`), `commands/` thin workflow entries, `agents/flusso-expert.md`, `hooks/`; `.claude/commands/{implement,new-issue}.md` the internal spine; `.claude/skills/coordinator/SKILL.md` how a round of issues is driven through agents (order of work, the two independent reviews, merge and issue rules). Guarded by `apps/cli/tests/agent_docs_paths.rs` |
 | Domain glossary + architecture decisions | `CONTEXT.md` (the vocabulary: kernel / ports / adapters / engine / daemon, stream / lane / envelope / position / source position / fence, operation vs primitive vs transport) and `docs/adr/` (0001 adapter-owned config, 0004 the rename, 0005 lock format 3, 0006 benchmarks, 0007 reverse resolution reads the pre-image, 0008 page cursors are keyset with an opt-in point-in-time, 0009 a fence waits on the source's own position, per sink, at two observed levels: accepted; 0010 a change is emitted once its transaction is visible: accepted, issue #343; 0011 read-time fields are rules decided twice, with no script: accepted, issue #381; 0012 each index runs on its own task and order is kept per document: accepted, issue #386, landing in stages, so the pipeline above describes `main` until each stage updates it; 0002/0003 the engine split: `proposed` until phase 2 of #130 lands) |
