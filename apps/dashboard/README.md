@@ -1,7 +1,8 @@
 # flusso-dashboard
 
 The server behind flusso's dashboard: it serves the dashboard page and passes
-the page's calls through to the HTTP surfaces of several flusso instances.
+the page's calls through to the HTTP surfaces of one or several flusso
+instances.
 
 flusso's listeners speak no TLS, send no CORS headers, and the private one
 should stay inside the cluster. The dashboard sits beside them: the browser
@@ -24,9 +25,27 @@ private_url = "http://flusso-prod:9465"
 flusso-dashboard --config dashboard.toml
 ```
 
-`--config`, `--listen` and `--assets` also read `FLUSSO_DASHBOARD_CONFIG`,
-`FLUSSO_DASHBOARD_LISTEN` and `FLUSSO_DASHBOARD_ASSETS`; a flag wins over its
-variable, and both over the file.
+Watching one flusso needs no file, only its two addresses:
+
+```sh
+FLUSSO_DASHBOARD_PUBLIC_URL=http://flusso:9464 \
+FLUSSO_DASHBOARD_PRIVATE_URL=http://flusso:9465 \
+flusso-dashboard
+```
+
+| Flag | Variable | Meaning |
+| --- | --- | --- |
+| `--config` | `FLUSSO_DASHBOARD_CONFIG` | the config file |
+| `--listen` | `FLUSSO_DASHBOARD_LISTEN` | over the file's `listen` |
+| `--assets` | `FLUSSO_DASHBOARD_ASSETS` | over the file's `assets` |
+| `--ca-file` | `FLUSSO_DASHBOARD_CA_FILE` | over the file's `ca_file` |
+| `--public-url` | `FLUSSO_DASHBOARD_PUBLIC_URL` | the one flusso's public address |
+| `--private-url` | `FLUSSO_DASHBOARD_PRIVATE_URL` | the one flusso's private address |
+| `--name` | `FLUSSO_DASHBOARD_NAME` | the one flusso's name, default `flusso` |
+
+A flag wins over its variable, both win over the file, and an empty variable
+counts as unset. The two URLs go together, and never beside a config file:
+either stops the start.
 
 | Dashboard route | Forwards to |
 | --- | --- |
@@ -45,7 +64,8 @@ variable, and both over the file.
 - A call has 2 s (a reattach 35 s). An instance that doesn't answer in time
   is a `502` with a JSON reason, an unknown instance a `404`.
 - An `https://` instance is verified against the Mozilla root bundle plus
-  `ca_file`'s certificates (relative to this file), never the OS trust store.
+  `ca_file`'s certificates (relative to the config file; `--ca-file` to the
+  working directory), never the OS trust store.
   The file is read at start: a missing file, or one holding no PEM
   certificate, stops the start.
 - Any other path is one of the page's files, read from `assets`: compressed,

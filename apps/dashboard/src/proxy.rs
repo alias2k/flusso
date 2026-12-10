@@ -33,6 +33,7 @@
 //! # async fn serve() -> Result<(), Box<dyn std::error::Error>> {
 //! let config = dashboard::Config::load(
 //!     std::path::Path::new("dashboard.toml"),
+//!     dashboard::GivenInstance::default(),
 //!     dashboard::Overrides::default(),
 //! )?;
 //! let router = dashboard::router(&config, dashboard::Timeouts::default())?;

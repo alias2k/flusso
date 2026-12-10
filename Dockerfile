@@ -145,7 +145,8 @@ COPY --from=dashboard-builder /usr/src/flusso/LICENSE /usr/share/doc/flusso-dash
 WORKDIR /app
 USER 65532:65532
 
-# Mount the config at /config/dashboard.toml. These variables win over the
+# Mount the config at /config/dashboard.toml, or watch one flusso with no file:
+# set FLUSSO_DASHBOARD_PUBLIC_URL and FLUSSO_DASHBOARD_PRIVATE_URL. These win over the
 # file's `listen` and `assets`: the page is the one built into the image, and
 # the server listens on every interface (its own default is loopback).
 ENV FLUSSO_DASHBOARD_CONFIG=/config/dashboard.toml \

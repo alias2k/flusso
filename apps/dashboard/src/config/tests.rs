@@ -34,7 +34,9 @@ fn a_file_with_only_instances_takes_the_defaults() {
 
 #[test]
 fn the_files_assets_are_taken_from_its_folder_and_an_overrides_from_the_working_directory() {
-    let text = format!("listen = \"0.0.0.0:9000\"\nassets = \"web\"\n{ONE_INSTANCE}");
+    let text = format!(
+        "listen = \"0.0.0.0:9000\"\nassets = \"web\"\nca_file = \"file.pem\"\n{ONE_INSTANCE}"
+    );
 
     let from_file = parse(&text).expect("parse the config");
     let overridden = Config::parse(
@@ -43,6 +45,7 @@ fn the_files_assets_are_taken_from_its_folder_and_an_overrides_from_the_working_
         Overrides {
             listen: Some("127.0.0.1:7000".parse().expect("an address")),
             assets: Some(PathBuf::from("build")),
+            ca_file: Some(PathBuf::from("ca.pem")),
         },
     )
     .expect("parse the config");
@@ -51,6 +54,7 @@ fn the_files_assets_are_taken_from_its_folder_and_an_overrides_from_the_working_
     assert_eq!(from_file.assets, Path::new("/etc/dashboard/web"));
     assert_eq!(overridden.listen.to_string(), "127.0.0.1:7000");
     assert_eq!(overridden.assets, Path::new("build"));
+    assert_eq!(overridden.ca_file.as_deref(), Some(Path::new("ca.pem")));
 }
 
 #[test]
@@ -124,5 +128,163 @@ fn a_url_that_is_not_a_plain_http_base_is_refused() {
             key: "public_url",
             ..
         })
+    ));
+}
+
+const PUBLIC: &str = "http://flusso-prod:9464";
+const PRIVATE: &str = "http://flusso-prod:9465";
+
+fn given(public_url: Option<&str>, private_url: Option<&str>, name: Option<&str>) -> GivenInstance {
+    GivenInstance {
+        public_url: public_url.map(str::to_owned),
+        private_url: private_url.map(str::to_owned),
+        name: name.map(str::to_owned),
+    }
+}
+
+/// A path holding nothing, in a folder that doesn't exist either.
+fn no_file() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("no-such-folder/dashboard.toml")
+}
+
+/// A config file naming one instance, `dev`.
+fn a_file() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("dashboard.example.toml")
+}
+
+fn load(path: &Path, instance: GivenInstance) -> Result<Config, ConfigError> {
+    Config::load(path, instance, Overrides::default())
+}
+
+#[test]
+fn both_urls_make_one_instance_with_no_file() {
+    let config = load(&no_file(), given(Some(PUBLIC), Some(PRIVATE), None)).expect("load");
+
+    let [instance] = config.instances.as_slice() else {
+        panic!("one instance, got {:?}", config.instances);
+    };
+    assert_eq!(instance.name, DEFAULT_NAME);
+    assert_eq!(instance.public_url.as_str(), "http://flusso-prod:9464/");
+    assert_eq!(instance.private_url.as_str(), "http://flusso-prod:9465/");
+    assert_eq!(config.listen, DEFAULT_LISTEN);
+    assert_eq!(config.assets, Path::new(DEFAULT_ASSETS));
+    assert_eq!(config.ca_file, None);
+}
+
+#[test]
+fn a_given_instance_takes_the_given_name_and_overrides() {
+    let config = Config::load(
+        &no_file(),
+        given(Some(PUBLIC), Some(PRIVATE), Some("prod")),
+        Overrides {
+            listen: Some("127.0.0.1:7000".parse().expect("an address")),
+            assets: Some(PathBuf::from("build")),
+            ca_file: Some(PathBuf::from("ca.pem")),
+        },
+    )
+    .expect("load");
+
+    assert_eq!(config.instances.first().expect("an instance").name, "prod");
+    assert_eq!(config.listen.to_string(), "127.0.0.1:7000");
+    assert_eq!(config.assets, Path::new("build"));
+    assert_eq!(config.ca_file.as_deref(), Some(Path::new("ca.pem")));
+}
+
+#[test]
+fn one_url_without_the_other_is_refused_naming_the_missing_one() {
+    for path in [no_file(), a_file()] {
+        for (instance, missing) in [
+            (given(Some(PUBLIC), None, None), PRIVATE_URL),
+            (given(None, Some(PRIVATE), Some("prod")), PUBLIC_URL),
+        ] {
+            let failure = load(&path, instance).expect_err("half an instance");
+
+            assert!(
+                failure.to_string().contains(&format!("{missing} is not")),
+                "{failure}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_name_without_the_urls_is_refused() {
+    for path in [no_file(), a_file()] {
+        let failure = load(&path, given(None, None, Some("prod"))).expect_err("a name alone");
+
+        assert!(matches!(failure, ConfigError::NameWithoutUrls));
+        for variable in [NAME, PUBLIC_URL, PRIVATE_URL] {
+            assert!(failure.to_string().contains(variable), "{failure}");
+        }
+    }
+}
+
+#[test]
+fn both_urls_and_a_config_file_are_refused_naming_the_file_and_the_variables() {
+    let failure =
+        load(&a_file(), given(Some(PUBLIC), Some(PRIVATE), None)).expect_err("given twice");
+
+    let text = failure.to_string();
+    assert!(text.contains(&a_file().display().to_string()), "{text}");
+    assert!(
+        text.contains(PUBLIC_URL) && text.contains(PRIVATE_URL),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_folder_at_the_config_path_is_no_config_file() {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR"));
+
+    assert!(load(folder, given(Some(PUBLIC), Some(PRIVATE), None)).is_ok());
+    assert!(matches!(
+        load(folder, GivenInstance::default()),
+        Err(ConfigError::Unconfigured { .. })
+    ));
+}
+
+#[test]
+fn no_url_and_no_file_is_refused_naming_both_ways() {
+    let failure = load(&no_file(), GivenInstance::default()).expect_err("nothing given");
+
+    let text = failure.to_string();
+    assert!(text.contains(&no_file().display().to_string()), "{text}");
+    assert!(
+        text.contains(PUBLIC_URL) && text.contains(PRIVATE_URL),
+        "{text}"
+    );
+}
+
+#[test]
+fn no_url_and_a_file_reads_the_file() {
+    let config = load(&a_file(), GivenInstance::default()).expect("load");
+
+    assert_eq!(config.instances.len(), 1);
+}
+
+#[test]
+fn a_given_url_that_is_not_a_plain_http_base_is_refused_naming_its_variable() {
+    for bad in [
+        "flusso-prod",
+        "ftp://flusso-prod:9464",
+        "http://flusso-prod:9464/?x=1",
+        "http://flusso-prod:9464/#top",
+        "http://admin:secret@flusso-prod:9464",
+    ] {
+        let public = load(&no_file(), given(Some(bad), Some(PRIVATE), None));
+        let private = load(&no_file(), given(Some(PUBLIC), Some(bad), None));
+
+        for (loaded, variable) in [(public, PUBLIC_URL), (private, PRIVATE_URL)] {
+            let text = loaded.expect_err("a bad URL").to_string();
+            assert!(text.starts_with(variable), "{text}");
+        }
+    }
+}
+
+#[test]
+fn an_empty_given_name_is_refused() {
+    assert!(matches!(
+        load(&no_file(), given(Some(PUBLIC), Some(PRIVATE), Some(""))),
+        Err(ConfigError::EmptyGivenName)
     ));
 }

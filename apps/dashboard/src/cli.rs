@@ -1,7 +1,7 @@
 //! The `flusso-dashboard` binary: flags, logging, signals.
 //!
 //! Every flag also reads a `FLUSSO_DASHBOARD_*` variable, the flag winning,
-//! and both win over the config file.
+//! and both win over the config file. An empty variable counts as unset.
 //!
 //! # Not here
 //!
@@ -12,11 +12,12 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::Parser;
+use clap::builder::Resettable;
+use clap::{CommandFactory, FromArgMatches, Parser};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
-use crate::config::{Config, ConfigError, Overrides};
+use crate::config::{Config, ConfigError, GivenInstance, Overrides};
 use crate::proxy::{self, RouterError, Timeouts};
 
 /// The dashboard server for flusso: serves the dashboard page and passes its
@@ -39,6 +40,41 @@ pub(crate) struct Args {
     /// The folder of the built page, over the file's `assets`.
     #[arg(long, env = "FLUSSO_DASHBOARD_ASSETS")]
     assets: Option<PathBuf>,
+
+    /// The public address of the one flusso to watch, in place of a config
+    /// file. Needs `--private-url` too.
+    #[arg(long, env = "FLUSSO_DASHBOARD_PUBLIC_URL")]
+    public_url: Option<String>,
+
+    /// The private address of the one flusso to watch, in place of a config
+    /// file. Needs `--public-url` too.
+    #[arg(long, env = "FLUSSO_DASHBOARD_PRIVATE_URL")]
+    private_url: Option<String>,
+
+    /// The name shown for the one flusso to watch [default: flusso].
+    #[arg(long, env = "FLUSSO_DASHBOARD_NAME")]
+    name: Option<String>,
+
+    /// A PEM bundle of private CA certificates an https:// flusso may be
+    /// signed by, over the file's `ca_file`.
+    #[arg(long, env = "FLUSSO_DASHBOARD_CA_FILE")]
+    ca_file: Option<PathBuf>,
+}
+
+impl Args {
+    /// The process's arguments, an empty variable counting as unset. Exits the
+    /// process on a wrong flag or on `--help`, as [`Parser::parse`] does.
+    fn read() -> Self {
+        let mut command = Self::command().mut_args(|arg| match arg.get_env() {
+            Some(variable) if std::env::var_os(variable).is_some_and(|value| value.is_empty()) => {
+                arg.env(Resettable::Reset)
+            }
+            _ => arg,
+        });
+        let matches = command.get_matches_mut();
+        Self::from_arg_matches(&matches)
+            .unwrap_or_else(|failure| failure.format(&mut command).exit())
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -63,7 +99,7 @@ enum RunError {
 /// says how it ended.
 #[must_use]
 pub fn main() -> ExitCode {
-    let args = Args::parse();
+    let args = Args::read();
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -86,11 +122,17 @@ pub fn main() -> ExitCode {
 }
 
 async fn run(args: Args) -> Result<(), RunError> {
+    let given = GivenInstance {
+        public_url: args.public_url,
+        private_url: args.private_url,
+        name: args.name,
+    };
     let overrides = Overrides {
         listen: args.listen,
         assets: args.assets,
+        ca_file: args.ca_file,
     };
-    let config = Config::load(&args.config, overrides)?;
+    let config = Config::load(&args.config, given, overrides)?;
     let router = proxy::router(&config, Timeouts::default())?;
     let listener = TcpListener::bind(config.listen)
         .await
