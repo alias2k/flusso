@@ -13,13 +13,13 @@ data:
   # serves its own page (FLUSSO_DASHBOARD_LISTEN / FLUSSO_DASHBOARD_ASSETS).
   dashboard.toml: |
     {{- with .Values.caFile.existingSecret }}
-    ca_file = {{ printf "%s/%s" $.Values.caFile.mountPath $.Values.caFile.key | toJson }}
+    ca_file = {{ printf "%s/%s" $.Values.caFile.mountPath $.Values.caFile.key | toString | toJson }}
     {{- end }}
     {{- range .Values.config.instances }}
 
     [[instance]]
-    name = {{ required "each config.instances entry needs a name" .name | toJson }}
-    public_url = {{ required "each config.instances entry needs a publicUrl" .publicUrl | toJson }}
-    private_url = {{ required "each config.instances entry needs a privateUrl" .privateUrl | toJson }}
+    name = {{ required "each config.instances entry needs a name" .name | toString | toJson }}
+    public_url = {{ required "each config.instances entry needs a publicUrl" .publicUrl | toString | toJson }}
+    private_url = {{ required "each config.instances entry needs a privateUrl" .privateUrl | toString | toJson }}
     {{- end }}
 {{- end }}

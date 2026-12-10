@@ -1,3 +1,6 @@
+{{- if and .Values.config.create .Values.config.existingConfigMap }}
+{{- fail "config.existingConfigMap is set while config.create is true: set config.create to false to mount that ConfigMap, or clear config.existingConfigMap to render one from config.instances" }}
+{{- end }}
 {{- if not (or .Values.config.create .Values.config.existingConfigMap) }}
 {{- fail "set config.create, or config.existingConfigMap to a ConfigMap holding dashboard.toml" }}
 {{- end }}
