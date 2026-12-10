@@ -12,7 +12,8 @@ name: prerelease
 #
 # The builds are the release ones, called with the pre-release version:
 # release.yml (dist) uploads into a draft, `<tag>-next`; docker-image.yml (shared
-# with docker.yml) runs only once the binaries are in. Only when both passed does
+# with docker.yml; flusso's image and the dashboard's, under the same tags) runs
+# only once the binaries are in. Only when all passed does
 # `publish` replace the channel's earlier pre-release with the draft, so a failed
 # build leaves the previous one in place, and the next run builds again. The
 # pre-release's tag is created with the workflow token, which starts no workflow,
@@ -119,12 +120,29 @@ jobs:
       sha-tag: false
     secrets: inherit
 
+  # The dashboard image, under the same tags as flusso's (it rides the cli
+  # train, as in docker.yml).
+  dashboard:
+    needs: [plan, binaries]
+    uses: ./.github/workflows/docker-image.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      version: ${{ needs.plan.outputs.version }}
+      tags: ${{ needs.plan.outputs.docker_tags }}
+      target: dashboard
+      image: flusso-dashboard
+      environment: prerelease
+      sha-tag: false
+    secrets: inherit
+
   # Every build passed: the earlier pre-releases of this channel go, and the
   # draft becomes the pre-release under its tag, made at this commit. Only the
   # moment between the two steps has no pre-release.
   publish:
     name: publish the pre-release
-    needs: [plan, binaries, docker]
+    needs: [plan, binaries, docker, dashboard]
     runs-on: ubuntu-latest
     permissions:
       contents: write

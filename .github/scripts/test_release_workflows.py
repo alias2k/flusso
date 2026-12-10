@@ -57,6 +57,7 @@ CALLS_WITH_SECRETS = {
     ("docker.yml", "image"): "docker-image.yml",
     ("docker.yml", "dashboard"): "docker-image.yml",
     ("prerelease.yml", "docker"): "docker-image.yml",
+    ("prerelease.yml", "dashboard"): "docker-image.yml",
 }
 SECRET_HOMES = {
     "CARGO_REGISTRY_TOKEN": {(SHARED, "publish")},
