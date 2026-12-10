@@ -132,7 +132,7 @@ design-i18n:
 # flusso (start it with `just run` in another terminal: public 9464, private 9465). The config is
 # apps/dashboard/dashboard.example.toml; the built page (apps/dashboard/dist) is never committed.
 dashboard:
-    npm install
+    npm ci
     npm run build -w apps/dashboard/frontend
     cargo run -p flusso-dashboard -- --config apps/dashboard/dashboard.example.toml
 
