@@ -17,7 +17,7 @@ export function InstancePage({ monitor, name }: { monitor: Monitor; name: string
     <div className="p-4 lg:p-6">
       <h1 className="sr-only">{t("page.title", { name })}</h1>
       <PageGrid>
-        <HeaderStrip name={name} view={view} />
+        <HeaderStrip view={view} />
         <ProblemList problems={view.health.problems} />
         <Charts view={view} />
         <Matrix name={name} view={view} />

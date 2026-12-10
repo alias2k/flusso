@@ -1,17 +1,22 @@
 // Italian catalog. Same keys as the English base; any missing key falls back to English.
 export const it: Record<string, string> = {
   // app
-  "app.title": "dashboard di flusso",
   "app.loading": "Caricamento delle istanze…",
   "app.loadFailed": "Impossibile leggere l'elenco delle istanze: {error}",
   "app.retry": "Riprova",
   "app.noInstances": "Nessuna istanza configurata. Aggiungi un [[instance]] al file di configurazione della dashboard.",
   "page.title": "{name}",
 
-  // rail
-  "rail.instances": "Istanze",
-  "rail.toggleTheme": "Passa dal tema scuro a quello chiaro",
-  "rail.language": "Lingua",
+  // the header bar and its instance menu
+  "bar.toggleTheme": "Passa dal tema scuro a quello chiaro",
+  "bar.language": "Lingua",
+  "bar.others": "{count, plural, one {# altra ha problemi} other {# altre hanno problemi}}",
+  "menu.title": "Istanze",
+  "menu.open": "Cambia istanza",
+  "menu.redAndAmber": "{red, plural, one {# rosso} other {# rossi}}, {amber, plural, one {# giallo} other {# gialli}}",
+  "menu.red": "{red, plural, one {# rosso} other {# rossi}}",
+  "menu.amber": "{amber, plural, one {# giallo} other {# gialli}}",
+  "menu.noProblems": "Nessun problema",
 
   // health levels
   "level.red": "Non in salute",

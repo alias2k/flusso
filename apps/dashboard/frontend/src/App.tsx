@@ -1,7 +1,7 @@
 import { type ReactNode, useCallback, useEffect, useState } from "react";
 import { Button } from "@flusso/ui/components/button";
-import { Rail } from "./components/Rail";
 import { InstancePage } from "./components/InstancePage";
+import { TopBar } from "./components/TopBar";
 import { useT } from "./i18n";
 import { Monitor } from "./monitor";
 import { replaceRoute, useRoute } from "./route";
@@ -60,9 +60,9 @@ function Dashboard({ names }: { names: string[] }) {
   }, [monitor]);
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden bg-background text-foreground md:flex-row">
-      <Rail monitor={monitor} names={names} selected={selected} />
-      <main className="min-h-0 min-w-0 flex-1 overflow-y-auto">
+    <div className="flex h-dvh flex-col overflow-hidden bg-background text-foreground">
+      <TopBar monitor={monitor} names={names} selected={selected} />
+      <main className="min-h-0 flex-1 overflow-y-auto">
         <InstancePage key={selected} monitor={monitor} name={selected} />
       </main>
     </div>

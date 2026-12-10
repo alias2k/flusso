@@ -7,14 +7,13 @@ import { lsnBytes } from "../model/lsn";
 import { LEVEL_KEY, phaseShown } from "../model/health";
 import { levelCounts } from "../model/groups";
 import { Figure } from "./Figure";
-import { HealthDot } from "./HealthDot";
 import { span } from "./grid";
 
-/// Who the instance is and where it stands: health, its problems counted per level (the problems
+/// Where the instance stands: health, its problems counted per level (the problems
 /// list below has them), phase, process, slot, and positions, each figure on the page's column
 /// lines (a subgrid of `PageGrid`). While the instance doesn't answer, the last answer is shown,
 /// marked as such.
-export function HeaderStrip({ name, view }: { name: string; view: InstanceView }) {
+export function HeaderStrip({ view }: { view: InstanceView }) {
   const { t, lang } = useT();
   const { poll, health } = view;
   const samples = view.window.samples();
@@ -38,9 +37,7 @@ export function HeaderStrip({ name, view }: { name: string; view: InstanceView }
       className={cn(span("full"), "grid grid-cols-subgrid rounded-lg border border-border bg-card py-4")}
     >
       <div className="col-span-full flex flex-wrap items-center gap-x-3 gap-y-1 px-4">
-        <HealthDot level={health.level} className="size-3" />
-        <span className="text-lg font-semibold">{name}</span>
-        <span className="text-sm text-muted-foreground">{t(LEVEL_KEY[health.level])}</span>
+        <span className="text-lg font-semibold">{t(LEVEL_KEY[health.level])}</span>
         {stale && last && (
           <span className="text-xs text-warn">
             {t("header.lastAnswer", { time: new Date(last.wall).toLocaleTimeString(lang) })}

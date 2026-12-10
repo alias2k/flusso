@@ -1,5 +1,6 @@
 // One instance's health: red, amber or green, and every problem behind it, from its latest poll
-// and the rolling window's latest series. The rail's dot, the header and the problems list all
+// and the rolling window's latest series. The header's and the menu's dots, the summary and the problems list
+// all
 // read this one function, so each problem has one level wherever it is shown.
 //
 // - red: the instance doesn't answer, or its answer can't be read; the phase is `stopped`; a sink

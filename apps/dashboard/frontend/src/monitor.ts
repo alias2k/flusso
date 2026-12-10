@@ -17,8 +17,8 @@
 // A loop outlives any answer: one that isn't a `/status` document as flusso writes it shows as
 // `unreadable`, and the next poll is scheduled as usual.
 
-import { useSyncExternalStore } from "react";
-import { health, type Health } from "./model/health.ts";
+import { useCallback, useSyncExternalStore } from "react";
+import { health, type Health, type Level } from "./model/health.ts";
 import { parseFlushDurations, type MetricsPoll } from "./model/metrics.ts";
 import { readStatus } from "./model/read.ts";
 import type { Poll } from "./model/status.ts";
@@ -249,4 +249,31 @@ export function useInstance(monitor: Monitor, name: string): InstanceView | unde
     (listener) => monitor.subscribe(name, listener),
     () => monitor.view(name),
   );
+}
+
+/// One instance's health level, re-rendering the caller only when that level changes.
+export function useLevel(monitor: Monitor, name: string): Level {
+  return useSyncExternalStore(
+    (listener) => monitor.subscribe(name, listener),
+    () => levelOf(monitor, name),
+  );
+}
+
+/// Several instances' health levels, in `names`' order, re-rendering the caller only when one of
+/// them changes. `names` keeps its identity between renders, or every render subscribes again.
+export function useLevels(monitor: Monitor, names: readonly string[]): Level[] {
+  const subscribe = useCallback(
+    (listener: () => void) => {
+      const leave = names.map((name) => monitor.subscribe(name, listener));
+      return () => leave.forEach((unsubscribe) => unsubscribe());
+    },
+    [monitor, names],
+  );
+  // One string, so that two reads of the same levels compare equal.
+  const levels = useSyncExternalStore(subscribe, () => names.map((name) => levelOf(monitor, name)).join(" "));
+  return levels.split(" ") as Level[];
+}
+
+function levelOf(monitor: Monitor, name: string): Level {
+  return monitor.view(name)?.health.level ?? "unknown";
 }

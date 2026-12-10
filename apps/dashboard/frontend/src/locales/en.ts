@@ -2,17 +2,22 @@
 // any key missing from them falls back to here.
 export const en: Record<string, string> = {
   // app
-  "app.title": "flusso dashboard",
   "app.loading": "Loading the instances…",
   "app.loadFailed": "Couldn't read the instance list: {error}",
   "app.retry": "Try again",
   "app.noInstances": "No instance is configured. Add an [[instance]] to the dashboard's config file.",
   "page.title": "{name}",
 
-  // rail
-  "rail.instances": "Instances",
-  "rail.toggleTheme": "Switch between dark and light",
-  "rail.language": "Language",
+  // the header bar and its instance menu
+  "bar.toggleTheme": "Switch between dark and light",
+  "bar.language": "Language",
+  "bar.others": "{count, plural, one {# other has problems} other {# others have problems}}",
+  "menu.title": "Instances",
+  "menu.open": "Switch instance",
+  "menu.redAndAmber": "{red} red, {amber} amber",
+  "menu.red": "{red} red",
+  "menu.amber": "{amber} amber",
+  "menu.noProblems": "No problems",
 
   // health levels
   "level.red": "Unhealthy",

@@ -13,8 +13,8 @@ process.exit(
     sources: [src],
     locales: join(src, "locales"),
     // The health problems and their group titles, level names, flusso's state words, units,
-    // chart lines, the exemptions and the operations' errors are looked up by key, not by a literal
+    // chart lines, the exemptions, the operations' errors and the instance menu's rows are looked up by key, not by a literal
     // t("…").
-    indirect: [/["']((?:health|groups|level|phase|lane|unit|chart|state|op|exemption)\.[a-zA-Z]+)["']/g],
+    indirect: [/["']((?:health|groups|level|phase|lane|unit|chart|state|op|exemption|menu)\.[a-zA-Z]+)["']/g],
   }),
 );
