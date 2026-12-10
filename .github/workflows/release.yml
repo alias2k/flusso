@@ -132,7 +132,7 @@ jobs:
         # `dist: command not found`. Re-apply after a `dist generate`.
         shell: bash
         env:
-          INSTALL: "curl --proto '=https' --tlsv1.2 -LsSf https://github.com/axodotdev/cargo-dist/releases/download/v0.32.0/cargo-dist-installer.sh | sh"
+          INSTALL: "curl --proto '=https' --tlsv1.2 -LsSf https://github.com/axodotdev/cargo-dist/releases/download/v0.34.0/cargo-dist-installer.sh | sh"
         run: |
           for attempt in 1 2 3 4 5; do
             if bash -o pipefail -c "$INSTALL"; then

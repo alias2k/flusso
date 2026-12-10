@@ -28,7 +28,7 @@
 # cache reuses the expensive dependency build on every build where Cargo.toml /
 # Cargo.lock are unchanged. (Plain `--mount=type=cache` dirs are NOT exported by
 # the gha cache, so the previous Dockerfile recompiled cold on every release.)
-FROM rust:1-bookworm AS chef
+FROM rust:1-trixie AS chef
 WORKDIR /usr/src/flusso
 RUN cargo install cargo-chef --locked
 
@@ -64,7 +64,7 @@ RUN cargo build --release --locked -p flusso-cli --no-default-features \
 # ---- flusso (the published image's contents) ----
 # Defined here so `demo` can build on it; `runtime`, the last stage, is this
 # image unchanged, so a bare `docker build .` builds it.
-FROM debian:bookworm-slim AS flusso
+FROM debian:trixie-slim AS flusso
 
 # ca-certificates: the OS trust store, read for an `https://` OTLP endpoint (the
 # OpenSearch sink carries its own root bundle); a non-root system user to run as.
@@ -118,7 +118,7 @@ COPY --from=demo-lock /flusso.lock /app/flusso.lock
 # ---- dashboard page (the React SPA, built from the root npm workspace) ----
 # `npm ci` needs every workspace's package.json beside the lock, the designer's
 # included; only the shared UI package and the dashboard's frontend are built.
-FROM node:22-bookworm-slim AS dashboard-page
+FROM node:26-trixie-slim AS dashboard-page
 WORKDIR /usr/src/flusso
 COPY package.json package-lock.json ./
 COPY packages/ packages/
@@ -136,7 +136,7 @@ RUN cargo build --release --locked -p flusso-dashboard \
 # Distroless: no shell, no package manager. The binary verifies `https://`
 # instances against its own root bundle plus the config's `ca_file`, so the
 # image needs no OS trust store.
-FROM gcr.io/distroless/cc-debian12:nonroot AS dashboard
+FROM gcr.io/distroless/cc-debian13:nonroot AS dashboard
 
 COPY --from=dashboard-builder /usr/local/bin/flusso-dashboard /usr/local/bin/flusso-dashboard
 COPY --from=dashboard-page /usr/src/flusso/apps/dashboard/dist /app/dist

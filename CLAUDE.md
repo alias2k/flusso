@@ -686,7 +686,7 @@ It also defines a `demo` target that extends that `flusso` stage with the repo's
 demo compose builds. A **`dashboard` target** is the dashboard image (`alias2k/flusso-dashboard`):
 a Node stage runs `npm ci` over the root workspace and builds `apps/dashboard/frontend`, a Rust
 stage builds `-p flusso-dashboard` on the same cooked dependency layer (`cooked`), and a distroless
-`cc-debian12:nonroot` runtime holds the binary plus `/app/dist`, its config mounted at
+`cc-debian13:nonroot` runtime holds the binary plus `/app/dist`, its config mounted at
 `/config/dashboard.toml`, or none and one instance from variables (issue #592) (`FLUSSO_DASHBOARD_LISTEN=0.0.0.0:8080`/`_ASSETS=/app/dist` set in the image,
 so a file's `listen`/`assets` are overridden). `docker.yml` pushes it beside `flusso` on the same
 `flusso-cli-v*` tags (docker-image.yml's `target`/`image` inputs; the digest artifacts and gha cache
@@ -4357,7 +4357,7 @@ Two CI guards in the `designer-frontend` job enforce this and will fail the buil
   `ubuntu-22.04`, Python 3.10; the scripts need 3.11 and say so at start), which
   `test_workflow_python.py` checks step by step for every workflow (a setup-python after the step,
   an inline import, a local composite action); its `binaries uploaded` job fails a run whose release
-  lacks an archive for a target dist planned (`release_groups.py binaries-check`) (issue #532: dist 0.32's `macos-14` default was retired, the leg
+  lacks an archive for a target dist planned (`release_groups.py binaries-check`) (issue #532: dist's `macos-14` default was retired, the leg
   cancelled, `host` skipped, no assets since 0.15.1; `dist-workspace.toml`'s
   `[dist.github-custom-runners]` sets `macos-15`/`macos-15-intel`), and its `workflow_dispatch` (`tag`)
   attaches binaries to an existing release. A libs fix reaches the docker/dist binaries only via a
