@@ -7,8 +7,9 @@
 // - flush latency: p50 and p99 per sink, from the flush-duration histogram's deltas.
 //
 // A rate is read between two consecutive samples of one series only, a percentile between two
-// consecutive `/metrics` answers of one series, so a restart never gives a negative rate. Between two series the axis gets an extra point where
-// every line is `null`, so no line joins two runs of flusso.
+// consecutive `/metrics` answers of one series, so a restart never gives a negative rate. Between
+// two series the axis gets an extra point where every line is `null`, so no line joins two runs of
+// flusso.
 //
 // The axis is in seconds since the epoch for the labels, but spaced by the monotonic clock: each
 // point sits as far before the newest one's wall time as its `at` sits before the newest `at`.
