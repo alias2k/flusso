@@ -1,0 +1,39 @@
+[package]
+name = "flusso-dashboard"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "flusso dashboard server: serves the dashboard's page and passes its calls through to the HTTP surfaces of several flusso instances, holding no credentials."
+# Deployed as its own image, never installed from crates.io.
+publish = false
+
+[lib]
+name = "dashboard"
+
+[[bin]]
+name = "flusso-dashboard"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+axum.workspace = true
+clap.workspace = true
+# `stream`: an upstream body is streamed through, not buffered.
+reqwest = { workspace = true, features = ["rustls", "stream"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal"] }
+toml.workspace = true
+tower-http = { workspace = true, features = ["fs"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+webpki-root-certs.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["time"] }
