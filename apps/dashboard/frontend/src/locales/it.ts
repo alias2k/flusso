@@ -91,7 +91,7 @@ export const it: Record<string, string> = {
   "problem.notAnObject": "La risposta non è un oggetto JSON.",
   "problem.unreadableField": "{field} non è come lo scrive flusso.",
   "problem.downSince": "Fermo dalle {time}",
-  "problem.retryAt": "Riprova alle {time}",
+  "problem.retryAt": "Previsto alle {time}",
   "problem.lastError": "Ultimo errore del motore",
   "problem.quarantinedNote": 'Scartati con on_error = "skip".',
   "problem.stalled": "niente scritto da {duration}",

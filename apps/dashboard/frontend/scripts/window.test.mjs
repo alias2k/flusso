@@ -148,3 +148,12 @@ test("dropping the newest sample takes back the series it started", () => {
     [0, 10_000],
   );
 });
+
+test("a counter that went down is a restart, even with the same pid and a grown uptime", () => {
+  const before = status({ uptime_seconds: 100, changes_captured: 5000, documents_built: 6000, errors: 2 });
+  for (const field of ["changes_captured", "documents_built", "errors"]) {
+    const after = { ...before, uptime_seconds: 3700, [field]: 0 };
+    assert.equal(breaks(before, after, 2), true, field);
+  }
+  assert.equal(breaks(before, { ...before, uptime_seconds: 102 }, 2), false);
+});

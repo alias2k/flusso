@@ -36,14 +36,19 @@ export interface Sample {
 export const UPTIME_SLACK_SECONDS = 10;
 
 /// Whether `next`, polled `elapsedSeconds` after `prev`, comes from another run of flusso: a new
-/// `pid`, an uptime that went down, or one that didn't grow with the time between them. The last
-/// catches a restart during a gap in the samples (a hidden tab, an instance that didn't answer),
-/// where the new run's uptime can already exceed the last one seen.
+/// `pid`, an uptime that went down, one that didn't grow with the time between them, or a counter
+/// that only grows within a run going down. The uptime test catches a restart during a gap in the
+/// samples (a hidden tab, an instance that didn't answer), where the new run's uptime can already
+/// exceed the last one seen; the counters catch one the monotonic clock slept through (a suspended
+/// laptop), when the new run keeps its pid, as pid 1 in a container does.
 export function breaks(prev: Status, next: Status, elapsedSeconds: number): boolean {
   return (
     next.pid !== prev.pid ||
     next.uptime_seconds < prev.uptime_seconds ||
-    next.uptime_seconds < prev.uptime_seconds + elapsedSeconds - UPTIME_SLACK_SECONDS
+    next.uptime_seconds < prev.uptime_seconds + elapsedSeconds - UPTIME_SLACK_SECONDS ||
+    next.changes_captured < prev.changes_captured ||
+    next.documents_built < prev.documents_built ||
+    next.errors < prev.errors
   );
 }
 

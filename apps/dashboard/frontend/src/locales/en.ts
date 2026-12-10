@@ -90,7 +90,7 @@ export const en: Record<string, string> = {
   "problem.notAnObject": "The answer isn't a JSON object.",
   "problem.unreadableField": "{field} isn't as flusso writes it.",
   "problem.downSince": "Down since {time}",
-  "problem.retryAt": "Retries at {time}",
+  "problem.retryAt": "Due at {time}",
   "problem.lastError": "Last engine error",
   "problem.quarantinedNote": 'Dropped under on_error = "skip".',
   "problem.stalled": "nothing written for {duration}",
