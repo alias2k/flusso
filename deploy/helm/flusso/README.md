@@ -44,6 +44,36 @@ secrets:
     FLUSSO_ADMIN_PASSWORD: change-me
 ```
 
+## The private surface in the cluster
+
+The private surface (`/indexes`, reindex, reattach) listens on `127.0.0.1` in the pod, so only `kubectl port-forward` reaches it. To let the [flusso-dashboard chart](../flusso-dashboard/README.md) run reindex and reattach, put the admin password in a Secret you manage, then:
+
+```yaml
+http:
+  privateInCluster: true   # bind it to 0.0.0.0 in the pod
+service:
+  private:
+    enabled: true          # Service `<fullname>-private` on port 9465
+secrets:
+  existingSecret: flusso-secrets   # holds FLUSSO_ADMIN_PASSWORD
+```
+
+`<fullname>` is the release name, with `-flusso` appended unless the release name already contains it (or `fullnameOverride`).
+
+The chart refuses `http.privateInCluster` until it knows the private surface won't answer to the default `admin`/`flusso`:
+
+It judges the first place flusso reads the password from, in flusso's own order:
+
+- `--admin-password` in `run.extraArgs`, if given, decides: empty or `flusso` is refused.
+- Otherwise `env.FLUSSO_ADMIN_PASSWORD`, if set, decides (Kubernetes takes `env` over `envFrom`).
+- Otherwise, when the chart creates the Secret (`secrets.create`, no `secrets.existingSecret`) and `secrets.data` holds `FLUSSO_ADMIN_PASSWORD`, that value decides, even beside an `envFrom` source that might replace it.
+- Otherwise a Secret the chart can't read is trusted: `secrets.existingSecret`, or any `envFrom` source. Make sure it holds `FLUSSO_ADMIN_PASSWORD`; the pod logs a warning when it runs on the default.
+- Otherwise the chart refuses: nothing sets a password.
+
+Prefer `secrets.existingSecret`: a password in `secrets.data` or `env` sits in plain text in your values file and in the release Helm stores.
+
+The chart also refuses `service.private.enabled` without `http.privateInCluster`. The private Service is separate from the public one, so a NetworkPolicy can admit only the dashboard to it.
+
 ## Stopping
 
 A pod stop is a graceful drain: flusso lands what is in flight, confirms it to Postgres, then exits, within `run.shutdownTimeoutSecs` (30 s). The pod's `terminationGracePeriodSeconds` is 45 s so Kubernetes doesn't kill the drain; raise both together, the grace period always above the timeout (the chart refuses otherwise). What a stop does is in the manual's [Stopping](https://alias2k.github.io/flusso/reference/cli.html#stopping).

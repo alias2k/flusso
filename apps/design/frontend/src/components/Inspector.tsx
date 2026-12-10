@@ -36,8 +36,8 @@ import { effectiveTable, fieldAtPath, joinOf, nodeFields, pathLabels } from "../
 import { useDesign } from "../state";
 import { LABEL } from "../styles";
 import { drasticTypeChange, typeClass } from "../theme";
-import { Button } from "@/components/ui/button";
-import { cn } from "@/lib/utils";
+import { Button } from "@flusso/ui/components/button";
+import { cn } from "@flusso/ui/cn";
 import { Hint } from "./Hint";
 import { settleNameDraft, useNameDraft } from "./nameDraft";
 import { useFieldNameRefusal, useRenameProblemText } from "./nameRefusal";
@@ -154,7 +154,7 @@ function HeaderActions() {
             <Button
               variant="ghost"
               size="icon-sm"
-              className="text-destructive hover:bg-destructive/10 hover:text-destructive"
+              className="text-destructive hover:bg-danger-surface hover:text-destructive"
               aria-label={t("inspector.delete")}
               onClick={remove}
             >
@@ -303,7 +303,7 @@ function ColumnsInspector({ path, names }: { path: number[]; names: string[] }) 
             key={n}
             className={cn(
               "rounded border px-1.5 py-0.5 font-mono text-2xs",
-              present.has(n) ? "border-primary/40 text-primary" : "border-border text-muted-foreground",
+              present.has(n) ? "border-accent-border text-primary" : "border-border text-muted-foreground",
             )}
           >
             {n}
@@ -747,7 +747,7 @@ function NameField({ field }: { field: Field; set: (f: Field) => void }) {
           onBlur={draft.blur}
         />
         {reason && (
-          <p className="error-hint pointer-events-none absolute right-0 bottom-full left-0 z-20 mb-0.5 rounded border border-destructive/40 bg-background px-1.5 py-0.5 text-xs text-destructive shadow">
+          <p className="error-hint pointer-events-none absolute right-0 bottom-full left-0 z-20 mb-0.5 rounded border border-danger-border bg-background px-1.5 py-0.5 text-xs text-destructive shadow">
             {reason}
           </p>
         )}
@@ -765,7 +765,7 @@ function NameField({ field }: { field: Field; set: (f: Field) => void }) {
             type="button"
             key={n}
             className={cn(
-              "rchip shrink-0 cursor-pointer rounded-full border border-primary/30 bg-primary/15 px-2 py-px font-mono text-2xs text-primary hover:bg-primary/20",
+              "rchip shrink-0 cursor-pointer rounded-full border border-accent-border bg-accent-surface px-2 py-px font-mono text-2xs text-primary hover:bg-accent-surface-strong hover:text-accent-on-surface",
               current && "invisible",
             )}
             aria-hidden={current ? true : undefined}
@@ -1087,7 +1087,7 @@ function SourceColumn({
       <span className="font-mono text-xs text-foreground">{name}</span>
       {sqlType && <span className={`${tag} ${sqlFamily}`}>{sqlType}</span>}
       {srcNullable === false && (
-        <span className={`${tag} border-primary/40 text-primary`}>{t("inspector.colNotNull")}</span>
+        <span className={`${tag} border-accent-border text-primary`}>{t("inspector.colNotNull")}</span>
       )}
       {srcNullable === true && <span className={`${tag} text-muted-foreground`}>{t("inspector.colNullable")}</span>}
     </div>

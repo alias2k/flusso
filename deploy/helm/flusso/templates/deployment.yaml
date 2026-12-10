@@ -4,6 +4,52 @@
 {{- if le (int .Values.terminationGracePeriodSeconds) (int .Values.run.shutdownTimeoutSecs) }}
 {{- fail "terminationGracePeriodSeconds must exceed run.shutdownTimeoutSecs, or Kubernetes kills flusso mid-drain" }}
 {{- end }}
+{{- if and .Values.service.private.enabled (not .Values.http.privateInCluster) }}
+{{- fail "service.private.enabled needs http.privateInCluster: the private surface is bound to 127.0.0.1 in the pod otherwise" }}
+{{- end }}
+{{- if .Values.http.privateInCluster }}
+{{- /* What flusso reads, first to last: `--admin-password` in run.extraArgs, then `env`, then `envFrom` (a later source over an earlier one: the chart's secret comes first, `.Values.envFrom` after it). A value the chart can see is judged even when a later source could replace it; a source whose contents the chart can't see is trusted. */ -}}
+{{- $env := .Values.env | default dict }}
+{{- $data := .Values.secrets.data | default dict }}
+{{- $args := .Values.run.extraArgs | default list }}
+{{- $chartSecret := and .Values.secrets.create (not .Values.secrets.existingSecret) }}
+{{- $seen := "" }}
+{{- $where := "" }}
+{{- range $i, $arg := $args }}
+{{- $arg = toString $arg }}
+{{- if hasPrefix "--admin-password=" $arg }}
+{{- $seen = trimPrefix "--admin-password=" $arg }}
+{{- $where = "run.extraArgs --admin-password" }}
+{{- else if and (eq $arg "--admin-password") (lt (add1 $i) (len $args)) }}
+{{- $next := index $args (add1 $i) }}
+{{- $seen = ternary "" (toString $next) (kindIs "invalid" $next) }}
+{{- $where = "run.extraArgs --admin-password" }}
+{{- end }}
+{{- end }}
+{{- if $where }}
+{{- else if hasKey $env "FLUSSO_ADMIN_PASSWORD" }}
+{{- $value := get $env "FLUSSO_ADMIN_PASSWORD" }}
+{{- $seen = ternary "" (toString $value) (kindIs "invalid" $value) }}
+{{- $where = "env.FLUSSO_ADMIN_PASSWORD" }}
+{{- else if and $chartSecret (hasKey $data "FLUSSO_ADMIN_PASSWORD") }}
+{{- $value := get $data "FLUSSO_ADMIN_PASSWORD" }}
+{{- $seen = ternary "" (toString $value) (kindIs "invalid" $value) }}
+{{- $where = "secrets.data.FLUSSO_ADMIN_PASSWORD" }}
+{{- else if or .Values.envFrom .Values.secrets.existingSecret }}
+{{- $seen = "trusted" }}
+{{- end }}
+{{- if eq $seen "" }}
+{{- if $where }}
+{{- fail (printf "http.privateInCluster needs an admin password: %s is empty" $where) }}
+{{- else if .Values.secrets.create }}
+{{- fail "http.privateInCluster needs an admin password: secrets.create is set but secrets.data has no FLUSSO_ADMIN_PASSWORD, so the private surface would answer to admin/flusso. Set it in secrets.existingSecret (recommended) or secrets.data" }}
+{{- else }}
+{{- fail "http.privateInCluster needs an admin password: none of secrets.existingSecret, secrets.create or env sets FLUSSO_ADMIN_PASSWORD, so the private surface would answer to admin/flusso. Put it in a Secret named by secrets.existingSecret (recommended)" }}
+{{- end }}
+{{- else if eq $seen "flusso" }}
+{{- fail (printf "http.privateInCluster needs an admin password other than the default: %s is \"flusso\"" $where) }}
+{{- end }}
+{{- end }}
 {{- $useConfig := or .Values.config.create .Values.config.existingConfigMap -}}
 apiVersion: apps/v1
 kind: Deployment
@@ -53,10 +99,11 @@ spec:
             - run
             - --public-address
             - "0.0.0.0:{{ .Values.http.port }}"
-            # Private control surface on localhost only (reach via port-forward);
-            # set FLUSSO_ADMIN_PASSWORD via `secrets` before relying on it.
+            # Private control surface: localhost only (reach via port-forward)
+            # unless http.privateInCluster; set FLUSSO_ADMIN_PASSWORD via
+            # `secrets` before relying on it.
             - --private-address
-            - "127.0.0.1:{{ .Values.http.privatePort }}"
+            - "{{ if .Values.http.privateInCluster }}0.0.0.0{{ else }}127.0.0.1{{ end }}:{{ .Values.http.privatePort }}"
             {{- if $useConfig }}
             - --config
             - "{{ .Values.config.mountPath }}/flusso.toml"
@@ -89,6 +136,11 @@ spec:
             - name: http
               containerPort: {{ .Values.http.port }}
               protocol: TCP
+            {{- if .Values.http.privateInCluster }}
+            - name: private
+              containerPort: {{ .Values.http.privatePort }}
+              protocol: TCP
+            {{- end }}
           {{- with .Values.env }}
           env:
             {{- range $k, $v := . }}

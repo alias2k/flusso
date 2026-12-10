@@ -23,7 +23,9 @@ these files, a copy that fails, any other event or an unreadable diff runs every
 2. a `Cargo.toml` or `Cargo.lock` in which only members' versions moved (`versions_only`): no
    crate; the lock check runs;
 3. a workspace crate: the longest member directory holding the file (its README included: it is
-   compiled in as doctests), except a `CHANGELOG.md`, which the bump pull request writes and nothing reads;
+   compiled in as doctests), except a `CHANGELOG.md`, which the bump pull request writes and nothing reads,
+   and a file `NOTHING_RUST` lists (the dashboard's frontend, inside its crate's directory, which the crate
+   serves from disk once built and never compiles or tests);
 4. `RUST_READS`: a file outside the crates a crate's tests or build read, which affects that crate
    (`test_change_class.py` finds such reads in Rust string literals and in config files naming
    `../` paths; anything else, as the query derive's walk up to `flusso.toml`, is listed by hand);
@@ -45,8 +47,8 @@ resolved through `[workspace.dependencies]`).
 crates, which `test-parts.py` scopes the parts to) runs on any affected crate or selected test;
 `other-platforms` on `flusso-cli`; `fuzz` on `flusso-source-postgres` (its `fuzz/` tree is in that
 crate's directory), both through non-dev dependencies only; `bench` on a crate with an in-process bench or a bench script; `scenarios` on
-`flusso-cli` or `flusso-bench`, or a script of that job; `designer`, `manual`, `scripts` and
-`alerts` on their path rules (`PATH_JOBS`) or a script of their job. `lock_check` (`cargo metadata
+`flusso-cli` or `flusso-bench`, or a script of that job; `designer`, `dashboard`, `manual`, `scripts`
+and `alerts` on their path rules (`PATH_JOBS`) or a script of their job. `lock_check` (`cargo metadata
 --locked`) is set whenever a `Cargo.toml` or `Cargo.lock` changed. The `Release` workflow's
 `plan` job keeps its own `paths:` filter (gating dist's generated job by step would leave the
 outputs its downstream conditions read empty).
@@ -206,15 +208,48 @@ NOTHING_RUST = (
     "dev/README.md",
     "dev/grafana/**",
     "dev/prometheus/**",  # the alerts job's
+    "dev/dashboard/**",  # the compose stack's dashboard config
     "dev/changes.sql",  # `just` recipes and the compose stack's init, no crate reads them
     "dev/load.sql",
     "dev/postgres/init/**",  # beyond RUST_READS
+    # The npm workspace beside the designer and dashboard frontends: those two jobs' (PATH_JOBS); the
+    # designer's crate embeds only the built dist.
+    "packages/**",
+    "package.json",
+    "package-lock.json",
+    "eslint.config.js",
+    ".prettierrc.json",
+    ".prettierignore",
+    # The dashboard's page: its crate serves the built `dist` from disk and reads no source; the
+    # dashboard job's (PATH_JOBS).
+    "apps/dashboard/frontend/**",
 )
 
 # Jobs a path starts on its own, beyond the crates it affects.
 PATH_JOBS = {
-    # The SPA job builds from the frontend (npm files included) and compares the committed dist.
-    "designer": ("apps/design/frontend/**", "apps/design/dist/**"),
+    # The SPA job builds from the npm workspace (the frontend, the shared UI package, the root npm
+    # files) and compares the committed dist.
+    "designer": (
+        "apps/design/frontend/**",
+        "apps/design/dist/**",
+        "packages/**",
+        "package.json",
+        "package-lock.json",
+        "eslint.config.js",
+        ".prettierrc.json",
+        ".prettierignore",
+    ),
+    # The dashboard SPA job lints, tests and builds the dashboard frontend over the shared UI package
+    # and the root npm files. Its built page is never committed, so no `dist` rule.
+    "dashboard": (
+        "apps/dashboard/frontend/**",
+        "packages/**",
+        "package.json",
+        "package-lock.json",
+        "eslint.config.js",
+        ".prettierrc.json",
+        ".prettierignore",
+    ),
     # What the manual job's link check greps for deep links into the manual.
     "manual": ("docs/**", "**.md", "**.rs", "**.toml", "**.yml", "**.yaml"),
     "scripts": (
@@ -228,8 +263,8 @@ PATH_JOBS = {
         "deploy/**",
         "dev/prometheus/**",
     ),
-    # What the alerts job's check mounts: the chart and the dev Prometheus config.
-    "alerts": ("deploy/helm/flusso/**", "dev/prometheus/**"),
+    # What the alerts job's check mounts: the two charts and the dev Prometheus config.
+    "alerts": ("deploy/helm/flusso/**", "deploy/helm/flusso-dashboard/**", "dev/prometheus/**"),
 }
 
 # Jobs that run on an affected crate. A job that builds no tests follows normal and build
@@ -249,6 +284,7 @@ WORKFLOW_JOBS = {
     ("ci.yml", "fuzz"): "fuzz",
     ("ci.yml", "other-platforms"): "other-platforms",
     ("ci.yml", "designer-frontend"): "designer",
+    ("ci.yml", "dashboard-frontend"): "dashboard",
     ("ci.yml", "docs"): "manual",
     ("ci.yml", "scripts"): "scripts",
     ("ci.yml", "alerts"): "alerts",
@@ -274,11 +310,12 @@ SKIPPED = {
     " the nextest run (unit, integration, Postgres/OpenSearch e2e), workspace doctests and doc links",
     "fuzz": "the 60 s pgoutput fuzz run",
     "designer": "npm ci, format, lint, i18n, frontend tests, the SPA build and its drift check",
+    "dashboard": "npm ci, the dashboard frontend's format, lint, i18n, tests, type check and build",
     "bench": "the in-process A/B against the base",
     "other-platforms": "the CLI check on this platform",
     "manual": "the book build, its link check and the repo's deep links into it",
     "scripts": "the CI scripts' unit tests",
-    "alerts": "promtool over the alert rules, helm lint and the chart's rendered rules",
+    "alerts": "promtool over the alert rules, helm lint of both charts and the flusso chart's rendered rules",
     "scenarios": "the scenarios, the component benches and their history point",
 }
 JOBS = tuple(SKIPPED)
@@ -630,7 +667,7 @@ class Placer:
             return Place("steers every build or run", everything=True)
         if "*" in self.script_jobs(path):
             return Place("a script a Rust job runs", everything=True)
-        crate = self.workspace.crate_of(path)
+        crate = None if any_match(path, NOTHING_RUST) else self.workspace.crate_of(path)
         if is_manifest(path) and (path in MANIFESTS or crate is not None):
             members = set(self.workspace.members)
             head = (self.root / path).read_bytes() if (self.root / path).is_file() else None

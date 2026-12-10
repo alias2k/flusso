@@ -15,10 +15,17 @@ import { kindColorClass, typeClass } from "../theme";
 import { Hint } from "./Hint";
 import { Icon } from "./Icon";
 import { Select, Text } from "./widgets";
-import { Checkbox } from "@/components/ui/checkbox";
-import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { cn } from "@/lib/utils";
+import { Checkbox } from "@flusso/ui/components/checkbox";
+import {
+  Command,
+  CommandEmpty,
+  CommandGroup,
+  CommandInput,
+  CommandItem,
+  CommandList,
+} from "@flusso/ui/components/command";
+import { Popover, PopoverContent, PopoverTrigger } from "@flusso/ui/components/popover";
+import { cn } from "@flusso/ui/cn";
 import { sqlName, trimmed } from "../model/names";
 import { siblingNames } from "../model/selection";
 import { keepsNameDraft, settleNameDraft, useNameDraft } from "./nameDraft";
@@ -301,7 +308,7 @@ export function DocNodeView({ data, selected }: NodeProps) {
           {node.leaves.length > 0 ? ` · ${t("node.fields", { n: node.leaves.length })}` : ""}
         </div>
         {renameRefused && (
-          <div className="rename-refused pointer-events-none absolute top-full right-0 left-0 z-20 rounded-b border border-destructive/40 bg-background px-2 py-1 text-2xs text-destructive shadow">
+          <div className="rename-refused pointer-events-none absolute top-full right-0 left-0 z-20 rounded-b border border-danger-border bg-background px-2 py-1 text-2xs text-destructive shadow">
             {renameRefused}
           </div>
         )}
@@ -441,7 +448,7 @@ export function DocNodeView({ data, selected }: NodeProps) {
                   const leafSelected = rowsSelected.includes(l.name) || fieldSelected(l.index);
                   return (
                     <div
-                      className={`col-row special${leafSelected ? " sel" : ""}${diag ? ` diag-${diag.severity}` : ""}${scriptErrors.length ? " diag-error" : ""}${incomplete ? " diag-warning" : ""}${hidden ? " opacity-60" : ""}`}
+                      className={`col-row special${leafSelected ? " sel" : ""}${diag ? ` diag-${diag.severity}` : ""}${scriptErrors.length ? " diag-error" : ""}${incomplete ? " diag-warning" : ""}${hidden ? " opacity-60" : ""}`} // colours: state fade
                       key={`x${l.index}`}
                       title={rowTitle}
                       onPointerDown={rowPointerDown}
@@ -652,11 +659,11 @@ function FieldMenu({ onPick }: { onPick: (k: string) => void }) {
       sections={[section(t("node.fieldGroup"), FIELD_KINDS), section(t("node.aggGroup"), AGG_KINDS)]}
       trigger={
         <button
-          className="add-menu flex h-8 flex-1 cursor-pointer items-center justify-between gap-2 rounded-md border border-border bg-secondary px-2.5 py-1 text-sm whitespace-nowrap text-muted-foreground transition-colors outline-none hover:border-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50"
+          className="add-menu flex h-8 flex-1 cursor-pointer items-center justify-between gap-2 rounded-md border border-border bg-secondary px-2.5 py-1 text-sm whitespace-nowrap text-muted-foreground transition-colors outline-none hover:border-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-focus"
           title={t("node.addField")}
         >
           {t("node.addField")}
-          <ChevronDownIcon className="size-4 shrink-0 opacity-50" />
+          <ChevronDownIcon className="size-4 shrink-0 text-muted-foreground" />
         </button>
       }
     />

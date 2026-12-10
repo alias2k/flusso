@@ -287,6 +287,8 @@ fn wall_clock(
 #[derive(Debug)]
 pub struct SinkStatus {
     phase: Mutex<SinkPhase>,
+    /// Whether the sink is ever backfilled (`SinkOptions::backfill`).
+    backfill: bool,
     /// The indexes this sink maintains, each as the sink last reported it.
     indexes: Mutex<BTreeMap<IndexName, IndexState>>,
     envelopes_applied: AtomicU64,
@@ -301,6 +303,7 @@ impl SinkStatus {
     fn new(indexes: &[IndexName]) -> Self {
         Self {
             phase: Mutex::new(SinkPhase::Starting),
+            backfill: true,
             indexes: Mutex::new(
                 indexes
                     .iter()
@@ -318,6 +321,7 @@ impl SinkStatus {
     fn snapshot(&self, captured: u64, committed: u64, positions: SinkPositions) -> SinkSnapshot {
         let checkpoints = lock(&self.checkpoints).clone();
         SinkSnapshot {
+            backfill: self.backfill,
             applied_position: positions.applied,
             searchable_position: positions.searchable,
             lanes: positions
@@ -340,6 +344,7 @@ impl SinkStatus {
                             reason: None,
                             rebuilding: None,
                             attaching: false,
+                            seed_blocked: false,
                             gaps: Vec::new(),
                         },
                     )
@@ -397,6 +402,15 @@ impl Status {
             index_states: OnceLock::new(),
             index_failures: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// Mark `sinks` as never backfilled (`backfill = false`): `/status`
+    /// shows each with `backfill: false`.
+    pub fn with_live_only(mut self, sinks: &[SinkName]) -> Self {
+        for (name, sink) in &mut self.sinks {
+            sink.backfill = !sinks.contains(name);
+        }
+        self
     }
 
     /// The indexes the deployment maintains: the enabled ones. Every sink
@@ -1202,6 +1216,7 @@ impl Status {
                         entry.parked_since = Some(rfc3339(view.since));
                         entry.next_probe = view.next_probe.map(rfc3339);
                         entry.reason = Some(view.reason.clone());
+                        entry.seed_blocked = view.seed_blocked;
                     }
                     if view.state == LaneHealthState::Detached {
                         snapshot.detached_lanes.push(lane.index.as_ref().to_owned());
@@ -1605,6 +1620,9 @@ pub struct LastScriptFailure {
 pub struct SinkSnapshot {
     /// Where this sink engine is.
     pub phase: SinkPhase,
+    /// Whether the sink is ever backfilled: `false` for a `backfill = false`
+    /// sink, which takes live changes only.
+    pub backfill: bool,
     pub indexes: BTreeMap<String, IndexState>,
     /// Live changes this sink has landed: each read counts once every lane
     /// of the sink has landed it, or had nothing for it, with every change
@@ -1690,6 +1708,9 @@ pub struct LaneSnapshot {
     /// The lane waits for its attach (a rebuild starting, or a reattach).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub attaching: bool,
+    /// The lane is parked on its seed: the new generation is built and the
+    /// old one can't leave the aliases. Always written.
+    pub seed_blocked: bool,
     /// The changes each reattach accepted as missing (O16), oldest first: a
     /// fence refuses a position inside any of them. Absent while none, and
     /// once a reindex rebuilt the index.
@@ -1802,6 +1823,20 @@ mod tests {
         .with_stalls(Arc::clone(&stalls));
         status.attach_index_states(Arc::clone(&states));
         (status, states, progress, stalls)
+    }
+
+    /// A sink says whether it is ever backfilled: `true` unless the
+    /// deployment marked it live only.
+    #[test]
+    fn each_sink_says_whether_it_is_backfilled() {
+        let status = Status::new([users()], [sink("primary"), sink("audit")], Instant::now())
+            .with_live_only(&[sink("audit")]);
+        let json = serde_json::to_value(status.snapshot()).unwrap();
+        assert_eq!(
+            json["sinks"]["primary"]["backfill"],
+            serde_json::json!(true)
+        );
+        assert_eq!(json["sinks"]["audit"]["backfill"], serde_json::json!(false));
     }
 
     /// Slice 7: every enabled index has an entry; with nothing happening it

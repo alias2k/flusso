@@ -25,8 +25,8 @@ export type SearchTarget =
 export interface SearchDetail {
   /// Ancestor chain shown as a breadcrumb (index ▸ container…).
   crumb?: string[];
-  /// Dot colour for the head (fields, by type/relation family).
-  color?: string;
+  /// Palette hue of the head's dot (fields, by type/relation family), as on `SearchRecord`.
+  hue?: string;
   /// A short label beside the head dot (the relation kind, e.g. `has_many`).
   headKind?: string;
   /// Source side of the type mapping card (`accounts.email · varchar`).
@@ -56,8 +56,10 @@ export interface SearchRecord {
   group?: string;
   /// The index a record belongs to, so on-screen results can rank higher.
   index?: string;
-  /// A CSS colour for the row's leading dot (fields, by type/relation family).
-  color?: string;
+  /// The palette hue of the row's leading dot and kind chip (fields, by type/relation family):
+  /// a token stem such as `k-has_many` or `t-number`, whose `var(--<hue>)` is the colour and
+  /// `var(--<hue>-border)` the chip's border.
+  hue?: string;
   /// The field/relation kind, shown as the row's coloured chip.
   kind?: string;
   /// A keyboard shortcut shown on the row (actions).
@@ -71,10 +73,10 @@ export interface SearchRecord {
 
 const NODE_KINDS = new Set(["object", "belongs_to", "has_one", "has_many", "many_to_many"]);
 
-/// The palette colour for a field, matching the canvas palette: relations by
-/// their kind hue, everything else by its type family.
-function fieldColor(kind: string): string {
-  return NODE_KINDS.has(kind) ? `var(--k-${kind})` : `var(--${typeClass(kind)})`;
+/// The palette hue of a field, matching the canvas palette: relations by their
+/// kind hue, everything else by its type family.
+function fieldHue(kind: string): string {
+  return NODE_KINDS.has(kind) ? `k-${kind}` : typeClass(kind);
 }
 
 /// Project the edited document + catalog into every navigable search record.
@@ -115,11 +117,11 @@ export function buildSearchRecords(doc: Doc, catalog: CatalogResponse | null, t:
           subtitle: `${name} · ${node.kind}`,
           keywords: `${node.kind} ${node.table} ${name}`,
           index: name,
-          color: fieldColor(node.kind),
+          hue: fieldHue(node.kind),
           kind: node.kind,
           detail: {
             crumb,
-            color: fieldColor(node.kind),
+            hue: fieldHue(node.kind),
             headKind: node.kind,
             body: t(`kindHelp.${node.kind}`),
             meta: `${node.table} · ${t("node.fields", { n: node.leaves.length })}`,
@@ -138,11 +140,11 @@ export function buildSearchRecords(doc: Doc, catalog: CatalogResponse | null, t:
           subtitle: `${name} · ${node.table}`,
           keywords: `${leaf.kind} ${leaf.column ?? ""} ${node.table} ${name}`,
           index: name,
-          color: fieldColor(leaf.kind),
+          hue: fieldHue(leaf.kind),
           kind: leaf.kind,
           detail: {
             crumb: [name, ...pathLabels(schema, node.path)],
-            color: fieldColor(leaf.kind),
+            hue: fieldHue(leaf.kind),
             source,
             target: leaf.kind,
             flags: col

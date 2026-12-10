@@ -15,9 +15,16 @@ import {
 import { type Doc, useDesignStore } from "../store/design";
 import { useUiStore } from "../store/ui";
 import { GlowDot } from "./widgets";
-import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
-import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
-import { Kbd } from "@/components/ui/kbd";
+import {
+  Command,
+  CommandEmpty,
+  CommandGroup,
+  CommandInput,
+  CommandItem,
+  CommandList,
+} from "@flusso/ui/components/command";
+import { Dialog, DialogContent, DialogTitle } from "@flusso/ui/components/dialog";
+import { Kbd } from "@flusso/ui/components/kbd";
 
 const CAT_ICON: Partial<Record<SearchCategory, ComponentType<{ className?: string }>>> = {
   action: Zap,
@@ -28,30 +35,29 @@ const CAT_ICON: Partial<Record<SearchCategory, ComponentType<{ className?: strin
   legendType: BookOpen,
 };
 
-const CAT_COLOR: Partial<Record<SearchCategory, string>> = {
-  action: "var(--warn)",
-  index: "var(--k-root)",
-  setting: "var(--slate)",
-  catalog: "var(--accent-2)",
-  legendKind: "var(--k-object)",
-  legendType: "var(--k-object)",
+/// Each category's palette hue: a token stem with a `-tile` and a `-border` step of its own.
+const CAT_HUE: Partial<Record<SearchCategory, string>> = {
+  action: "warn",
+  index: "k-root",
+  setting: "slate",
+  catalog: "accent-2",
+  legendKind: "k-object",
+  legendType: "k-object",
 };
-
-/// A palette colour string → the same colour softened for a border / a tile fill.
-const softBorder = (color: string) => `color-mix(in srgb, ${color} 40%, transparent)`;
-const softFill = (color: string) => `color-mix(in srgb, ${color} 16%, var(--panel-3))`;
 
 /// The tinted category glyph (actions/indexes/settings/tables) or the typed dot
 /// (fields). Shared by the row and the preview head.
 function Glyph({ record }: { record: SearchRecord }) {
-  if (record.color)
-    return <span className="inline-block size-2.5 shrink-0 rounded-full" style={{ background: record.color }} />;
+  if (record.hue)
+    return (
+      <span className="inline-block size-2.5 shrink-0 rounded-full" style={{ background: `var(--${record.hue})` }} />
+    );
   const Icon = CAT_ICON[record.category];
-  const color = CAT_COLOR[record.category] ?? "var(--muted)";
+  const hue = CAT_HUE[record.category] ?? "slate";
   return (
     <span
       className="grid size-6 shrink-0 place-items-center rounded-md border"
-      style={{ background: softFill(color), borderColor: softBorder(color), color }}
+      style={{ background: `var(--${hue}-tile)`, borderColor: `var(--${hue}-border)`, color: `var(--${hue})` }}
     >
       {Icon && <Icon className="size-3.5" />}
     </span>
@@ -97,7 +103,7 @@ function DetailPane({ record }: { record: SearchRecord | null }) {
         <div className="flex flex-wrap items-center gap-1 text-2xs text-muted-foreground">
           {d.crumb.map((c, i) => (
             <span key={i} className="flex items-center gap-1">
-              {i > 0 && <span className="text-muted-foreground/50">▸</span>}
+              {i > 0 && <span className="text-faint-foreground">▸</span>}
               {c}
             </span>
           ))}
@@ -114,8 +120,8 @@ function DetailPane({ record }: { record: SearchRecord | null }) {
       {(d.source ?? d.target) && (
         <div className="flex flex-wrap items-center gap-2 rounded-md border border-border bg-background px-2.5 py-2 font-mono text-2xs">
           {d.source && <span className="text-muted-foreground">{d.source}</span>}
-          {d.source && d.target && <span className="text-muted-foreground/60">→</span>}
-          {d.target && <span style={{ color: record.color }}>{d.target}</span>}
+          {d.source && d.target && <span className="text-subtle-foreground">→</span>}
+          {d.target && <span style={{ color: record.hue && `var(--${record.hue})` }}>{d.target}</span>}
         </div>
       )}
 
@@ -128,7 +134,7 @@ function DetailPane({ record }: { record: SearchRecord | null }) {
           {d.flags.map((f, i) => (
             <span
               key={i}
-              className={`rounded border px-1.5 py-0.5 text-2xs ${f.ok ? "border-primary/40 text-primary" : "border-border text-muted-foreground"}`}
+              className={`rounded border px-1.5 py-0.5 text-2xs ${f.ok ? "border-accent-border text-primary" : "border-border text-muted-foreground"}`}
             >
               {f.text}
             </span>
@@ -344,7 +350,7 @@ export function CommandPalette({
               completion ? (
                 <>
                   <span className="invisible">{q}</span>
-                  <span className="text-muted-foreground/40">{completion}</span>
+                  <span className="text-faint-foreground">{completion}</span>
                 </>
               ) : undefined
             }
@@ -376,11 +382,11 @@ export function CommandPalette({
                         key={`recent:${pick.id}`}
                         value={`recent:${pick.id}`}
                         onSelect={() => r && onSelect(r)}
-                        className="group relative gap-2.5 py-2 data-[selected=true]:bg-primary/10 data-[selected=true]:text-foreground"
+                        className="group relative gap-2.5 py-2 data-[selected=true]:bg-accent-surface data-[selected=true]:text-foreground"
                       >
                         <span
                           aria-hidden
-                          className="absolute inset-y-1 left-0 w-0.5 rounded-full bg-primary opacity-0 group-data-[selected=true]:opacity-100"
+                          className="absolute inset-y-1 left-0 w-0.5 rounded-full bg-primary opacity-0 group-data-[selected=true]:opacity-100" // colours: state fade
                         />
                         <span className="grid size-6 shrink-0 place-items-center rounded-md border border-border bg-accent text-muted-foreground">
                           <Clock className="size-3.5" />
@@ -396,7 +402,7 @@ export function CommandPalette({
                             e.stopPropagation();
                             removePick(pick.id);
                           }}
-                          className="shrink-0 rounded p-0.5 text-muted-foreground opacity-0 transition-opacity group-data-[selected=true]:opacity-100 hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none"
+                          className="shrink-0 rounded p-0.5 text-muted-foreground opacity-0 transition-opacity group-data-[selected=true]:opacity-100 hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none" // colours: state fade
                         >
                           <X className="size-3.5" />
                         </button>
@@ -427,11 +433,11 @@ export function CommandPalette({
                         key={r.id}
                         value={r.id}
                         onSelect={() => onSelect(r)}
-                        className="group relative gap-2.5 py-2 data-[selected=true]:bg-primary/10 data-[selected=true]:text-foreground"
+                        className="group relative gap-2.5 py-2 data-[selected=true]:bg-accent-surface data-[selected=true]:text-foreground"
                       >
                         <span
                           aria-hidden
-                          className="absolute inset-y-1 left-0 w-0.5 rounded-full bg-primary opacity-0 group-data-[selected=true]:opacity-100"
+                          className="absolute inset-y-1 left-0 w-0.5 rounded-full bg-primary opacity-0 group-data-[selected=true]:opacity-100" // colours: state fade
                         />
                         <Glyph record={r} />
                         <span className="min-w-0 flex-1 truncate">
@@ -443,10 +449,10 @@ export function CommandPalette({
                               {r.subtitle}
                             </span>
                           )}
-                          {r.color && r.kind && (
+                          {r.hue && r.kind && (
                             <span
                               className="rounded border px-1.5 py-0.5 font-mono text-2xs"
-                              style={{ color: r.color, borderColor: softBorder(r.color) }}
+                              style={{ color: `var(--${r.hue})`, borderColor: `var(--${r.hue}-border)` }}
                             >
                               {r.kind}
                             </span>

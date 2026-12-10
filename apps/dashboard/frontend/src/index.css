@@ -1,0 +1,50 @@
+/* The dashboard's one stylesheet: Tailwind, the shared flusso palette, and the dashboard's own
+   tokens. */
+@import "tailwindcss";
+@import "@flusso/ui/theme.css";
+
+/* The health colours: red and amber are the shared error and warn hues; green is the palette's ok. */
+@theme inline {
+  --color-ok: var(--ok);
+}
+
+@theme {
+  /* The widest the page's column gets (`PAGE_COLUMN` in `grid.ts`). */
+  --container-page: 96rem;
+}
+
+@layer components {
+  /* The chart lines' colours, read by the canvas itself (`LineChart`), each readable on the card
+     in either theme. */
+  :root {
+    --chart-1: var(--emerald-400);
+    --chart-2: var(--cyan-400);
+    --chart-3: var(--violet-400);
+    --chart-4: var(--pink-400);
+    --chart-5: var(--amber-400);
+  }
+
+  :root[data-theme="light"] {
+    --chart-1: var(--emerald-700);
+    --chart-2: var(--cyan-700);
+    --chart-3: var(--violet-700);
+    --chart-4: var(--pink-700);
+    --chart-5: var(--yellow-700);
+  }
+}
+
+/* uPlot's legend and axes in the page's type, not its own. Unlayered, as uPlot's own stylesheet is
+   (imported by `LineChart`), so these win by specificity. */
+.uplot {
+  font-family: inherit;
+}
+/* The legend left-aligned under the plot, not centred. */
+.uplot .u-legend {
+  margin: 0;
+  font-size: 0.75rem;
+  text-align: left;
+  color: var(--muted);
+}
+.uplot .u-legend th {
+  font-weight: 400;
+}

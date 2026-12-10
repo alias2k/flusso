@@ -34,6 +34,7 @@
 # Operate
 
 - [Watch it run](operate/watch-it-run.md)
+- [Watch several instances on the dashboard](operate/dashboard.md)
 - [Ship traces over OTLP](operate/traces-otlp.md)
 - [Reindex without downtime](operate/reindex.md)
 - [Read your own writes](operate/read-your-writes.md)
@@ -80,6 +81,7 @@
 - [Checks and findings](reference/checks.md)
 - [flusso.lock](reference/lock.md)
 - [Helm chart values](reference/helm-values.md)
+- [Dashboard](reference/dashboard.md)
 - [Schema top-level keys](reference/schema-top-level.md)
 - [Field types](reference/field-types.md)
 - [Objects and maps](reference/objects-and-maps.md)

@@ -17,7 +17,7 @@ Every Monday, at most five open PRs per ecosystem, each titled `chore(deps): …
 | --- | --- | --- |
 | cargo (root workspace) | `cargo-compatible`: every semver-compatible update, touching only `Cargo.lock` | each breaking update, rewriting its requirement in `Cargo.toml` (`"0.12.*"` becomes `"0.13.*"`) |
 | cargo | `opentelemetry`: the `opentelemetry*` crates and `tracing-opentelemetry`, any update type, so they move in lockstep | — |
-| npm (`apps/design/frontend`) | `npm-compatible`: minor and patch | each major |
+| npm (`/`, the root workspace: the designer frontend and `packages/ui`) | `npm-compatible`: minor and patch | each major |
 | GitHub Actions | `github-actions`: everything | — |
 
 Cargo's own rules decide "compatible": a 0.x minor (`0.8` to `0.9`) is breaking and gets its own PR, like a major.
@@ -35,8 +35,8 @@ Left out on purpose:
 - **npm** — the `designer SPA` job fails until the committed `apps/design/dist/` matches a fresh build. Check out the bot's branch, rebuild, and commit the output:
 
   ```sh
-  cd apps/design/frontend && npm ci && npm run build
-  git add ../dist && git commit -m "chore(design): rebuild the SPA"
+  npm ci && npm run build    # at the repo root
+  git add apps/design/dist && git commit -m "chore(design): rebuild the SPA"
   ```
 
   Once someone else pushes to its branch, Dependabot stops rebasing that PR; rebase it by hand if `main` moves.

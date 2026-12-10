@@ -69,7 +69,7 @@ const paths: Record<IconName, ReactElement> = {
   flow: (
     <>
       <path d="M3 6c4 0 4 8 8 8s4-8 8-8" />
-      <path d="M3 13c4 0 4 4 8 4" opacity="0.5" />
+      <path d="M3 13c4 0 4 4 8 4" stroke="var(--accent-border)" />
     </>
   ),
 };

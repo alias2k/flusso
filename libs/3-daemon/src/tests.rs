@@ -320,6 +320,7 @@ async fn status_reports_each_lanes_health() {
             .clone()
     };
     assert_eq!(health(&status)["health"], "open");
+    assert_eq!(health(&status)["seed_blocked"], false);
     assert!(health(&status)["parked_since"].is_null());
 
     let since = tokio::time::Instant::now();
@@ -335,6 +336,10 @@ async fn status_reports_each_lanes_health() {
     );
     let lane_json = health(&status);
     assert_eq!(lane_json["health"], "blocked");
+    assert_eq!(
+        lane_json["seed_blocked"], false,
+        "a write block is not a seed's"
+    );
     assert!(
         lane_json["reason"]
             .as_str()
@@ -371,6 +376,7 @@ async fn status_reports_each_lanes_health() {
     observer.on_lane_health(&lane, &engine::LaneHealth::Open);
     let lane_json = health(&status);
     assert_eq!(lane_json["health"], "open");
+    assert_eq!(lane_json["seed_blocked"], false);
     assert!(lane_json["reason"].is_null() && lane_json["next_probe"].is_null());
     assert!(status.unhealthy_lanes().is_empty());
 }
@@ -1046,6 +1052,11 @@ async fn drives_changes_through_injected_backends() {
         assert_eq!(snap.sinks[name].changes_committed, 2, "{name}");
         assert_eq!(snap.sinks[name].envelopes_applied, 2, "{name}");
     }
+    assert!(snap.sinks["primary"].backfill);
+    assert!(
+        !snap.sinks["audit"].backfill,
+        "/status says which sink is never backfilled"
+    );
 }
 
 /// An unseeded sink gets its backfill served: the sink engine requests it

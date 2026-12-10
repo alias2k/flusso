@@ -49,8 +49,10 @@ updates:
     # reqwest stays on 0.12 for now (root Cargo.toml); issue #218 moves it to 0.13,
     # so a 0.13 PR is left proposable rather than ignored.
 
+  # The npm workspace at the root: one lockfile for the designer frontend and the
+  # shared UI package (packages/ui).
   - package-ecosystem: npm
-    directory: /apps/design/frontend
+    directory: /
     schedule:
       interval: weekly
       day: monday

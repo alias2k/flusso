@@ -1,6 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useDesignStore, useCanUndo, useCanRedo, undo, redo, type Doc } from "./store/design";
-import { useUiStore } from "./store/ui";
+import { THEME_KEY, useUiStore } from "./store/ui";
+import { applyTheme } from "@flusso/ui/theme";
 import {
   ChevronRight,
   CircleAlert,
@@ -58,13 +59,13 @@ import { ConfigPanel } from "./components/ConfigPanel";
 import { Icon } from "./components/Icon";
 import { Inspector } from "./components/Inspector";
 import { Preview } from "./components/Preview";
-import { Switch } from "@/components/ui/switch";
+import { Switch } from "@flusso/ui/components/switch";
 
 // CodeMirror (+ the vim extension) is a chunk of its own — loaded only when
 // Code mode actually opens, so the canvas app doesn't pay for it.
 const CodeView = lazy(() => import("./components/CodeView").then((m) => ({ default: m.CodeView })));
-import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
+import { Button } from "@flusso/ui/components/button";
+import { Checkbox } from "@flusso/ui/components/checkbox";
 import {
   Dialog,
   DialogContent,
@@ -72,20 +73,20 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
-} from "@/components/ui/dialog";
+} from "@flusso/ui/components/dialog";
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuRadioGroup,
   DropdownMenuRadioItem,
   DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
-import { Drawer, DrawerClose, DrawerContent, DrawerHeader, DrawerTitle } from "@/components/ui/drawer";
-import { Kbd, KbdGroup } from "@/components/ui/kbd";
-import { Label } from "@/components/ui/label";
+} from "@flusso/ui/components/dropdown-menu";
+import { Drawer, DrawerClose, DrawerContent, DrawerHeader, DrawerTitle } from "@flusso/ui/components/drawer";
+import { Kbd, KbdGroup } from "@flusso/ui/components/kbd";
+import { Label } from "@flusso/ui/components/label";
 import { Hint } from "./components/Hint";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { cn } from "@/lib/utils";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@flusso/ui/components/tooltip";
+import { cn } from "@flusso/ui/cn";
 import { Combobox, Field, GlowDot, Text } from "./components/widgets";
 import { LANGS, useT, type Translate } from "./i18n";
 // Type-only: erased at compile time, so it doesn't pull the yaml package into
@@ -170,7 +171,7 @@ function LegendRow({ color, label, desc }: { color: string; label: string; desc:
             type="button"
             onFocus={() => setOpen(true)}
             onBlur={() => setOpen(false)}
-            className="flex w-fit cursor-default items-center gap-2 rounded-sm text-2xs text-muted-foreground select-none focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none"
+            className="flex w-fit cursor-default items-center gap-2 rounded-sm text-2xs text-muted-foreground select-none focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none"
           >
             <span className="inline-block size-2.5 shrink-0 rounded-full" style={{ background: color }} />
             {label}
@@ -349,14 +350,7 @@ export default function App() {
   const setDiffs = useUiStore((s) => s.setDiffs);
   const setBrowseCatalog = useUiStore((s) => s.setBrowseCatalog);
 
-  useEffect(() => {
-    document.documentElement.dataset.theme = theme;
-    try {
-      localStorage.setItem("flusso-design.theme", theme);
-    } catch {
-      /* storage disabled */
-    }
-  }, [theme]);
+  useEffect(() => applyTheme(theme, THEME_KEY), [theme]);
 
   // Auto-dismiss toasts; one that asks for a choice, or says why something
   // failed, stays longer.
@@ -1281,7 +1275,7 @@ export default function App() {
       category: "legendKind",
       title: k,
       keywords: `legend node kind relation ${k}`,
-      color: `var(--k-${k})`,
+      hue: `k-${k}`,
       detail: { body: kindDesc(t, k), enter: t("search.reference") },
     });
   for (const f of TYPE_FAMILIES)
@@ -1290,7 +1284,7 @@ export default function App() {
       category: "legendType",
       title: f.label,
       keywords: `legend field type ${f.label} ${f.varKey}`,
-      color: `var(--t-${f.varKey})`,
+      hue: `t-${f.varKey}`,
       detail: { body: typeDesc(t, f.varKey), enter: t("search.reference") },
     });
 
@@ -1399,8 +1393,8 @@ export default function App() {
         <button
           type="button"
           onClick={() => setPaletteOpen(true)}
-          className="flex h-8 w-72 min-w-0 shrink cursor-pointer items-center gap-2.5 rounded-full border border-primary/25 px-3 pr-1.5 text-xs text-muted-foreground transition-colors hover:border-primary/50"
-          style={{ background: "linear-gradient(90deg, var(--accent-soft), transparent 55%), var(--panel-2)" }}
+          className="flex h-8 w-72 min-w-0 shrink cursor-pointer items-center gap-2.5 rounded-full border border-accent-border px-3 pr-1.5 text-xs text-muted-foreground transition-colors hover:border-primary"
+          style={{ background: "linear-gradient(90deg, var(--accent-surface), var(--panel-2) 55%)" }}
         >
           <GlowDot />
           <span className="truncate">{t("search.placeholder")}</span>
@@ -1471,7 +1465,7 @@ export default function App() {
                 className={cn(
                   "cursor-pointer text-xs",
                   rawMode ? "text-muted-foreground" : "font-medium",
-                  active === "config" && "opacity-50",
+                  active === "config" && "opacity-50", // colours: state fade
                 )}
               >
                 {t("topbar.visual")}
@@ -1487,7 +1481,7 @@ export default function App() {
                 className={cn(
                   "cursor-pointer text-xs",
                   rawMode ? "font-medium" : "text-muted-foreground",
-                  active === "config" && "opacity-50",
+                  active === "config" && "opacity-50", // colours: state fade
                 )}
               >
                 {t("topbar.code")}
@@ -1536,11 +1530,11 @@ export default function App() {
       </header>
 
       {(error || previewError) && (
-        <div className="banner error bg-destructive/10 px-4 py-2 text-xs text-destructive">{error || previewError}</div>
+        <div className="banner error bg-danger-surface px-4 py-2 text-xs text-destructive">{error || previewError}</div>
       )}
       {recovery && <RecoveryNotice recovery={recovery} onDismiss={dismissRecovery} />}
       {catalog?.error && (
-        <div className="banner warn bg-warn/10 px-4 py-2 text-xs text-warn">{t("topbar.offlineBanner")}</div>
+        <div className="banner warn bg-warn-surface px-4 py-2 text-xs text-warn">{t("topbar.offlineBanner")}</div>
       )}
 
       <div
@@ -1557,7 +1551,7 @@ export default function App() {
         {active !== "config" && schema && !browseCatalog && (
           <div
             className="col-start-2 col-span-2 row-start-1 flex items-center gap-2.5 border-b border-border px-4 py-1.5"
-            style={{ background: "linear-gradient(90deg, var(--accent-soft), transparent 42%), var(--panel-2)" }}
+            style={{ background: "linear-gradient(90deg, var(--accent-surface), var(--panel-2) 42%)" }}
           >
             <span className="badge root">root</span>
             <span className="text-sm font-medium text-foreground">{active}</span>
@@ -1746,12 +1740,12 @@ export default function App() {
               <Canvas />
               {typeMismatches > 0 && !ignoreTypeWarn && (
                 <div className="pointer-events-none absolute inset-x-0 top-3 z-20 flex justify-end px-4">
-                  <div className="pointer-events-auto flex items-center gap-3 rounded-lg border border-warn/40 bg-warn/15 px-4 py-2 text-xs text-warn shadow-lg backdrop-blur-sm">
+                  <div className="pointer-events-auto flex items-center gap-3 rounded-lg border border-warn-border bg-warn-surface px-4 py-2 text-xs text-warn shadow-lg backdrop-blur-sm">
                     <span>{t("typeWarn.banner", { n: typeMismatches })}</span>
                     <Button
                       size="sm"
                       variant="secondary"
-                      className="border-warn bg-warn font-semibold text-background hover:border-warn hover:bg-warn/90"
+                      className="border-warn bg-warn font-semibold text-background hover:border-warn hover:bg-warn-hover"
                       onClick={() => apply((s) => fixAllTypes(s, catalog))}
                     >
                       {t("typeWarn.fixAll")}
@@ -1889,20 +1883,20 @@ function ValidationChip({ check }: { check: Check }) {
   const offline = check.state === "failed" || !check.res.db_reachable;
   if (offline)
     return (
-      <span className={cn(chip, "border-warn/40 bg-warn/10 text-warn")}>
+      <span className={cn(chip, "border-warn-border bg-warn-surface text-warn")}>
         <TriangleAlert className="size-3.5" /> {t("diff.dbOffline")}
       </span>
     );
   const { error, diagnostics } = check.res;
   if (error || diagnostics.length > 0)
     return (
-      <span className={cn(chip, "border-destructive/40 bg-destructive/10 text-destructive")}>
+      <span className={cn(chip, "border-danger-border bg-danger-surface text-destructive")}>
         <CircleAlert className="size-3.5" />{" "}
         {error ? t("diff.validateFailed") : t("diff.issues", { n: diagnostics.length })}
       </span>
     );
   return (
-    <span className={cn(chip, "border-primary/40 bg-primary/10 text-primary")}>
+    <span className={cn(chip, "border-accent-border bg-accent-surface text-primary")}>
       <CircleCheck className="size-3.5" /> {t("diff.allGood")}
     </span>
   );
@@ -1916,7 +1910,7 @@ function ValidationDetail({ check }: { check: Check }) {
   const diagnostics = check.state === "done" && check.res.db_reachable && !check.res.error ? check.res.diagnostics : [];
   if (!err && diagnostics.length === 0) return null;
   return (
-    <div className="max-h-28 overflow-y-auto rounded-md border border-destructive/40 bg-destructive/10 p-2 text-xs">
+    <div className="max-h-28 overflow-y-auto rounded-md border border-danger-border bg-danger-surface p-2 text-xs">
       {err && (
         <div className="text-destructive">
           {t("diff.validateFailed")}: {err}
@@ -1939,8 +1933,8 @@ function ValidationDetail({ check }: { check: Check }) {
 function OpBadge({ d }: { d: OpDiff }) {
   const { t } = useT();
   const pill = "rounded px-1 py-px text-3xs font-bold uppercase tracking-caps";
-  if (d.op === "move") return <span className={cn(pill, "bg-warn/10 text-warn")}>{t("diff.opMove")}</span>;
-  if (d.current === "") return <span className={cn(pill, "bg-accent2/10 text-accent2")}>{t("diff.newFile")}</span>;
+  if (d.op === "move") return <span className={cn(pill, "bg-warn-surface text-warn")}>{t("diff.opMove")}</span>;
+  if (d.current === "") return <span className={cn(pill, "bg-accent2-surface text-accent2")}>{t("diff.newFile")}</span>;
   return null;
 }
 
@@ -2004,8 +1998,8 @@ function StaleNotice({
       className={cn(
         "flex shrink-0 flex-col gap-1.5 border-b px-3 py-2 text-2xs",
         overwritten
-          ? "border-warn/40 bg-warn/10 text-warn"
-          : "border-destructive/40 bg-destructive/10 text-destructive",
+          ? "border-warn-border bg-warn-surface text-warn"
+          : "border-danger-border bg-danger-surface text-destructive",
       )}
     >
       <div className="flex items-start gap-1.5">
@@ -2204,6 +2198,7 @@ function DiffModal({
     <Dialog open onOpenChange={(open) => !open && onCancel()}>
       <DialogContent
         className="flex h-[92vh] w-[96vw] max-w-none flex-col sm:max-w-none"
+        closeLabel={t("common.closeDialog")}
         aria-label={t("diff.aria")}
         onKeyDown={onDialogKey}
         onEscapeKeyDown={(e) => {
@@ -2248,7 +2243,7 @@ function DiffModal({
         </DialogHeader>
         <ValidationDetail check={check} />
         <div className="flex min-h-0 flex-1 overflow-hidden rounded-md border border-border">
-          <div className="flex w-60 shrink-0 flex-col border-r border-border bg-secondary/40">
+          <div className="flex w-60 shrink-0 flex-col border-r border-border bg-panel-soft">
             {changed.length > 3 && (
               <div className="flex h-9 shrink-0 items-center gap-2 border-b border-border px-3 focus-within:border-b-primary">
                 <Search className="size-3.5 shrink-0 text-muted-foreground" />
@@ -2293,7 +2288,7 @@ function DiffModal({
                 return (
                   <div key={g.dir || "."}>
                     {g.dir && (
-                      <label className="flex cursor-pointer items-center gap-2 border-b border-border/60 bg-secondary/40 px-3 py-1 text-2xs font-medium text-muted-foreground">
+                      <label className="flex cursor-pointer items-center gap-2 border-b border-border-subtle bg-panel-soft px-3 py-1 text-2xs font-medium text-muted-foreground">
                         <Checkbox
                           className="size-3.5"
                           checked={folderOn ? true : folderNone ? false : "indeterminate"}
@@ -2314,11 +2309,9 @@ function DiffModal({
                         <div
                           key={d.path}
                           className={cn(
-                            "flex items-center gap-2 border-b border-border/60 border-l-2 pr-2 transition-colors",
+                            "flex items-center gap-2 border-b border-border-subtle border-l-2 pr-2 transition-colors",
                             g.dir ? "pl-6" : "pl-3",
-                            i === selected
-                              ? "border-l-primary bg-background"
-                              : "border-l-transparent hover:bg-accent/50",
+                            i === selected ? "border-l-primary bg-background" : "border-l-transparent hover:bg-muted",
                           )}
                         >
                           <Checkbox
@@ -2334,7 +2327,7 @@ function DiffModal({
                             onClick={() => setSelected(i)}
                             className={cn(
                               "flex min-w-0 flex-1 cursor-pointer flex-col gap-0.5 py-2 text-left",
-                              !on && "opacity-45",
+                              !on && "opacity-45", // colours: state fade
                             )}
                           >
                             <span className="flex items-center gap-1 truncate font-mono text-xs">
@@ -2406,13 +2399,13 @@ function DiffModal({
               />
             )}
             {active?.notice === "layout_reset" && (
-              <p className="flex items-center gap-1.5 border-b border-border/60 px-3 py-1.5 text-2xs text-warn">
+              <p className="flex items-center gap-1.5 border-b border-border-subtle px-3 py-1.5 text-2xs text-warn">
                 <TriangleAlert className="size-3 shrink-0" />
                 {t("diff.layoutReset")}
               </p>
             )}
             {!!active?.dropped && (
-              <p className="flex items-center gap-1.5 border-b border-border/60 px-3 py-1.5 text-2xs text-warn">
+              <p className="flex items-center gap-1.5 border-b border-border-subtle px-3 py-1.5 text-2xs text-warn">
                 <TriangleAlert className="size-3 shrink-0" />
                 {t("diff.commentsDropped", { n: active.dropped })}
               </p>
@@ -2567,6 +2560,7 @@ function NewIndex({
       <Dialog open={open} onOpenChange={(o) => (o ? onOpenChange(true) : reset())}>
         <DialogContent
           className="sm:max-w-md"
+          closeLabel={t("common.closeDialog")}
           onKeyDown={(e) => {
             if (e.key !== "Enter") return;
             // React events bubble through the tree even from a portalled popover,
@@ -2657,7 +2651,7 @@ function NewIndex({
                 ) : (
                   <div className="flex items-center gap-1.5">
                     {/* Type just the base name; the `.schema.yml` suffix is a locked adornment. */}
-                    <div className="flex h-8 flex-1 items-center rounded-md border border-border bg-secondary pr-2 text-sm transition-colors focus-within:border-ring focus-within:ring-[3px] focus-within:ring-ring/50">
+                    <div className="flex h-8 flex-1 items-center rounded-md border border-border bg-secondary pr-2 text-sm transition-colors focus-within:border-ring focus-within:ring-[3px] focus-within:ring-focus">
                       <input
                         value={baseEdited ? base : name}
                         onChange={(e) => {

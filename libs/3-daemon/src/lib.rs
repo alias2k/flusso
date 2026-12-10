@@ -441,6 +441,11 @@ impl Daemon {
             Budget::new(max_built_bytes(&config)).with_index_share(mappings.len(), index_share),
         );
         let stalls = Arc::new(Stalls::new(lanes.iter().cloned()));
+        let live_only: Vec<SinkName> = sinks
+            .iter()
+            .filter(|parts| !parts.options.backfill)
+            .map(|parts| parts.name.clone())
+            .collect();
         let status = Arc::new(
             Status::new(
                 config.indexes.keys().cloned(),
@@ -458,7 +463,8 @@ impl Daemon {
             .with_progress(Arc::clone(&progress))
             .with_source(Arc::clone(&capture))
             .with_budget(Arc::clone(&budget))
-            .with_stalls(Arc::clone(&stalls)),
+            .with_stalls(Arc::clone(&stalls))
+            .with_live_only(&live_only),
         );
         let mut observers: Vec<Arc<dyn Observer>> = vec![
             Arc::new(StatusObserver::new(Arc::clone(&status))),
@@ -501,11 +507,6 @@ impl Daemon {
         .with_rereads(Arc::clone(&rereads));
         status.attach_index_states(ingest.index_states());
 
-        let live_only: Vec<SinkName> = sinks
-            .iter()
-            .filter(|parts| !parts.options.backfill)
-            .map(|parts| parts.name.clone())
-            .collect();
         let positions: Arc<dyn engine::SourcePositions> =
             Arc::new(engine::CapturePositions(Arc::clone(&capture)));
         let sink_engines: Vec<SinkEngine> = sinks

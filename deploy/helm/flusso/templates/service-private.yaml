@@ -1,0 +1,21 @@
+{{- if .Values.service.private.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "flusso.fullname" . }}-private
+  labels:
+    {{- include "flusso.labels" . | nindent 4 }}
+  {{- with .Values.service.private.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.private.type }}
+  ports:
+    - name: private
+      port: {{ .Values.service.private.port }}
+      targetPort: private
+      protocol: TCP
+  selector:
+    {{- include "flusso.selectorLabels" . | nindent 4 }}
+{{- end }}

@@ -119,6 +119,26 @@ services:
     depends_on:
       - prometheus
 
+  # The flusso dashboard, built from the Dockerfile's `dashboard` target and
+  # watching the host flusso through host.docker.internal, like Prometheus
+  # (dev/dashboard/dashboard.toml). Behind a profile, so `docker compose up`
+  # doesn't build it:
+  #   docker compose --profile dashboard up -d --build dashboard
+  # then open http://localhost:8081 (`just dashboard` keeps 8080).
+  dashboard:
+    profiles: [dashboard]
+    build:
+      context: .
+      target: dashboard
+    image: flusso-dashboard:dev
+    container_name: flusso-dashboard
+    volumes:
+      - ./dev/dashboard/dashboard.toml:/config/dashboard.toml:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "8081:8080"
+
 volumes:
   flusso-pgdata:
   flusso-osdata:

@@ -9,6 +9,8 @@
 
 Each surface answers `404` for the other's routes.
 
+The [dashboard](dashboard.md#routes) reads both surfaces for a browser, through a proxy that forwards a fixed subset of these routes and holds no credentials.
+
 Bind addresses: `--public-address` / `--private-address`, then `FLUSSO_PUBLIC_ADDRESS` / `FLUSSO_PRIVATE_ADDRESS`, then `[server]` in `flusso.toml`, then the default. Credentials: `--admin-user` / `--admin-password` or `FLUSSO_ADMIN_USER` / `FLUSSO_ADMIN_PASSWORD`, defaulting to `admin` / `flusso`. They are never config keys. A warning is logged on every start while the password is the default. Both listeners are bound before the pipeline starts, so a bad address fails fast; a serve-loop error is logged and never stops the pipeline.
 
 ## GET /healthz
@@ -49,6 +51,7 @@ The live status document as JSON: the deployment, then one block per sink.
 | `script_failures.<index>.count` | int | Documents of that index that failed to build: a [script failed](scripts.md#failures), or an [`array: true`](field-types.md#array) column held an object. Under either `on_error` policy (a `stop` index counts each retry). The key is absent until one fails. |
 | `script_failures.<index>.last` | object | The most recent: `id`, `field` (path, e.g. `variants[2].gross`), `message`, `line` and `column` in the script (null without a position), `at` (RFC 3339). |
 | `sinks.<name>.phase` | `starting` \| `backfilling` \| `live` \| `failed` \| `stopped` | `starting` until the sink has staged. Then `backfilling` while a backfill of one of its indexes is in flight on an attached lane, else `live`, whatever its other [index states](#index-states) are. `failed` while the daemon waits to restart that sink engine; the others keep running. |
+| `sinks.<name>.backfill` | bool | The sink's [`backfill`](config-toml.md) option: `false` when flusso never backfills it. Such a sink's detached lane is [skipped by a reindex](#a-reindex-that-is-skipped). Always present. |
 | `sinks.<name>.indexes` | map of name to an [index state](#index-states) | What that sink found of each index it maintains: the enabled ones. A disabled index has no entry. |
 | `sinks.<name>.changes_committed` | int | Live changes this sink has written, counted in read order. A change counts once **every lane** of the sink (one per index) has written it, or had nothing to write for it, and every change read before it counts. A change that gives no document for the sink (an update of a column no document reads) counts as soon as it is read and everything read before it is written. A redelivered batch that had already landed counts once, so it never passes `changes_captured`. Never goes down, also across an ingest engine restart. A sink with no index counts every change read. A [detached](#lane-health) lane doesn't count: the sink's other lanes decide. |
 | `sinks.<name>.changes_in_flight` | int | Captured minus this sink's committed. Above `0` while any lane of the sink is behind: one stalled or [parked](#lane-health) index holds the count for all the sink's indexes. `0` means everything read is written on this sink. When the ingest engine fails and restarts, changes it had read but not yet written stay in flight from the moment it fails until the restarted engine builds their index again. |
@@ -70,6 +73,7 @@ The live status document as JSON: the deployment, then one block per sink.
 | `sinks.<name>.lanes.<index>.reason` | string, absent | Why the lane isn't written, in the destination's words. Absent while `open`. |
 | `sinks.<name>.lanes.<index>.rebuilding` | int, absent | A rebuild of a detached index is under way: how many rebuilds its record counts as started. Absent otherwise. |
 | `sinks.<name>.lanes.<index>.attaching` | bool, absent | `true` while the lane waits to be attached again: a rebuild starting, or a reattach. Absent otherwise. |
+| `sinks.<name>.lanes.<index>.seed_blocked` | bool | `true` while the lane is `blocked` on its seed: the new generation is built and the old one can't leave the aliases. A rebuild parked so is [skipped by a reindex](#a-reindex-that-is-skipped). `false` otherwise. Always present. |
 | `sinks.<name>.lanes.<index>.gaps` | list, absent | The changes each reattach accepted as missing, oldest first: `{"from", "to"}`, in the source's text, `null` for an end not known; `"settling": true` while `to` isn't known yet (flusso settles it at its next read of the records while it holds the slot). A fence refuses a position inside any of them. A gap whose `to` is at or below its `from` (`{"from": "24", "to": "24"}`) is **empty**: the index lost nothing, and no position is refused for it; it is listed like any other until a seed. Absent while none, and once a seed rebuilt the index. See [What a gap means](../operate/detached-index.md#what-a-gap-means). |
 | `sinks.<name>.lanes.<index>.backfill_checkpoints` | int, absent | Times this run recorded how far the lane's backfill got, so a restart resumes after it (about one every 10 s while a backfill lands); absent while 0. Staying absent through a long backfill means nothing lands. See [Postgres source](source-postgres.md), "An interrupted backfill resumes". |
 
@@ -102,6 +106,7 @@ A source position is in the source's own text form: for Postgres, a WAL LSN such
   "sinks": {
     "primary": {
       "phase": "live",
+      "backfill": true,
       "indexes": { "orders": "seeded", "products": "seeded", "users": "seeded" },
       "changes_committed": 1520,
       "changes_in_flight": 0,
@@ -112,9 +117,9 @@ A source position is in the source's own text form: for Postgres, a WAL LSN such
       "applied_position": "0/16B3748",
       "searchable_position": "0/16B3748",
       "lanes": {
-        "orders": { "applied_position": "0/16B3748", "searchable_position": "0/16B3748", "outstanding": 0, "stall_seconds": 0.0, "health": "open" },
-        "products": { "applied_position": "0/16B3748", "searchable_position": "0/16B3748", "outstanding": 0, "stall_seconds": 0.0, "health": "open" },
-        "users": { "applied_position": "0/16B3748", "searchable_position": "0/16B3748", "outstanding": 0, "stall_seconds": 0.0, "health": "open" }
+        "orders": { "applied_position": "0/16B3748", "searchable_position": "0/16B3748", "outstanding": 0, "stall_seconds": 0.0, "health": "open", "seed_blocked": false },
+        "products": { "applied_position": "0/16B3748", "searchable_position": "0/16B3748", "outstanding": 0, "stall_seconds": 0.0, "health": "open", "seed_blocked": false },
+        "users": { "applied_position": "0/16B3748", "searchable_position": "0/16B3748", "outstanding": 0, "stall_seconds": 0.0, "health": "open", "seed_blocked": false }
       }
     }
   }
@@ -227,7 +232,7 @@ A **probe** writes a parked lane's oldest batch again, alone, on the [`[backoff]
 ```json
 "users": {
   "applied_position": "0/16B3748", "searchable_position": "0/16B3748", "outstanding": 3, "stall_seconds": 412.0,
-  "health": "blocked",
+  "health": "blocked", "seed_blocked": false,
   "parked_since": "2026-11-19T12:03:11Z",
   "next_probe": "2026-11-19T12:10:03Z",
   "reason": "blocked: index [users_1a2b3c4d_1] blocked by: [FORBIDDEN/8/index write (api)];"

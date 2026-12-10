@@ -315,6 +315,7 @@ fn a_parked_lane_is_named_in_the_deadline_message() {
         reason: Some("refused: id 42 (mapper_parsing_exception)".to_owned()),
         rebuilding: None,
         attaching: false,
+        seed_blocked: false,
         gaps: Vec::new(),
     };
     assert_eq!(

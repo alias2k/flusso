@@ -451,10 +451,11 @@ jobs:
         if: steps.change.outputs.run != 'false'
         run: python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
 
-  # flusso's alert rules and the Helm chart, with promtool and helm from
+  # flusso's alert rules and the Helm charts, with promtool and helm from
   # their Docker images (Docker is on the runner; nothing to install): the
   # dev Prometheus config as compose mounts it, the rule unit tests, `helm
-  # lint`, and the chart's rendered PrometheusRule. Not a required check.
+  # lint` of the flusso and dashboard charts, and the flusso chart's rendered
+  # PrometheusRule. Not a required check.
   alerts:
     name: alert rules + chart
     runs-on: ubuntu-latest
@@ -610,38 +611,42 @@ jobs:
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: apps/design/frontend/package-lock.json
+          cache-dependency-path: package-lock.json
 
+      # One npm workspace at the repo root: the shared UI package (packages/ui)
+      # and the designer frontend. Every step below runs over both.
       - name: Install deps
         if: steps.change.outputs.run != 'false'
-        working-directory: apps/design/frontend
         run: npm ci
 
       - name: Format check
         if: steps.change.outputs.run != 'false'
-        working-directory: apps/design/frontend
         run: npm run format:check
 
       - name: Lint
         if: steps.change.outputs.run != 'false'
-        working-directory: apps/design/frontend
         run: npm run lint -- --max-warnings 0
 
       # Every `t("…")` string the UI uses must have a key in the English base
       # catalog, and every locale must define the same key set — so a new feature
-      # can't ship UI without its translations. See scripts/check-i18n.mjs.
+      # can't ship UI without its translations. See packages/ui/scripts/check-i18n.mjs.
       - name: Check translations are complete
         if: steps.change.outputs.run != 'false'
-        working-directory: apps/design/frontend
         run: npm run check:i18n
 
       # Pure frontend logic (src/model/: the recovery notice's wording, when a
       # name box applies its name, the rename chips) under Node's own test
-      # runner, which strips the types.
+      # runner, which strips the types; and the shared palette, with its
+      # no-transparency check over every app (packages/ui/scripts).
       - name: Test the frontend model
         if: steps.change.outputs.run != 'false'
-        working-directory: apps/design/frontend
         run: npm test
+
+      # Every workspace on its own tsconfig: the shared package's atoms are
+      # checked even where no app imports them yet.
+      - name: Type-check every workspace
+        if: steps.change.outputs.run != 'false'
+        run: npm run typecheck
 
       # The built SPA is committed to `apps/design/dist/` so the Rust crate
       # (rust-embed) builds with no Node toolchain. Rebuild it from source and
@@ -649,14 +654,74 @@ jobs:
       # build yields identical (content-hashed) output for the same source.
       - name: Build the SPA
         if: steps.change.outputs.run != 'false'
-        working-directory: apps/design/frontend
         run: npm run build
 
       - name: Check the committed dist is up to date
         if: steps.change.outputs.run != 'false'
         run: |
           if ! git diff --quiet -- apps/design/dist; then
-            echo "::error::apps/design/dist is stale — run 'npm --prefix apps/design/frontend ci && npm --prefix apps/design/frontend run build' and commit the result."
+            echo "::error::apps/design/dist is stale — run 'npm ci && npm run build' at the repo root and commit the result."
             git --no-pager diff --stat -- apps/design/dist
             exit 1
           fi
+
+  dashboard-frontend:
+    name: dashboard SPA (lint + tests + build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+
+      # Runs only when what it checks changed (change_class.py); otherwise
+      # every step below is skipped and the job is green, with why in its
+      # summary.
+      - name: Changed?
+        id: change
+        uses: ./.github/actions/change-class
+        with:
+          job: dashboard
+
+      - name: Install Node
+        if: steps.change.outputs.run != 'false'
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      # The dashboard frontend is one member of the npm workspace at the repo
+      # root; it builds on the shared UI package, whose own lint and format
+      # the designer job checks.
+      - name: Install deps
+        if: steps.change.outputs.run != 'false'
+        run: npm ci
+
+      - name: Format check
+        if: steps.change.outputs.run != 'false'
+        run: npx prettier --check apps/dashboard/frontend
+
+      - name: Lint
+        if: steps.change.outputs.run != 'false'
+        run: npx eslint apps/dashboard/frontend --max-warnings 0
+
+      - name: Check translations are complete
+        if: steps.change.outputs.run != 'false'
+        run: npm run check:i18n -w apps/dashboard/frontend
+
+      # The pure model (src/model/: health, the rolling window, rates, LSNs,
+      # problems) under Node's own test runner, which strips the types; and
+      # the shared palette, with its no-transparency check over every app.
+      - name: Test the frontend model
+        if: steps.change.outputs.run != 'false'
+        run: npm test -w apps/dashboard/frontend -w packages/ui
+
+      - name: Type-check
+        if: steps.change.outputs.run != 'false'
+        run: npm run typecheck -w apps/dashboard/frontend
+
+      # The page is built for the release and never committed, so there is
+      # no drift to check: only that it builds.
+      - name: Build the SPA
+        if: steps.change.outputs.run != 'false'
+        run: npm run build -w apps/dashboard/frontend

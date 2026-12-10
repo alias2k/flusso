@@ -159,6 +159,7 @@ export const en: Record<string, string> = {
   "common.remove": "remove",
   "common.clear": "Clear",
   "common.close": "Close",
+  "common.closeDialog": "Close dialog",
   "common.column": "column",
   "common.noMatch": "No match",
   "common.useValue": 'Use "{v}"',

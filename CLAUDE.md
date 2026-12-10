@@ -479,7 +479,7 @@ Postgres wrote: a mapped number field is an item-level rejection `on_error` deci
   Unix (`#[cfg(unix)]` the signal and `/proc` items) would otherwise fail only at a release tag. **Each job runs only when the part of the repo it
   checks changed** (issues #402, #518). `.github/scripts/change_class.py` is the one home of the table:
   it places every changed file (everything / a versions-only manifest / a crate by the longest member
-  directory / `RUST_READS` / `NOTHING_RUST` / unplaced = everything), takes the affected crates as the
+  directory, a `NOTHING_RUST` file inside one excepted / `RUST_READS` / `NOTHING_RUST` / unplaced = everything), takes the affected crates as the
   placed ones plus every dependent (normal, dev, build), and decides each job (`JOBS`: crate rules
   `CRATE_JOBS`, path rules `PATH_JOBS`, a script of the job). Every gated job runs
   `.github/actions/change-class` first (the **base's** `change-class.sh` and `change_class.py`, never
@@ -535,18 +535,25 @@ Postgres wrote: a mapped number field is an item-level rejection `on_error` deci
   (`apps/design/tests/roundtrip.rs`, proptest): random valid `IndexSchema`s →
   `codegen → parse → convert` identity — an ordinary test, caught by the nextest step (plus the
   `api.rs` integration test). (2) A
-  `designer-frontend` CI job: `npm ci`, a **Prettier** format check (`npm run format:check`,
-  `.prettierrc` printWidth 120 / double quotes / semicolons / trailing-all; `just design-fmt [check]`;
+  `designer-frontend` CI job, run at the repo root over the **npm workspace** (root `package.json`
+  + `package-lock.json`: every `packages/*` and every `apps/*/frontend`, picked up by glob in the
+  workspaces, the lint/format scripts, the ESLint `files` and the Prettier override; every step covers them;
+  a new `apps/*/frontend`'s own CI job, and its `PATH_JOBS`/`NOTHING_RUST` entries in
+  `.github/scripts/change_class.py`, are added by hand): `npm ci`,
+  a **Prettier** format check (`npm run format:check`, root `.prettierrc.json` scoped to the workspace:
+  printWidth 120 / double quotes / semicolons / trailing-all; `just design-fmt [check]`;
   `eslint-config-prettier` is appended last so ESLint owns no formatting rules), **ESLint**
-  (`npm run lint`, flat config, **type-aware** —
+  (`npm run lint`, one root `eslint.config.js`, flat config, **type-aware** —
   typescript-eslint recommended+stylistic *type-checked* sets, plus react / react-hooks / jsx-a11y /
   react-refresh, all as errors; CI runs it `--max-warnings 0`; `just design-lint [fix]`. Pinned to
   ESLint 9 because eslint-plugin-react/jsx-a11y don't support 10 yet; the canvas's pointer-driven
-  rows scope off the jsx-a11y interaction rules), an **i18n completeness check** (`npm run check:i18n` →
-  `apps/design/frontend/scripts/check-i18n.mjs`: every `t("…")` key the UI uses exists in the
-  `en` base catalog and every locale defines the same key set — so a feature can't ship UI without
-  its translations), `npm test` (`node --test scripts/*.test.mjs`: pure `src/model/` functions, run with
-  Node's type stripping, e.g. `model/recovery.ts`, the recovery notice's wording), then `npm run build` + a `git diff` guard that the committed
+  rows scope off the jsx-a11y interaction rules), an **i18n completeness check** (`npm run check:i18n`
+  → each workspace's, over `packages/ui/scripts/check-i18n.mjs`'s `checkI18n`: every `t("…")` key the
+  designer uses exists in the `en` base catalog and every locale defines the same key set — so a
+  feature can't ship UI without its translations; `packages/ui` ships no catalog, so it may use no
+  key), `npm test` (`node --test scripts/*.test.mjs`: pure `src/model/` functions, run with
+  Node's type stripping, e.g. `model/recovery.ts`, the recovery notice's wording), `npm run typecheck`
+  (each workspace against its own tsconfig, so an atom no app imports is still checked), then `npm run build` + a `git diff` guard that the committed
   `apps/design/dist/` matches a fresh Vite build (the embedded SPA must not drift). There is **no**
   browser e2e — the UI is validated by dogfooding; the `designer-frontend` build/lint guards plus the
   Rust round-trip are the automated net.
@@ -572,25 +579,49 @@ Postgres wrote: a mapped number field is an item-level rejection `on_error` deci
   `a_save_an_older_designer_left_recovers` (fixtures in `commit/fixtures/`, written by `056b4292`), and
   `api`'s `every_kill_during_recovery_still_tells_the_save_once` / `a_file_recovery_settled_is_never_settled_again`
   / `a_file_in_the_way_of_a_removal_is_its_own_problem`.
-- **The designer frontend is Tailwind v4 + shadcn/Radix, atomic-design.** UI primitives are
-  shadcn components in `apps/design/frontend/src/components/ui/` (`button`/`input`/`select`/
-  `checkbox`/`dialog`/`tooltip`/`popover`/`command`/…), tuned to the flusso palette; molecules like
+- **The designer frontend is Tailwind v4 + shadcn/Radix, atomic-design, on the shared UI package.**
+  `packages/ui` (`@flusso/ui`, private, consumed as TypeScript source, no build) is what every flusso
+  web app shares and holds nothing designer-specific: the shadcn atoms
+  (`@flusso/ui/components/<atom>`: `button`/`input`/`select`/`checkbox`/`dialog`/`tooltip`/`popover`/
+  `command`/…, shadcn's `components.json` lives there), `cn` (`@flusso/ui/cn`), the `t()` translator
+  (`@flusso/ui/i18n`: `I18nProvider` takes the app's languages + catalogs, a missing key falls back
+  to the base catalog; `useT`), the theme switch (`@flusso/ui/theme`: `storedTheme`/`applyTheme`,
+  dark unless `html[data-theme=light]`), and `@flusso/ui/theme.css`: the flusso palette, shadcn's
+  tokens mapped onto it via `@theme inline` (so `--primary` = brand
+  emerald, `--accent` = the panel-3 hover surface — the flusso `--accent`/`--border`/`--muted` vars
+  are never shadowed), the `dark:` variant bound to `html[data-theme=dark]`, the shared tokens
+  (`accent2`/`slate`/`warn`, `text-2xs`/`text-3xs`, `tracking-caps`), app-wide basics (scrollbars,
+  selection, reduced motion, `body`), and an `@source` so Tailwind scans the atoms. The designer keeps
+  its catalogs (`src/locales/`), its `i18n.tsx` (the provider over them), its molecules and its
+  stylesheet. Molecules like
   `Hint`, `Field`, `Block`/`Bridge`/`Drawer`, the `Select`/`Combobox` pickers (the `Combobox` is a
   searchable Popover+cmdk list with optional free entry, used where a column is chosen) — all in
-  `widgets.tsx` — compose them. There is **one** stylesheet,
-  `src/index.css` (the Tailwind entry) — no `styles.css`. It maps shadcn's tokens onto the flusso
-  palette via `@theme inline` (so `--primary` = brand emerald, `--accent` = the panel-3 hover
-  surface — the flusso `--accent`/`--border`/`--muted` vars are never shadowed), binds `dark:` to
-  `html[data-theme=dark]` (the app's dark-first signal), exposes the rest of the flusso palette as
-  `@theme` tokens (`string`/`accent2`/`slate`/`warn`/`kind-*`) plus bespoke sizes (`text-2xs`/
-  `text-3xs`), and holds the remaining bespoke component + React Flow `--xy-*` theming under
-  `@layer components` (utilities still win). **React Flow's own `style.css` is `@import`ed into a
+  `widgets.tsx` — compose them. The designer has **one** stylesheet,
+  `src/index.css` (the Tailwind entry) — no `styles.css`. It imports `@flusso/ui/theme.css`, adds the
+  designer's own palette (`string`/`kind-*`/`diff-*` tokens, the type and kind hues), and holds the
+  bespoke component + React Flow `--xy-*` theming under `@layer components` (utilities still win). **React Flow's own `style.css` is `@import`ed into a
   dedicated `reactflow` layer** (ordered `theme, base, reactflow, components, utilities`) from
   `index.css` — *not* JS-imported in `Canvas.tsx`, because a JS import is unlayered and would beat
   the `@layer components` overrides (e.g. the connection-handle dots would fall back to RF's gray
   border-centred defaults). Keep new UI on shadcn atoms + Tailwind utilities, in
   **rem not px**, and **custom values — especially colours — as `@theme` tokens, never arbitrary
   `[var(--x)]`/`[0.6875rem]`** (`text-string`, not `text-[var(--string)]`).
+  **The palette is three layers (issue #589), and components name only the middle one.** Scales
+  (`--<hue>-<step>`, 50–950, in `oklch()`: Tailwind v3's plus `neutral` and `gold`) are primitives,
+  named only where a token is defined; semantic tokens (`--bg`, `--panel`, `--row-hover`,
+  `--accent-surface`, `--danger-border`, `--k-root-surface`, `--t-number-border`, …), one scale step
+  per theme, are the only colours a component, a stylesheet rule or inline style names; the
+  `--color-*` Tailwind colours sit over them (Tailwind's own colours are off, `--color-*: initial`, so
+  `bg-red-500` doesn't build). **No colour is made by transparency**: no `/<n>` on a colour utility, no
+  `rgba()`/`hsla()`/`color-mix()`/alpha colour, no `opacity` to tint text or an icon (a whole element
+  faded for a state, disabled or stale, is not a colour, and says so on its line with a
+  `colours: state fade` comment, or the check fails); a tint is its own step, a fade runs between
+  two solid tokens. The see-through exceptions are `--overlay` and `--shadow-*`, defined in `theme.css`
+  only. Every `var(--x)` a colour reads must be defined by some stylesheet (React Flow's included),
+  with no hex fallback. Guards: `packages/ui/scripts/check-colours.mjs` (+ its test, which also runs it over every
+  app), `palette.test.mjs` (every step converts to its hex; every colour keeps its value but the ones
+  #589 moved), and each app's `scripts/palette.test.mjs`; `npm test` in `packages/ui` runs in both
+  frontend CI jobs.
   Every name box (index, sink, field, canvas title) goes through `components/nameDraft.ts`'s
   `useNameDraft`: the typed name is a draft in the UI store with its own `settle`/`drop` (Save
   settles, Undo/Redo/Reset drop; their buttons `keepFocus`), applied through the store's
@@ -610,6 +641,19 @@ Postgres wrote: a mapped number field is an item-level rejection `on_error` deci
   draft's `refocus`. No test runs a browser, so a change here needs a by-hand check that each
   control near a pending name still takes its click; the canvas keeps React Flow's
   `measured`/`selected` across a re-projection, or every node is hidden until re-measured (issue #284).
+- **The dashboard frontend (`apps/dashboard/frontend`) follows the designer's frontend rules** (Tailwind
+  v4 + the `@flusso/ui` atoms, rem not px, custom values as `@theme` tokens, semantic colour tokens
+  only and no colour by transparency, a row hovering with `row-hover`, `t()` in every locale) and
+  has its own CI job, `dashboard SPA (lint + tests + build)` (`dashboard-frontend` in `ci.yml`,
+  `dashboard` in `change_class.py`): Prettier and ESLint `--max-warnings 0` over the app, `check:i18n`,
+  `npm test` (`node --test scripts/*.test.mjs` over `src/model/`: health, the rolling window, rates,
+  LSNs, problems; plus `packages/ui`'s palette tests and colour check), `typecheck` and `build`. **Its build output, `apps/dashboard/dist/`, is never
+  committed** (`.gitignore`; the server reads it from disk, so the crate needs no Node), so the job has
+  no drift step. `just dashboard` builds it and serves it against the dev stack
+  (`apps/dashboard/dashboard.example.toml`). How the server sends the page's files (compression, caching,
+  the `/assets/*` `404`) is owned by `docs/src/reference/dashboard.md` ("The page's files"; code in
+  `proxy.rs`'s `page`, guards in `apps/dashboard/tests/proxy.rs`); the one chunk is past Vite's 500 kB default, so
+  `vite.config.ts` raises `chunkSizeWarningLimit` to 600 kB (no code splitting: one view, loaded once).
 - **The toolchain is pinned in `rust-toolchain.toml`** (CI's `dtolnay/rust-toolchain@stable`
   installs stable, but rustup honors the pin and switches to it). This exists because
   `flusso-query-derive`'s trybuild UI tests (`sdk/query-derive/tests/ui/*.stderr`) compare
@@ -635,9 +679,27 @@ bakes no config and no secrets; you mount a `flusso.toml`/`flusso.lock` and pass
 or bake a lock into a child image). It builds the CLI with `-p flusso-cli
 --no-default-features`, which **drops the visual designer** (`flusso design`) — the `design`
 Cargo feature (default-on for a host install) pulls in the `flusso-design` crate + embedded
-SPA, none of which a server image needs. It also defines a `demo` target that extends that
-runtime with the repo's dev config compiled into `/app/flusso.lock` — that target is what the
-demo compose builds.
+SPA, none of which a server image needs. `runtime` is the **last stage**, so a bare
+`docker build .` builds it: the image's contents are the `flusso` stage and `runtime` is
+`FROM flusso` with nothing added, so stages after it (demo, dashboard) can't become the default.
+It also defines a `demo` target that extends that `flusso` stage with the repo's dev config compiled into `/app/flusso.lock` — that target is what the
+demo compose builds. A **`dashboard` target** is the dashboard image (`alias2k/flusso-dashboard`):
+a Node stage runs `npm ci` over the root workspace and builds `apps/dashboard/frontend`, a Rust
+stage builds `-p flusso-dashboard` on the same cooked dependency layer (`cooked`), and a distroless
+`cc-debian12:nonroot` runtime holds the binary plus `/app/dist`, its config mounted at
+`/config/dashboard.toml`, or none and one instance from variables (issue #592) (`FLUSSO_DASHBOARD_LISTEN=0.0.0.0:8080`/`_ASSETS=/app/dist` set in the image,
+so a file's `listen`/`assets` are overridden). `docker.yml` pushes it beside `flusso` on the same
+`flusso-cli-v*` tags (docker-image.yml's `target`/`image` inputs; the digest artifacts and gha cache
+scope are per target), and `prerelease.yml` beside flusso's under the `nightly`/`X.Y-rc` tags (its
+`publish` waits for flusso's image only); the dashboard is in no release group, so it rides the cli
+train: its chart's `appVersion` (the image tag it runs) is `flusso-cli`'s version, moved by
+`release_groups.set_version` with the cli (the bump, the cut) and held there by the version rules
+(`problems`; guard `test_dashboard_chart_version.py`). Its image's OCI title and description are its
+own (docker-image.yml's `labels` input; flusso's image passes none). Its logs
+carry no ANSI codes unless stderr is a terminal and `NO_COLOR` is unset. The base
+compose has a `dashboard` service behind the `dashboard` profile (`docker compose --profile dashboard
+up -d --build dashboard`, `:8081`, `dev/dashboard/dashboard.toml`, the host flusso via
+`host.docker.internal` like Prometheus); `just dashboard` stays the host workflow on `:8080`.
 
 For a **self-contained demo** that runs flusso *in* the cluster too (no host toolchain),
 layer the demo override on the base the Docker way:
@@ -692,6 +754,21 @@ replication slot → `replicas: 1`, enforced; `Recreate` strategy), config via C
 (`config.flussoToml` + `config.schemas`, `--config`-mounted) and secrets via `envFrom`,
 plus a Service, optional Prometheus-Operator `ServiceMonitor`, and probes on the HTTP
 surface. Postgres/OpenSearch are external, not deployed by the chart. See its `README.md`.
+The private surface listens on `127.0.0.1` in the pod unless `http.privateInCluster` (then
+`0.0.0.0` and a container port `private`); `service.private.enabled` adds a second Service,
+`<fullname>-private` on `service.private.port` (9465), refused by the chart without
+`http.privateInCluster`; both default off. `http.privateInCluster` is refused until the chart sees an
+admin password other than `flusso`, judging the first place flusso reads it: `--admin-password` in
+`run.extraArgs`, else `env.FLUSSO_ADMIN_PASSWORD` (Kubernetes takes `env` over `envFrom`), else
+`secrets.data.FLUSSO_ADMIN_PASSWORD` when the chart creates the Secret (judged even beside an `envFrom`
+that might replace it), else `secrets.existingSecret` or an `envFrom` source, trusted unseen. Both charts' pods run under the
+`RuntimeDefault` seccomp profile.
+The dashboard has its own chart, `deploy/helm/flusso-dashboard/` (one dashboard watches several
+flussos): Deployment + Service + a ConfigMap rendering `dashboard.toml` from `config.instances`
+(or `config.existingConfigMap`, refused beside `config.create`; every instance field must be YAML text, a bool or number refused with "quote it", and is rendered as a TOML string), an optional Ingress, an optional CA Secret mounted for `ca_file`
+(`caFile.existingSecret`), probes on `GET /healthz`; its default instance's `privateUrl` is
+`http://flusso-private:9465`, the flusso chart's private Service for a release named `flusso`. CI's `alert rules + chart` job
+(`check-alerts.sh`) lints both charts.
 
 ## Workspace lints are strict — they fail the build
 
@@ -720,7 +797,8 @@ a crate only depends on lower-numbered ones (`0-kernel` → `1-{ports/*, config}
 drives), **adapters** (one implementation of one port for one technology, at
 `libs/2-adapters/<port>-<technology>`), **engine** (the generic loop), **daemon** (the
 supervisor that assembles a deployment). Keep this acyclic when adding crates; `libs/README.md`
-is the crate table.
+is the crate table. `apps/dashboard` (`flusso-dashboard`, unpublished) is an app that depends on no
+flusso crate: it talks to flusso only over HTTP.
 
 Layer 0 is the `kernel` (`libs/0-kernel`, plus its proc-macro `libs/0-kernel/derive`): the
 **cross-cutting vocabulary** every layer trades in — `GenericValue`, the newtypes, `IndexMapping`,
@@ -4056,10 +4134,11 @@ adapters' `#[derive(AdapterConfig)]` descriptions (`AdapterForm.tsx`; per-index 
 edit beyond `just schema-gen`.
 And any user-facing string goes through `t("ns.key")` with the key added to **every** locale
 catalog in `apps/design/frontend/src/locales/` (English `en.ts` is the base; translate the rest).
+`packages/ui` holds no strings; a shared atom that needs one takes it from the app.
 Two CI guards in the `designer-frontend` job enforce this and will fail the build otherwise: the
 **i18n check** (`npm run check:i18n`, key parity across locales) and the **dist-drift** guard
 (committed `apps/design/dist/` must match a fresh build — so rebuild + commit the SPA). Locally:
-`just design-i18n`, then rebuild the SPA. The `/implement` flow has an explicit step for this.
+`just design-i18n`, then rebuild the SPA (`npm run build` at the repo root). The `/implement` flow has an explicit step for this.
 
 ## Where things live (jump here first)
 
@@ -4082,7 +4161,10 @@ Two CI guards in the `designer-frontend` job enforce this and will fail the buil
 | `*.schema.yml` parsing / field syntax | `libs/1-config/src/yaml/entities/field.rs`, `conversion.rs` |
 | Postgres WAL capture / backfill / doc building / publication management | `libs/2-adapters/source-postgres/src/` — `cdc/` (incl. `publication.rs`, `replica_identity.rs`), `document/` (`resolve.rs`: reverse resolution + the first-hop pre-image union; `keys.rs`: a backfill's key pages) |
 | Source trait abstractions (`ChangeCapture` + `Continuity`, `ChangeEvent` + `RowImage` pre-image, `DocumentBuilder`, `SourceSpec` + `all_tables`/`pre_image_columns`/`pre_images`, `validate_indexes`, `CaptureProvisioning`/`CoverageReport`/`PreImageReport`, `SchemaIntrospection`/`RelationalCatalog`) | `libs/1-ports/source/src/` (`provisioning.rs` for coverage; `introspection.rs` for catalog enumeration + `junction_candidates`) |
+| Dashboard server (pass-through proxy from the dashboard page to several flussos' HTTP surfaces, issue #580) | `apps/dashboard/` (`flusso-dashboard`, binary, `publish = false`) — `src/config.rs` (the TOML file: `listen`, `assets`, `[[instance]]` `name`/`public_url`/`private_url`; `FLUSSO_DASHBOARD_*` overrides via `cli.rs`; or no file and one instance from `FLUSSO_DASHBOARD_PUBLIC_URL`/`_PRIVATE_URL`/`_NAME`, `GivenInstance`, refused beside a file, issue #592), `src/proxy.rs` (the six `/api` routes, the allow-list, `Authorization` passed through untouched on private routes, `WWW-Authenticate` never forwarded, 2 s / 35 s timeouts → `502`, unknown instance → `404`, static `assets` with `index.html` fallback), `src/cli.rs` (flags, logging, SIGINT/SIGTERM); `GET /healthz` for probes; `ca_file` (PEM, beside the Mozilla roots, read when the router is built so a bad file fails the start); tests against a stub flusso in `tests/proxy.rs`, `ca_file` against an `https://` stub signed by a throwaway CA in `tests/tls.rs` (`tests/fixtures/tls/`), the binary's start per variable in `tests/start.rs` |
 | Visual schema designer (web app: introspect → edit → preview → write files) | `apps/design/` (`flusso-design`) — `server.rs` (axum + JSON API: project/catalog/test-connection/**parse**/**expression**/**value**/preview/validate/**sample**/diff/save; `value.rs` reads a typed inspector value as its saved file will in its slot (`constant`/`default`/`option`; a `default` takes only a scalar), refusing a number it cannot hold exactly or nesting past `MAX_DEPTH` (32, so preview/diff/save stay under serde_json's 128 levels), and returns the file's spelling for the *Saved as* note; the frontend's `model/exact.ts` keeps integers past 2^53 exact in every parse/clone, and `model/pending.ts` holds values still being read, one per target, flushed before Save/Code/undo (Save waits a bounded time and refuses, naming the field, on a read that failed or got no answer) and dropped on Reset; a reply is applied through the setter of the render it was typed in, which addresses the field by `uid` (`edit.updateField`), and the inspector is keyed by that uid), `codegen.rs` (model → canonical `*.schema.yml`/`flusso.toml`: a new file's form), `api.rs`'s `plan` (every save check, before any write: which on-disk index each saved index is comes from `SaveRequest.identity`, else by name, never from the request's word; a file the review leaves out is not checked; after any save every index of the on-disk `flusso.toml` has a file of its own with its own schema), the **stale-page check** (issue #280: `load_project` returns `Project.digests`, SHA-256 per project-relative file the model came from (`../x` outside the folder), `null` = absent; the page sends them as `SaveRequest.digests` — **required**, and `SaveRequest` denies unknown fields: `read_save_request` answers a page of another designer version with a 400 `BadRequest { reload }` — and merges `SaveResponse.digests` after its own save; `flusso.toml` is compared **first** (`stale_file`), before `plan` reads the disk: the review is that entry alone (`stale_config`), the save a `Stale` 409; then `plan` marks `OpDiff.stale` per file (a file the page never loaded counts as expected absent) and `save_with` refuses, under the lock, an applied entry that is marked; the expected digests go into `commit` as `Expect::Holds` (`Write.expect`/`Remove.expect`): `Journal::plan` takes them as the journal's `before`, and `run` re-checks each file (`Disk::holds`, not a counted step; `Disk::editing_at_check` is the test hook) right before the rename that replaces or removes it, so a lock-free writer meanwhile stops the commit with `Changed`, `undo_reached` undoes the renames done (keeping any file written since, `Disk::with_edit` is the test hook), and the API answers the same 409 naming every changed file — only a write between that check and the rename can still be lost; "overwrite anyway" sends the review's `StaleFile.on_disk`; completed recoveries are kept per process (`COMPLETED`) and reported on a diff/save whose digests show the page hasn't seen them (`unseen_recoveries`, compared before the save writes), and the page shows each `RecoveredSave.id` once; "overwrite anyway" recomputes the review with the override (`api.diff`'s `overwrite`), so Write shows every file it writes; guards: `tests/api.rs`'s `a_page_cannot_save_over_a_file_another_page_saved` and siblings, `a_config_another_page_restructured_is_the_refusal_not_a_failed_check`, `a_request_from_another_designer_version_is_told_to_reload`, `api::tests`' `a_file_written_*` and `an_editor_writing_during_a_save_gets_a_save_or_the_refusal`, and `commit::tests`' `an_editor_write_after_any_step_is_kept_and_nothing_is_left`), `commit/` (the all-or-nothing commit, kill- and power-loss-safe, issue #274; invariant in `mod.rs`'s doc: the project is, or after recovery becomes, exactly before or after a save: under `lock.rs`'s advisory lock (`.flusso-save.lock`, std `File::try_lock`, held for the whole commit and every recovery; never followed: a link or non-file there is `LockError::NotAFile`), `journal.rs` writes `.flusso-save.journal` (format 2 JSON: every destination and removal **relative to the config's folder**, with SHA-256 of each file before and after; temp/backup names are derived from the path, a token and the position, never stored). Order: a **record** in the user's state folder (`state.rs`: `<token>.json` = journal bytes' digest + canonical config folder + `committed`, under `$XDG_STATE_HOME/flusso/design-saves/` via `etcetera`, 0700/0600, `create_new` through a hard-linked temp, never followed, non-blocking reads, a folder or record open to others or another owner's is not used; `State::for_saving` falls back to an unrecorded save, logged once; pruned at start past 180 days, or with its folder missing once past 7 days (`GONE_AGE`); a temp a killed private write left goes once its pid is dead (an hour where that can't be checked); a unit test sees only its thread's `state::use_test_dir`, the integration tests call `api::use_state_dir`), then the journal, flushed temp files, hard-link backups, renames with `flusso.toml` last, the **commit point = marking the record committed** (one rename, then the state folder flushed), rename to `.flusso-save.done`, cleanup, record removed last; journal/staging/temps are written and read with `O_NOFOLLOW` (`disk.rs`'s `no_follow`). **A journal is acted on only when a record of this folder names its exact bytes**, so once, in its own folder: `recover.rs` decides roll back vs finish from the record, never the file name; a file holding a **third text** (neither its before- nor after-text, or deleted) is another program's write and is kept, never blocks (`recover::Kept`, `RecoveredSave.kept`): `finish` cleans up around it, a rollback restores the rest (`Backups::Keep` in recovery keeps and names its before-text backup, `Backups::Drop` in the save's own undo drops it, a backup holding the kept bytes always goes), so the result is before or after plus that write, never a mix; only an unreadable file, a missing backup or a failed step blocks; `Journal::steps` then accepts only what a save writes (plain names, leading `..` for a `plan`-accepted outside file, no save-file name, no link, config only as the last write, removals inside, `dirs` ancestors of a destination, ≤ `MAX_ENTRIES` paths of ≤ `fspath::MAX_PATH` bytes); anything else (no record, another folder's, no state folder, too large, malformed, not a save, `.journal` + `.done` both) is never acted on: `recover.rs` blocks with a read-only `Report` that looks only inside the config folder (`Inside`; an outside path is text, `Holds::Outside`) and gives `Report::route` back/forward as literal `HandStep`s (each file's `Fix`, every implied temp/backup on disk whatever it holds, created folders if empty, the journal last) plus "delete only the journal"; a blocked *recorded* save carries its `Direction`, per `Problem` a `fix` from a copy verified by digest at report time (never a backup while finishing: the after-text is nowhere else) and, when every problem is a missing backup, `keep` steps; `commit::tests` follow every such step literally and assert the promised state. Every recovery action is digest-gated (an empty temp is deleted only while rolling back and its file unreplaced; a `dirs` folder only when empty); `fspath::on_disk` (shared with `plan`, which caps request paths at `MAX_PATH`) bisects for the deepest existing ancestor, so resolution is O(log n) canonicalizations; the backups are deleted only once the commit mark is flushed; `api.rs`'s `recover_project` runs it at `flusso design` start, on `/api/project` (handlers run it under `spawn_blocking`), and before a diff/save that finds a journal: a rollback lets the diff/save go on with the notice, a completion is reported except the process's own save whose cleanup it left (`OWN_CLEANUP`), and the pages that loaded before it are caught by the digest check below; a blocked one is a 409 too (carrying `SaveRecovery`, with `BlockedSave.report`; the frontend's `components/Recovery.tsx` shows the notice or, when blocked, the files and the report instead of the project); stray `*.flusso-save.*` files with no journal are only reported; `disk.rs`'s `Disk` counts steps so `commit::tests` fails, or stops dead after, each one, for the commit and for recovery itself, and `a_process_aborted_mid_save_is_recovered` re-runs the test binary as a child that aborts mid-save), `keep/` (a save, `/api/diff` and the preview's YAML over an existing file: its text is patched only where the canonical renderings of its model and the saved model differ, so comments and untouched formatting stay — `yaml.rs` a line-based block scanner: the comment block directly above a key/item is its own, a blank-line-separated one is nobody's and stays put, a list's trailing comments are the list's; `toml_doc.rs` over `toml_edit`, the same rules for headers via markers in their prefixes; list items, `[[index]]` entries and sinks pair by identity — `pairing.rs`, from the uids/index ids/sink ids the client sends as `FileOp.identity`/`SaveRequest.identity`/`PreviewRequest.identity` (before = the model the base reads as, after = the saved model; a sink rename is applied to the TOML in place, `[index.sinks]` included, before the patch; an identity with an empty, repeated or unknown id is ignored), else by name, never by slot; a `|+` scalar owns the blank lines after it, so the patcher drops blank lines it would put after one (`KEPT_OPEN`); a comment dropped while its owner may still exist counts in `OpDiff.dropped`; the result is re-parsed and must equal the model, else the canonical form with `OpDiff.notice`; the Code-mode text is the save `base` — `FileOp.base`, the design store's `texts`, under undo with `doc`), `preview.rs` (mapping + document tree), `assets.rs` (embedded SPA); CLI `design` subcommand in `apps/cli/src/commands/design.rs`; frontend under `apps/design/frontend/` (React Flow node-graph canvas — `model/` projects the `IndexSchema` tree ↔ nodes/edges + path-addressed edits (every field carries a client-only `uid` from `ids.ts`: a container's is its node id, which collapse state + drag positions key on, and inspector edits address a field by it; stripped from every request), plus `complete.ts` (incomplete-field checks) and `prune.ts` (drops incomplete pieces from the **live preview** payload only, so a mid-build blank name doesn't 400 the strict backend, and lists them; that copy is lossy, so Code mode seeds from the unpruned schema and refuses to open while anything would be pruned), `selection.ts` (the selection carries the selected field's uid; the store re-points its path after every doc change and clears it once the field is gone), `rowIds.ts` (option rows keyed by a row id, not their editable key), `components/` the canvas/nodes/inspector/catalog-browser), built to `apps/design/dist/`; property round-trip in `apps/design/tests/roundtrip.rs` (also: random edits saved into a hand-written, commented file keep every comment with the field it names). The **sample document** preview builds a real doc from one live row via `PgDocumentBuilder::sample_document` (postgres crate — keeps sqlx/`RowKey` there; reuses the `build` path + `sink::to_json`) |
+| Dashboard page (header bar + instance menu, status page, health, problems; issue #581) | `apps/dashboard/frontend/` (`flusso-dashboard-frontend`, builds to the uncommitted `apps/dashboard/dist/`) — `src/monitor.ts` (one poll loop per instance: 2 s selected, 10 s others, paused while the tab is hidden; `useInstance`, and `useLevel`/`useLevels`, which re-render only when a level changes), `src/model/` (pure, under `npm test`: `status.ts` the `/status` types, `health.ts` red/amber/green, `window.ts` the 15-minute ring + series break at a restart + `rate`, `lsn.ts`, `problems.ts`, `matrix.ts` the sinks × indexes matrix + each row's ingest tags/waiting/backfill/failures, `rows.ts` row order, folding, click-to-sort, the row `signature` and `sameRowView`, the one test a row re-renders by, `menu.ts` the row menu's sections, `instances.ts` what the header and the instance menu say of each instance, `ticks.ts` the chart axes' ticks), `src/components/` (`TopBar` the header bar above the scrolling `main`, `InstanceMenu` its slide-in switcher, `InstancePage`, `PageGrid` + `grid.ts`: the one 12/2/1-column page grid and its spans, and the centred `PAGE_COLUMN` the header and the page share, `HeaderStrip` a subgrid of it, `ProblemList`, `SinkCards`, `Matrix`, `RowMenu`: one menu for a row's right-click and `⋯`, `LineChart`), `src/route.ts` (`#/<instance>`), `src/locales/`; `apps/dashboard/dashboard.example.toml` + `just dashboard` |
+| Shared web UI package (shadcn atoms, flusso palette + `@theme` tokens, theme switch, `cn`, `t()`) and the npm workspace | `packages/ui/` (`@flusso/ui`) — `src/components/` (atoms), `src/theme.css` (palette: scales, semantic tokens, `@theme` colours; `dark:` variant, app-wide basics), `src/theme.ts`, `src/cn.ts`, `src/i18n.tsx`, `scripts/check-i18n.mjs` (`checkI18n`, every app's translation check), `scripts/palette.mjs` (`@flusso/ui/palette`: reads and resolves a stylesheet's palette for the tests), `scripts/check-colours.mjs` (no colour by transparency), `components.json` (shadcn); root `package.json` (workspaces + the lint/format/build/`typecheck` scripts; `typecheck` runs each workspace against its own tsconfig), `package-lock.json`, `eslint.config.js`, `.prettierrc.json` |
 | `Sink` trait (`write`, safe for concurrent calls; seeding; `reindex`), `WriteReport`, `SinkOptions`, JSON render | `libs/1-ports/sink/src/` |
 | OpenSearch sink (bulk, mappings, seeding; alias-over-generations + reindex) | `libs/2-adapters/sink-opensearch/src/` — `lib.rs` (the `OpensearchSink` type + ctor), `sink_impl.rs` (the `Sink` impl), `transport.rs` (HTTP plumbing + index CRUD), `generations.rs` (aliases, meta doc, generation naming), `mapping.rs` (index body/analysis), `bulk.rs` (wire format + chunking) |
 | Stream port (`Stream`, lanes, `LaneItem`/`Request`, `Producer`/`Consumer`/`AckHandle`) / in-process channel adapter (ticketed in-flight ledger) | `libs/1-ports/stream/src/` (`items.rs`, `queue.rs`), `libs/2-adapters/stream-channel/src/lib.rs` |
@@ -4097,8 +4179,8 @@ Two CI guards in the `designer-frontend` job enforce this and will fail the buil
 | The Postgres image tests and benches start (default tag, `FLUSSO_TEST_PG_TAG`, `Pinned` exceptions, `Container`) + its guard | `dev/test-postgres/` (`flusso-test-postgres`, `publish = false`, path-only dev-dependency), `.github/scripts/check-postgres-image.py` + `test_check_postgres_image.py`, `docs/src/contribute/testing.md` ("Which Postgres") |
 | Benchmarks: scenario harness, in-process + Docker benches, CI gate + history | `dev/bench/` (`flusso-bench`: `src/main.rs` phases, `scenario.rs` mixes, `scale.rs` presets, `startup.rs` time to `live`, `flusso.rs` child process, `scenarios/`), `libs/2-engine/benches/{engine,pipeline}.rs`, `libs/2-adapters/source-postgres/benches/{pgoutput,resolve,postgres,cases,review}.rs` + `tests/record_pgoutput.rs`, `libs/2-adapters/sink-opensearch/benches/{render,opensearch}.rs`, `.github/workflows/bench.yml`, `.github/scripts/bench-*.{py,sh}`, `.github/scripts/review-ab*.{sh,py}` (`just review-ab`, `review-digest`, `review-plans`; the two review modes' harness is `benches/review.rs`, over `cases.rs`'s roots), `docs/src/contribute/benchmarks.md`, ADR 0006 |
 | Releasing: groups, version rules, the "Release a line" and "Cut a release line" buttons, publish on a group tag, the bump PR, nightly/candidates, "latest" | `release-groups.toml`, `.github/scripts/release_groups.py` (+ `release_history.py`, `check-release-trains.py`, `release-bump.py`, `workflow_text.py`, PyYAML, for the guard tests), `.github/workflows/{release-line,cut-line,publish-groups,publish,release-pr,prerelease,docker,docker-image,release}.yml`, `docs/src/contribute/releasing.md`, `RELEASING.md` (one-time setup) |
-| Registry image / containerized demo | `Dockerfile` (`runtime` target = config-less registry image; `demo` target = + baked dev lock), `docker-compose.demo.yml` (override adding the `flusso` service, built from the `demo` target), `.dockerignore`; user-facing shipping recipes in `docs/src/deploy/docker.md` |
-| Kubernetes deploy (Helm chart) | `deploy/helm/flusso/` — `Chart.yaml`, `values.yaml`, `templates/`, `README.md` |
+| Registry image / containerized demo | `Dockerfile` (`runtime` target, the last stage = config-less registry image; `demo` target = + baked dev lock; `dashboard` target = the dashboard image, distroless, page built in a Node stage), `.github/workflows/docker.yml` + `docker-image.yml` (both images on `flusso-cli-v*`; `prerelease.yml` for nightly/rc), `docker-compose.yml`'s `dashboard` service (profile `dashboard`, `dev/dashboard/dashboard.toml`), `docker-compose.demo.yml` (override adding the `flusso` service, built from the `demo` target), `.dockerignore`; user-facing shipping recipes in `docs/src/deploy/docker.md` |
+| Kubernetes deploy (Helm charts) | `deploy/helm/flusso/` — `Chart.yaml`, `values.yaml`, `templates/`, `README.md`; the dashboard's `deploy/helm/flusso-dashboard/` (same layout, plus `ingress.yaml`); both linted by `.github/scripts/check-alerts.sh` |
 | Agent-facing docs (the Claude plugin + internal commands) | `plugin/` — `ARCHITECTURE.md` is the contract (one corpus/three consumers, who owns which meaning, the self-containment rule), `skills/*/SKILL.md` the knowledge corpus (`flusso-query` discloses `migration.md`/`options.md`/`maps.md`/`read-time.md`), `commands/` thin workflow entries, `agents/flusso-expert.md`, `hooks/`; `.claude/commands/{implement,new-issue}.md` the internal spine; `.claude/skills/coordinator/SKILL.md` how a round of issues is driven through agents (order of work, the two independent reviews, merge and issue rules). Guarded by `apps/cli/tests/agent_docs_paths.rs` |
 | Domain glossary + architecture decisions | `CONTEXT.md` (the vocabulary: kernel / ports / adapters / engine / daemon, stream / lane / envelope / position / source position / fence, operation vs primitive vs transport) and `docs/adr/` (0001 adapter-owned config, 0004 the rename, 0005 lock format 3, 0006 benchmarks, 0007 reverse resolution reads the pre-image, 0008 page cursors are keyset with an opt-in point-in-time, 0009 a fence waits on the source's own position, per sink, at two observed levels: accepted; 0010 a change is emitted once its transaction is visible: accepted, issue #343; 0011 read-time fields are rules decided twice, with no script: accepted, issue #381; 0012 each index runs on its own task and order is kept per document: accepted, issue #386, landing in stages, so the pipeline above describes `main` until each stage updates it; 0002/0003 the engine split: `proposed` until phase 2 of #130 lands) |
 
@@ -4181,10 +4263,11 @@ Two CI guards in the `designer-frontend` job enforce this and will fail the buil
 - **The whole workspace publishes to crates.io** (so `cargo install flusso-cli` works), under a
   `flusso-*` package namespace. Every crate is published **except** `dev/search-api`
   (`flusso-dev-search-api`), `dev/query-e2e` (`flusso-query-e2e`), `dev/query-manual`
-  (`flusso-query-manual`), `dev/bench` (`flusso-bench`), `dev/test-postgres` (`flusso-test-postgres`)
-  and `dev/schema-check` (`flusso-schema-check`)
+  (`flusso-query-manual`), `dev/bench` (`flusso-bench`), `dev/test-postgres` (`flusso-test-postgres`),
+  `dev/schema-check` (`flusso-schema-check`) and `apps/dashboard` (`flusso-dashboard`)
   — all `publish = false` (a runnable example, a live-e2e guard, the query manual's compiled examples,
-  the benchmark harness, the test Postgres image, and what the editor schemas' tests share, not shipping code). The
+  the benchmark harness, the test Postgres image, what the editor schemas' tests share, not shipping code;
+  and the dashboard server, deployed on its own, never installed from crates.io). The
   catch: a crate's published **package name** (`flusso-engine`, `flusso-kernel`, …) differs
   from the **extern name** code uses (`engine`, `kernel`, `source_postgres`, …). Two mechanisms keep that split
   so the rename needs **no source change**: each lib sets `[lib] name = "<extern>"`, and each
@@ -4279,7 +4362,9 @@ Two CI guards in the `designer-frontend` job enforce this and will fail the buil
   `[dist.github-custom-runners]` sets `macos-15`/`macos-15-intel`), and its `workflow_dispatch` (`tag`)
   attaches binaries to an existing release. A libs fix reaches the docker/dist binaries only via a
   cli release: land a `fix(cli): adopt …` commit appending to `apps/cli/ADOPTIONS.md` (the binaries
-  build in-tree from the tag, so they carry the line's libs). Tests: `test_release_groups.py`,
+  build in-tree from the tag, so they carry the line's libs). A dashboard-only fix (`apps/dashboard`,
+  `flusso-dashboard`, in no group) needs the same: the dashboard image is built only on a
+  `flusso-cli-v*` tag, so without an adopt commit nothing releases it. Tests: `test_release_groups.py`,
   `test_release_bump.py`, `test_check_release_trains.py`, `test_workflow_python.py`,
   `test_release_workflows.py` (CI's `scripts` job, which installs `python3-yaml`; independent of the
   machine's git identity). `test_release_workflows.py` reads workflows with PyYAML through

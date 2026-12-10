@@ -1,0 +1,11 @@
+# The compose stack's dashboard (`docker compose --profile dashboard up -d`),
+# watching the flusso run on the host. A container reaches the host as
+# host.docker.internal, as Prometheus does: on Linux that is the bridge's
+# gateway, so flusso must listen beyond loopback there, e.g.
+#   just public_address=0.0.0.0:9464 run   (plus FLUSSO_PRIVATE_ADDRESS=0.0.0.0:9465)
+# The image sets `listen` and `assets`; the keys are in apps/dashboard/README.md.
+
+[[instance]]
+name = "dev"
+public_url = "http://host.docker.internal:9464"
+private_url = "http://host.docker.internal:9465"

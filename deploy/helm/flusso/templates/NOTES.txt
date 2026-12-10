@@ -7,6 +7,12 @@ Port-forward to inspect it locally:
   kubectl --namespace {{ .Release.Namespace }} port-forward svc/{{ include "flusso.fullname" . }} {{ .Values.service.port }}:{{ .Values.service.port }}
   # then: curl localhost:{{ .Values.service.port }}/healthz /readyz /status /metrics
 
+{{- if .Values.service.private.enabled }}
+
+Private control surface (in-cluster, Basic auth):
+  http://{{ include "flusso.fullname" . }}-private.{{ .Release.Namespace }}.svc:{{ .Values.service.private.port }}/indexes
+{{- end }}
+
 {{- if not (or .Values.secrets.create .Values.secrets.existingSecret) }}
 
 WARNING: no Secret is configured. Your config uses `{ env = "VAR" }` references

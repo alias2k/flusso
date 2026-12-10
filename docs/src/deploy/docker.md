@@ -71,6 +71,31 @@ flusso is going into a container. Two things get "compiled" and conflating them 
 - **Give a stop time to drain.** `docker stop` waits 10 s before `SIGKILL`, a stop may take 30: run `docker stop -t 35`, or set `stop_grace_period: 35s` under compose. See [Run under a task runner or supervisor](compile-and-run.md#run-under-a-task-runner-or-supervisor).
 - **The image itself** is `debian:bookworm-slim` plus `ca-certificates`, runs as uid 65532, exposes 9464, and is built with `--no-default-features`, so it has no `flusso design`.
 
+## The dashboard image
+
+The [dashboard](../operate/dashboard.md) ships as its own image, `alias2k/flusso-dashboard`, pushed with flusso's under the same tags. Take the tag of the flusso it watches. To watch one flusso it needs only that flusso's two URLs:
+
+```sh
+docker run --rm -p 8080:8080 --network my-network \
+  -e FLUSSO_DASHBOARD_PUBLIC_URL=http://flusso:9464 \
+  -e FLUSSO_DASHBOARD_PRIVATE_URL=http://flusso:9465 \
+  alias2k/flusso-dashboard:X.Y.Z
+```
+
+To watch several, mount a config file at `/config/dashboard.toml`, and leave those variables out:
+
+```sh
+docker run --rm -p 8080:8080 \
+  -v "$PWD/dashboard.toml:/config/dashboard.toml:ro" \
+  alias2k/flusso-dashboard:X.Y.Z
+```
+
+- **A private CA** goes in the same folder as the file, named relative to it: `-v "$PWD:/config:ro"` with `ca_file = "ca.pem"` in `dashboard.toml`. With no file, mount the CA alone: `-v "$PWD/ca.pem:/ca.pem:ro" -e FLUSSO_DASHBOARD_CA_FILE=/ca.pem`.
+- **Under compose**, the instances are reached by service name (`http://flusso:9464`); the flusso service needs `--private-address 0.0.0.0:9465` for the operations.
+- **Build it from the repository** with `docker build --target dashboard -t flusso-dashboard .`; the Node build of the page happens inside.
+
+What the image sets and runs as is in [Dashboard](../reference/dashboard.md#image).
+
 ## Related
 
 - [flusso.lock](../reference/lock.md) for what the lock is and how `run` treats it.

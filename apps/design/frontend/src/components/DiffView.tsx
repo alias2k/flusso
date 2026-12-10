@@ -12,7 +12,7 @@ import {
   type MSeg,
   type Row,
 } from "../model/diff";
-import { cn } from "@/lib/utils";
+import { cn } from "@flusso/ui/cn";
 
 /// A git-style diff of one file, as a pane. Line-level add/remove highlighting
 /// with old/new line-number gutters, inline word diff for small edits, long
@@ -48,20 +48,12 @@ function DiffRow({ row }: { row: Row }) {
   return (
     <div className={cn("flex w-full", add && "bg-diff-add-bg", del && "bg-diff-del-bg")}>
       <span
-        className={cn(
-          GUTTER,
-          "w-11",
-          add ? "text-transparent" : del ? "text-diff-del-num" : "text-muted-foreground/50",
-        )}
+        className={cn(GUTTER, "w-11", add ? "text-transparent" : del ? "text-diff-del-num" : "text-faint-foreground")}
       >
         {row.oldNo ?? ""}
       </span>
       <span
-        className={cn(
-          GUTTER,
-          "w-11",
-          del ? "text-transparent" : add ? "text-diff-add-num" : "text-muted-foreground/50",
-        )}
+        className={cn(GUTTER, "w-11", del ? "text-transparent" : add ? "text-diff-add-num" : "text-faint-foreground")}
       >
         {row.newNo ?? ""}
       </span>
@@ -85,8 +77,8 @@ function DiffRow({ row }: { row: Row }) {
 function InlineRow({ merged, oldNo, newNo }: { merged: MSeg[]; oldNo?: number; newNo?: number }) {
   return (
     <div className="flex w-full">
-      <span className={cn(GUTTER, "w-11 text-muted-foreground/50")}>{oldNo ?? ""}</span>
-      <span className={cn(GUTTER, "w-11 text-muted-foreground/50")}>{newNo ?? ""}</span>
+      <span className={cn(GUTTER, "w-11 text-faint-foreground")}>{oldNo ?? ""}</span>
+      <span className={cn(GUTTER, "w-11 text-faint-foreground")}>{newNo ?? ""}</span>
       <span className="w-4 shrink-0 select-none text-center text-muted-foreground">~</span>
       <span className="grow whitespace-pre pr-3 text-foreground">
         {merged.map((s, k) =>
@@ -110,7 +102,7 @@ function InlineRow({ merged, oldNo, newNo }: { merged: MSeg[]; oldNo?: number; n
 /// One side of a split row. A missing line renders as a muted placeholder so the
 /// two columns stay row-aligned.
 function SideCell({ row, side }: { row?: Row; side: "old" | "new" }) {
-  if (!row) return <div className="h-6 bg-muted/20" />;
+  if (!row) return <div className="h-6 bg-card" />;
   const changed = side === "old" ? row.type === "del" : row.type === "add";
   const no = side === "old" ? row.oldNo : row.newNo;
   return (
@@ -121,7 +113,7 @@ function SideCell({ row, side }: { row?: Row; side: "old" | "new" }) {
         className={cn(
           GUTTER,
           "w-11",
-          changed ? (side === "old" ? "text-diff-del-num" : "text-diff-add-num") : "text-muted-foreground/50",
+          changed ? (side === "old" ? "text-diff-del-num" : "text-diff-add-num") : "text-faint-foreground",
         )}
       >
         {no ?? ""}
@@ -152,7 +144,7 @@ function GapBar({ count, onExpand }: { count: number; onExpand: () => void }) {
     <button
       type="button"
       onClick={onExpand}
-      className="flex h-6 w-full cursor-pointer items-center gap-2 bg-accent/40 px-3 text-2xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+      className="flex h-6 w-full cursor-pointer items-center gap-2 bg-muted px-3 text-2xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
     >
       <ChevronsUpDown className="size-3 shrink-0" />
       {t("diff.unchanged", { n: count })}

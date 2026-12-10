@@ -1,0 +1,33 @@
+{
+  "name": "flusso-web",
+  "private": true,
+  "type": "module",
+  "description": "The npm workspace of flusso's web frontends: the shared UI package and the apps built on it.",
+  "workspaces": [
+    "packages/*",
+    "apps/*/frontend"
+  ],
+  "scripts": {
+    "format": "prettier --write package.json eslint.config.js packages apps/*/frontend",
+    "format:check": "prettier --check package.json eslint.config.js packages apps/*/frontend",
+    "lint": "eslint eslint.config.js packages apps/*/frontend",
+    "lint:fix": "eslint eslint.config.js packages apps/*/frontend --fix",
+    "check:i18n": "npm run check:i18n --workspaces --if-present",
+    "test": "npm test --workspaces --if-present",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "build": "npm run build --workspaces --if-present"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.39.4",
+    "eslint": "^9.39.4",
+    "eslint-config-prettier": "^10.1.8",
+    "eslint-plugin-jsx-a11y": "^6.10.2",
+    "eslint-plugin-react": "^7.37.5",
+    "eslint-plugin-react-hooks": "^7.1.1",
+    "eslint-plugin-react-refresh": "^0.5.7",
+    "globals": "^17.14.0",
+    "prettier": "^3.9.10",
+    "typescript": "^6.0.3",
+    "typescript-eslint": "^8.72.1"
+  }
+}

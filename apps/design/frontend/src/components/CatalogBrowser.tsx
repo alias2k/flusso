@@ -5,7 +5,7 @@ import { useT } from "../i18n";
 import { typeClass } from "../theme";
 import { NO_PW_MANAGER } from "../styles";
 import { PanelTitle } from "./widgets";
-import { cn } from "@/lib/utils";
+import { cn } from "@flusso/ui/cn";
 
 const JunctionBadge = ({ label }: { label: string }) => (
   <span className="shrink-0 rounded-full border border-kind-many_to_many/40 bg-kind-many_to_many/15 px-1.5 py-0.5 text-3xs font-bold tracking-wide text-kind-many_to_many uppercase">
@@ -150,7 +150,7 @@ export function CatalogBrowser({ catalog }: { catalog: CatalogResponse }) {
                       className={cn(
                         "flex w-full items-center gap-2 rounded-md border-l-2 px-2.5 py-2 text-left",
                         selected?.name === tbl.name
-                          ? "border-primary bg-primary/10"
+                          ? "border-primary bg-accent-surface"
                           : "border-transparent hover:bg-accent",
                       )}
                     >
@@ -194,8 +194,8 @@ export function CatalogBrowser({ catalog }: { catalog: CatalogResponse }) {
                       const last = i === selected.columns.length - 1;
                       const cell = cn(
                         "flex items-center py-1.5",
-                        !last && "border-b border-border/50",
-                        hit && "bg-primary/10",
+                        !last && "border-b border-border-subtle",
+                        hit && "bg-accent-surface",
                       );
                       return (
                         <div key={c.name} className="contents">
@@ -219,11 +219,11 @@ export function CatalogBrowser({ catalog }: { catalog: CatalogResponse }) {
                             )}
                             {ref && (
                               <span className="min-w-0 truncate font-mono text-2xs">
-                                <span className="text-muted-foreground/60">→</span>{" "}
+                                <span className="text-subtle-foreground">→</span>{" "}
                                 <button
                                   type="button"
                                   onClick={() => goto(ref.table)}
-                                  className="cursor-pointer text-accent2/85 hover:text-accent2 hover:underline"
+                                  className="cursor-pointer text-accent2 hover:text-accent2 hover:underline"
                                 >
                                   {ref.table}.{ref.column}
                                 </button>
@@ -233,7 +233,7 @@ export function CatalogBrowser({ catalog }: { catalog: CatalogResponse }) {
                           <span className={cn(cell, "justify-start pr-1.5", hit && "rounded-r")}>
                             <span
                               className={cn(
-                                "rounded border border-current/30 px-1.5 py-0.5 font-mono text-2xs whitespace-nowrap",
+                                "rounded border border-type-border px-1.5 py-0.5 font-mono text-2xs whitespace-nowrap",
                                 typeClass(suggested(c)),
                               )}
                             >
@@ -256,7 +256,7 @@ export function CatalogBrowser({ catalog }: { catalog: CatalogResponse }) {
                             key={`${ref.table}.${ref.column}`}
                             type="button"
                             onClick={() => goto(ref.table)}
-                            className="inline-flex cursor-pointer items-center gap-1.5 rounded border border-border/60 bg-secondary px-2 py-1 font-mono text-2xs text-muted-foreground hover:border-accent2/50 hover:text-foreground"
+                            className="inline-flex cursor-pointer items-center gap-1.5 rounded border border-border-subtle bg-secondary px-2 py-1 font-mono text-2xs text-muted-foreground hover:border-accent2-border hover:text-foreground"
                           >
                             <Link2 className="size-3 shrink-0 -scale-x-100 text-accent2" />
                             {ref.table}.{ref.column}

@@ -111,6 +111,7 @@ async fn a_lane_parked_on_a_refused_seed_shows_blocked_and_the_deployment_stays_
     }
     let sink = lane(&status);
     assert_eq!(sink["lanes"]["users"]["health"], "blocked", "{sink}");
+    assert_eq!(sink["lanes"]["users"]["seed_blocked"], true, "{sink}");
     let reason = sink["lanes"]["users"]["reason"].as_str().unwrap();
     assert!(
         reason.starts_with("blocked: the new generation users_00000001_2 is built"),

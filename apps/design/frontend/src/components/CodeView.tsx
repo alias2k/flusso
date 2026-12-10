@@ -41,12 +41,12 @@ import { useT } from "../i18n";
 import { anchorFieldPath, anchorParseError, anchorRootKey, type ParseErrorInfo } from "../model/anchors";
 import { formatYaml } from "../model/format";
 import { LABEL } from "../styles";
-import { Button } from "@/components/ui/button";
-import { Kbd, KbdGroup } from "@/components/ui/kbd";
-import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable";
+import { Button } from "@flusso/ui/components/button";
+import { Kbd, KbdGroup } from "@flusso/ui/components/kbd";
+import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@flusso/ui/components/resizable";
 import { Hint } from "./Hint";
 import { flussoTheme } from "./editorTheme";
-import { cn } from "@/lib/utils";
+import { cn } from "@flusso/ui/cn";
 
 // `basicSetup`, unbundled — identical set, but with our own fold gutter: the
 // stock marker is a raw `⌄` text glyph on its baseline, which reads as a typo
@@ -368,7 +368,7 @@ function Rail({ problems, onJump }: { problems: Problem[]; onJump: (p: Problem) 
         <div className={cn(LABEL, "mb-1.5 flex items-center gap-1.5")}>
           {t("code.problems")}
           {problems.length > 0 && (
-            <span className="rounded-full bg-destructive/15 px-1.5 text-3xs font-semibold text-destructive tabular-nums">
+            <span className="rounded-full bg-danger-surface px-1.5 text-3xs font-semibold text-destructive tabular-nums">
               {problems.length}
             </span>
           )}
@@ -385,14 +385,14 @@ function Rail({ problems, onJump }: { problems: Problem[]; onJump: (p: Problem) 
               className={cn(
                 "mb-1.5 flex w-full cursor-pointer items-start gap-1.5 rounded-md border px-2 py-1.5 text-left font-mono text-2xs transition-colors",
                 err
-                  ? "border-destructive/30 bg-destructive/10 hover:bg-destructive/20"
-                  : "border-warn/30 bg-warn/10 hover:bg-warn/20",
+                  ? "border-danger-border bg-danger-surface hover:bg-danger-surface-strong"
+                  : "border-warn-border bg-warn-surface hover:bg-warn-surface-strong",
               )}
             >
               <Icon className={cn("mt-px size-3.5 shrink-0", err ? "text-destructive" : "text-warn")} />
               <span className="min-w-0">
                 <span className={cn("font-semibold", err ? "text-destructive" : "text-warn")}>{p.label}</span>{" "}
-                <span className="text-foreground/90">{p.message}</span>
+                <span className="text-foreground">{p.message}</span>
               </span>
             </button>
           );

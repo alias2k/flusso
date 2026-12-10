@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@flusso/ui/components/tooltip";
 
 /// A hover/focus hint on any control — the Radix-backed replacement for the old
 /// `[data-tip]` CSS tooltips. Wraps the child in a ref-able span so `asChild`

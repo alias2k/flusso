@@ -110,6 +110,15 @@ class Placement(unittest.TestCase):
         self.assertEqual({p for p, _ in self.place("plugin/skills/flusso-query/maps.md").tests},
                          {"flusso-cli", "flusso-config", "flusso-query-manual"})
 
+    def test_the_dashboard_frontend_is_no_part_of_its_crate(self) -> None:
+        # Inside `apps/dashboard`, but the crate serves the built page from disk and never reads it.
+        place = self.place("apps/dashboard/frontend/src/App.tsx")
+        self.assertFalse(place.everything or place.crates or place.tests, place)
+        self.assertIn("flusso-dashboard", self.place("apps/dashboard/src/proxy.rs").crates)
+
+    def test_a_dashboard_frontend_change_runs_only_the_dashboard_job(self) -> None:
+        self.assertEqual(ran(classify(m("apps/dashboard/frontend/src/model/health.ts"))), {"dashboard"})
+
     def test_files_no_crate_reads(self) -> None:
         for path in ("LICENSE", ".gitignore", "dev/load.sql", "Dockerfile", "justfile",
                      ".github/scripts/test_change_class.py", "scripts/tombstone-crates.sh"):
@@ -159,6 +168,19 @@ class PathRules(unittest.TestCase):
     CASES = {
         ("designer", "apps/design/frontend/**"): "apps/design/frontend/src/App.tsx",
         ("designer", "apps/design/dist/**"): "apps/design/dist/index.html",
+        ("designer", "packages/**"): "packages/ui/src/cn.ts",
+        ("designer", "package.json"): "package.json",
+        ("designer", "package-lock.json"): "package-lock.json",
+        ("designer", "eslint.config.js"): "eslint.config.js",
+        ("designer", ".prettierrc.json"): ".prettierrc.json",
+        ("designer", ".prettierignore"): ".prettierignore",
+        ("dashboard", "apps/dashboard/frontend/**"): "apps/dashboard/frontend/src/App.tsx",
+        ("dashboard", "packages/**"): "packages/ui/src/cn.ts",
+        ("dashboard", "package.json"): "package.json",
+        ("dashboard", "package-lock.json"): "package-lock.json",
+        ("dashboard", "eslint.config.js"): "eslint.config.js",
+        ("dashboard", ".prettierrc.json"): ".prettierrc.json",
+        ("dashboard", ".prettierignore"): ".prettierignore",
         ("manual", "docs/**"): "docs/src/SUMMARY.md",
         ("manual", "**.md"): "plugin/README.md",
         ("manual", "**.rs"): "libs/0-kernel/src/lib.rs",
@@ -175,6 +197,7 @@ class PathRules(unittest.TestCase):
         ("scripts", "deploy/**"): "deploy/helm/flusso/values.yaml",
         ("scripts", "dev/prometheus/**"): "dev/prometheus/prometheus.yml",
         ("alerts", "deploy/helm/flusso/**"): "deploy/helm/flusso/values.yaml",
+        ("alerts", "deploy/helm/flusso-dashboard/**"): "deploy/helm/flusso-dashboard/values.yaml",
         ("alerts", "dev/prometheus/**"): "dev/prometheus/rules/flusso.rules.yml",
     }
 
@@ -210,7 +233,7 @@ class Graph(unittest.TestCase):
 
     def test_a_kernel_change_affects_every_crate_that_builds_on_it(self) -> None:
         affected = classify(m("libs/0-kernel/src/lib.rs")).affected
-        self.assertEqual(set(workspace().members) - affected, {"flusso-bench", "flusso-schema-check", "flusso-test-postgres"})
+        self.assertEqual(set(workspace().members) - affected, {"flusso-bench", "flusso-dashboard", "flusso-schema-check", "flusso-test-postgres"})
 
     def test_a_query_change_affects_the_query_train_and_what_reads_through_it(self) -> None:
         affected = classify(m("sdk/query/src/lib.rs")).affected
@@ -253,6 +276,7 @@ class Jobs(unittest.TestCase):
         "fuzz": ("libs/0-kernel/src/lib.rs", "sdk/query/src/lib.rs"),
         "bench": ("libs/2-script/src/lib.rs", "sdk/query/src/lib.rs"),
         "designer": ("apps/design/frontend/src/App.tsx", "apps/design/Cargo.toml"),
+        "dashboard": ("apps/dashboard/frontend/src/App.tsx", "apps/design/frontend/src/App.tsx"),
         "manual": ("docs/src/SUMMARY.md", "apps/design/frontend/src/App.tsx"),
         "scripts": (".github/scripts/test_change_class.py", "docs/src/SUMMARY.md"),
         "alerts": ("dev/prometheus/rules/flusso.rules.yml", "libs/0-kernel/src/lib.rs"),
@@ -809,6 +833,8 @@ NOT_READS = {
     ("libs/2-adapters/sink-opensearch/tests/document_ids.rs", "docs"): "a key of an OpenSearch response",
     ("libs/2-adapters/source-postgres/src/cdc/capture.rs", "plugin"): "a column of pg_replication_slots",
     ("sdk/query-derive/tests/boundary.rs", "dev"): "a cargo profile name",
+    ("sdk/query/src/path.rs", "packages"): "a nested field's name in a document path",
+    ("sdk/query/src/tests.rs", "packages"): "a nested field's name in a document path",
 }
 # Bare names a source uses as a file name of its own (a default, or one a test writes in a temp
 # dir), never a path: only the exact literal is exempt, so `../../flusso.lock` is still checked.

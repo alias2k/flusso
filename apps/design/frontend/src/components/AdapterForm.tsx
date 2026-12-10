@@ -3,7 +3,7 @@ import type { AdapterDescription } from "../api";
 import { useT } from "../i18n";
 import { hasRoundedInteger, parseJson } from "../model/exact";
 import { LABEL } from "../styles";
-import { cn } from "@/lib/utils";
+import { cn } from "@flusso/ui/cn";
 import { Check, Drawer, Field, Num, Select, Text } from "./widgets";
 
 // The designer renders every source/stream/sink form from the adapter's own
@@ -335,7 +335,7 @@ function SecretInput({ value, onChange }: { value: unknown; onChange: (v: unknow
             className={cn(
               "cursor-pointer rounded px-2 py-1 text-2xs font-medium transition-colors",
               (isEnv ? mode === "env" : mode === "literal")
-                ? "bg-primary/15 text-primary"
+                ? "bg-accent-surface text-primary"
                 : "text-muted-foreground hover:text-foreground",
             )}
           >
@@ -416,7 +416,7 @@ export function KindToggle({
           aria-pressed={value === kind}
           className={cn(
             "inline-flex cursor-pointer items-center gap-1.5 rounded px-2 py-1 text-2xs font-medium transition-colors",
-            value === kind ? "bg-primary/15 text-primary" : "text-muted-foreground hover:text-foreground",
+            value === kind ? "bg-accent-surface text-primary" : "text-muted-foreground hover:text-foreground",
           )}
         >
           {icon(kind)}

@@ -3,8 +3,8 @@ import { Copy, Plug, Plus, Search, Terminal } from "lucide-react";
 import type { AdapterDescription, ConfigToml, IndexEntry } from "../api";
 import { useT } from "../i18n";
 import { LABEL } from "../styles";
-import { Button } from "@/components/ui/button";
-import { cn } from "@/lib/utils";
+import { Button } from "@flusso/ui/components/button";
+import { cn } from "@flusso/ui/cn";
 import { useAdapters } from "../model/adapters";
 import { defaultSchemaPath, indexName } from "../model/indexRows";
 import { identifierProblem } from "../model/names";
@@ -21,7 +21,7 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
-} from "@/components/ui/dialog";
+} from "@flusso/ui/components/dialog";
 
 type Sink = Record<string, unknown>;
 
@@ -91,7 +91,7 @@ function NameField({
         placeholder={t("config.name")}
       />
       {reason && (
-        <span className="pointer-events-none absolute top-full left-0 z-20 mt-0.5 w-64 rounded border border-destructive/40 bg-background px-1.5 py-0.5 text-2xs text-destructive shadow">
+        <span className="pointer-events-none absolute top-full left-0 z-20 mt-0.5 w-64 rounded border border-danger-border bg-background px-1.5 py-0.5 text-2xs text-destructive shadow">
           {reason}
         </span>
       )}
@@ -424,7 +424,7 @@ export function ConfigPanel({
                     className={cn(
                       "inline-flex cursor-pointer items-center gap-1.5 justify-self-start rounded-md border px-2 py-1 text-2xs font-medium transition-colors",
                       e.enabled
-                        ? "border-primary/40 bg-primary/10 text-primary hover:bg-primary/15"
+                        ? "border-accent-border bg-accent-surface text-primary hover:bg-accent-surface-strong hover:text-accent-on-surface"
                         : "border-border text-muted-foreground hover:text-foreground",
                     )}
                   >
@@ -557,7 +557,7 @@ function AddDashed({ label, onClick }: { label: string; onClick: () => void }) {
     <button
       type="button"
       onClick={onClick}
-      className="mt-1.5 flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-dashed border-border py-2 text-sm font-medium text-primary transition-colors hover:border-primary/50 hover:bg-primary/5"
+      className="mt-1.5 flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-dashed border-border py-2 text-sm font-medium text-primary transition-colors hover:border-accent-border hover:bg-accent-surface"
     >
       <Plus className="size-4" />
       {label}

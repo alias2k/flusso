@@ -1,6 +1,6 @@
 # Environment variables
 
-flusso reads the environment for three jobs: filling in config values, setting CLI flags, and configuring logging and telemetry. This page is the complete list.
+flusso reads the environment for three jobs: filling in config values, setting CLI flags, and configuring logging and telemetry. This page is the complete list. The dashboard's own variables (`FLUSSO_DASHBOARD_*`) are on [Dashboard](dashboard.md#flags-and-environment-variables).
 
 ## Config values
 
