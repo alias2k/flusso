@@ -60,9 +60,9 @@ function Dashboard({ names }: { names: string[] }) {
   }, [monitor]);
 
   return (
-    <div className="flex h-screen overflow-hidden bg-background text-foreground">
+    <div className="flex h-screen flex-col overflow-hidden bg-background text-foreground md:flex-row">
       <Rail monitor={monitor} names={names} selected={selected} />
-      <main className="min-w-0 flex-1 overflow-y-auto">
+      <main className="min-h-0 min-w-0 flex-1 overflow-y-auto">
         <InstancePage key={selected} monitor={monitor} name={selected} />
       </main>
     </div>
