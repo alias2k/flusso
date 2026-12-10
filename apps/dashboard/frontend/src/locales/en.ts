@@ -22,18 +22,41 @@ export const en: Record<string, string> = {
 
   // why a health isn't green
   "health.unreachable": "Doesn't answer",
+  "health.unreadable": "Its answer can't be read",
+  "health.indexDown": "Index {index} is down; flusso restarts it",
   "health.sinkFailed": "Sink {sink} failed; flusso restarts it",
   "health.errorsGrew": "{count, plural, one {# new engine error} other {# new engine errors}} in the last 15 minutes",
   "health.quarantined": "{count, plural, one {# document} other {# documents}} quarantined on {sink}",
-  "health.laneParked": "{index} on {sink} is {health}",
-  "health.laneDetached": "{index} on {sink} is detached",
+  "health.lane": "{index} on {sink} is {health}",
   "health.phase": "Phase {phase}",
   "health.visibilityWait": "A transaction has waited {seconds} s to become visible",
-  "health.lagGrowing": "The slot lag grew at every sample of the last 15 minutes",
+  "health.lagGrowing": "The slot lag keeps growing",
   "health.scriptFailures": "{count, plural, one {# document} other {# documents}} of {index} failed to build",
-  "health.laneRestaging": "{index} on {sink} is being staged again",
   "health.laneAttaching": "{index} on {sink} waits to be attached",
   "health.laneRebuilding": "{index} on {sink} is being rebuilt",
+
+  // flusso's state words
+  "phase.starting": "starting",
+  "phase.backfilling": "backfilling",
+  "phase.live": "live",
+  "phase.stopping": "stopping",
+  "phase.stopped": "stopped",
+  "lane.open": "open",
+  "lane.refused": "refused",
+  "lane.blocked": "blocked",
+  "lane.restaging": "being staged again",
+  "lane.detached": "detached",
+
+  // units
+  "unit.bytes": "{n} B",
+  "unit.kibibytes": "{n} KiB",
+  "unit.mebibytes": "{n} MiB",
+  "unit.gibibytes": "{n} GiB",
+  "unit.tebibytes": "{n} TiB",
+  "unit.seconds": "{n}s",
+  "unit.minutes": "{n}m",
+  "unit.hours": "{n}h",
+  "unit.days": "{n}d",
 
   // header strip
   "header.label": "Instance summary",
@@ -54,15 +77,14 @@ export const en: Record<string, string> = {
 
   // problems
   "problems.title": "{count, plural, one {# problem} other {# problems}}",
-  "problem.unreachable": "The instance doesn't answer",
   "problem.timeout": "No answer in time.",
+  "problem.notAnObject": "The answer isn't a JSON object.",
+  "problem.unreadableField": "{field} isn't as flusso writes it.",
+  "problem.downSince": "Down since {time}",
   "problem.lastError": "Last engine error",
-  "problem.quarantined":
-    '{count, plural, one {# document} other {# documents}} quarantined on {sink}: dropped under on_error = "skip"',
-  "problem.lane": "{index} on {sink}:",
+  "problem.quarantinedNote": 'Dropped under on_error = "skip".',
   "problem.stalled": "nothing written for {duration}",
   "problem.readsFrozen": "Reads of this index on this sink are frozen until it is rebuilt or reattached.",
-  "problem.script": "{count, plural, one {# document} other {# documents}} of {index} failed to build",
   "problem.scriptLast": "Last: document {id}, field {field}, at {time}",
   "problem.scriptPosition": "line {line}:{column}",
 };

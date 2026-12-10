@@ -1,16 +1,21 @@
-// One instance's health: red, amber or green, from its latest poll and the rolling window's
-// latest series. The rail's dot, the header and the problems list all read this one function.
+// One instance's health: red, amber or green, and every problem behind it, from its latest poll
+// and the rolling window's latest series. The rail's dot, the header and the problems list all
+// read this one function, so each problem has one level wherever it is shown.
 //
-// - red: the instance doesn't answer; a sink is `failed`; `errors` grew within the window;
+// - red: the instance doesn't answer, or its answer can't be read; the phase is `stopped`; a sink
+//   is `failed`; an index's ingest is `down`; `errors` grew within the window;
 //   `documents_quarantined` > 0; a lane is `refused`, `blocked` or detached.
 // - amber: the phase is `starting`, `backfilling` or `stopping`; `visibility_wait_seconds` is set;
-//   the slot lag grew on every sample in the window; a script failure exists; a lane is
-//   `restaging`, attaching or rebuilding.
-// - green: otherwise. `unknown` only until the first poll answers or fails.
+//   the slot lag keeps growing (`lagGrows`); a script failure exists; a lane is `restaging`,
+//   attaching or rebuilding.
+// - green: no problem. `unknown` only until the first poll answers or fails.
 //
-// Each reason is a catalog key plus its values, so the UI translates it.
+// Each problem carries a catalog key and its values (`summary`), so the UI translates it; values
+// that are flusso's own state words go in `words` as catalog keys, translated too.
+//
+//   const { level, problems } = health(poll, window.series());
 
-import type { Poll, Status } from "./status.ts";
+import type { IndexFailure, Lane, LaneHealth, Phase, Poll, ScriptFailure, Status } from "./status.ts";
 import type { Sample } from "./window.ts";
 
 export type Level = "red" | "amber" | "green" | "unknown";
@@ -23,16 +28,58 @@ export const LEVEL_KEY: Record<Level, string> = {
   unknown: "level.unknown",
 };
 
-/// Why a health isn't green.
-export interface Reason {
+/// The catalog key of each deployment phase.
+export const PHASE_KEY: Record<Phase, string> = {
+  starting: "phase.starting",
+  backfilling: "phase.backfilling",
+  live: "phase.live",
+  stopping: "phase.stopping",
+  stopped: "phase.stopped",
+};
+
+/// The catalog key of each lane health.
+export const LANE_KEY: Record<LaneHealth, string> = {
+  open: "lane.open",
+  refused: "lane.refused",
+  blocked: "lane.blocked",
+  restaging: "lane.restaging",
+  detached: "lane.detached",
+};
+
+/// What a problem is about, with what the problems list shows of it.
+export type Detail =
+  | { kind: "unreachable"; error: string | null }
+  | { kind: "unreadable"; field: string | null; error: string | null }
+  | { kind: "phase"; phase: Phase }
+  | { kind: "sinkFailed"; sink: string }
+  | { kind: "indexDown"; index: string; since: string | null; error: IndexFailure | null }
+  | { kind: "errorsGrew"; count: number; lastError: string | null }
+  | { kind: "quarantined"; sink: string; count: number }
+  | {
+      kind: "lane";
+      index: string;
+      sink: string;
+      health: LaneHealth;
+      reason: string | null;
+      stallSeconds: number | null;
+    }
+  | { kind: "laneAttaching"; index: string; sink: string }
+  | { kind: "laneRebuilding"; index: string; sink: string }
+  | { kind: "visibilityWait"; seconds: number }
+  | { kind: "lagGrowing" }
+  | { kind: "script"; index: string; failures: ScriptFailure };
+
+/// One thing that needs a look: how bad it is, its one-line summary, and its detail.
+export type Problem = Detail & {
   level: "red" | "amber";
   key: string;
   vars?: Record<string, string | number>;
-}
+  words?: Record<string, string>;
+};
 
 export interface Health {
   level: Level;
-  reasons: Reason[];
+  problems: Problem[];
 }
 
 /// How many rises of the slot lag, each to a new value, make it "growing". flusso samples the lag
@@ -40,84 +87,198 @@ export interface Health {
 /// same sample and are not counted either way.
 export const LAG_RISES = 3;
 
-const BUSY_PHASES: readonly string[] = ["starting", "backfilling", "stopping"];
+/// How long the slot lag may hold one value and still be growing: about two of flusso's lag
+/// samples (15 s apart). Held longer, it is flat, and the growing streak ends.
+export const LAG_FLAT_MS = 30_000;
+
+const BUSY_PHASES: readonly Phase[] = ["starting", "backfilling", "stopping"];
 
 /// The health of an instance whose latest poll is `poll`, with `series` the window's latest series
 /// (holding that poll's status last when it answered).
 export function health(poll: Poll, series: readonly Sample[]): Health {
-  if (poll.kind === "waiting") return { level: "unknown", reasons: [] };
-  if (poll.kind === "down") return { level: "red", reasons: [{ level: "red", key: "health.unreachable" }] };
-  const reasons = [...redReasons(poll.status, series), ...amberReasons(poll.status, series)];
-  const level = reasons.some((r) => r.level === "red") ? "red" : reasons.length > 0 ? "amber" : "green";
-  return { level, reasons };
+  switch (poll.kind) {
+    case "waiting":
+      return { level: "unknown", problems: [] };
+    case "down":
+      return judged([{ level: "red", key: "health.unreachable", kind: "unreachable", error: poll.error }]);
+    case "unreadable":
+      return judged([
+        { level: "red", key: "health.unreadable", kind: "unreadable", field: poll.field, error: poll.error },
+      ]);
+    case "ok":
+      return judged([...redProblems(poll.status, series), ...amberProblems(poll.status, series)]);
+  }
 }
 
-function redReasons(status: Status, series: readonly Sample[]): Reason[] {
-  const out: Reason[] = [];
-  const red = (key: string, vars?: Reason["vars"]) => out.push({ level: "red", key, vars });
+function judged(problems: Problem[]): Health {
+  const level = problems.some((p) => p.level === "red") ? "red" : problems.length > 0 ? "amber" : "green";
+  return { level, problems };
+}
+
+/// Every lane as `[sink, index, lane]`; a sink with no enabled index has none.
+function lanes(status: Status): [string, string, Lane][] {
+  return Object.entries(status.sinks).flatMap(([sink, s]) =>
+    Object.entries(s.lanes ?? {}).map(([index, lane]): [string, string, Lane] => [sink, index, lane]),
+  );
+}
+
+function redProblems(status: Status, series: readonly Sample[]): Problem[] {
+  const out: Problem[] = [];
+  if (status.phase === "stopped") {
+    out.push({
+      level: "red",
+      key: "health.phase",
+      words: { phase: PHASE_KEY.stopped },
+      kind: "phase",
+      phase: "stopped",
+    });
+  }
   for (const [sink, s] of Object.entries(status.sinks)) {
-    if (s.phase === "failed") red("health.sinkFailed", { sink });
+    if (s.phase === "failed")
+      out.push({ level: "red", key: "health.sinkFailed", vars: { sink }, kind: "sinkFailed", sink });
+  }
+  for (const [index, ingest] of Object.entries(status.ingest.indexes)) {
+    if (ingest.state !== "down") continue;
+    out.push({
+      level: "red",
+      key: "health.indexDown",
+      vars: { index },
+      kind: "indexDown",
+      index,
+      since: ingest.down_since ?? null,
+      error: ingest.last_error.live,
+    });
   }
   const first = series[0]?.status;
-  if (first && status.errors > first.errors) red("health.errorsGrew", { count: status.errors - first.errors });
-  for (const [sink, s] of Object.entries(status.sinks)) {
-    if (s.documents_quarantined > 0) red("health.quarantined", { sink, count: s.documents_quarantined });
+  if (first && status.errors > first.errors) {
+    const count = status.errors - first.errors;
+    out.push({
+      level: "red",
+      key: "health.errorsGrew",
+      vars: { count },
+      kind: "errorsGrew",
+      count,
+      lastError: status.last_error,
+    });
   }
   for (const [sink, s] of Object.entries(status.sinks)) {
-    for (const [index, lane] of Object.entries(s.lanes)) {
-      if (lane.health === "refused" || lane.health === "blocked") {
-        red("health.laneParked", { index, sink, health: lane.health });
-      }
+    if (s.documents_quarantined > 0) {
+      const count = s.documents_quarantined;
+      out.push({ level: "red", key: "health.quarantined", vars: { sink, count }, kind: "quarantined", sink, count });
     }
   }
-  for (const { index, sink } of detachedLanes(status)) red("health.laneDetached", { index, sink });
+  const listed = new Set<string>();
+  for (const [sink, index, lane] of lanes(status)) {
+    if (lane.health !== "refused" && lane.health !== "blocked" && lane.health !== "detached") continue;
+    listed.add(JSON.stringify([index, sink]));
+    out.push(laneProblem("red", index, sink, lane.health, lane.reason ?? null, lane.stall_seconds ?? null));
+  }
+  for (const { index, sink } of status.detached ?? []) {
+    if (listed.has(JSON.stringify([index, sink]))) continue;
+    listed.add(JSON.stringify([index, sink]));
+    out.push(laneProblem("red", index, sink, "detached", null, null));
+  }
   return out;
 }
 
-function amberReasons(status: Status, series: readonly Sample[]): Reason[] {
-  const out: Reason[] = [];
-  const amber = (key: string, vars?: Reason["vars"]) => out.push({ level: "amber", key, vars });
-  if (BUSY_PHASES.includes(status.phase)) amber("health.phase", { phase: status.phase });
+function amberProblems(status: Status, series: readonly Sample[]): Problem[] {
+  const out: Problem[] = [];
+  if (BUSY_PHASES.includes(status.phase)) {
+    out.push({
+      level: "amber",
+      key: "health.phase",
+      words: { phase: PHASE_KEY[status.phase] },
+      kind: "phase",
+      phase: status.phase,
+    });
+  }
   if (status.visibility_wait_seconds !== null) {
-    amber("health.visibilityWait", { seconds: Math.round(status.visibility_wait_seconds) });
+    const seconds = Math.round(status.visibility_wait_seconds);
+    out.push({ level: "amber", key: "health.visibilityWait", vars: { seconds }, kind: "visibilityWait", seconds });
   }
-  if (lagGrows(series)) amber("health.lagGrowing");
+  if (lagGrows(series)) out.push({ level: "amber", key: "health.lagGrowing", kind: "lagGrowing" });
   for (const [index, failures] of Object.entries(status.script_failures ?? {})) {
-    if (failures.count > 0) amber("health.scriptFailures", { index, count: failures.count });
+    if (failures.count > 0) {
+      out.push({
+        level: "amber",
+        key: "health.scriptFailures",
+        vars: { index, count: failures.count },
+        kind: "script",
+        index,
+        failures,
+      });
+    }
   }
-  for (const [sink, s] of Object.entries(status.sinks)) {
-    for (const [index, lane] of Object.entries(s.lanes)) {
-      if (lane.health === "restaging") amber("health.laneRestaging", { index, sink });
-      if (lane.attaching) amber("health.laneAttaching", { index, sink });
-      if (lane.rebuilding !== undefined) amber("health.laneRebuilding", { index, sink });
+  for (const [sink, index, lane] of lanes(status)) {
+    if (lane.health === "restaging") {
+      out.push(laneProblem("amber", index, sink, "restaging", lane.reason ?? null, lane.stall_seconds ?? null));
+    }
+    if (lane.attaching) {
+      out.push({
+        level: "amber",
+        key: "health.laneAttaching",
+        vars: { index, sink },
+        kind: "laneAttaching",
+        index,
+        sink,
+      });
+    }
+    if (lane.rebuilding !== undefined) {
+      out.push({
+        level: "amber",
+        key: "health.laneRebuilding",
+        vars: { index, sink },
+        kind: "laneRebuilding",
+        index,
+        sink,
+      });
     }
   }
   return out;
 }
 
-/// Every detached lane, from the lanes' `health` and the top-level `detached` list, once each.
-export function detachedLanes(status: Status): { index: string; sink: string }[] {
-  const seen = new Map<string, { index: string; sink: string }>();
-  const add = (index: string, sink: string) => seen.set(JSON.stringify([index, sink]), { index, sink });
-  for (const [sink, s] of Object.entries(status.sinks)) {
-    for (const [index, lane] of Object.entries(s.lanes)) if (lane.health === "detached") add(index, sink);
-  }
-  for (const { index, sink } of status.detached ?? []) add(index, sink);
-  return [...seen.values()];
+function laneProblem(
+  level: "red" | "amber",
+  index: string,
+  sink: string,
+  health: LaneHealth,
+  reason: string | null,
+  stallSeconds: number | null,
+): Problem {
+  return {
+    level,
+    key: "health.lane",
+    vars: { index, sink },
+    words: { health: LANE_KEY[health] },
+    kind: "lane",
+    index,
+    sink,
+    health,
+    reason,
+    stallSeconds,
+  };
 }
 
-/// Whether the slot lag rose at every change across the series, at least `LAG_RISES` times.
+/// Whether the slot lag keeps growing: at least `LAG_RISES` rises, each to a new value, with no
+/// fall anywhere in the series, counted since the lag last held one value for longer than
+/// `LAG_FLAT_MS` (a value held that long is flat and ends the streak; rises after it start anew).
 export function lagGrows(series: readonly Sample[]): boolean {
   let previous: number | null = null;
+  let since = 0;
   let rises = 0;
-  for (const { status } of series) {
+  for (const { at, status } of series) {
     const lag = status.slot_lag_bytes;
-    if (lag === null || lag === previous) continue;
+    if (lag === null) continue;
+    if (lag === previous) {
+      if (at - since > LAG_FLAT_MS) rises = 0;
+      continue;
+    }
     if (previous !== null) {
       if (lag < previous) return false;
       rises++;
     }
     previous = lag;
+    since = at;
   }
   return rises >= LAG_RISES;
 }

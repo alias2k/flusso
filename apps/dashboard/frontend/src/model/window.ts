@@ -1,7 +1,8 @@
 // The rolling window: the last 15 minutes of one instance's `/status`, in memory only.
 //
 // Samples sit in a ring of fixed capacity, oldest first, so a long session never grows it. A
-// restart of the instance (a new `pid`, or `uptime_seconds` going down) starts a new **series**:
+// restart of the instance (`breaks`: a new `pid`, or less uptime than the time since the last
+// sample allows) starts a new **series**:
 // counters begin again from zero, so rates and growth are read within the latest series only,
 // and a chart draws a gap between two.
 //
@@ -25,9 +26,20 @@ export interface Sample {
   status: Status;
 }
 
-/// Whether `next` comes from another run of flusso than `prev`.
-export function breaks(prev: Status, next: Status): boolean {
-  return next.pid !== prev.pid || next.uptime_seconds < prev.uptime_seconds;
+/// How far `uptime_seconds` may fall short of the time between two polls before it means a
+/// restart: whole seconds on flusso's side, and the polls' own latency (up to their 5 s timeout).
+export const UPTIME_SLACK_SECONDS = 10;
+
+/// Whether `next`, polled `elapsedSeconds` after `prev`, comes from another run of flusso: a new
+/// `pid`, an uptime that went down, or one that didn't grow with the time between them. The last
+/// catches a restart during a gap in the samples (a hidden tab, an instance that didn't answer),
+/// where the new run's uptime can already exceed the last one seen.
+export function breaks(prev: Status, next: Status, elapsedSeconds: number): boolean {
+  return (
+    next.pid !== prev.pid ||
+    next.uptime_seconds < prev.uptime_seconds ||
+    next.uptime_seconds < prev.uptime_seconds + elapsedSeconds - UPTIME_SLACK_SECONDS
+  );
 }
 
 /// The bounded ring of samples.
@@ -47,7 +59,7 @@ export class RollingWindow {
   /// Add the answer polled at `at` (ms), drop what fell out of the window, and return the sample.
   push(at: number, status: Status): Sample {
     const last = this.at(this.size - 1);
-    if (last && breaks(last.status, status)) this.latestSeries++;
+    if (last && breaks(last.status, status, (at - last.at) / 1000)) this.latestSeries++;
     const sample: Sample = { at, series: this.latestSeries, status };
     if (this.size === this.ring.length) this.dropOldest();
     this.ring[(this.head + this.size) % this.ring.length] = sample;

@@ -21,20 +21,43 @@ export const it: Record<string, string> = {
 
   // why a health isn't green
   "health.unreachable": "Non risponde",
+  "health.unreadable": "La sua risposta non è leggibile",
+  "health.indexDown": "L'indice {index} è fermo; flusso lo riavvia",
   "health.sinkFailed": "Il sink {sink} è fallito; flusso lo riavvia",
   "health.errorsGrew":
     "{count, plural, one {# nuovo errore del motore} other {# nuovi errori del motore}} negli ultimi 15 minuti",
   "health.quarantined": "{count, plural, one {# documento} other {# documenti}} in quarantena su {sink}",
-  "health.laneParked": "{index} su {sink} è {health}",
-  "health.laneDetached": "{index} su {sink} è staccato",
-  "health.phase": "Fase {phase}",
+  "health.lane": "{index} su {sink} è {health}",
+  "health.phase": "Fase: {phase}",
   "health.visibilityWait": "Una transazione attende da {seconds} s di diventare visibile",
-  "health.lagGrowing": "Il ritardo dello slot è cresciuto a ogni campione degli ultimi 15 minuti",
+  "health.lagGrowing": "Il ritardo dello slot continua a crescere",
   "health.scriptFailures":
     "{count, plural, one {# documento} other {# documenti}} di {index} non {count, plural, one {è stato costruito} other {sono stati costruiti}}",
-  "health.laneRestaging": "{index} su {sink} viene preparato di nuovo",
   "health.laneAttaching": "{index} su {sink} attende di essere riattaccato",
   "health.laneRebuilding": "{index} su {sink} è in ricostruzione",
+
+  // le parole di stato di flusso
+  "phase.starting": "avvio",
+  "phase.backfilling": "in caricamento iniziale",
+  "phase.live": "in tempo reale",
+  "phase.stopping": "arresto in corso",
+  "phase.stopped": "arrestato",
+  "lane.open": "aperto",
+  "lane.refused": "rifiutato",
+  "lane.blocked": "bloccato",
+  "lane.restaging": "in nuova preparazione",
+  "lane.detached": "staccato",
+
+  // unità
+  "unit.bytes": "{n} B",
+  "unit.kibibytes": "{n} KiB",
+  "unit.mebibytes": "{n} MiB",
+  "unit.gibibytes": "{n} GiB",
+  "unit.tebibytes": "{n} TiB",
+  "unit.seconds": "{n}s",
+  "unit.minutes": "{n}m",
+  "unit.hours": "{n}h",
+  "unit.days": "{n}g",
 
   // header strip
   "header.label": "Riepilogo dell'istanza",
@@ -55,17 +78,15 @@ export const it: Record<string, string> = {
 
   // problems
   "problems.title": "{count, plural, one {# problema} other {# problemi}}",
-  "problem.unreachable": "L'istanza non risponde",
   "problem.timeout": "Nessuna risposta in tempo.",
+  "problem.notAnObject": "La risposta non è un oggetto JSON.",
+  "problem.unreadableField": "{field} non è come lo scrive flusso.",
+  "problem.downSince": "Fermo dalle {time}",
   "problem.lastError": "Ultimo errore del motore",
-  "problem.quarantined":
-    '{count, plural, one {# documento} other {# documenti}} in quarantena su {sink}: scartati con on_error = "skip"',
-  "problem.lane": "{index} su {sink}:",
+  "problem.quarantinedNote": 'Scartati con on_error = "skip".',
   "problem.stalled": "niente scritto da {duration}",
   "problem.readsFrozen":
     "Le letture di questo indice su questo sink sono ferme finché non viene ricostruito o riattaccato.",
-  "problem.script":
-    "{count, plural, one {# documento} other {# documenti}} di {index} non {count, plural, one {è stato costruito} other {sono stati costruiti}}",
   "problem.scriptLast": "Ultimo: documento {id}, campo {field}, alle {time}",
   "problem.scriptPosition": "riga {line}:{column}",
 };

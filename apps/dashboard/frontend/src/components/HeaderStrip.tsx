@@ -3,8 +3,9 @@ import { formatBytes, formatDuration } from "../format";
 import { useT } from "../i18n";
 import type { InstanceView } from "../monitor";
 import { lsnBytes } from "../model/lsn";
-import { LEVEL_KEY } from "../model/health";
+import { LEVEL_KEY, PHASE_KEY } from "../model/health";
 import { HealthDot } from "./HealthDot";
+import { summary } from "./summary";
 
 /// Who the instance is and where it stands: health, phase, process, slot, and positions. While the
 /// instance doesn't answer, the last answer is shown, marked as such.
@@ -36,35 +37,33 @@ export function HeaderStrip({ name, view }: { name: string; view: InstanceView }
           </span>
         )}
       </div>
-      {health.reasons.length > 0 && (
+      {health.problems.length > 0 && (
         <ul className="mt-2 flex flex-wrap gap-2">
-          {health.reasons.map((reason, i) => (
+          {health.problems.map((problem, i) => (
             <li
               key={i}
               className={
-                reason.level === "red"
+                problem.level === "red"
                   ? "rounded-md bg-destructive/15 px-2 py-0.5 text-xs text-destructive"
                   : "rounded-md bg-warn/15 px-2 py-0.5 text-xs text-warn"
               }
             >
-              {t(reason.key, reason.vars)}
+              {summary(t, problem)}
             </li>
           ))}
         </ul>
       )}
       {status ? (
         <dl className={`mt-4 grid grid-cols-2 gap-x-6 gap-y-3 md:grid-cols-4 ${stale ? "opacity-60" : ""}`}>
-          <Item label={t("header.phase")}>
-            <code>{status.phase}</code>
-          </Item>
+          <Item label={t("header.phase")}>{t(PHASE_KEY[status.phase])}</Item>
           <Item label={t("header.pid")}>{status.pid}</Item>
-          <Item label={t("header.uptime")}>{formatDuration(status.uptime_seconds, lang)}</Item>
+          <Item label={t("header.uptime")}>{formatDuration(status.uptime_seconds, lang, t)}</Item>
           <Item label={t("header.slotLag")}>
-            {status.slot_lag_bytes === null ? none : formatBytes(status.slot_lag_bytes, lang)}
+            {status.slot_lag_bytes === null ? none : formatBytes(status.slot_lag_bytes, lang, t)}
           </Item>
           <Item label={t("header.pinnedBy")}>{pinned ?? none}</Item>
           <Item label={t("header.visibilityWait")}>
-            {status.visibility_wait_seconds === null ? none : formatDuration(status.visibility_wait_seconds, lang)}
+            {status.visibility_wait_seconds === null ? none : formatDuration(status.visibility_wait_seconds, lang, t)}
           </Item>
           <Item label={t("header.applied")}>
             {status.applied_position === null ? none : <code>{status.applied_position}</code>}
@@ -73,7 +72,7 @@ export function HeaderStrip({ name, view }: { name: string; view: InstanceView }
             {status.searchable_position === null ? none : <code>{status.searchable_position}</code>}
             {trails !== null && trails > 0 && (
               <div className="text-xs text-muted-foreground">
-                {t("header.trails", { bytes: formatBytes(trails, lang) })}
+                {t("header.trails", { bytes: formatBytes(trails, lang, t) })}
               </div>
             )}
           </Item>

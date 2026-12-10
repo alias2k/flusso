@@ -12,6 +12,13 @@ export interface LaneRef {
   sink: string;
 }
 
+/// A reattach's accepted gap, `sinks.<name>.lanes.<index>.gaps[]`.
+export interface Gap {
+  from: string | null;
+  to: string | null;
+  settling?: boolean;
+}
+
 /// `sinks.<name>.lanes.<index>`. The optional fields are absent while they don't apply.
 export interface Lane {
   applied_position: string | null;
@@ -25,6 +32,8 @@ export interface Lane {
   reason?: string;
   rebuilding?: number;
   attaching?: boolean;
+  gaps?: Gap[];
+  backfill_checkpoints?: number;
 }
 
 /// `sinks.<name>`.
@@ -40,7 +49,8 @@ export interface Sink {
   detached_lanes?: string[];
   applied_position: string | null;
   searchable_position: string | null;
-  lanes: Record<string, Lane>;
+  /// Absent while the sink maintains no enabled index.
+  lanes?: Record<string, Lane>;
 }
 
 /// `script_failures.<index>`.
@@ -53,7 +63,31 @@ export interface ScriptFailure {
     line: number | null;
     column: number | null;
     at: string;
-  };
+  } | null;
+}
+
+/// `ingest.indexes.<index>.last_error.<kind>`.
+export interface IndexFailure {
+  message: string;
+  at: string;
+}
+
+/// `ingest.indexes.<index>`: what the ingest side knows of one enabled index.
+export interface IndexIngest {
+  documents_waiting: number;
+  backlog_seconds: number;
+  state: "running" | "down";
+  down_since?: string;
+  last_error: { live: IndexFailure | null; backfill: IndexFailure | null };
+  restarts: { live: number; backfill: number };
+  exemption: "none" | "exempt" | "frozen";
+  exemption_since?: string;
+  working: boolean;
+  held_by: "budget" | "lane" | null;
+  held_sinks?: string[];
+  held_since?: string;
+  backfill: { state: "walking" | "retrying" | "waiting"; sinks?: string[]; retry_at?: string } | null;
+  pacing_reader: boolean;
 }
 
 /// What holds the replication slot back the most: a lane, or (`sink: null`) an index's backlog.
@@ -67,6 +101,7 @@ export interface Status {
   pid: number;
   phase: Phase;
   uptime_seconds: number;
+  ingest: { indexes: Record<string, IndexIngest> };
   indexes: Record<string, string>;
   changes_captured: number;
   changes_in_flight: number;
@@ -80,9 +115,16 @@ export interface Status {
   errors: number;
   last_error: string | null;
   script_failures?: Record<string, ScriptFailure>;
+  memory?: { limit_bytes: number; built_bytes: number; backfill_bytes: number };
   sinks: Record<string, Sink>;
 }
 
-/// The latest poll of one instance: nothing yet, its status, or why it didn't answer (`error`, in
-/// the words of the dashboard, flusso or the browser; `null` when it didn't answer in time).
-export type Poll = { kind: "waiting" } | { kind: "ok"; status: Status } | { kind: "down"; error: string | null };
+/// The latest poll of one instance: nothing yet, its status, why it didn't answer (`error`, in
+/// the words of the dashboard, flusso or the browser; `null` when it didn't answer in time), or
+/// why its answer couldn't be read: the first `field` not as flusso writes it, else the browser's
+/// or the dashboard's `error` (both `null`: the answer isn't a JSON object).
+export type Poll =
+  | { kind: "waiting" }
+  | { kind: "ok"; status: Status }
+  | { kind: "down"; error: string | null }
+  | { kind: "unreadable"; field: string | null; error: string | null };

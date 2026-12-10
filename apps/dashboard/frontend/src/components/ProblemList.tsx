@@ -1,20 +1,33 @@
 import type { ReactNode } from "react";
+import { cn } from "@flusso/ui/cn";
 import { formatDuration, formatInstant } from "../format";
 import { useT } from "../i18n";
-import type { Problem } from "../model/problems";
+import type { Problem } from "../model/health";
+import { summary } from "./summary";
 
-/// What needs a look on this instance; nothing at all when nothing does.
+/// What needs a look on this instance, each coloured by its level; nothing at all when nothing does.
 export function ProblemList({ problems }: { problems: Problem[] }) {
   const { t } = useT();
   if (problems.length === 0) return null;
+  const red = problems.some((p) => p.level === "red");
   return (
-    <section aria-labelledby="problems-title" className="rounded-lg border border-destructive/40 bg-card p-4">
+    <section
+      aria-labelledby="problems-title"
+      className={cn("rounded-lg border bg-card p-4", red ? "border-destructive/40" : "border-warn/40")}
+    >
       <h2 id="problems-title" className="mb-3 text-sm font-semibold">
         {t("problems.title", { count: problems.length })}
       </h2>
       <ul className="flex flex-col gap-3">
         {problems.map((problem, i) => (
-          <li key={i} className="min-w-0 border-l-2 border-destructive/60 pl-3 text-sm">
+          <li
+            key={i}
+            className={cn(
+              "min-w-0 border-l-2 pl-3 text-sm",
+              problem.level === "red" ? "border-destructive/60" : "border-warn/60",
+            )}
+          >
+            <span className="sr-only">{t(problem.level === "red" ? "level.red" : "level.amber")}: </span>
             <ProblemItem problem={problem} />
           </li>
         ))}
@@ -25,58 +38,97 @@ export function ProblemList({ problems }: { problems: Problem[] }) {
 
 function ProblemItem({ problem }: { problem: Problem }) {
   const { t, lang } = useT();
+  const title = <Title>{summary(t, problem)}</Title>;
   switch (problem.kind) {
     case "unreachable":
       return (
         <>
-          <Title>{t("problem.unreachable")}</Title>
+          {title}
           <Detail>{problem.error ?? t("problem.timeout")}</Detail>
         </>
       );
-    case "lastError":
+    case "unreadable":
       return (
         <>
-          <Title>{t("problem.lastError")}</Title>
-          <Detail>{problem.message}</Detail>
+          {title}
+          <Detail>
+            {problem.field !== null
+              ? t("problem.unreadableField", { field: problem.field })
+              : (problem.error ?? t("problem.notAnObject"))}
+          </Detail>
+        </>
+      );
+    case "indexDown":
+      return (
+        <>
+          {title}
+          {problem.since !== null && (
+            <Note>{t("problem.downSince", { time: formatInstant(problem.since, lang) })}</Note>
+          )}
+          {problem.error !== null && <Detail>{problem.error.message}</Detail>}
+        </>
+      );
+    case "errorsGrew":
+      return (
+        <>
+          {title}
+          {problem.lastError !== null && (
+            <>
+              <Note>{t("problem.lastError")}</Note>
+              <Detail>{problem.lastError}</Detail>
+            </>
+          )}
         </>
       );
     case "quarantined":
-      return <Title>{t("problem.quarantined", { sink: problem.sink, count: problem.count })}</Title>;
+      return (
+        <>
+          {title}
+          <Note>{t("problem.quarantinedNote")}</Note>
+        </>
+      );
     case "lane":
       return (
         <>
           <Title>
-            {t("problem.lane", { index: problem.index, sink: problem.sink })} <code>{problem.health}</code>
+            {summary(t, problem)}
             {problem.stallSeconds !== null && problem.stallSeconds > 0 && (
               <span className="ml-2 text-xs font-normal text-muted-foreground">
-                {t("problem.stalled", { duration: formatDuration(problem.stallSeconds, lang) })}
+                {t("problem.stalled", { duration: formatDuration(problem.stallSeconds, lang, t) })}
               </span>
             )}
           </Title>
-          {problem.health === "detached" && <p className="text-xs text-muted-foreground">{t("problem.readsFrozen")}</p>}
+          {problem.health === "detached" && <Note>{t("problem.readsFrozen")}</Note>}
           {problem.reason !== null && <Detail>{problem.reason}</Detail>}
         </>
       );
     case "script": {
       const last = problem.failures.last;
+      if (last === null) return title;
       const where =
         last.line === null ? null : t("problem.scriptPosition", { line: last.line, column: last.column ?? "?" });
       return (
         <>
-          <Title>{t("problem.script", { index: problem.index, count: problem.failures.count })}</Title>
-          <p className="text-xs text-muted-foreground">
+          {title}
+          <Note>
             {t("problem.scriptLast", { id: last.id, field: last.field, time: formatInstant(last.at, lang) })}
             {where !== null && ` · ${where}`}
-          </p>
+          </Note>
           <Detail>{last.message}</Detail>
         </>
       );
     }
+    default:
+      return title;
   }
 }
 
 function Title({ children }: { children: ReactNode }) {
   return <p className="font-medium">{children}</p>;
+}
+
+function Note({ children }: { children: ReactNode }) {
+  return <p className="text-xs text-muted-foreground">{children}</p>;
 }
 
 function Detail({ children }: { children: ReactNode }) {

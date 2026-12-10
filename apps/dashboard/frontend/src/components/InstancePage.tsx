@@ -12,7 +12,7 @@ export function InstancePage({ monitor, name }: { monitor: Monitor; name: string
     <div className="flex flex-col gap-4 p-4 lg:p-6">
       <h1 className="sr-only">{t("page.title", { name })}</h1>
       <HeaderStrip name={name} view={view} />
-      <ProblemList problems={view.problems} />
+      <ProblemList problems={view.health.problems} />
     </div>
   );
 }

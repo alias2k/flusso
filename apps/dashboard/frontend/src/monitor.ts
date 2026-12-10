@@ -6,12 +6,15 @@
 //
 // Components subscribe to one instance (`useInstance`) and get a new `InstanceView` only when that
 // instance's poll lands, so a poll re-renders that instance's dot and page, nothing else.
+//
+// A loop outlives any answer: one that isn't a `/status` document as flusso writes it shows as
+// `unreadable`, and the next poll is scheduled as usual.
 
 import { useSyncExternalStore } from "react";
-import { health, type Health } from "./model/health";
-import { problems, type Problem } from "./model/problems";
-import type { Poll, Status } from "./model/status";
-import { RollingWindow } from "./model/window";
+import { health, type Health } from "./model/health.ts";
+import { readStatus } from "./model/read.ts";
+import type { Poll } from "./model/status.ts";
+import { RollingWindow } from "./model/window.ts";
 
 export const SELECTED_EVERY_MS = 2000;
 export const OTHERS_EVERY_MS = 10_000;
@@ -21,7 +24,6 @@ const REQUEST_TIMEOUT_MS = 5000;
 export interface InstanceView {
   poll: Poll;
   health: Health;
-  problems: Problem[];
   window: RollingWindow;
 }
 
@@ -44,7 +46,6 @@ export class Monitor {
         view: {
           poll: { kind: "waiting" },
           health: health({ kind: "waiting" }, []),
-          problems: [],
           window: new RollingWindow(),
         },
         listeners: new Set(),
@@ -131,8 +132,13 @@ export class Monitor {
 
   private land(loop: Loop, poll: Poll): void {
     const window = loop.view.window;
-    if (poll.kind === "ok") window.push(Date.now(), poll.status);
-    loop.view = { poll, health: health(poll, window.series()), problems: problems(poll), window };
+    try {
+      if (poll.kind === "ok") window.push(Date.now(), poll.status);
+      loop.view = { poll, health: health(poll, window.series()), window };
+    } catch (error) {
+      const unreadable: Poll = { kind: "unreadable", field: null, error: messageOf(error) };
+      loop.view = { poll: unreadable, health: health(unreadable, []), window };
+    }
     for (const listener of loop.listeners) listener();
   }
 
@@ -143,14 +149,28 @@ export class Monitor {
 }
 
 async function fetchStatus(name: string, signal: AbortSignal): Promise<Poll> {
+  let response: Response;
   try {
-    const response = await fetch(`/api/instances/${encodeURIComponent(name)}/status`, { signal, cache: "no-store" });
+    response = await fetch(`/api/instances/${encodeURIComponent(name)}/status`, { signal, cache: "no-store" });
     if (!response.ok) return { kind: "down", error: await failure(response) };
-    return { kind: "ok", status: (await response.json()) as Status };
+  } catch (error) {
+    return { kind: "down", error: signal.aborted ? null : messageOf(error) };
+  }
+  let body: unknown;
+  try {
+    body = await response.json();
   } catch (error) {
     if (signal.aborted) return { kind: "down", error: null };
-    return { kind: "down", error: error instanceof Error ? error.message : String(error) };
+    return { kind: "unreadable", field: null, error: messageOf(error) };
   }
+  const read = readStatus(body);
+  return "misfit" in read
+    ? { kind: "unreadable", field: read.misfit || null, error: null }
+    : { kind: "ok", status: read };
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 /// The dashboard's or flusso's own words for a failed call: `reason`, else `error`, else the status.

@@ -9,11 +9,26 @@ export const openLane = () => ({
   health: "open",
 });
 
+/// An index the ingest side builds as usual.
+export const runningIndex = () => ({
+  documents_waiting: 0,
+  backlog_seconds: 0,
+  state: "running",
+  last_error: { live: null, backfill: null },
+  restarts: { live: 0, backfill: 0 },
+  exemption: "none",
+  working: true,
+  held_by: null,
+  backfill: null,
+  pacing_reader: false,
+});
+
 /// A live instance with one sink and two indexes, every lane open; `patch` overrides the top level.
 export const status = (patch = {}) => ({
   pid: 48213,
   phase: "live",
   uptime_seconds: 412,
+  ingest: { indexes: { orders: runningIndex(), users: runningIndex() } },
   indexes: { orders: "seeded", users: "seeded" },
   changes_captured: 1520,
   changes_in_flight: 0,
@@ -54,3 +69,6 @@ export const withLane = (patch, top = {}) => {
   const s = status(top);
   return withSink({ lanes: { ...s.sinks.primary.lanes, users: { ...openLane(), ...patch } } }, top);
 };
+
+/// `object` without its `key`, as flusso writes a field it omits.
+export const without = (object, key) => Object.fromEntries(Object.entries(object).filter(([k]) => k !== key));

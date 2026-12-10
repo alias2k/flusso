@@ -10,10 +10,26 @@ import { status } from "./fixtures.mjs";
 
 test("a new pid or an uptime going down breaks the series; an uptime going on does not", () => {
   const before = status({ pid: 10, uptime_seconds: 100 });
-  assert.equal(breaks(before, status({ pid: 10, uptime_seconds: 102 })), false);
-  assert.equal(breaks(before, status({ pid: 10, uptime_seconds: 100 })), false);
-  assert.equal(breaks(before, status({ pid: 11, uptime_seconds: 102 })), true);
-  assert.equal(breaks(before, status({ pid: 10, uptime_seconds: 3 })), true);
+  assert.equal(breaks(before, status({ pid: 10, uptime_seconds: 102 }), 2), false);
+  assert.equal(breaks(before, status({ pid: 10, uptime_seconds: 100 }), 2), false);
+  assert.equal(breaks(before, status({ pid: 11, uptime_seconds: 102 }), 2), true);
+  assert.equal(breaks(before, status({ pid: 10, uptime_seconds: 3 }), 2), true);
+  assert.equal(breaks(status({ pid: 10, uptime_seconds: 5 }), status({ pid: 10, uptime_seconds: 1 }), 2), true);
+});
+
+test("a restart during a gap in the samples breaks the series, also when its uptime passed the last one", () => {
+  const before = status({ pid: 1, uptime_seconds: 100 });
+  const minutesLater = (uptime) => status({ pid: 1, uptime_seconds: uptime });
+  assert.equal(breaks(before, minutesLater(400), 300), false, "ran through the gap");
+  assert.equal(breaks(before, minutesLater(392), 300), false, "within the slack");
+  assert.equal(breaks(before, minutesLater(240), 300), true, "restarted a minute into it");
+  const window = new RollingWindow();
+  window.push(0, before);
+  window.push(300_000, minutesLater(240));
+  assert.deepEqual(
+    window.samples().map((s) => s.series),
+    [0, 1],
+  );
 });
 
 test("the window numbers each series and serves the latest one alone", () => {
