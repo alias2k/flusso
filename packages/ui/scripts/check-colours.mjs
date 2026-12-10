@@ -8,8 +8,13 @@
 //   fourth comma argument, or in relative colour syntax over a variable);
 // - a hex colour with alpha (`#rrggbbaa`, `#rgba`);
 // - a hex fallback inside `var()` (`var(--danger, #ef4444)`): the palette names every colour;
-// - `opacity` itself (an `opacity-*` class, CSS `opacity:`, the `opacity` style prop or attribute),
+// - a hex alpha added at run time (`` `#10b981${a}` ``, `` `${base}80` ``);
+// - a gradient fading to `transparent` (`to-transparent`, `linear-gradient(…, transparent)`) outside
+//   `theme.css`, where a fade is defined once;
+// - `opacity` itself (an `opacity-*` or `backdrop-opacity-*` class, CSS `opacity:`, `filter: opacity()`,
+//   the `opacity` style prop, shorthand or attribute, `setAttribute`/`setProperty("opacity", …)`),
 //   unless its line says it fades a whole element for a state: a comment holding `colours: state fade`.
+//   The marker covers its whole line, so a line holds one marked fade.
 // The see-through colours a UI needs are tokens defined once, in `packages/ui/src/theme.css`:
 // `--overlay` and the `--shadow-*` shadows. Their definitions there are the only exception.
 // Comments are not read.
@@ -31,10 +36,22 @@ const COLOUR_UTILITY = new RegExp(
   String.raw`(?<![\w-])(?:bg|text|border(?:-[xytrblse])?|ring|inset-ring|ring-offset|fill|stroke|from|via|to|outline|shadow|inset-shadow|drop-shadow|divide|decoration|caret|accent|placeholder)-${SEGMENT}(?:-${SEGMENT})*\/${ALPHA}`,
   "g",
 );
-const TEXT_SIZE_WITH_LEADING = /^text-(?:xs|sm|base|lg|\d?xl|2xs|3xs|\[[^\]]+\])\//;
+/// A font size with a line height (`text-sm/6`, `text-[0.8rem]/5`, `text-(length:--x)/6`): the
+/// brackets or parentheses must hold a length, or `text-[#10b981]/50` would pass as one.
+const TEXT_SIZE_WITH_LEADING =
+  /^text-(?:xs|sm|base|lg|\d?xl|2xs|3xs|\[(?:length:[^\]]+|\d*\.?\d+(?:px|rem|em|%|vh|vw|vmin|vmax|ch|ex|pt|lh|cqw|cqh)|calc\([^\]]*\))\]|\(length:[^)]+\))\//;
 /// One argument of a colour function, with one level of parentheses inside (`var(--x)`, `calc(…)`).
 const ARG = String.raw`(?:[^(),]|\([^()]*\))`;
-const OPACITY = /(?<![\w-])opacity(?:-(?:\d+|\[[^\]\s]*\]|\([^)\s]*\)|\$\{[^}]*\})|\s*[:=])/g;
+/// `opacity` in every spelling that fades: a utility (`backdrop-opacity-*` too), a CSS declaration,
+/// `filter: opacity(…)`, a style prop or attribute, `setAttribute`/`setProperty("opacity", …)`.
+const OPACITY =
+  /(?<![\w-])(?:backdrop-)?opacity(?:-(?:\d+|\[[^\]\s]*\]|\([^)\s]*\)|\$\{[^}]*\})|\s*[:=(])|["'`]opacity["'`]\s*,/g;
+/// The shorthand style prop, `style={{ opacity }}`: code only, where CSS would read a property list.
+const OPACITY_SHORTHAND = /(?<![\w.-])opacity(?=\s*[,}])/g;
+const OPACITY_FORMS = new Set([OPACITY, OPACITY_SHORTHAND]);
+/// A gradient fading to `transparent`: defined once, in `theme.css`, beside the overlay.
+const GRADIENT_TO_TRANSPARENT =
+  /\b(?:repeating-)?(?:linear|radial|conic)-gradient\((?:[^()]|\([^()]*\))*?\btransparent\b|(?<![\w-])(?:from|via|to)-transparent\b/gi;
 const STATE_FADE = "colours: state fade";
 const FORMS = [
   [COLOUR_UTILITY, "an opacity modifier on a colour utility"],
@@ -47,9 +64,19 @@ const FORMS = [
   ],
   [new RegExp(String.raw`\b(?:rgb|hsl)\(${ARG}*(?:,${ARG}*){3}\)`, "gi"), "a colour with an alpha"],
   [/(?<![&\w])#(?:[0-9a-f]{8}|[0-9a-f]{4})\b/gi, "a hex colour with an alpha"],
+  [/#(?:[0-9a-f]{6}|[0-9a-f]{3})\$\{/gi, "a hex colour given an alpha at run time"],
+  [
+    /\$\{[^}]*(?:colou?r|hex|hue|base|tint|fill|stroke|bg|fg)[^}]*\}[0-9a-f]{2}(?![\w-])/gi,
+    "a hex colour given an alpha at run time",
+  ],
   [/var\(\s*--[\w-]+\s*,\s*#/g, "a hex fallback inside var()"],
+  [GRADIENT_TO_TRANSPARENT, "a gradient fading to transparent"],
   [OPACITY, "an opacity not marked a state fade"],
+  [OPACITY_SHORTHAND, "an opacity not marked a state fade"],
 ];
+
+const THEME = "packages/ui/src/theme.css";
+const isTheme = (file) => file.replaceAll("\\", "/").endsWith(THEME);
 
 /// The `--overlay` and `--shadow-*` definitions the palette is allowed to make see-through.
 const ALLOWED = /^(\s*)(--overlay|--shadow-[\w-]+)\s*:[^;]*;/gm;
@@ -60,7 +87,7 @@ function strip(file, text, allow = true) {
   let out = text.replace(/\/\*[\s\S]*?\*\//g, blank);
   if (!file.endsWith(".css")) out = out.replace(/(^|\s)\/\/.*$/gm, (m, lead) => lead + blank(m.slice(lead.length)));
   if (file.endsWith(".html")) out = out.replace(/<!--[\s\S]*?-->/g, blank);
-  if (allow && file.replaceAll("\\", "/").endsWith("packages/ui/src/theme.css")) out = out.replace(ALLOWED, blank);
+  if (allow && isTheme(file)) out = out.replace(ALLOWED, blank);
   return out;
 }
 
@@ -74,8 +101,10 @@ export function findings(file, text) {
   for (const [pattern, form] of FORMS)
     for (const match of body.matchAll(pattern)) {
       if (pattern === COLOUR_UTILITY && TEXT_SIZE_WITH_LEADING.test(match[0])) continue;
+      if (pattern === OPACITY_SHORTHAND && file.endsWith(".css")) continue;
+      if (pattern === GRADIENT_TO_TRANSPARENT && isTheme(file)) continue;
       const line = lineOf(body, match.index);
-      if (pattern === OPACITY && lines[line - 1].includes(STATE_FADE)) continue;
+      if (OPACITY_FORMS.has(pattern) && lines[line - 1].includes(STATE_FADE)) continue;
       found.push({ line, form, text: match[0].trimEnd() });
     }
   return found.sort((a, b) => a.line - b.line);
@@ -86,7 +115,7 @@ const RUNTIME = /^--(?:tw|radix)-/;
 const DEFINITION = /(?<![\w-])(--[\w-]+)["']?\s*:/g;
 /// A CSS declaration that paints a colour, or sets a custom property (which may pass one on).
 const CSS_COLOUR_DECLARATION =
-  /(?<![\w-])(--[\w-]+|color|background(?:-color|-image)?|border(?:-[a-z-]+)?|outline(?:-color)?|fill|stroke|box-shadow|text-shadow|caret-color|text-decoration(?:-color)?|accent-color)\s*:([^;{}]*)/g;
+  /(?<![\w-])(--[\w-]+|color|background(?:-color|-image)?|border(?:-[a-z-]+)?|outline(?:-color)?|fill|stroke|stop-color|flood-color|lighting-color|column-rule(?:-color)?|box-shadow|text-shadow|caret-color|text-decoration(?:-color)?|accent-color)\s*:([^;{}]*)/g;
 /// A name built at run time (`var(--k-${kind})`) is left alone.
 const VARIABLE = /var\(\s*(--[\w-]+)(?![\w-]|\$\{)/g;
 

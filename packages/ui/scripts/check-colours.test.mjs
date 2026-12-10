@@ -152,3 +152,76 @@ test("the web apps make no colour by transparency", () => {
   const sources = files.map((f) => [f, readFileSync(f, "utf8")]);
   assert.deepEqual(undefinedVariables(sources, externalDefinitions(root)), []);
 });
+
+test("a colour utility with a line-height-like modifier is caught unless its size is a length", () => {
+  for (const utility of [
+    "text-[#10b981]/50",
+    "text-[var(--accent)]/50",
+    "text-[color:var(--accent)]/50",
+    "text-(--accent)/50",
+    "text-(color:--accent)/50",
+  ])
+    assert.deepEqual(forms("a.tsx", `<p className="${utility}" />`), [utility], utility);
+  for (const utility of [
+    "text-sm/6",
+    "text-[0.8rem]/5",
+    "text-[14px]/6",
+    "text-[length:var(--size)]/6",
+    "text-(length:--x)/6",
+    "text-[calc(1rem+2px)]/6",
+  ])
+    assert.deepEqual(forms("a.tsx", `<p className="${utility}" />`), [], utility);
+});
+
+test("every other spelling of opacity is caught unless marked a state fade", () => {
+  for (const [file, text] of [
+    ["a.tsx", "<p style={{ opacity }} />"],
+    ["a.tsx", "const style = { color, opacity };"],
+    ["a.ts", `el.setAttribute("opacity", "0.5");`],
+    ["a.ts", `el.style.setProperty("opacity", "0.5");`],
+    ["a.css", ".a { filter: opacity(50%); }"],
+    ["a.tsx", `<p className="[filter:opacity(0.5)]" />`],
+    ["a.tsx", `<p className="backdrop-opacity-50" />`],
+  ]) {
+    assert.equal(findings(file, text).length, 1, text);
+    const marked = file.endsWith(".css") ? `${text} /* colours: state fade */` : `${text} // colours: state fade`;
+    assert.deepEqual(findings(file, marked), [], marked);
+  }
+  for (const text of [
+    "const opacityLevel = 1;",
+    "const { opacityLevel } = props;",
+    `<p className="transition-opacity" />`,
+  ])
+    assert.deepEqual(forms("a.tsx", text), [], text);
+});
+
+test("a gradient fading to transparent is caught outside the palette", () => {
+  for (const text of [
+    `<p className="bg-gradient-to-b from-panel to-transparent" />`,
+    `<p className="via-transparent" />`,
+    `const g = "linear-gradient(to bottom, var(--panel), transparent)";`,
+    `const g = "radial-gradient(circle, var(--accent) 0%, transparent 70%)";`,
+  ])
+    assert.equal(findings("a.tsx", text).length, 1, text);
+  assert.equal(findings("a.css", ".a { background: linear-gradient(var(--panel), transparent); }").length, 1);
+  const fade = ":root {\n  --fade: linear-gradient(to bottom, var(--panel), transparent);\n}\n";
+  assert.deepEqual(forms("packages/ui/src/theme.css", fade), []);
+  assert.deepEqual(forms("a.tsx", `<p className="bg-transparent border-transparent" />`), []);
+});
+
+test("a hex colour given an alpha at run time is caught", () => {
+  assert.equal(findings("a.ts", "const c = `#10b981${alpha}`;").length, 1);
+  assert.equal(findings("a.ts", "const c = `#fff${a}`;").length, 1);
+  assert.equal(findings("a.ts", "const c = `${baseColour}80`;").length, 1);
+  assert.equal(findings("a.ts", "const c = `${color}cc`;").length, 1);
+  assert.deepEqual(forms("a.ts", "const id = `${count}80`; const n = `#${issue}`;"), []);
+});
+
+test("a colour no stylesheet defines is caught in every colour property", () => {
+  for (const property of ["stop-color", "column-rule", "column-rule-color", "flood-color", "lighting-color"])
+    assert.deepEqual(
+      undefinedVariables([["a.css", `.a { ${property}: var(--nope); }`]], []).map((f) => f.text),
+      ["var(--nope)"],
+      property,
+    );
+});
