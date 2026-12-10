@@ -765,7 +765,7 @@ function NameField({ field }: { field: Field; set: (f: Field) => void }) {
             type="button"
             key={n}
             className={cn(
-              "rchip shrink-0 cursor-pointer rounded-full border border-accent-border bg-accent-surface px-2 py-px font-mono text-2xs text-primary hover:bg-accent-surface-strong",
+              "rchip shrink-0 cursor-pointer rounded-full border border-accent-border bg-accent-surface px-2 py-px font-mono text-2xs text-primary hover:bg-accent-surface-strong hover:text-accent-on-surface",
               current && "invisible",
             )}
             aria-hidden={current ? true : undefined}

@@ -4,7 +4,7 @@
 import { EditorView } from "@codemirror/view";
 
 export const flussoTheme = EditorView.theme({
-  "&": { height: "100%", fontSize: "0.75rem", backgroundColor: "var(--panel-2)", color: "var(--fg)" },
+  "&": { height: "100%", fontSize: "0.75rem", backgroundColor: "var(--panel-2)", color: "var(--text)" },
   "&.cm-focused": { outline: "none" },
   ".cm-scroller": { fontFamily: "ui-monospace, monospace", lineHeight: "1.25rem" },
   ".cm-content": { caretColor: "var(--accent)", padding: "0.625rem 0" },
@@ -18,19 +18,21 @@ export const flussoTheme = EditorView.theme({
     {
       backgroundColor: "var(--selection)",
     },
-  ".cm-activeLine": { backgroundColor: "var(--panel-3)" },
+  // No background on the active line: CodeMirror draws the selection beneath the lines, so
+  // a solid line colour would hide a selection on it. The gutter marks the line instead.
+  ".cm-activeLine": { backgroundColor: "transparent" },
   ".cm-gutters": {
     backgroundColor: "var(--panel-2)",
     color: "var(--muted)",
     border: "none",
     borderRight: "0.0625rem solid var(--border)",
   },
-  ".cm-activeLineGutter": { backgroundColor: "transparent", color: "var(--fg)" },
-  ".cm-panels": { backgroundColor: "var(--panel)", color: "var(--fg)" },
+  ".cm-activeLineGutter": { backgroundColor: "var(--panel-3)", color: "var(--text)" },
+  ".cm-panels": { backgroundColor: "var(--panel)", color: "var(--text)" },
   ".cm-panels.cm-panels-bottom": { borderTop: "0.0625rem solid var(--border)" },
   ".cm-panel input, .cm-panel button, .cm-panel label": { fontFamily: "inherit" },
-  ".cm-searchMatch": { backgroundColor: "var(--warn-surface-strong)" },
-  ".cm-searchMatch.cm-searchMatch-selected": { backgroundColor: "var(--warn-border)" },
+  ".cm-searchMatch": { backgroundColor: "var(--search-match)" },
+  ".cm-searchMatch.cm-searchMatch-selected": { backgroundColor: "var(--search-match-current)" },
   ".cm-foldPlaceholder": { background: "var(--panel-3)", border: "none", color: "var(--muted)" },
   ".cm-foldGutter .cm-gutterElement": {
     display: "flex",
@@ -45,9 +47,9 @@ export const flussoTheme = EditorView.theme({
     color: "var(--muted)",
     transition: "transform 0.12s ease, color 0.12s ease",
   },
-  ".cm-foldGutter .cm-gutterElement:hover .cm-fold-marker": { color: "var(--fg)" },
+  ".cm-foldGutter .cm-gutterElement:hover .cm-fold-marker": { color: "var(--text)" },
   ".cm-fold-marker-closed": { transform: "rotate(-90deg)" },
-  ".cm-tooltip": { background: "var(--panel-2)", border: "0.0625rem solid var(--border)", color: "var(--fg)" },
+  ".cm-tooltip": { background: "var(--panel-2)", border: "0.0625rem solid var(--border)", color: "var(--text)" },
   ".cm-lintRange-error": { textDecoration: "underline wavy var(--error) 1px" },
   ".cm-lintRange-warning": { textDecoration: "underline wavy var(--warn) 1px" },
   // Replace the lint gutter's stock SVG blob with the app's dot language: a

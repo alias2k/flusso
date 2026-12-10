@@ -113,9 +113,11 @@
     --t-geo: var(--rose-400);
     --t-geo-border: var(--rose-900);
     --t-other: var(--neutral-400);
-    --t-other-border: var(--slate-700);
+    --t-other-border: var(--neutral-600);
 
     --toast-error: var(--red-300);
+    --search-match: var(--warn-surface-strong);
+    --search-match-current: var(--warn-border);
     /* a type chip's border; each `.t-*` class sets its own */
     --type-border: var(--border);
   }
@@ -374,8 +376,8 @@
     font-weight: 700;
     padding: 0 0.1875rem;
     color: inherit;
-    background: var(--background);
-    border: 0.0625rem solid var(--ring);
+    background: var(--panel);
+    border: 0.0625rem solid var(--focus);
     border-radius: 0.25rem;
     outline: none;
   }
@@ -530,6 +532,13 @@
     --xy-connectionline-stroke: var(--accent);
     --xy-edge-stroke-selected: var(--accent);
     --xy-attribution-background-color: var(--panel);
+    --xy-minimap-mask-background-color: var(--overlay);
+    --xy-node-group-background-color: var(--panel-soft);
+    --xy-node-boxshadow-hover: var(--shadow-raised);
+    --xy-controls-box-shadow: var(--shadow-raised);
+    /* The drag-selection box is drawn over the nodes: an outline only, so nothing is hidden. */
+    --xy-selection-background-color: transparent;
+    --xy-selection-border: 0.0625rem dotted var(--accent);
   }
 
   /* every row is clickable — click selects it (Shift/Ctrl multi-select), so all
@@ -728,7 +737,7 @@
     cursor: pointer;
   }
   .flow-node header .chevron:hover {
-    color: var(--fg);
+    color: var(--text);
   }
   .flow-node header .chevron.collapsed {
     transform: rotate(-90deg);
@@ -742,11 +751,11 @@
   }
   @keyframes nodeIn {
     from {
-      opacity: 0;
+      opacity: 0; /* colours: state fade */
       transform: translateY(-0.25rem) scale(0.98);
     }
     to {
-      opacity: 1;
+      opacity: 1; /* colours: state fade */
       transform: none;
     }
   }
@@ -801,7 +810,7 @@
     /* field-type hues — the dark-mode pastels wash out on white, so drop to the
        600/700 rows (same families) for readable type labels in light mode. */
     --t-string: var(--amber-700);
-    --t-string-border: var(--amber-200);
+    --t-string-border: var(--orange-200);
     --t-number: var(--blue-600);
     --t-number-border: var(--blue-200);
     --t-temporal: var(--purple-600);
@@ -814,6 +823,9 @@
     --t-geo-border: var(--rose-200);
     --t-other: var(--slate-600);
     --t-other-border: var(--slate-300);
+    --toast-error: var(--red-700);
+    --search-match: var(--orange-200);
+    --search-match-current: var(--orange-300);
   }
   :root[data-theme="light"] .flow-node {
     box-shadow:
@@ -836,8 +848,8 @@
 
   /* ── source-guided validation (required/default) ────────────────────────── */
   input.invalid {
-    border-color: var(--danger, #ef4444);
-    outline-color: var(--danger, #ef4444);
+    border-color: var(--error);
+    outline-color: var(--error);
   }
 
   /* the old [data-tip] CSS tooltips are gone (replaced by the Radix-backed Hint

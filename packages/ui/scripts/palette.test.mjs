@@ -5,7 +5,15 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { deltaE, hexToOklch, oklchToHex, readThemeColours, readVariables, themeVariables } from "./palette.mjs";
+import {
+  contrast,
+  deltaE,
+  hexToOklch,
+  oklchToHex,
+  readThemeColours,
+  readVariables,
+  themeVariables,
+} from "./palette.mjs";
 
 const theme = readFileSync(new URL("../src/theme.css", import.meta.url), "utf8");
 const dark = themeVariables([theme], "dark");
@@ -105,6 +113,16 @@ const MOVED = {
     "--error": "#dc2626",
   },
 };
+
+/// The Tailwind colours `theme.css` wrote as literals before the scales, with their value then.
+const THEME_BEFORE = {
+  "--color-primary-foreground": "#04140e",
+  "--color-destructive-foreground": "#ffffff",
+};
+
+/// The literals off the palette, moved to a step: the ink on a primary button takes the step
+/// nearest it that still reads at AA (4.5:1) on `--primary` in both themes.
+const THEME_MOVED = { "--color-primary-foreground": "#0a0d12" };
 
 /// The tints `theme.css` made by transparency, each replaced by a token on a step.
 const REPLACED = { "--accent-soft": "--accent-surface", "--selection": "--selection" };
@@ -214,6 +232,41 @@ test("the selection is the emerald step nearest the wash it replaces", () => {
     Object.values(SCALES.emerald).reduce((best, s) => (deltaE(hex, s) < deltaE(hex, best) ? s : best));
   assert.equal(dark.get("--selection"), nearest(wash(0.35, BEFORE.dark["--panel"])));
   assert.equal(light.get("--selection"), nearest(wash(0.28, BEFORE.light["--panel"])));
+});
+
+test("every Tailwind colour keeps the literal it had, but for the ink moved onto a step", () => {
+  const colours = readThemeColours(theme);
+  for (const [name, before] of Object.entries(THEME_BEFORE))
+    for (const vars of [dark, light]) {
+      const value = colours.get(name).replace(/^var\((--[\w-]+)\)$/, (_, ref) => vars.get(ref));
+      assert.equal(value, THEME_MOVED[name] ?? before, name);
+    }
+});
+
+test("the primary button's ink is the step nearest its old literal that reads at AA", () => {
+  const readable = Object.values(SCALES)
+    .flatMap((steps) => Object.values(steps))
+    .filter((hex) => [dark, light].every((vars) => contrast(hex, vars.get("--accent")) >= 4.5));
+  const nearest = readable.reduce((best, hex) =>
+    deltaE(hex, THEME_BEFORE["--color-primary-foreground"]) < deltaE(best, THEME_BEFORE["--color-primary-foreground"])
+      ? hex
+      : best,
+  );
+  assert.equal(THEME_MOVED["--color-primary-foreground"], nearest);
+});
+
+test("the hover ink on a strong accent surface reads at AA in both themes", () => {
+  for (const vars of [dark, light])
+    assert.ok(contrast(vars.get("--accent-on-surface"), vars.get("--accent-surface-strong")) >= 4.5);
+});
+
+test("the dark focus ring and strong danger border read at 3:1, as a UI component must", () => {
+  assert.ok(contrast(dark.get("--focus"), dark.get("--panel-2")) >= 3);
+  assert.ok(contrast(dark.get("--danger-border-strong"), dark.get("--panel")) >= 3);
+});
+
+test("every Tailwind colour names a token, never a literal", () => {
+  for (const [name, value] of readThemeColours(theme)) assert.match(value, /^var\(--[\w-]+\)$/, name);
 });
 
 test("every Tailwind colour names a token both themes set", () => {

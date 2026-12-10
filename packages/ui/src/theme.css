@@ -77,12 +77,6 @@
   }
 }
 
-/* Map shadcn's token names straight onto the flusso palette (the `:root`
-   below), so there's one source of truth and the light/dark switch flows
-   through for free. `inline` means utilities reference the flusso
-   var directly. shadcn's `--primary` is our brand emerald; its `--accent` is a
-   subtle hover surface (panel-3), NOT the brand colour — so we never shadow
-   the flusso `--accent`/`--border`/`--muted` the legacy CSS relies on. */
 /* Tailwind's own colours are off: a component names a flusso token, never a
    scale. Then shadcn's token names map straight onto the flusso tokens (the
    `:root` below), so there's one source of truth and the light/dark switch
@@ -102,7 +96,7 @@
   --color-popover: var(--panel-2);
   --color-popover-foreground: var(--text);
   --color-primary: var(--accent);
-  --color-primary-foreground: #04140e;
+  --color-primary-foreground: var(--on-accent);
   --color-primary-hover: var(--accent-hover);
   --color-secondary: var(--panel-2);
   --color-secondary-foreground: var(--text);
@@ -111,7 +105,8 @@
   --color-accent: var(--panel-3);
   --color-accent-foreground: var(--text);
   --color-destructive: var(--error);
-  --color-destructive-foreground: var(--white);
+  --color-destructive-foreground: var(--on-danger);
+  --color-secondary-hover: var(--panel-3);
   --color-destructive-hover: var(--error-hover);
   --color-border: var(--border);
   --color-input: var(--border);
@@ -134,6 +129,7 @@
   --color-focus: var(--focus);
   --color-accent-surface: var(--accent-surface);
   --color-accent-surface-strong: var(--accent-surface-strong);
+  --color-accent-on-surface: var(--accent-on-surface);
   --color-accent-border: var(--accent-border);
   --color-danger-surface: var(--danger-surface);
   --color-danger-surface-strong: var(--danger-surface-strong);
@@ -411,12 +407,15 @@
     --accent-hover: var(--emerald-600);
     --accent-surface: var(--emerald-950);
     --accent-surface-strong: var(--emerald-900);
+    --accent-on-surface: var(--emerald-400);
+    --on-accent: var(--neutral-950);
+    --on-danger: var(--white);
     --accent-border: var(--emerald-800);
     --accent-2: var(--cyan-500); /* cyan — the "flow" partner */
     --accent-2-surface: var(--cyan-950);
     --accent-2-border: var(--cyan-800);
     --accent-2-tile: var(--cyan-900);
-    --focus: var(--cyan-800);
+    --focus: var(--cyan-700);
     --selection: var(--emerald-900); /* brand-emerald text selection */
     --slate: var(--slate-400);
     --slate-surface: var(--slate-800);
@@ -429,7 +428,7 @@
     --danger-surface: var(--red-950);
     --danger-surface-strong: var(--red-900);
     --danger-border: var(--red-900);
-    --danger-border-strong: var(--red-700);
+    --danger-border-strong: var(--red-600);
     --warn: var(--gold-400);
     --warn-hover: var(--gold-500);
     --warn-surface: var(--gold-950);
@@ -472,6 +471,7 @@
     --accent-hover: var(--emerald-400);
     --accent-surface: var(--emerald-100);
     --accent-surface-strong: var(--emerald-200);
+    --accent-on-surface: var(--emerald-800);
     --accent-border: var(--emerald-200);
     --accent-2-surface: var(--cyan-50);
     --accent-2-border: var(--cyan-300);
@@ -495,7 +495,7 @@
     --warn-surface-strong: var(--amber-200);
     --warn-border: var(--amber-300);
     --warn-border-strong: var(--amber-500);
-    --warn-tile: var(--amber-200);
+    --warn-tile: var(--neutral-300);
     --shadow-node: 0 0.25rem 0.875rem rgb(20 30 50 / 0.1);
   }
 

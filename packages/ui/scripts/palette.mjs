@@ -2,6 +2,7 @@
 //
 // - `oklchToHex` / `hexToOklch` convert between the `oklch()` a scale step is written in and the
 //   sRGB hex it stands for (Björn Ottosson's OKLab, as CSS Color 4 defines it).
+// - `contrast` is the WCAG 2 contrast ratio of two hex colours.
 // - `readThemeColours` collects the Tailwind colours an `@theme` block declares.
 // - `readVariables` collects the custom properties a stylesheet sets on `:root` (dark, the
 //   default) and on `:root[data-theme="light"]`, inside any `@layer`.
@@ -56,6 +57,16 @@ export function oklchToHex(L, C, H) {
       )
       .join("")
   );
+}
+
+/// The WCAG 2 contrast ratio between two hex colours (1 to 21).
+export function contrast(x, y) {
+  const luminance = (hex) => {
+    const [r, g, b] = [1, 3, 5].map((i) => linear(parseInt(hex.slice(i, i + 2), 16) / 255));
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const [p, q] = [luminance(x), luminance(y)].sort((a, b) => b - a);
+  return (p + 0.05) / (q + 0.05);
 }
 
 /// The distance between two hex colours in OKLab (0.02 is about where a change becomes visible).

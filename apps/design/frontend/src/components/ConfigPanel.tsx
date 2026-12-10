@@ -424,7 +424,7 @@ export function ConfigPanel({
                     className={cn(
                       "inline-flex cursor-pointer items-center gap-1.5 justify-self-start rounded-md border px-2 py-1 text-2xs font-medium transition-colors",
                       e.enabled
-                        ? "border-accent-border bg-accent-surface text-primary hover:bg-accent-surface-strong"
+                        ? "border-accent-border bg-accent-surface text-primary hover:bg-accent-surface-strong hover:text-accent-on-surface"
                         : "border-border text-muted-foreground hover:text-foreground",
                     )}
                   >
