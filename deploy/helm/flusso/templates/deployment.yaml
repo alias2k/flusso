@@ -21,16 +21,19 @@
 {{- $seen = trimPrefix "--admin-password=" $arg }}
 {{- $where = "run.extraArgs --admin-password" }}
 {{- else if and (eq $arg "--admin-password") (lt (add1 $i) (len $args)) }}
-{{- $seen = toString (index $args (add1 $i)) }}
+{{- $next := index $args (add1 $i) }}
+{{- $seen = ternary "" (toString $next) (kindIs "invalid" $next) }}
 {{- $where = "run.extraArgs --admin-password" }}
 {{- end }}
 {{- end }}
 {{- if $where }}
 {{- else if hasKey $env "FLUSSO_ADMIN_PASSWORD" }}
-{{- $seen = toString (get $env "FLUSSO_ADMIN_PASSWORD") }}
+{{- $value := get $env "FLUSSO_ADMIN_PASSWORD" }}
+{{- $seen = ternary "" (toString $value) (kindIs "invalid" $value) }}
 {{- $where = "env.FLUSSO_ADMIN_PASSWORD" }}
 {{- else if and $chartSecret (hasKey $data "FLUSSO_ADMIN_PASSWORD") }}
-{{- $seen = toString (get $data "FLUSSO_ADMIN_PASSWORD") }}
+{{- $value := get $data "FLUSSO_ADMIN_PASSWORD" }}
+{{- $seen = ternary "" (toString $value) (kindIs "invalid" $value) }}
 {{- $where = "secrets.data.FLUSSO_ADMIN_PASSWORD" }}
 {{- else if or .Values.envFrom .Values.secrets.existingSecret }}
 {{- $seen = "trusted" }}

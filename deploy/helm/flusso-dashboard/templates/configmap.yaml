@@ -19,7 +19,7 @@ data:
     {{- range $key := list "name" "publicUrl" "privateUrl" }}
     {{- $value := get $instance $key }}
     {{- if not (or (kindIs "string" $value) (kindIs "invalid" $value)) }}
-    {{- fail (printf "config.instances: %s %v is read by YAML as a %s, not text; quote it" $key $value (kindOf $value)) }}
+    {{- fail (printf "config.instances: each %s must be text; quote a value YAML would read as a bool or number (on, yes, 1.50, 0x1F)" $key) }}
     {{- end }}
     {{- end }}
 
