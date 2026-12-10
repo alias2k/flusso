@@ -14,3 +14,7 @@ dev/prometheus/
 docker-compose*.yml
 Dockerfile
 .dockerignore
+# The npm workspace is installed fresh by the dashboard's Node stage, and its
+# page built there; never send a host install or build.
+**/node_modules/
+apps/dashboard/dist/

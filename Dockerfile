@@ -16,6 +16,11 @@
 # flusso in-cluster with no host toolchain (see that file).
 #
 #   docker build --target demo -t flusso:dev .
+#
+# The `dashboard` target is the dashboard server (apps/dashboard) with its built
+# page, published as `alias2k/flusso-dashboard`; its config is mounted.
+#
+#   docker build --target dashboard -t alias2k/flusso-dashboard:VERSION .
 
 # ---- chef (shared build base: official Rust + cargo-chef) ----
 # cargo-chef distills the dependency graph into a recipe and compiles ONLY the
@@ -32,8 +37,8 @@ FROM chef AS planner
 COPY . .
 RUN cargo chef prepare --recipe-path recipe.json
 
-# ---- builder ----
-FROM chef AS builder
+# ---- cooked (the workspace's dependencies, compiled once for every binary) ----
+FROM chef AS cooked
 # The pinned toolchain must be in place BEFORE cooking: the cached dependency
 # layer has to be compiled with the SAME rustc as the final build, or a
 # toolchain mismatch re-fingerprints every artifact and the cache buys nothing.
@@ -45,6 +50,8 @@ COPY --from=planner /usr/src/flusso/recipe.json recipe.json
 # recipe.json, it is reused until a dependency in Cargo.toml/Cargo.lock changes.
 RUN cargo chef cook --release --recipe-path recipe.json
 
+# ---- builder ----
+FROM cooked AS builder
 # Now the workspace itself. Its dependencies are already compiled in target/, so
 # this only builds the `flusso` binary. `--no-default-features` drops the visual
 # designer (`flusso design`): the server image only ever runs `flusso run`, so it
@@ -105,3 +112,54 @@ RUN flusso build --config dev/flusso.toml --out /flusso.lock
 # ---- demo (runtime + baked dev lock; built by docker-compose.demo.yml) ----
 FROM runtime AS demo
 COPY --from=demo-lock /flusso.lock /app/flusso.lock
+
+# ---- dashboard page (the React SPA, built from the root npm workspace) ----
+# `npm ci` needs every workspace's package.json beside the lock, the designer's
+# included; only the shared UI package and the dashboard's frontend are built.
+FROM node:22-bookworm-slim AS dashboard-page
+WORKDIR /usr/src/flusso
+COPY package.json package-lock.json ./
+COPY packages/ packages/
+COPY apps/design/frontend/package.json apps/design/frontend/package.json
+COPY apps/dashboard/frontend/ apps/dashboard/frontend/
+RUN npm ci && npm run build -w apps/dashboard/frontend
+
+# ---- dashboard server ----
+FROM cooked AS dashboard-builder
+COPY . .
+RUN cargo build --release --locked -p flusso-dashboard \
+    && cp target/release/flusso-dashboard /usr/local/bin/flusso-dashboard
+
+# ---- dashboard (the published `flusso-dashboard` image) ----
+# Distroless: no shell, no package manager. The binary verifies `https://`
+# instances against its own root bundle plus the config's `ca_file`, so the
+# image needs no OS trust store.
+FROM gcr.io/distroless/cc-debian12:nonroot AS dashboard
+
+COPY --from=dashboard-builder /usr/local/bin/flusso-dashboard /usr/local/bin/flusso-dashboard
+COPY --from=dashboard-page /usr/src/flusso/apps/dashboard/dist /app/dist
+COPY --from=dashboard-builder /usr/src/flusso/LICENSE /usr/share/doc/flusso-dashboard/LICENSE
+
+WORKDIR /app
+USER 65532:65532
+
+# Mount the config at /config/dashboard.toml. These variables win over the
+# file's `listen` and `assets`: the page is the one built into the image, and
+# the server listens on every interface (its own default is loopback).
+ENV FLUSSO_DASHBOARD_CONFIG=/config/dashboard.toml \
+    FLUSSO_DASHBOARD_LISTEN=0.0.0.0:8080 \
+    FLUSSO_DASHBOARD_ASSETS=/app/dist
+EXPOSE 8080
+
+ENTRYPOINT ["/usr/local/bin/flusso-dashboard"]
+
+ARG VERSION=0.0.0-dev
+ARG REVISION=unknown
+ARG CREATED=unknown
+LABEL org.opencontainers.image.title="flusso-dashboard" \
+      org.opencontainers.image.description="A status dashboard for several flusso instances, passing its calls through to their HTTP surfaces." \
+      org.opencontainers.image.source="https://github.com/alias2k/flusso" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}" \
+      org.opencontainers.image.created="${CREATED}"

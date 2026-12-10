@@ -1,7 +1,7 @@
 name: docker image
 
-# Builds the registry-ready `runtime` image from the Dockerfile at the caller's
-# commit and pushes it to GitHub Container Registry (ghcr.io) and Docker Hub
+# Builds one image from the Dockerfile at the caller's commit (the `runtime`
+# target as `flusso` unless the caller names another) and pushes it to GitHub Container Registry (ghcr.io) and Docker Hub
 # (docker.io) under the tags the caller names, plus `sha-<short>` when asked. Called by
 # docker.yml (a release) and prerelease.yml (a nightly or a candidate); the
 # callers decide the tags, this workflow only builds and pushes.
@@ -29,6 +29,18 @@ on:
           `docker` nor `prerelease` holds a crates.io token.
         required: true
         type: string
+      target:
+        description: The Dockerfile target to build (`runtime`, `dashboard`).
+        required: false
+        type: string
+        default: runtime
+      image:
+        description: >-
+          The image's name in both registries (`flusso`, `flusso-dashboard`),
+          under the alias2k namespace.
+        required: false
+        type: string
+        default: flusso
       sha-tag:
         description: >-
           Also push `sha-<short>`. A release does; a nightly or a candidate does
@@ -39,13 +51,17 @@ on:
 
 env:
   REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository }}
+  IMAGE_NAME: ${{ github.repository_owner }}/${{ inputs.image }}
   # Docker Hub target — the alias2k org namespace (not the login username).
-  DOCKERHUB_IMAGE: docker.io/alias2k/flusso
+  DOCKERHUB_IMAGE: docker.io/alias2k/${{ inputs.image }}
+  # The gha cache scope and the digest artifacts, per target: the two images
+  # build in one run (docker.yml) and must not share either. `runtime` keeps
+  # the scope it always had, so its cache survives.
+  CACHE_SCOPE: ${{ inputs.target == 'runtime' && 'build' || inputs.target }}
 
 jobs:
   build:
-    name: build & push (${{ matrix.platform }})
+    name: build & push ${{ inputs.target }} (${{ matrix.platform }})
     runs-on: ${{ matrix.runner }}
     environment: ${{ inputs.environment }}
     strategy:
@@ -96,12 +112,12 @@ jobs:
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
             ${{ env.DOCKERHUB_IMAGE }}
 
-      - name: Build and push by digest (runtime target)
+      - name: Build and push by digest (${{ inputs.target }} target)
         id: build
         uses: docker/build-push-action@v7
         with:
           context: .
-          target: runtime
+          target: ${{ inputs.target }}
           platforms: ${{ matrix.platform }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
@@ -112,8 +128,8 @@ jobs:
           outputs: type=image,"name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }},${{ env.DOCKERHUB_IMAGE }}",push-by-digest=true,name-canonical=true,push=true
           # Per-platform scope so the two halves stop clobbering each other in the
           # 10 GB gha cache.
-          cache-from: type=gha,scope=build-${{ env.PLATFORM_SLUG }}
-          cache-to: type=gha,mode=max,scope=build-${{ env.PLATFORM_SLUG }}
+          cache-from: type=gha,scope=${{ env.CACHE_SCOPE }}-${{ env.PLATFORM_SLUG }}
+          cache-to: type=gha,mode=max,scope=${{ env.CACHE_SCOPE }}-${{ env.PLATFORM_SLUG }}
 
       - name: Export digest
         run: |
@@ -124,13 +140,13 @@ jobs:
       - name: Upload digest
         uses: actions/upload-artifact@v7
         with:
-          name: digests-${{ env.PLATFORM_SLUG }}
+          name: digests-${{ inputs.target }}-${{ env.PLATFORM_SLUG }}
           path: /tmp/digests/*
           if-no-files-found: error
           retention-days: 1
 
   merge:
-    name: merge manifest & push tags
+    name: merge ${{ inputs.target }} manifest & push tags
     needs: build
     runs-on: ubuntu-latest
     environment: ${{ inputs.environment }}
@@ -142,7 +158,7 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           path: /tmp/digests
-          pattern: digests-*
+          pattern: digests-${{ inputs.target }}-*
           merge-multiple: true
 
       - name: Set up Docker Buildx
