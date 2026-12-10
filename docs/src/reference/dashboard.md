@@ -9,7 +9,7 @@ Everything `flusso-dashboard` reads and serves: its config file, flags and varia
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `listen` | string | `127.0.0.1:8080` | The address the server binds, `host:port`. Loopback by default, since the page drives reindexes: listening wider is the deployment's choice. |
-| `assets` | string | `dist` | The folder of the built page, relative to the config file. `index.html` answers any path no file matches. |
+| `assets` | string | `dist` | The folder of the built page, relative to the config file. How its files are served is in [The page's files](#the-pages-files). |
 | `ca_file` | string | none | A PEM file of CA certificates an `https://` instance may be signed by, trusted beside the Mozilla root bundle (never the OS trust store). Relative to the config file. Read at start: a missing file, or one with no PEM certificate, stops the start. |
 | `[[instance]]` | list of table | — | The flusso instances, in rail order. At least one. |
 | `instance.name` | string | — | The name the page shows and addresses the instance by. Non-empty, unique. The only part of an instance the page ever sees. |
@@ -31,7 +31,7 @@ A flag wins over its variable, both over the file. `--version` and `--help` prin
 
 ## Routes
 
-The server forwards a fixed set of routes and nothing else. Any other path outside `/api` is served from `assets`.
+The server forwards a fixed set of routes and nothing else. Any other path outside `/api` is one of [the page's files](#the-pages-files).
 
 | Route | Forwards to |
 | --- | --- |
@@ -46,6 +46,21 @@ The server forwards a fixed set of routes and nothing else. Any other path outsi
 - **Pass-through, holding no credentials.** The request's `Authorization` header reaches the private surface untouched; the proxy adds none. The query string goes as written.
 - **The answer comes back as flusso gave it**: status, body, `Content-Type`, `Retry-After`. `WWW-Authenticate` is dropped, so a `401` never opens the browser's own login dialog.
 - **Time limits.** A call has 2 s, a reattach 35 s. No answer in time, or no connection, is a `502` with a JSON `error`. An unknown instance or route is a `404`.
+- **Nothing added.** A pass-through answer is never compressed and gets no `Cache-Control`.
+
+### The page's files
+
+Every path outside `/healthz` and `/api` is read from `assets`:
+
+| Path | Answer | `Cache-Control` |
+| --- | --- | --- |
+| `/assets/<file>`, the file exists | the file (Vite's content-hashed names) | `public, max-age=31536000, immutable` |
+| `/assets/<file>`, no such file; `/assets`; `/assets/` | `404`, never the page | `no-cache` |
+| any other path a file matches | the file | `no-cache` |
+| any other path | `index.html`, so the page's own routes load it | `no-cache` |
+
+- **Compressed** as the browser's `Accept-Encoding` allows: brotli or gzip, else as is. Bodies under 32 bytes and images (SVG aside) go uncompressed.
+- **Why the split.** A hashed name never changes its content, so a browser keeps it for a year; `index.html` is checked on every load, so a new release reaches the next one. A `404` under `/assets/` stays uncached: the file may be deployed a moment later.
 
 ## Image
 
@@ -103,25 +118,27 @@ The problem list groups repeats (150 lanes being rebuilt are one line) and puts 
 
 ## The sinks × indexes matrix
 
-The page ends with one card per sink, then the matrix: one row per index; a column per sink, then **Waiting**, **Failed docs** and **All sinks**.
+The page ends with one card per sink, then the matrix: one row per index; a column per sink, then **Waiting**, **Failed docs**, **All sinks** and the row's `⋯`.
 
-**Sink cards** show the sink's phase (`sinks.<name>.phase`), with a dot when it isn't `live`: red for `failed` or `stopped`, amber otherwise. Beside it: changes in flight, the write rate over the last 30 s, and how far its searchable position trails its applied one.
+**Sink cards** show the sink's phase (`sinks.<name>.phase`), with a dot when it isn't `live`: red for `failed` or `stopped`, amber otherwise. Beside it: changes in flight, the write rate over the last 30 s, and how far its searchable position trails its applied one. A figure with no value yet (no rate before two polls) reads `none`.
 
 **Columns:**
 
 | Column | Shows | From |
 | --- | --- | --- |
-| Index | The name, then its tags, then its menu. A tag when the ingest side is unusual, none otherwise: `down` (hover: the last live failure and the live restarts), `exempt` or `frozen`, `held: budget` or `held: lane`, `not working` (left out when `down`). | `ingest.indexes.<index>`: `state`, `last_error.live`, `restarts.live`, `exemption`, `held_by`, `working` |
-| One per sink | The sink's [index state](http.md#index-states) and its menu; `N queued` while the lane holds items not written yet; the lane's health when it isn't `open`, with its stall and reason. | `sinks.<name>.indexes.<index>`, `sinks.<name>.lanes.<index>`: `outstanding`, `health`, `stall_seconds`, `reason` |
-| Waiting | Documents not yet built and how long the oldest change has waited, e.g. `1,204 · 12s`. Blank until the oldest change has waited a whole second: under steady writes documents wait a few milliseconds, which would flicker. | `ingest.indexes.<index>`: `documents_waiting`, `backlog_seconds` |
-| Failed docs | Documents that failed to build (hover: the last one's id, field, message and time). Blank at 0. | `script_failures.<index>` |
+| Index | The name, then its tags. A tag when the ingest side is unusual, none otherwise: `down` (hover: the last live failure and the live restarts), `exempt` or `frozen`, `held: budget` or `held: lane`, `not working` (left out when `down`). | `ingest.indexes.<index>`: `state`, `last_error.live`, `restarts.live`, `exemption`, `held_by`, `working` |
+| One per sink | The sink's [index state](http.md#index-states), and a `⋯` when the cell offers an operation; `N queued` while the lane holds items not written yet; the lane's health when it isn't `open`, with its stall and reason. | `sinks.<name>.indexes.<index>`, `sinks.<name>.lanes.<index>`: `outstanding`, `health`, `stall_seconds`, `reason` |
+| Waiting | Documents not yet built and how long the oldest change has waited, e.g. `1,204 · 12s`. A muted `0` until the oldest change has waited a whole second: under steady writes documents wait a few milliseconds, which would flicker. A muted `–` when the instance doesn't report `backlog_seconds` for the index (an older flusso, or no ingest entry). | `ingest.indexes.<index>`: `documents_waiting`, `backlog_seconds` |
+| Failed docs | Documents that failed to build (hover: the last one's id, field, message and time). A muted `0` when none did. | `script_failures.<index>` |
 | All sinks | The index's state across sinks. A backfill adds `· retry in 30s` (`retry due` once past), or `· waits for the index`. | `indexes.<index>`, `ingest.indexes.<index>.backfill`: `state`, `retry_at` |
+| (last, unlabelled) | The row's `⋯`, when some sink can reindex the index. | as Reindex below |
 
-`seeded`, `live only` and `disabled` are muted; `unseeded` and `detached` show at warning strength; every other state at full strength, so what isn't settled stands out. A flusso that doesn't send a field shows nothing for it.
+`seeded`, `live only` and `disabled` are muted; `unseeded` and `detached` show at warning strength; every other state at full strength, so what isn't settled stands out. A flusso that doesn't send a field shows nothing for it, except Waiting's `–`.
 
 - **Row order.** Red rows first, then amber (a problem naming the index), then busy rows (backfilling, rebuilding, an operation pending, a sink with a problem of its own, an ingest tag other than `held`, something in Waiting), then settled rows (seeded or live only with every lane `open`, or disabled). By name within each. A `held` tag shows but moves no row: a healthy sink at its limit holds its builder now and then, and a row unfolding with each hold would make the list jump.
 - **Folding.** Past 10 matching rows, the settled ones fold behind one line, when at least two would. The name filter counts the red and amber rows it hides.
 - **Sorting.** A click on Index, Waiting or Failed docs sorts every matching row by it: names A to Z first, numbers largest first; a second click reverses, a third goes back to the default order. Waiting sorts by documents, then by seconds. Ties go by name. While a sort is on, nothing folds.
+- **The menu.** A right-click on a row or a `⋯` opens one menu. On a sink cell it holds that cell's operations, headed by the sink, then the row's, headed by the index; anywhere else on the row, the row's alone. A section with nothing to offer is left out; with no section, a right-click gets the browser's own menu. While an operation is being sent its `⋯` is disabled and its section left out. Signed out, every operation shows locked and picking one opens the sign-in.
 - **Reindex** is offered on every lane of a sink that can backfill, except where flusso would [skip it](http.md#a-reindex-that-is-skipped): a rebuild starting, running on an open lane, or parked on its seed (`seed_blocked`). A row's menu reindexes on every sink.
 - **Reattach** is offered only on a `detached` lane of a sink with `backfill = false` (`sinks.<name>.backfill`), not already attaching. It always sends `accept_gap=true`, after a confirmation naming the gap.
 - **A requested mark** stays on the cell until `/status` shows the operation's end: the lane `open` again and the index seeded (live only, after a reattach).

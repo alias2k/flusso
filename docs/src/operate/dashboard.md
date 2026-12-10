@@ -70,23 +70,56 @@ It doesn't replace Prometheus and the alerts ([Watch it run](watch-it-run.md)): 
 
 ## Read the page
 
-- **The rail** lists the instances in the file's order, each with a dot: red, amber or green, grey until the first answer. The selected one is polled every 2 s, the rest every 10 s. The URL (`#/<instance>`) names the selected instance, so a link opens on it.
-- **The header** shows the phase, pid, uptime, slot lag and what pins it, the visibility wait, the applied and searchable positions, and engine errors with the last one.
+The rail runs down the left; the selected instance's page fills the rest, its blocks on one grid (twelve columns on a wide screen, two on a tablet, one on a phone), top to bottom:
+
+- **The rail** lists the instances in the file's order, each with a dot: red, amber or green, grey until the first answer. The selected one is polled every 2 s, the rest every 10 s. The URL (`#/<instance>`) names the selected instance, so a link opens on it. The theme and language switches sit at its foot.
+- **The header** shows the phase, pid, uptime, slot lag and what pins it, the visibility wait, the applied and searchable positions, and engine errors with the last one. While the instance doesn't answer, it keeps the last answer, marked as such.
 - **The problem list** says why the dot isn't green, red first, repeats grouped into one line. Each problem names what to look at: a lane, an index, a sink. The rules behind each colour are in [Health rules](../reference/dashboard.md#health-rules).
-- **The charts** cover the last 15 minutes: throughput, changes in flight per sink, slot lag with a drain estimate, and flush latency p50/p99 per sink (from `/metrics`). A restart of flusso shows as a gap. The window lives in the tab: a reload starts it empty.
-- **The sink cards** come after the charts, one per sink: its phase, changes in flight, write rate and searchable gap.
-- **The matrix** ends the page, a row per index: what each sink holds of it ([index states](../reference/http.md#index-states)) and its lane's health when it isn't `open`, what waits to be built, documents that failed to build, and the index's state across sinks. A tag after the name (`down`, `exempt`, `held: lane`, …) flags an unusual ingest side; hover `down` or a failure count for the detail. Settled states are muted, so the rest stand out. Rows needing a look come first; past 10 rows the settled ones fold behind one line, so a deployment of hundreds of indexes shows the few that matter. The filter narrows by name and counts the troubled rows it hides. Click Index, Waiting or Failed docs to sort by it; a third click goes back. Every column is in [the matrix reference](../reference/dashboard.md#the-sinks--indexes-matrix).
+- **The charts**, two to a row: throughput, changes in flight per sink, slot lag with a drain estimate, and flush latency p50/p99 per sink (from `/metrics`). Each sink keeps one colour across all four.
+- **The sink cards**, four to a row on a wide screen, two on a tablet: each sink's phase, changes in flight, write rate and searchable gap. A figure with nothing to show yet reads `none`.
+- **The matrix** ends the page, since it grows with the index count. See below.
 
 What a red or amber problem means for flusso, and what to do about it, is in the runbooks: [A lane is stalled](stalled-lane.md), [Handle rejected documents](rejected-documents.md), [Bring back a detached index](detached-index.md).
 
+### The charts
+
+- **Time** runs along the bottom as `HH:mm:ss` in the reader's clock, ticks spaced so no two labels overlap or clip. On a narrow chart it labels just the two ends.
+- **Values** start at zero. Counts tick at whole numbers and bytes at whole units (KiB, MiB, …), so no label repeats.
+- **The first poll** draws a single point at the right edge of a full 15-minute axis; the lines grow leftward from there. Before any answer the axis is the 15 minutes up to now.
+- **A restart** of flusso shows as a gap. The window lives in the tab: a reload starts it empty. Hover a chart for each line's value at that instant.
+
+### The matrix
+
+A row per index, a column per sink, then Waiting, Failed docs, All sinks and a last column holding the row's `⋯`. Each sink cell shows what that sink holds of the index ([index states](../reference/http.md#index-states)) and its lane's health when it isn't `open`. Every column is in [the matrix reference](../reference/dashboard.md#the-sinks--indexes-matrix).
+
+- **What stands out.** Settled states are muted, so the rest catch the eye. A tag after the name (`down`, `exempt`, `held: lane`, …) flags an unusual ingest side; hover `down` or a failure count for the detail.
+- **Zero is muted, not blank.** Waiting and Failed docs show a grey `0` when nothing waits or failed. Waiting shows a grey `–` instead when the instance doesn't report it (an older flusso); hover it to see why.
+- **Order.** Rows needing a look come first. Past 10 rows the settled ones fold behind one line, so hundreds of indexes show the few that matter. The filter narrows by name and counts the troubled rows it hides. Click Index, Waiting or Failed docs to sort by it; a third click goes back.
+- **Hover** highlights the row under the pointer, or the one holding the keyboard focus.
+- **Wide matrices** scroll sideways inside their card; the page itself never does.
+
+### On a phone
+
+The rail becomes a bar above the page: the title, then the instances in one row that scrolls sideways, beside the theme and language switches. Every block takes the full width, in the order above, and Tab follows what is seen.
+
 ## Reindex and reattach
 
-Both are in a cell's menu (one sink) or a row's menu (every sink), signed in. Each asks for confirmation first.
+Every operation lives in one menu. Open it three ways:
 
-- **Reindex** rebuilds the index into a new generation on the sink and backfills it; reads stay on the old one until it is seeded ([Reindex without downtime](reindex.md)). The menu leaves it out where flusso would skip it, such as a rebuild already under way.
-- **Reattach** shows only on a detached lane of a sink with `backfill = false`, which can't rebuild. It accepts the gap: what changed while detached never reaches the index, and the confirmation says since when ([Bring back a detached index](detached-index.md)).
+- **A sink cell's `⋯`**, next to the state: that cell's operations, headed by the sink's name, then the row's, headed by the index's.
+- **The `⋯` at the row's end**: the row's operations alone.
+- **A right-click** on the row: on a sink cell, as its `⋯`; anywhere else, as the row's. A row with nothing to offer gets the browser's own menu.
 
-The cell shows the request until `/status` shows the operation done. A sink flusso skipped shows its reason on its own cell. A `401` signs the instance out: sign in again.
+A `⋯` shows only where there is something to offer. The menu follows its row when a poll moves it, and closes onto its `⋯` when the row leaves sight or the page is scrolled by hand (a scroll the page makes on its own, as a problem appears above, doesn't close it). Escape, a pick, a click outside or a second press on the `⋯` close it too.
+
+- **Reindex** (on a cell) rebuilds the index into a new generation on that sink and backfills it; reads stay on the old one until it is seeded ([Reindex without downtime](reindex.md)). **Reindex on every sink** (the row's section) asks every sink at once. The menu leaves it out where flusso would skip it, such as a rebuild already under way.
+- **Reattach, accepting the gap** shows only on a detached lane of a sink with `backfill = false`, which can't rebuild. It accepts the gap: what changed while detached never reaches the index ([Bring back a detached index](detached-index.md)).
+
+Then:
+
+1. **Signed out**, every item shows a lock; picking one opens the sign-in first, then carries on.
+2. **Confirm.** Each operation asks first; a reattach's confirmation says since when the gap runs.
+3. **Watch the cell.** It shows `Sending…`, then the request until `/status` shows the operation done. A sink flusso skipped shows its reason on its own cell. A `401` signs the instance out: sign in again.
 
 ## Options and variations
 

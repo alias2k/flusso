@@ -48,13 +48,9 @@ variable, and both over the file.
   `ca_file`'s certificates (relative to this file), never the OS trust store.
   The file is read at start: a missing file, or one holding no PEM
   certificate, stops the start.
-- Any other path is served from `assets`, `index.html` answering a path no
-  file matches. The page is not embedded: building the server needs no Node.
-- The page's files go out brotli or gzip, as the browser accepts. `/assets/*`
-  (Vite's hashed names) is sent `Cache-Control: public, max-age=31536000,
-  immutable`, and a missing one is a `404`; `index.html`, under any path, is
-  sent `no-cache`, so a new release reaches the next load. Pass-through
-  answers are neither compressed nor given a `Cache-Control`.
+- Any other path is one of the page's files, read from `assets`: compressed,
+  cached by name, a missing `/assets/*` file a `404`, and `index.html` for any
+  other path. The page is not embedded: building the server needs no Node.
 - The page's source is `frontend/`; `npm run build -w apps/dashboard/frontend`
   (at the repository root) writes it to `dist/`, which is never committed.
   `just dashboard` builds it and serves it against the dev stack, with
@@ -63,3 +59,6 @@ variable, and both over the file.
 The binary stops on SIGINT or SIGTERM once the open requests are answered.
 Not published to crates.io: it ships as the `flusso-dashboard` image (the
 `Dockerfile`'s `dashboard` target) and the `deploy/helm/flusso-dashboard` chart.
+
+The whole contract (config, routes, how the page's files are served, health
+rules) is the manual's [Dashboard reference](https://alias2k.github.io/flusso/main/reference/dashboard.html).
