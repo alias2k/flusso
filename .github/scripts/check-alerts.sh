@@ -23,6 +23,8 @@ docker run --rm --entrypoint promtool -v "$P:/p:ro" \
 
 echo "== the chart, PrometheusRule on"
 docker run --rm -v "$CHART:/chart:ro" "$HELM" lint /chart --set prometheusRule.enabled=true
+docker run --rm -v "$CHART:/chart:ro" "$HELM" lint /chart \
+  --set http.privateInCluster=true --set service.private.enabled=true
 
 echo "== the chart's rendered rules"
 docker run --rm -v "$CHART:/chart:ro" "$HELM" \

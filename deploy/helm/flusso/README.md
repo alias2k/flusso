@@ -44,6 +44,20 @@ secrets:
     FLUSSO_ADMIN_PASSWORD: change-me
 ```
 
+## The private surface in the cluster
+
+The private surface (`/indexes`, reindex, reattach) listens on `127.0.0.1` in the pod, so only `kubectl port-forward` reaches it. To let the [flusso-dashboard chart](../flusso-dashboard/README.md) run reindex and reattach, set the admin password in `secrets`, then:
+
+```yaml
+http:
+  privateInCluster: true   # bind it to 0.0.0.0 in the pod
+service:
+  private:
+    enabled: true          # Service `<release>-private` on port 9465
+```
+
+The chart refuses `service.private.enabled` without `http.privateInCluster`. The private Service is separate from the public one, so a NetworkPolicy can admit only the dashboard to it.
+
 ## Stopping
 
 A pod stop is a graceful drain: flusso lands what is in flight, confirms it to Postgres, then exits, within `run.shutdownTimeoutSecs` (30 s). The pod's `terminationGracePeriodSeconds` is 45 s so Kubernetes doesn't kill the drain; raise both together, the grace period always above the timeout (the chart refuses otherwise). What a stop does is in the manual's [Stopping](https://alias2k.github.io/flusso/reference/cli.html#stopping).

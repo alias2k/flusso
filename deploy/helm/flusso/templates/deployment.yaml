@@ -4,6 +4,9 @@
 {{- if le (int .Values.terminationGracePeriodSeconds) (int .Values.run.shutdownTimeoutSecs) }}
 {{- fail "terminationGracePeriodSeconds must exceed run.shutdownTimeoutSecs, or Kubernetes kills flusso mid-drain" }}
 {{- end }}
+{{- if and .Values.service.private.enabled (not .Values.http.privateInCluster) }}
+{{- fail "service.private.enabled needs http.privateInCluster: the private surface is bound to 127.0.0.1 in the pod otherwise" }}
+{{- end }}
 {{- $useConfig := or .Values.config.create .Values.config.existingConfigMap -}}
 apiVersion: apps/v1
 kind: Deployment
@@ -53,10 +56,11 @@ spec:
             - run
             - --public-address
             - "0.0.0.0:{{ .Values.http.port }}"
-            # Private control surface on localhost only (reach via port-forward);
-            # set FLUSSO_ADMIN_PASSWORD via `secrets` before relying on it.
+            # Private control surface: localhost only (reach via port-forward)
+            # unless http.privateInCluster; set FLUSSO_ADMIN_PASSWORD via
+            # `secrets` before relying on it.
             - --private-address
-            - "127.0.0.1:{{ .Values.http.privatePort }}"
+            - "{{ if .Values.http.privateInCluster }}0.0.0.0{{ else }}127.0.0.1{{ end }}:{{ .Values.http.privatePort }}"
             {{- if $useConfig }}
             - --config
             - "{{ .Values.config.mountPath }}/flusso.toml"
@@ -89,6 +93,11 @@ spec:
             - name: http
               containerPort: {{ .Values.http.port }}
               protocol: TCP
+            {{- if .Values.http.privateInCluster }}
+            - name: private
+              containerPort: {{ .Values.http.privatePort }}
+              protocol: TCP
+            {{- end }}
           {{- with .Values.env }}
           env:
             {{- range $k, $v := . }}

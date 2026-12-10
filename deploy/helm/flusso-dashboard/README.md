@@ -18,13 +18,13 @@ config:
   instances:
     - name: prod
       publicUrl: http://flusso-prod:9464
-      privateUrl: http://flusso-prod:9465
+      privateUrl: http://flusso-prod-private:9465
     - name: staging
       publicUrl: http://flusso-staging.staging.svc:9464
-      privateUrl: http://flusso-staging.staging.svc:9465
+      privateUrl: http://flusso-staging-private.staging.svc:9465
 ```
 
-The private surface must be reachable from the dashboard's pod for reindex and reattach. The `flusso` chart binds it to `127.0.0.1` in its pod, so the dashboard only reads status until that surface is exposed in-cluster.
+The private surface must be reachable from the dashboard's pod for reindex and reattach. The `flusso` chart binds it to `127.0.0.1` in its pod unless you set `http.privateInCluster: true` and `service.private.enabled: true` there ([The private surface in the cluster](../flusso/README.md#the-private-surface-in-the-cluster)); it is then the Service `<release>-private` on port 9465, the default `privateUrl` for a release named `flusso`. Without it the dashboard only reads status.
 
 ## A private CA
 

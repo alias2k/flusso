@@ -85,6 +85,10 @@ http:
   # (FLUSSO_ADMIN_USER / FLUSSO_ADMIN_PASSWORD); the defaults are admin/flusso
   # and the pod logs a warning until you change the password.
   privatePort: 9465
+  # Bind the private surface to 0.0.0.0 in the pod instead of 127.0.0.1, so
+  # something in the cluster (the flusso-dashboard chart) can reach it. Pair it
+  # with `service.private.enabled`, and set the admin password first.
+  privateInCluster: false
 
 # Secrets injected as environment variables (resolved by `{ env = "VAR" }`
 # references in the config). Use `create` to manage a Secret from `data`, or
@@ -108,6 +112,15 @@ service:
   type: ClusterIP
   port: 9464
   annotations: {}
+  # A second Service, `<fullname>-private`, on the private surface. Needs
+  # `http.privateInCluster` (the chart fails otherwise). Kept apart from the
+  # public Service so a NetworkPolicy, an ingress or a ServiceMonitor that picks
+  # the public one never reaches the control routes.
+  private:
+    enabled: false
+    type: ClusterIP
+    port: 9465
+    annotations: {}
 
 # Prometheus Operator ServiceMonitor for the /metrics endpoint. Requires the
 # Prometheus Operator CRDs. For plain Prometheus, scrape the Service/pod directly.
