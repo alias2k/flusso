@@ -975,3 +975,32 @@ fn an_untyped_whole_number_double_reads_as_an_integer() {
     assert_eq!(map["raw"], GenericValue::BigInt(-585_575_545_876_075));
     assert_same_double(indexed(&map["raw"]), value, "raw");
 }
+
+/// JSON that nests `layers` × 120 arrays while its text stays 120 deep: each
+/// layer holds the next as a string under `serde_json`'s private `RawValue`
+/// key. A `json` column keeps it as written.
+fn raw_value_bomb(layers: usize) -> String {
+    (0..layers).fold("1".to_owned(), |nested, _| {
+        let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+            .replace('\\', "\\u005c")
+            .replace('"', "\\u0022");
+        format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#)
+    })
+}
+
+// Regression: #594 (RUSTSEC-2026-0650).
+#[test]
+fn a_json_column_nested_under_serde_jsons_private_key_is_refused_before_the_stack_overflows() {
+    let doc = format!(r#"{{"raw": {}}}"#, raw_value_bomb(400));
+
+    for field in [
+        column_field("raw", FlussoType::Json),
+        column_field("raw", FlussoType::Keyword),
+        array_field("raw", FlussoType::Json, None),
+    ] {
+        let fields = [field];
+        let read = coerce_document(doc.as_bytes(), &fields, &DocumentPlan::new(&fields));
+
+        assert!(matches!(read, Err(DocumentError::Malformed(_))));
+    }
+}
