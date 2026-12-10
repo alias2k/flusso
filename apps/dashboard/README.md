@@ -12,6 +12,7 @@ header reaches flusso's private surface untouched, and the proxy adds none.
 ```toml
 listen = "0.0.0.0:8080"   # default 127.0.0.1:8080
 assets = "dist"           # the built page, beside this file; default "dist"
+ca_file = "private-ca.pem" # optional: PEM CA certificates for https:// instances
 
 [[instance]]
 name = "prod"
@@ -29,6 +30,7 @@ variable, and both over the file.
 
 | Dashboard route | Forwards to |
 | --- | --- |
+| `GET /healthz` | none: `200` while the server runs (for probes) |
 | `GET /api/instances` | none: the configured names, never the URLs |
 | `GET /api/instances/{instance}/status` | public `GET /status` |
 | `GET /api/instances/{instance}/metrics` | public `GET /metrics` |
@@ -42,6 +44,10 @@ variable, and both over the file.
   own login dialog.
 - A call has 2 s (a reattach 35 s). An instance that doesn't answer in time
   is a `502` with a JSON reason, an unknown instance a `404`.
+- An `https://` instance is verified against the Mozilla root bundle plus
+  `ca_file`'s certificates (relative to this file), never the OS trust store.
+  The file is read at start: a missing file, or one holding no PEM
+  certificate, stops the start.
 - Any other path is served from `assets`, `index.html` answering a path no
   file matches. The page is not embedded: building the server needs no Node.
 - The page's source is `frontend/`; `npm run build -w apps/dashboard/frontend`
@@ -50,4 +56,5 @@ variable, and both over the file.
   `dashboard.example.toml`.
 
 The binary stops on SIGINT or SIGTERM once the open requests are answered.
-Not published to crates.io.
+Not published to crates.io: it ships as the `flusso-dashboard` image (the
+`Dockerfile`'s `dashboard` target) and the `deploy/helm/flusso-dashboard` chart.

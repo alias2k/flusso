@@ -3,6 +3,7 @@
 //!
 //! | Dashboard route | flusso route |
 //! | --- | --- |
+//! | `GET /healthz` | none: `200` while the server runs |
 //! | `GET /api/instances` | none: the configured names |
 //! | `GET /api/instances/{instance}/status` | public `GET /status` |
 //! | `GET /api/instances/{instance}/metrics` | public `GET /metrics` |
@@ -16,6 +17,10 @@
 //! they are, with only `Content-Type` and `Retry-After` of the upstream
 //! headers. An instance that can't be reached in time answers `502`, an
 //! unknown one `404`, both with a JSON `error`.
+//!
+//! An `https://` instance is verified against the Mozilla roots plus the
+//! config's `ca_file`, read when the router is built, so a bad file fails the
+//! start.
 //!
 //! ```no_run
 //! # async fn serve() -> Result<(), Box<dyn std::error::Error>> {
@@ -37,7 +42,7 @@
 
 use std::error::Error;
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -96,6 +101,30 @@ pub enum RouterError {
     /// The HTTP client to the instances could not be built.
     #[error("building the HTTP client")]
     Client(#[source] reqwest::Error),
+    /// The config's `ca_file` could not be read.
+    #[error("reading ca_file {}", path.display())]
+    ReadCaFile {
+        /// The file.
+        path: PathBuf,
+        /// What reading it answered.
+        #[source]
+        source: std::io::Error,
+    },
+    /// The config's `ca_file` is not a PEM bundle.
+    #[error("parsing ca_file {}", path.display())]
+    ParseCaFile {
+        /// The file.
+        path: PathBuf,
+        /// What parsing it answered.
+        #[source]
+        source: reqwest::Error,
+    },
+    /// The config's `ca_file` holds no certificate.
+    #[error("ca_file {} holds no PEM certificate (`-----BEGIN CERTIFICATE-----`)", path.display())]
+    EmptyCaFile {
+        /// The file.
+        path: PathBuf,
+    },
 }
 
 /// The dashboard's routes over `config`'s instances and assets.
@@ -103,10 +132,15 @@ pub enum RouterError {
 /// # Errors
 ///
 /// [`RouterError::Client`] when the HTTP client can't be built (its TLS
-/// setup failed).
+/// setup failed), and a `ca_file` error when the config names a file that
+/// can't be read or holds no PEM certificate.
 pub fn router(config: &Config, timeouts: Timeouts) -> Result<Router, RouterError> {
+    let private_roots = match &config.ca_file {
+        Some(path) => ca_file_roots(path)?,
+        None => Vec::new(),
+    };
     let proxy = Arc::new(Proxy {
-        client: client()?,
+        client: client(private_roots)?,
         instances: config.instances.clone(),
         timeouts,
     });
@@ -126,6 +160,7 @@ pub fn router(config: &Config, timeouts: Timeouts) -> Result<Router, RouterError
         .fallback(no_such_route)
         .with_state(proxy);
     Ok(Router::new()
+        .route("/healthz", get(healthz))
         .nest("/api", api)
         .fallback_service(assets(&config.assets)))
 }
@@ -147,17 +182,37 @@ pub async fn serve(
 }
 
 /// The client every call goes through: trusting the Mozilla root bundle,
-/// as every flusso client does, and following no redirect, so an
-/// `Authorization` header never reaches a host the config doesn't name.
-fn client() -> Result<reqwest::Client, RouterError> {
+/// as every flusso client does, plus `private_roots`, and following no
+/// redirect, so an `Authorization` header never reaches a host the config
+/// doesn't name.
+fn client(private_roots: Vec<reqwest::Certificate>) -> Result<reqwest::Client, RouterError> {
     let mozilla_roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS
         .iter()
         .filter_map(|der| reqwest::Certificate::from_der(der).ok());
     reqwest::Client::builder()
-        .tls_certs_only(mozilla_roots)
+        .tls_certs_only(mozilla_roots.chain(private_roots))
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(RouterError::Client)
+}
+
+/// The certificates in the PEM bundle at `path`, which must hold at least one.
+fn ca_file_roots(path: &Path) -> Result<Vec<reqwest::Certificate>, RouterError> {
+    let pem = std::fs::read(path).map_err(|source| RouterError::ReadCaFile {
+        path: path.to_owned(),
+        source,
+    })?;
+    let certificates =
+        reqwest::Certificate::from_pem_bundle(&pem).map_err(|source| RouterError::ParseCaFile {
+            path: path.to_owned(),
+            source,
+        })?;
+    if certificates.is_empty() {
+        return Err(RouterError::EmptyCaFile {
+            path: path.to_owned(),
+        });
+    }
+    Ok(certificates)
 }
 
 /// The page's files, any path no file answers getting `index.html`, so the
@@ -309,6 +364,10 @@ fn unknown_route() -> Response {
         StatusCode::NOT_FOUND,
         json!({ "error": "no such dashboard route" }),
     )
+}
+
+async fn healthz() -> StatusCode {
+    StatusCode::OK
 }
 
 async fn instances(State(proxy): State<Arc<Proxy>>) -> Response {

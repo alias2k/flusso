@@ -4,6 +4,7 @@
 //! ```toml
 //! listen = "0.0.0.0:8080"
 //! assets = "dist"
+//! ca_file = "private-ca.pem"
 //!
 //! [[instance]]
 //! name = "prod"
@@ -36,7 +37,8 @@
 //! # Not here
 //!
 //! Reading the flags and the `FLUSSO_DASHBOARD_*` variables is `crate::cli`'s;
-//! it hands their values in as [`Overrides`].
+//! it hands their values in as [`Overrides`]. Reading the certificates in
+//! `ca_file` is the router's (`crate::proxy`), when it builds its client.
 
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -62,6 +64,9 @@ pub struct Config {
     pub listen: SocketAddr,
     /// The folder the page is served from, `index.html` being the fallback.
     pub assets: PathBuf,
+    /// A PEM bundle of private CA certificates an `https://` instance may be
+    /// signed by, trusted beside the Mozilla roots.
+    pub ca_file: Option<PathBuf>,
     /// The flusso instances, in the file's order, their names unique.
     pub instances: Vec<Instance>,
 }
@@ -144,6 +149,7 @@ pub enum ConfigError {
 struct ConfigFile {
     listen: Option<SocketAddr>,
     assets: Option<PathBuf>,
+    ca_file: Option<PathBuf>,
     #[serde(default, rename = "instance")]
     instances: Vec<InstanceFile>,
 }
@@ -158,7 +164,7 @@ struct InstanceFile {
 
 impl Config {
     /// Reads the config at `path` and lays `overrides` over it. A relative
-    /// `assets` in the file is taken from the file's folder.
+    /// `assets` or `ca_file` in the file is taken from the file's folder.
     ///
     /// # Errors
     ///
@@ -212,6 +218,7 @@ impl Config {
         Ok(Self {
             listen: overrides.listen.or(file.listen).unwrap_or(DEFAULT_LISTEN),
             assets,
+            ca_file: file.ca_file.map(|path| folder.join(path)),
             instances,
         })
     }

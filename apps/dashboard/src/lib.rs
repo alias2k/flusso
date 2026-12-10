@@ -1,4 +1,6 @@
 #![doc = include_str!("../README.md")]
+// The dev-dependencies serve the integration tests only.
+#![cfg_attr(test, allow(unused_crate_dependencies))]
 
 mod cli;
 mod config;

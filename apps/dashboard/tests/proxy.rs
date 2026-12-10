@@ -569,3 +569,15 @@ async fn assets_are_served_and_any_other_page_path_gets_index_html() {
         serde_json::json!({ "error": "no such dashboard route" })
     );
 }
+
+#[tokio::test]
+async fn healthz_answers_without_calling_an_instance() {
+    let stub = Stub::start().await;
+    let dashboard = dashboard(&stub).await;
+
+    let response = get(format!("{dashboard}/healthz")).await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.text().await.expect("a body"), "");
+    assert!(stub.received().is_empty());
+}

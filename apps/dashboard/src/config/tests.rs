@@ -54,6 +54,22 @@ fn the_files_assets_are_taken_from_its_folder_and_an_overrides_from_the_working_
 }
 
 #[test]
+fn a_ca_file_is_taken_from_the_files_folder_and_none_by_default() {
+    let relative = parse(&format!("ca_file = \"ca.pem\"\n{ONE_INSTANCE}")).expect("parse");
+    let absolute = parse(&format!("ca_file = \"/certs/ca.pem\"\n{ONE_INSTANCE}")).expect("parse");
+
+    assert_eq!(
+        relative.ca_file.as_deref(),
+        Some(Path::new("/etc/dashboard/ca.pem"))
+    );
+    assert_eq!(
+        absolute.ca_file.as_deref(),
+        Some(Path::new("/certs/ca.pem"))
+    );
+    assert_eq!(parse(ONE_INSTANCE).expect("parse").ca_file, None);
+}
+
+#[test]
 fn an_unknown_key_is_refused() {
     let text = format!("listne = \"0.0.0.0:9000\"\n{ONE_INSTANCE}");
 

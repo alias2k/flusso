@@ -1,4 +1,5 @@
 //! `flusso-dashboard`: see the `dashboard` library's docs.
+#![cfg_attr(test, allow(unused_crate_dependencies))]
 
 use std::process::ExitCode;
 

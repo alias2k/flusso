@@ -4,6 +4,9 @@
 
 listen = "127.0.0.1:8080"
 assets = "dist"
+# PEM CA certificates an https:// instance may be signed by, beside the Mozilla
+# roots; relative to this file. Read at start.
+# ca_file = "private-ca.pem"
 
 [[instance]]
 name = "dev"
