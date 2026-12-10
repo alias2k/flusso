@@ -38,10 +38,13 @@ test("an instance that doesn't answer has one red problem", () => {
 test("only the levels an instance has problems of are counted", () => {
   assert.deepEqual(problemsText(judged(status({ phase: "starting" }))), { key: "menu.amber", vars: { amber: 1 } });
   assert.deepEqual(problemsText(judged(withLane({ health: "blocked" }))), { key: "menu.red", vars: { red: 1 } });
-  assert.deepEqual(problemsText(judged(withLane({ health: "blocked" }, { phase: "starting" }))), {
-    key: "menu.redAndAmber",
-    vars: { red: 1, amber: 1 },
-  });
+  assert.deepEqual(
+    problemsText(judged(withLane({ health: "blocked" }, { phase: "starting", visibility_wait_seconds: 5 }))),
+    {
+      key: "menu.redAndAmber",
+      vars: { red: 1, amber: 2 },
+    },
+  );
 });
 
 test("every key a row may show is in the catalog", () => {
