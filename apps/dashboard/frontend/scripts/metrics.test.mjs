@@ -9,15 +9,16 @@ import { flushQuantile, parseFlushDurations } from "../src/model/metrics.ts";
 const close = (actual, expected) => assert.ok(Math.abs(actual - expected) < 1e-12, `${actual} ≉ ${expected}`);
 
 /// A `/metrics` answer holding the flush histogram of `primary` with these cumulative counts at
-/// the bounds 0.01, 0.1, 1 and +Inf, among lines the parser must skip.
-const exposition = ([a, b, c, inf], sum = 1.5) => `# HELP flusso_flush_duration_seconds Flush duration
+/// the bounds 0.01, 0.1, 1 and +Inf, among lines the parser must skip; `_count` is the +Inf
+/// bucket unless given.
+const exposition = ([a, b, c, inf], sum = 1.5, count = inf) => `# HELP flusso_flush_duration_seconds Flush duration
 # TYPE flusso_flush_duration_seconds histogram
 flusso_flush_duration_seconds_bucket{sink="primary",le="0.01"} ${a}
 flusso_flush_duration_seconds_bucket{sink="primary",le="0.1"} ${b}
 flusso_flush_duration_seconds_bucket{sink="primary",le="1"} ${c}
 flusso_flush_duration_seconds_bucket{sink="primary",le="+Inf"} ${inf}
 flusso_flush_duration_seconds_sum{sink="primary"} ${sum}
-flusso_flush_duration_seconds_count{sink="primary"} ${inf}
+flusso_flush_duration_seconds_count{sink="primary"} ${count}
 flusso_flush_documents_bucket{sink="primary",work="live",le="1"} 4
 flusso_batches_total{sink="primary"} 87
 flusso_replication_slot_lag_bytes 3211264
@@ -92,6 +93,20 @@ test("a count that went down, a restart of flusso, gives no percentile", () => {
 
   assert.equal(flushQuantile(beforeRestart, afterRestart, 0.5), null);
   assert.equal(flushQuantile(beforeRestart, afterRestart, 0.99), null);
+});
+
+test("a bucket that went down is a restart even when the new total passes the old", () => {
+  const beforeRestart = parseFlushDurations(exposition([5, 5, 5, 5])).primary;
+  const afterRestart = parseFlushDurations(exposition([0, 3, 20, 20])).primary;
+
+  assert.equal(flushQuantile(beforeRestart, afterRestart, 0.5), null);
+});
+
+test("a count that went down is a restart even when every bucket grew", () => {
+  const beforeRestart = parseFlushDurations(exposition([1, 2, 3, 4], 1.5, 4)).primary;
+  const afterRestart = parseFlushDurations(exposition([2, 4, 6, 8], 1.5, 3)).primary;
+
+  assert.equal(flushQuantile(beforeRestart, afterRestart, 0.5), null);
 });
 
 test("two polls without the same buckets, or a sink missing from one, give no percentile", () => {
