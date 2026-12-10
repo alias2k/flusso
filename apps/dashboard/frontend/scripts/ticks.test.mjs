@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { formatBytes } from "../src/format.ts";
-import { LABEL_GAP, TIME_STEPS, timeSplits, timeStep, valueSplits } from "../src/model/ticks.ts";
+import { LABEL_GAP, TIME_STEPS, timeRange, timeSplits, timeStep, valueSplits } from "../src/model/ticks.ts";
 
 const t = (key, vars) =>
   `${vars.n} ${{ "unit.bytes": "B", "unit.kibibytes": "KiB", "unit.mebibytes": "MiB" }[key] ?? key}`;
@@ -54,6 +54,16 @@ test("a plot wide enough for two time labels shows two, its first and last insta
   const min = 1_765_000_007;
   assert.deepEqual(timeSplits(min, min + 900, 120, 52), [min + 195, min + 705]);
   assert.equal(timeSplits(min, min + 900, 110, 52).length <= 1, true);
+});
+
+test("one sample spans the chart's window ending at it, so the first poll's labels are its own times", () => {
+  const at = 1_765_000_000;
+  assert.deepEqual(timeRange(at, at, 900), [at - 900, at]);
+  assert.deepEqual(timeRange(at - 4, at, 900), [at - 4, at]);
+  assert.deepEqual(timeRange(null, null, 900), [null, null]);
+  const [min, max] = timeRange(at, at, 900);
+  const splits = timeSplits(min, max, 320, 52);
+  assert.ok(splits.length >= 2 && splits.every((s) => s >= at - 900 && s <= at), JSON.stringify(splits));
 });
 
 test("an empty or one-instant axis has no time ticks", () => {

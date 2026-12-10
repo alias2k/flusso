@@ -4,7 +4,8 @@ import "uplot/dist/uPlot.min.css";
 import { useT } from "../i18n";
 import { type Chart, PALETTE_SIZE } from "../model/charts";
 import { labelPlotArea } from "../model/plot";
-import { timeSplits, valueSplits, type ValueScale } from "../model/ticks";
+import { timeRange, timeSplits, valueSplits, type ValueScale } from "../model/ticks";
+import { WINDOW_MS } from "../model/window";
 
 /// The plot's height, in rem, so it scales with the page's font size.
 const HEIGHT_REM = 10;
@@ -70,7 +71,7 @@ export function LineChart({ chart, style, label }: { chart: Chart; style: LineSt
           value: (_: uPlot, v: number | null) => (v === null ? "–" : style.format(v)),
         })),
       ],
-      scales: { y: { range: (_, __, max) => [0, max > 0 ? max * 1.1 : 1] } },
+      scales: { x: { range: (_, min, max) => timeRange(min, max, WINDOW_MS / 1000) }, y: { range: (_, __, max) => [0, max > 0 ? max * 1.1 : 1] } },
       axes: [
         {
           ...axis,
