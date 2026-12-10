@@ -14,7 +14,7 @@
 # Read by .github/scripts/release_groups.py (and through it check-release-trains.py and
 # release-bump.py). Every publishable workspace crate must be in exactly one group; the
 # `publish = false` crates (flusso-dev-search-api, flusso-query-e2e, flusso-query-manual,
-# flusso-bench, flusso-test-postgres) are in none. Publish order inside a group comes from the
+# flusso-bench, flusso-test-postgres, flusso-schema-check, flusso-dashboard) are in none. Publish order inside a group comes from the
 # dependency graph, not from this list.
 
 [groups.libs]
