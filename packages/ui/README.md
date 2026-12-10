@@ -34,8 +34,8 @@ The palette has three layers:
 2. **Semantic tokens**: `--bg`, `--panel`, `--row-hover`, `--accent-surface`, `--danger-border`, `--warn-surface`, …, one step per theme. Components name only these.
 3. **Tailwind colours**: `bg-card`, `border-danger-border`, `text-faint-foreground`, … over the tokens. Tailwind's own colours are switched off.
 
-No colour is made by transparency: no `bg-muted/50`, no `rgba()`, `hsla()` or `color-mix()`, no `opacity` to tint text. A tint is its own step. The only see-through colours are `--overlay` and the `--shadow-*` shadows, defined in `theme.css` and nowhere else.
-`npm test` here checks both: `scripts/palette.test.mjs` pins every step and token, `scripts/check-colours.mjs` (also `npm run check:colours`) fails on a see-through colour in this package or any app.
+No colour is made by transparency: no `bg-muted/50`, no `rgba()`, `hsla()` or `color-mix()`, no `opacity` to tint text. A whole element faded for a state (disabled, stale) may use `opacity`, with a `colours: state fade` comment on the same line. A tint is its own step. The only see-through colours are `--overlay` and the `--shadow-*` shadows, defined in `theme.css` and nowhere else.
+`npm test` here checks both: `scripts/palette.test.mjs` pins every step and token, `scripts/check-colours.mjs` (also `npm run check:colours`) fails on a see-through colour in this package or any app, and on a `var(--x)` colour no stylesheet defines.
 
 Rules for what goes here (rem not px, custom values as `@theme` tokens, colours) are in the repository's `CLAUDE.md`.
 

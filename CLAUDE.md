@@ -614,9 +614,11 @@ Postgres wrote: a mapped number field is an item-level rejection `on_error` deci
   `--color-*` Tailwind colours sit over them (Tailwind's own colours are off, `--color-*: initial`, so
   `bg-red-500` doesn't build). **No colour is made by transparency**: no `/<n>` on a colour utility, no
   `rgba()`/`hsla()`/`color-mix()`/alpha colour, no `opacity` to tint text or an icon (a whole element
-  faded for a state, disabled or stale, is not a colour); a tint is its own step, a fade runs between
+  faded for a state, disabled or stale, is not a colour, and says so on its line with a
+  `colours: state fade` comment, or the check fails); a tint is its own step, a fade runs between
   two solid tokens. The see-through exceptions are `--overlay` and `--shadow-*`, defined in `theme.css`
-  only. Guards: `packages/ui/scripts/check-colours.mjs` (+ its test, which also runs it over every
+  only. Every `var(--x)` a colour reads must be defined by some stylesheet (React Flow's included),
+  with no hex fallback. Guards: `packages/ui/scripts/check-colours.mjs` (+ its test, which also runs it over every
   app), `palette.test.mjs` (every step converts to its hex; every colour keeps its value but the ones
   #589 moved), and each app's `scripts/palette.test.mjs`; `npm test` in `packages/ui` runs in both
   frontend CI jobs.

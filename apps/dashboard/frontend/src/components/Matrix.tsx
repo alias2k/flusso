@@ -146,7 +146,9 @@ export function Matrix({ name, view }: { name: string; view: InstanceView }) {
             {hidden > 0 && <span className="ml-2 text-warn">{t("matrix.hiddenTroubled", { count: hidden })}</span>}
           </span>
         </div>
-        <div className={cn("overflow-x-auto", stale && "opacity-60")}>
+        <div
+          className={cn("overflow-x-auto", stale && "opacity-60")} // colours: state fade
+        >
           <table className="w-full border-collapse text-sm">
             <thead>
               <tr>

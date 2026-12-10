@@ -5,7 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { checkedFiles, findings } from "./check-colours.mjs";
+import { checkedFiles, externalDefinitions, findings, undefinedVariables } from "./check-colours.mjs";
 
 const forms = (file, text) => findings(file, text).map((f) => f.text);
 
@@ -25,6 +25,7 @@ test("an opacity modifier on any colour utility is caught", () => {
     "bg-[var(--x)]/50",
     "bg-primary/[0.15]",
     "text-warn/(--alpha)",
+    "inset-ring-primary/50",
   ];
   for (const utility of caught)
     assert.deepEqual(forms("a.tsx", `<p className="flex ${utility} px-2" />`), [utility.split(":").at(-1)], utility);
@@ -50,12 +51,80 @@ test("a colour made by transparency is caught in CSS and in code", () => {
   assert.deepEqual(forms("a.css", ".a { color: #0008; }"), ["#0008"]);
 });
 
+test("a colour with an alpha in any other syntax is caught", () => {
+  for (const value of [
+    "rgb(0, 0, 0, 0.5)",
+    "hsl(0, 0%, 0%, 0.5)",
+    "rgb(from var(--accent) r g b / 50%)",
+    "oklch(from var(--accent) l c h / .5)",
+  ])
+    assert.equal(findings("a.css", `.a { color: ${value}; }`).length, 1, value);
+  assert.deepEqual(forms("a.tsx", `const glow = "#0008";`), ["#0008"]);
+  for (const value of [
+    "rgb(0, 0, 0)",
+    "hsl(0, 0%, 0%)",
+    "rgb(from var(--accent) r g b)",
+    "oklch(from var(--accent) l c h)",
+  ])
+    assert.deepEqual(forms("a.css", `.a { color: ${value}; }`), [], value);
+});
+
+test("a utility built at run time with an alpha is caught", () => {
+  assert.deepEqual(forms("a.tsx", "const c = `bg-${hue}/50`;"), ["bg-${hue}/50"]);
+  assert.deepEqual(forms("a.tsx", "const c = `text-muted-foreground/${alpha}`;"), ["text-muted-foreground/${alpha}"]);
+  assert.deepEqual(forms("a.tsx", "const c = `bg-${hue} w-1/${n}`;"), []);
+});
+
+test("a fill or stroke opacity is caught in every spelling", () => {
+  for (const text of [
+    `<path fill-opacity="0.5" />`,
+    `<path stroke-opacity="0.5" />`,
+    `<path fillOpacity={0.5} />`,
+    `<path strokeOpacity={0.5} />`,
+  ])
+    assert.equal(findings("a.tsx", text).length, 1, text);
+  assert.equal(findings("a.css", ".a { fill-opacity: 0.5; }").length, 1);
+  assert.deepEqual(forms("a.tsx", `<path fill="var(--accent)" stroke="var(--border)" />`), []);
+});
+
+test("opacity passes only where its line names a whole-element state fade", () => {
+  for (const [file, text] of [
+    ["a.tsx", `<p className="disabled:opacity-50" />`],
+    ["a.tsx", `<path opacity="0.5" />`],
+    ["a.tsx", `const style = { opacity: 0.5 };`],
+    ["a.css", ".a { opacity: 0.5; }"],
+  ]) {
+    assert.equal(findings(file, text).length, 1, text);
+    const marked = file.endsWith(".css") ? `${text} /* colours: state fade */` : `${text} // colours: state fade`;
+    assert.deepEqual(findings(file, marked), [], marked);
+  }
+  assert.deepEqual(forms("a.tsx", `<p className="transition-opacity" />`), []);
+});
+
+test("a hex fallback inside var() is caught", () => {
+  assert.deepEqual(forms("a.css", ".a { color: var(--danger, #ef4444); }"), ["var(--danger, #"]);
+  assert.deepEqual(forms("a.css", ".a { color: var(--danger, var(--error)); }"), []);
+});
+
+test("a colour no stylesheet defines is caught", () => {
+  const theme = ["theme.css", ":root {\n  --text: #fff;\n  --overlay: rgb(0 0 0 / 0.5);\n}\n"];
+  const found = (file, text, external = []) =>
+    undefinedVariables([theme, [file, text]], external).map((f) => `${f.line} ${f.text}`);
+  assert.deepEqual(found("a.css", ".a {\n  color: var(--fg);\n}"), ["2 var(--fg)"]);
+  assert.deepEqual(found("a.css", ".a { --x: var(--ring); }"), ["1 var(--ring)"]);
+  assert.deepEqual(found("a.ts", `const c = "var(--background)";`), ["1 var(--background)"]);
+  assert.deepEqual(found("a.css", ".a { color: var(--text); background: var(--overlay); }"), []);
+  assert.deepEqual(found("a.css", ".a { width: var(--size); }"), []);
+  assert.deepEqual(found("a.tsx", "const c = `var(--k-${kind})`; const w = `var(--tw-shadow)`;"), []);
+  assert.deepEqual(found("a.css", ".a { color: var(--xy-edge); }", [["rf.css", ".rf { --xy-edge: #b1b1b7; }"]]), []);
+});
+
 test("what only looks like a see-through colour passes", () => {
   const clean = [
     `<p className="w-1/2 -translate-x-1/2 top-1/2 text-sm/6 bg-primary text-muted-foreground" />`,
     `const url = "https://example.com/a/b"; // rgba(0, 0, 0, 0.4) in a comment`,
     `/* bg-muted/50 and color-mix() in a block comment */`,
-    `const c = "oklch(70% 0.1 200)"; const g = "rgb(16 185 129)"; const issue = "#1234";`,
+    `const c = "oklch(70% 0.1 200)"; const g = "rgb(16 185 129)"; const issue = "#123"; const pr = "#12345";`,
     `<span className="bg-transparent border-transparent text-current" />`,
   ];
   for (const text of clean) assert.deepEqual(forms("a.tsx", text), [], text);
@@ -80,4 +149,6 @@ test("the web apps make no colour by transparency", () => {
   assert.ok(files.some((f) => f.includes("apps/design/frontend/src")));
   const found = files.flatMap((f) => findings(f, readFileSync(f, "utf8")).map((x) => `${f}:${x.line} ${x.text}`));
   assert.deepEqual(found, []);
+  const sources = files.map((f) => [f, readFileSync(f, "utf8")]);
+  assert.deepEqual(undefinedVariables(sources, externalDefinitions(root)), []);
 });

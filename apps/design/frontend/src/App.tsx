@@ -1465,7 +1465,7 @@ export default function App() {
                 className={cn(
                   "cursor-pointer text-xs",
                   rawMode ? "text-muted-foreground" : "font-medium",
-                  active === "config" && "opacity-50",
+                  active === "config" && "opacity-50", // colours: state fade
                 )}
               >
                 {t("topbar.visual")}
@@ -1481,7 +1481,7 @@ export default function App() {
                 className={cn(
                   "cursor-pointer text-xs",
                   rawMode ? "font-medium" : "text-muted-foreground",
-                  active === "config" && "opacity-50",
+                  active === "config" && "opacity-50", // colours: state fade
                 )}
               >
                 {t("topbar.code")}
@@ -2327,7 +2327,7 @@ function DiffModal({
                             onClick={() => setSelected(i)}
                             className={cn(
                               "flex min-w-0 flex-1 cursor-pointer flex-col gap-0.5 py-2 text-left",
-                              !on && "opacity-45",
+                              !on && "opacity-45", // colours: state fade
                             )}
                           >
                             <span className="flex items-center gap-1 truncate font-mono text-xs">

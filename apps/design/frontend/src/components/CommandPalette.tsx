@@ -386,7 +386,7 @@ export function CommandPalette({
                       >
                         <span
                           aria-hidden
-                          className="absolute inset-y-1 left-0 w-0.5 rounded-full bg-primary opacity-0 group-data-[selected=true]:opacity-100"
+                          className="absolute inset-y-1 left-0 w-0.5 rounded-full bg-primary opacity-0 group-data-[selected=true]:opacity-100" // colours: state fade
                         />
                         <span className="grid size-6 shrink-0 place-items-center rounded-md border border-border bg-accent text-muted-foreground">
                           <Clock className="size-3.5" />
@@ -402,7 +402,7 @@ export function CommandPalette({
                             e.stopPropagation();
                             removePick(pick.id);
                           }}
-                          className="shrink-0 rounded p-0.5 text-muted-foreground opacity-0 transition-opacity group-data-[selected=true]:opacity-100 hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none"
+                          className="shrink-0 rounded p-0.5 text-muted-foreground opacity-0 transition-opacity group-data-[selected=true]:opacity-100 hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none" // colours: state fade
                         >
                           <X className="size-3.5" />
                         </button>
@@ -437,7 +437,7 @@ export function CommandPalette({
                       >
                         <span
                           aria-hidden
-                          className="absolute inset-y-1 left-0 w-0.5 rounded-full bg-primary opacity-0 group-data-[selected=true]:opacity-100"
+                          className="absolute inset-y-1 left-0 w-0.5 rounded-full bg-primary opacity-0 group-data-[selected=true]:opacity-100" // colours: state fade
                         />
                         <Glyph record={r} />
                         <span className="min-w-0 flex-1 truncate">

@@ -448,7 +448,7 @@ export function DocNodeView({ data, selected }: NodeProps) {
                   const leafSelected = rowsSelected.includes(l.name) || fieldSelected(l.index);
                   return (
                     <div
-                      className={`col-row special${leafSelected ? " sel" : ""}${diag ? ` diag-${diag.severity}` : ""}${scriptErrors.length ? " diag-error" : ""}${incomplete ? " diag-warning" : ""}${hidden ? " opacity-60" : ""}`}
+                      className={`col-row special${leafSelected ? " sel" : ""}${diag ? ` diag-${diag.severity}` : ""}${scriptErrors.length ? " diag-error" : ""}${incomplete ? " diag-warning" : ""}${hidden ? " opacity-60" : ""}`} // colours: state fade
                       key={`x${l.index}`}
                       title={rowTitle}
                       onPointerDown={rowPointerDown}

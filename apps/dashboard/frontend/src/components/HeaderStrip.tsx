@@ -55,7 +55,9 @@ export function HeaderStrip({ name, view }: { name: string; view: InstanceView }
         </p>
       )}
       {status ? (
-        <dl className={`mt-4 grid grid-cols-2 gap-x-6 gap-y-3 md:grid-cols-4 ${stale ? "opacity-60" : ""}`}>
+        <dl
+          className={`mt-4 grid grid-cols-2 gap-x-6 gap-y-3 md:grid-cols-4 ${stale ? "opacity-60" : ""}`} // colours: state fade
+        >
           <Item label={t("header.phase")}>
             {phase && "key" in phase ? (
               t(phase.key)

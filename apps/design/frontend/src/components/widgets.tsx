@@ -657,7 +657,7 @@ export function Combobox({
                 <CheckIcon
                   className={cn(
                     "ml-auto size-3.5 shrink-0 text-primary",
-                    value === o.value ? "opacity-100" : "opacity-0",
+                    value === o.value ? "opacity-100" : "opacity-0", // colours: state fade
                   )}
                 />
               </CommandItem>
