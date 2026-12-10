@@ -225,3 +225,23 @@ test("a colour no stylesheet defines is caught in every colour property", () => 
       property,
     );
 });
+
+test("the second review's slips are caught and its false alarms pass", () => {
+  for (const [file, text] of [
+    ["a.tsx", `<p className="bg-gradient-to-r from-panel to-[transparent]" />`],
+    ["a.tsx", `<p className="from-[transparent] to-panel" />`],
+    ["a.ts", `const g = "linear-gradient(var(--a, var(--b)), transparent)";`],
+    ["a.ts", "const c = `${accent}80`;"],
+    ["a.tsx", `<p style={{ "opacity": 0.5 }} />`],
+    ["a.ts", `el.style["opacity"] = "0.5";`],
+  ])
+    assert.equal(findings(file, text).length, 1, text);
+  for (const text of [
+    `<p className="transition-[opacity,transform]" />`,
+    `<p className="transition-[margin,opacity]" />`,
+    `const props = ["opacity", "transform"];`,
+    "const { opacity } = props;",
+    "const { color, opacity } = props;",
+  ])
+    assert.deepEqual(forms("a.tsx", text), [], text);
+});

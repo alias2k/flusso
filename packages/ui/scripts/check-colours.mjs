@@ -43,15 +43,18 @@ const TEXT_SIZE_WITH_LEADING =
 /// One argument of a colour function, with one level of parentheses inside (`var(--x)`, `calc(…)`).
 const ARG = String.raw`(?:[^(),]|\([^()]*\))`;
 /// `opacity` in every spelling that fades: a utility (`backdrop-opacity-*` too), a CSS declaration,
-/// `filter: opacity(…)`, a style prop or attribute, `setAttribute`/`setProperty("opacity", …)`.
+/// `filter: opacity(…)`, a style prop or attribute, a quoted key (`{ "opacity": … }`,
+/// `style["opacity"]`), `setAttribute`/`setProperty("opacity", …)`.
 const OPACITY =
-  /(?<![\w-])(?:backdrop-)?opacity(?:-(?:\d+|\[[^\]\s]*\]|\([^)\s]*\)|\$\{[^}]*\})|\s*[:=(])|["'`]opacity["'`]\s*,/g;
+  /(?<![\w-])(?:backdrop-)?opacity(?:-(?:\d+|\[[^\]\s]*\]|\([^)\s]*\)|\$\{[^}]*\})|\s*[:=(])|["'`]opacity["'`]\s*[:\]]|(?:setAttribute|setProperty)\(\s*["'`]opacity["'`]/g;
 /// The shorthand style prop, `style={{ opacity }}`: code only, where CSS would read a property list.
-const OPACITY_SHORTHAND = /(?<![\w.-])opacity(?=\s*[,}])/g;
+/// Not a name in a list (`transition-[margin,opacity]`, `["opacity"]`) nor one destructured
+/// (`const { opacity } = props`), which fade nothing.
+const OPACITY_SHORTHAND = /(?<![\w.\-[])opacity(?=\s*[,}])(?![^{};]*\}\s*=(?!=))/g;
 const OPACITY_FORMS = new Set([OPACITY, OPACITY_SHORTHAND]);
 /// A gradient fading to `transparent`: defined once, in `theme.css`, beside the overlay.
 const GRADIENT_TO_TRANSPARENT =
-  /\b(?:repeating-)?(?:linear|radial|conic)-gradient\((?:[^()]|\([^()]*\))*?\btransparent\b|(?<![\w-])(?:from|via|to)-transparent\b/gi;
+  /\b(?:repeating-)?(?:linear|radial|conic)-gradient\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*?\btransparent\b|(?<![\w-])(?:from|via|to)-(?:transparent\b|\[transparent\])/gi;
 const STATE_FADE = "colours: state fade";
 const FORMS = [
   [COLOUR_UTILITY, "an opacity modifier on a colour utility"],
@@ -66,7 +69,7 @@ const FORMS = [
   [/(?<![&\w])#(?:[0-9a-f]{8}|[0-9a-f]{4})\b/gi, "a hex colour with an alpha"],
   [/#(?:[0-9a-f]{6}|[0-9a-f]{3})\$\{/gi, "a hex colour given an alpha at run time"],
   [
-    /\$\{[^}]*(?:colou?r|hex|hue|base|tint|fill|stroke|bg|fg)[^}]*\}[0-9a-f]{2}(?![\w-])/gi,
+    /\$\{[^}]*(?:colou?r|hex|hue|base|tint|fill|stroke|bg|fg|accent|ink|shade|tone|surface|border|ring)[^}]*\}[0-9a-f]{2}(?![\w-])/gi,
     "a hex colour given an alpha at run time",
   ],
   [/var\(\s*--[\w-]+\s*,\s*#/g, "a hex fallback inside var()"],
