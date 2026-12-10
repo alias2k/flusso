@@ -55,6 +55,13 @@ function firstInMap(
   return null;
 }
 
+/// The first entry of the map `value` at `path` that isn't a string.
+function firstNonString(value: unknown, path: string): string | null {
+  if (!isObject(value)) return path;
+  const key = Object.keys(value).find((k) => !string(value[k]));
+  return key === undefined ? null : `${path}.${key}`;
+}
+
 const laneRef: Check = (v) => isObject(v) && string(v.index) && string(v.sink);
 
 const lane = (item: Record<string, unknown>, at: string) =>
@@ -66,7 +73,15 @@ const lane = (item: Record<string, unknown>, at: string) =>
   );
 
 const sink = (item: Record<string, unknown>, at: string) =>
-  firstMisfit(item, at, { phase: string, documents_quarantined: number }) ??
+  firstMisfit(item, at, {
+    phase: string,
+    documents_quarantined: number,
+    changes_committed: number,
+    changes_in_flight: number,
+    applied_position: nullable(string),
+    searchable_position: nullable(string),
+  }) ??
+  firstNonString(item.indexes, `${at}indexes`) ??
   ("lanes" in item ? firstInMap(item.lanes, `${at}lanes`, lane) : null);
 
 const indexFailure: Check = (v) => isObject(v) && string(v.message) && string(v.at);
@@ -107,6 +122,7 @@ export function readStatus(value: unknown): Status | { misfit: string } {
       },
       { detached: arrayOf(laneRef), script_failures: object },
     ) ??
+    firstNonString(value.indexes, "indexes") ??
     firstInMap((value.ingest as Record<string, unknown>).indexes, "ingest.indexes", ingestIndex) ??
     ("script_failures" in value ? firstInMap(value.script_failures, "script_failures", scriptFailure) : null) ??
     firstInMap(value.sinks, "sinks", sink);
