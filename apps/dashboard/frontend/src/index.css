@@ -8,6 +8,11 @@
   --color-ok: var(--ok);
 }
 
+@theme {
+  /* The widest the page's column gets (`PAGE_COLUMN` in `grid.ts`). */
+  --container-page: 96rem;
+}
+
 @layer components {
   /* The chart lines' colours, read by the canvas itself (`LineChart`), each readable on the card
      in either theme. */

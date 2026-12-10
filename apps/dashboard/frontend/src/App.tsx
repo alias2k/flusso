@@ -60,9 +60,11 @@ function Dashboard({ names }: { names: string[] }) {
   }, [monitor]);
 
   return (
+    // `main` reserves its scrollbar's width whether it scrolls or not, and the header the same width,
+    // so one centred column ends at the same place in both.
     <div className="flex h-dvh flex-col overflow-hidden bg-background text-foreground">
       <TopBar monitor={monitor} names={names} selected={selected} />
-      <main className="min-h-0 flex-1 overflow-y-auto">
+      <main className="min-h-0 flex-1 scrollbar-gutter-stable overflow-y-auto">
         <InstancePage key={selected} monitor={monitor} name={selected} />
       </main>
     </div>
