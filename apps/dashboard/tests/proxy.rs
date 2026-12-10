@@ -570,6 +570,121 @@ async fn assets_are_served_and_any_other_page_path_gets_index_html() {
     );
 }
 
+const IMMUTABLE: &str = "public, max-age=31536000, immutable";
+const HASHED: &str = "assets/index-C0ffee42.js";
+
+async fn get_accepting(url: String, encoding: &str) -> reqwest::Response {
+    reqwest::Client::new()
+        .get(url)
+        .header(header::ACCEPT_ENCODING, encoding)
+        .send()
+        .await
+        .expect("call the dashboard")
+}
+
+fn cache_control(response: &reqwest::Response) -> Option<&str> {
+    response
+        .headers()
+        .get(header::CACHE_CONTROL)
+        .map(|value| value.to_str().expect("an ASCII header"))
+}
+
+fn content_encoding(response: &reqwest::Response) -> Option<&str> {
+    response
+        .headers()
+        .get(header::CONTENT_ENCODING)
+        .map(|value| value.to_str().expect("an ASCII header"))
+}
+
+#[tokio::test]
+async fn a_hashed_asset_is_compressed_as_asked_and_cached_for_good() {
+    let stub = Stub::start().await;
+    let dashboard = dashboard(&stub).await;
+    let file = std::fs::read(assets().join(HASHED)).expect("the test asset");
+    let url = format!("{dashboard}/{HASHED}");
+
+    let gzip = get_accepting(url.clone(), "gzip").await;
+    let brotli = get_accepting(url.clone(), "br;q=1, gzip;q=0.5").await;
+    let plain = get_accepting(url, "identity").await;
+
+    assert_eq!(gzip.status(), StatusCode::OK);
+    assert_eq!(content_encoding(&gzip), Some("gzip"));
+    assert_eq!(cache_control(&gzip), Some(IMMUTABLE));
+    let mut unzipped = Vec::new();
+    std::io::Read::read_to_end(
+        &mut flate2::read::GzDecoder::new(&gzip.bytes().await.expect("a body")[..]),
+        &mut unzipped,
+    )
+    .expect("a gzip body");
+    assert_eq!(unzipped, file);
+
+    assert_eq!(content_encoding(&brotli), Some("br"));
+    assert_eq!(cache_control(&brotli), Some(IMMUTABLE));
+    let compressed = brotli.bytes().await.expect("a body");
+    assert!(compressed.len() < file.len());
+    let mut unbrotlied = Vec::new();
+    std::io::Read::read_to_end(
+        &mut brotli_decompressor::Decompressor::new(&compressed[..], 4096),
+        &mut unbrotlied,
+    )
+    .expect("a brotli body");
+    assert_eq!(unbrotlied, file);
+
+    assert_eq!(content_encoding(&plain), None);
+    assert_eq!(cache_control(&plain), Some(IMMUTABLE));
+    assert_eq!(plain.bytes().await.expect("a body"), file);
+}
+
+#[tokio::test]
+async fn a_missing_hashed_asset_is_a_404_never_cached_for_good() {
+    let stub = Stub::start().await;
+    let dashboard = dashboard(&stub).await;
+
+    let missing = get(format!("{dashboard}/assets/index-0ld0ld00.js")).await;
+
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    assert_eq!(cache_control(&missing), Some("no-cache"));
+}
+
+#[tokio::test]
+async fn the_page_is_revalidated_on_every_load() {
+    let stub = Stub::start().await;
+    let dashboard = dashboard(&stub).await;
+
+    for path in [
+        "/",
+        "/index.html",
+        "/instances/prod/indexes",
+        "/static/app.js",
+    ] {
+        let response = get_accepting(format!("{dashboard}{path}"), "gzip").await;
+
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        assert_eq!(cache_control(&response), Some("no-cache"), "{path}");
+    }
+}
+
+#[tokio::test]
+async fn a_pass_through_answer_is_neither_compressed_nor_cached() {
+    let stub = Stub::start().await;
+    let dashboard = dashboard(&stub).await;
+
+    let metrics = get_accepting(
+        format!("{dashboard}/api/instances/prod/metrics"),
+        "br, gzip",
+    )
+    .await;
+    let status = get_accepting(format!("{dashboard}/api/instances/prod/status"), "br, gzip").await;
+
+    for response in [&metrics, &status] {
+        assert_eq!(content_encoding(response), None);
+        assert_eq!(cache_control(response), None);
+        assert!(response.headers().get(header::VARY).is_none());
+    }
+    assert_eq!(metrics.text().await.expect("a body"), "flusso_up 1\n");
+    assert_eq!(status.text().await.expect("a body"), r#"{"phase":"live"}"#);
+}
+
 #[tokio::test]
 async fn healthz_answers_without_calling_an_instance() {
     let stub = Stub::start().await;

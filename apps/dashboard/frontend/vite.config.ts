@@ -9,6 +9,8 @@ export default defineConfig({
   build: {
     outDir: "../dist",
     emptyOutDir: true,
+    // One view, loaded once: one chunk past the 500 kB default, compressed by the server. Warn when it grows.
+    chunkSizeWarningLimit: 600,
   },
   server: {
     proxy: {

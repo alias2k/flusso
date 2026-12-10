@@ -633,7 +633,10 @@ Postgres wrote: a mapped number field is an item-level rejection `on_error` deci
   LSNs, problems), `typecheck` and `build`. **Its build output, `apps/dashboard/dist/`, is never
   committed** (`.gitignore`; the server reads it from disk, so the crate needs no Node), so the job has
   no drift step. `just dashboard` builds it and serves it against the dev stack
-  (`apps/dashboard/dashboard.example.toml`).
+  (`apps/dashboard/dashboard.example.toml`). The server sends the page's files compressed, `/assets/*`
+  cached `immutable` and `index.html` `no-cache`, pass-through answers untouched (`proxy.rs`'s `page`;
+  guards in `apps/dashboard/tests/proxy.rs`); the one chunk is past Vite's 500 kB default, so
+  `vite.config.ts` raises `chunkSizeWarningLimit` to 600 kB (no code splitting: one view, loaded once).
 - **The toolchain is pinned in `rust-toolchain.toml`** (CI's `dtolnay/rust-toolchain@stable`
   installs stable, but rustup honors the pin and switches to it). This exists because
   `flusso-query-derive`'s trybuild UI tests (`sdk/query-derive/tests/ui/*.stderr`) compare

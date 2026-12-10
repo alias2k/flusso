@@ -29,13 +29,17 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal"] }
 toml.workspace = true
-tower-http = { workspace = true, features = ["fs"] }
+# `compression-*`: the page's files go out brotli or gzip, as the browser accepts.
+tower-http = { workspace = true, features = ["compression-br", "compression-gzip", "fs"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 url.workspace = true
 webpki-root-certs.workspace = true
 
 [dev-dependencies]
+# Decode a compressed page file, to compare it with the file on disk.
+brotli-decompressor = "6.4"
+flate2 = "1.1"
 # An `https://` stub flusso signed by a private CA, for `ca_file`.
 rustls = { workspace = true, features = ["ring", "std"] }
 tokio = { workspace = true, features = ["time", "io-util"] }

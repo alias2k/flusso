@@ -22,6 +22,13 @@
 //! config's `ca_file`, read when the router is built, so a bad file fails the
 //! start.
 //!
+//! The page's files are compressed (brotli or gzip, as the browser accepts)
+//! and cached by name: `/assets/*` holds Vite's hashed files, sent
+//! `Cache-Control: public, max-age=31536000, immutable`, while `index.html`,
+//! answering every other path, is sent `no-cache`, so a new release reaches
+//! the next load. A missing file under `/assets/` is a `404`, never the page.
+//! A pass-through answer is neither compressed nor given a `Cache-Control`.
+//!
 //! ```no_run
 //! # async fn serve() -> Result<(), Box<dyn std::error::Error>> {
 //! let config = dashboard::Config::load(
@@ -50,12 +57,14 @@ use axum::Json;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path as RoutePath, RawQuery, State};
-use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderName, RETRY_AFTER};
+use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HeaderName, RETRY_AFTER};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use axum::middleware::map_response;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde_json::json;
 use tokio::net::TcpListener;
+use tower_http::compression::CompressionLayer;
 use tower_http::services::{ServeDir, ServeFile};
 use url::Url;
 
@@ -162,7 +171,7 @@ pub fn router(config: &Config, timeouts: Timeouts) -> Result<Router, RouterError
     Ok(Router::new()
         .route("/healthz", get(healthz))
         .nest("/api", api)
-        .fallback_service(assets(&config.assets)))
+        .fallback_service(page(&config.assets)))
 }
 
 /// Serves `router` on `listener` until `shutdown` resolves and the open
@@ -215,10 +224,39 @@ fn ca_file_roots(path: &Path) -> Result<Vec<reqwest::Certificate>, RouterError> 
     Ok(certificates)
 }
 
-/// The page's files, any path no file answers getting `index.html`, so the
-/// page's own routes load it.
-fn assets(folder: &Path) -> ServeDir<ServeFile> {
-    ServeDir::new(folder).fallback(ServeFile::new(folder.join("index.html")))
+/// The page's files, compressed: the hashed ones under `/assets/` cached for
+/// good, and `index.html`, which answers any other path no file matches so the
+/// page's own routes load it, revalidated on every load.
+fn page(folder: &Path) -> Router {
+    let hashed = Router::new()
+        .fallback_service(ServeDir::new(folder.join("assets")))
+        .layer(map_response(cached_for_good));
+    Router::new()
+        .nest_service("/assets", hashed)
+        .fallback_service(ServeDir::new(folder).fallback(ServeFile::new(folder.join("index.html"))))
+        .layer(map_response(revalidated))
+        .layer(CompressionLayer::new())
+}
+
+/// A hashed file never changes under its name. Only a file found is marked:
+/// a `404` may be answered once the file is deployed.
+async fn cached_for_good(mut response: Response) -> Response {
+    let status = response.status();
+    if status.is_success() || status == StatusCode::NOT_MODIFIED {
+        response.headers_mut().insert(
+            CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=31536000, immutable"),
+        );
+    }
+    response
+}
+
+async fn revalidated(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .entry(CACHE_CONTROL)
+        .or_insert(HeaderValue::from_static("no-cache"));
+    response
 }
 
 #[derive(Debug)]
