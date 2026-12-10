@@ -13,9 +13,11 @@ name: prerelease
 # The builds are the release ones, called with the pre-release version:
 # release.yml (dist) uploads into a draft, `<tag>-next`; docker-image.yml (shared
 # with docker.yml; flusso's image and the dashboard's, under the same tags) runs
-# only once the binaries are in. Only when all passed does
-# `publish` replace the channel's earlier pre-release with the draft, so a failed
-# build leaves the previous one in place, and the next run builds again. The
+# only once the binaries are in. Only when the binaries and flusso's image passed
+# does `publish` replace the channel's earlier pre-release with the draft, so a
+# failed build leaves the previous one in place, and the next run builds again.
+# The dashboard's image is no part of the pre-release: its failure fails the run
+# and holds nothing back. The
 # pre-release's tag is created with the workflow token, which starts no workflow,
 # and never matches the stable `flusso-cli-vX.Y.Z` triggers of docker.yml,
 # release.yml or pages.yml. GitHub never marks a pre-release as the latest release.
@@ -134,6 +136,9 @@ jobs:
       target: dashboard
       image: flusso-dashboard
       environment: prerelease
+      labels: |
+        org.opencontainers.image.title=flusso-dashboard
+        org.opencontainers.image.description=A status page for several flusso instances, with reindex and reattach passed through to each one's private surface.
       sha-tag: false
     secrets: inherit
 
@@ -142,7 +147,7 @@ jobs:
   # moment between the two steps has no pre-release.
   publish:
     name: publish the pre-release
-    needs: [plan, binaries, docker, dashboard]
+    needs: [plan, binaries, docker]
     runs-on: ubuntu-latest
     permissions:
       contents: write

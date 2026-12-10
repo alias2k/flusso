@@ -91,5 +91,8 @@ jobs:
       target: dashboard
       image: flusso-dashboard
       environment: ${{ vars.DOCKER_ENVIRONMENT || 'docker' }}
+      labels: |
+        org.opencontainers.image.title=flusso-dashboard
+        org.opencontainers.image.description=A status page for several flusso instances, with reindex and reattach passed through to each one's private surface.
       sha-tag: true
     secrets: inherit

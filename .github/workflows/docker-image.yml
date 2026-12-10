@@ -41,6 +41,15 @@ on:
         required: false
         type: string
         default: flusso
+      labels:
+        description: >-
+          OCI labels laid over the ones metadata-action reads from the
+          repository, one `key=value` per line. The flusso image passes none, so
+          it takes the repository's title and description; the dashboard image
+          passes its own.
+        required: false
+        type: string
+        default: ''
       sha-tag:
         description: >-
           Also push `sha-<short>`. A release does; a nightly or a candidate does
@@ -111,6 +120,7 @@ jobs:
           images: |
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
             ${{ env.DOCKERHUB_IMAGE }}
+          labels: ${{ inputs.labels }}
 
       - name: Build and push by digest (${{ inputs.target }} target)
         id: build
