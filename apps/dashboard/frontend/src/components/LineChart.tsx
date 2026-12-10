@@ -3,6 +3,7 @@ import uPlot from "uplot";
 import "uplot/dist/uPlot.min.css";
 import { useT } from "../i18n";
 import { type Chart, PALETTE_SIZE } from "../model/charts";
+import { labelPlotArea } from "../model/plot";
 
 /// The plot's height, in rem, so it scales with the page's font size.
 const HEIGHT_REM = 10;
@@ -83,7 +84,11 @@ export function LineChart({ chart, style, label }: { chart: Chart; style: LineSt
     };
   }, [options]);
 
-  return <div ref={host} role="img" aria-label={label} className="w-full min-w-0" />;
+  useEffect(() => {
+    if (plot.current) labelPlotArea(plot.current.root, label);
+  }, [label, options]);
+
+  return <div ref={host} className="w-full min-w-0" />;
 }
 
 function remToPixels(rem: number): number {
