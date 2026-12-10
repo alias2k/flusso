@@ -1046,6 +1046,11 @@ async fn drives_changes_through_injected_backends() {
         assert_eq!(snap.sinks[name].changes_committed, 2, "{name}");
         assert_eq!(snap.sinks[name].envelopes_applied, 2, "{name}");
     }
+    assert!(snap.sinks["primary"].backfill);
+    assert!(
+        !snap.sinks["audit"].backfill,
+        "/status says which sink is never backfilled"
+    );
 }
 
 /// An unseeded sink gets its backfill served: the sink engine requests it

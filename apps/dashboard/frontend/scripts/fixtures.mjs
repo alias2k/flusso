@@ -43,6 +43,7 @@ export const status = (patch = {}) => ({
   sinks: {
     primary: {
       phase: "live",
+      backfill: true,
       indexes: { orders: "seeded", users: "seeded" },
       changes_committed: 1520,
       changes_in_flight: 0,

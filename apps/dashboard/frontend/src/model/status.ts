@@ -39,6 +39,8 @@ export interface Lane {
 /// `sinks.<name>`.
 export interface Sink {
   phase: SinkPhase;
+  /// Whether flusso ever backfills the sink: `false` for a `backfill = false` sink.
+  backfill: boolean;
   indexes: Record<string, string>;
   changes_committed: number;
   changes_in_flight: number;

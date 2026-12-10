@@ -8,7 +8,8 @@ import { test } from "node:test";
 import { cellKey, cellOperations, readMatrix, rowReindexes, stateShown, laneShown } from "../src/model/matrix.ts";
 import { marksAfter, QUIET_MS, readAnswer, requestDone, rowKey } from "../src/model/operation.ts";
 import { readStatus } from "../src/model/read.ts";
-import { basicAuthorization, Sessions, storageKey } from "../src/model/session.ts";
+import { MarkStore } from "../src/model/marks.ts";
+import { basicAuthorization, loginError, Sessions, storageKey } from "../src/model/session.ts";
 import { RollingWindow } from "../src/model/window.ts";
 import { openLane, status, withLane, withSink, without } from "./fixtures.mjs";
 
@@ -23,6 +24,7 @@ const twoSinks = (auditLane = {}, auditStates = { orders: "live_only", users: "l
       ...s.sinks,
       audit: {
         ...s.sinks.primary,
+        backfill: false,
         indexes: auditStates,
         lanes: { orders: openLane(), users: { ...openLane(), ...auditLane } },
       },
@@ -115,10 +117,15 @@ test("every lane health of a sink that can backfill offers a reindex, detached i
   }
 });
 
-test("a lane whose rebuild is under way offers nothing: flusso would skip the reindex", () => {
+test("a rebuild starting, or running on an open lane, offers nothing: flusso would skip the reindex", () => {
   assert.deepEqual(cellOperations(cell(withLane({ health: "detached", attaching: true }))), []);
   assert.deepEqual(cellOperations(cell(withLane({ health: "open", rebuilding: 1 }))), []);
-  assert.deepEqual(cellOperations(cell(withLane({ health: "restaging", rebuilding: 2 }))), []);
+});
+
+test("a rebuild whose lane is parked or restaging keeps its reindex: flusso detaches it again and rebuilds", () => {
+  for (const health of ["refused", "blocked", "restaging"]) {
+    assert.deepEqual(cellOperations(cell(withLane({ health, reason: "r", rebuilding: 2 }))), ["reindex"], health);
+  }
 });
 
 test("a sink with backfill = false offers no reindex, and a reattach only on a detached lane not attaching", () => {
@@ -138,19 +145,16 @@ test("a sink with backfill = false offers no reindex, and a reattach only on a d
   assert.deepEqual(cellOperations(cell(attaching, "users", "audit")), []);
 });
 
-test("a detached lane's reason shows backfill = false when the sink's other indexes don't", () => {
-  const only = (reason) =>
-    withLane({ health: "detached", reason }, { indexes: { orders: "detached", users: "detached" } });
-  const alone = (reason) => {
-    const s = only(reason);
-    return { ...s, sinks: { primary: { ...s.sinks.primary, indexes: { orders: "seeded", users: "detached" } } } };
-  };
-  assert.deepEqual(cellOperations(cell(alone("the detach record says detached, live only"))), ["reattach"]);
-  assert.deepEqual(
-    cellOperations(cell(alone("a rebuild of this index was under way … can't seed it (backfill = false): put back"))),
-    ["reattach"],
-  );
-  assert.deepEqual(cellOperations(cell(alone("the detach record says detached"))), ["reindex"]);
+test("a sink is live only by its backfill flag alone, whatever its states and reasons say", () => {
+  const says = (reason, backfill = true) =>
+    withSink({
+      backfill,
+      indexes: { orders: "live_only", users: "detached" },
+      lanes: { orders: openLane(), users: { ...openLane(), health: "detached", reason } },
+    });
+  assert.deepEqual(cellOperations(cell(says("the detach record says detached, live only"))), ["reindex"]);
+  assert.deepEqual(cellOperations(cell(says("(backfill = false): put back"))), ["reindex"]);
+  assert.deepEqual(cellOperations(cell(says("the detach record says detached", false))), ["reattach"]);
 });
 
 test("a sink that doesn't maintain the index offers nothing on it", () => {
@@ -239,6 +243,12 @@ test("401 signs out; 400, 404, 503, 502 and no answer each read as their own err
     error: "the operation queue is full",
   });
   assert.equal(failed(502, { error: "unreachable" }).key, "op.unreachable");
+  assert.deepEqual(failed(502, { error: "instance unreachable", instance: "prod", reason: "connection refused" }), {
+    kind: "failed",
+    key: "op.unreachable",
+    status: 502,
+    error: "connection refused",
+  });
   assert.deepEqual(failed(0, null), { kind: "failed", key: "op.unreachable", status: 0, error: null });
   assert.deepEqual(failed(500, "not json"), { kind: "failed", key: "op.failed", status: 500, error: null });
 });
@@ -266,6 +276,14 @@ test("a 202 marks each sink it reached as requested and each it skipped with its
       detail: "this sink can't rebuild the index",
     },
   });
+});
+
+test("a row's 202 marks only the sinks whose cell offered a reindex, not the live-only ones queued_on lists", () => {
+  const cells = readMatrix(twoSinks()).cells;
+  const answer = readAnswer("reindex", null, 202, { queued_on: ["primary", "audit"] });
+  const marks = marksAfter({ op: "reindex", index: "users", sink: null }, answer, cells, 500);
+  assert.equal(marks.get(cellKey("users", "primary")).kind, "requested");
+  assert.equal(marks.has(cellKey("users", "audit")), false);
 });
 
 test("a 409 on a row marks the row with its reason and every skipped cell; on a cell, the cell", () => {
@@ -326,6 +344,7 @@ const request = (patch = {}) => ({
   fromSettled: true,
   ...patch,
 });
+const requestedMark = (r) => ({ kind: "requested", request: r });
 const users = (state, lane = {}) => withLane(lane, { indexes: { orders: "seeded", users: state } });
 const usersOn = (state, lane = {}) => {
   const s = withLane(lane);
@@ -350,6 +369,15 @@ test("a reindex too quick to be seen is done once the lane stayed settled for QU
   const steady = Array.from({ length: QUIET_MS / 2000 + 1 }, () => usersOn("seeded"));
   assert.equal(requestDone(request({ at: 0 }), polled(steady.slice(0, -1))), false);
   assert.equal(requestDone(request({ at: 0 }), polled(steady)), true);
+});
+
+test("the quiet span starts over after a sample where the sink was failed or starting", () => {
+  const settledNow = usersOn("seeded");
+  const phase = (p) => ({ ...settledNow, sinks: { primary: { ...settledNow.sinks.primary, phase: p } } });
+  const restart = [settledNow, phase("failed"), phase("starting"), phase("starting"), phase("starting")];
+  const after = (n) => polled([...restart, ...Array.from({ length: n }, () => settledNow)]);
+  assert.equal(requestDone(request({ at: 0 }), after(QUIET_MS / 2000 - 1)), false);
+  assert.equal(requestDone(request({ at: 0 }), after(QUIET_MS / 2000)), true);
 });
 
 test("a reindex of a lane not written is done once the lane opens and the index is seeded", () => {
@@ -377,6 +405,49 @@ test("a stuck reindex stays requested, and a sink no longer listing the index de
   assert.equal(requestDone(asked, polled([refused, users("seeded"), status({ sinks: {} })])), true);
 });
 
+test("a requested mark shown done leaves the store and doesn't come back once the window moves on", () => {
+  const marks = new MarkStore();
+  const done = requestedMark(request({ at: 1000 }));
+  const pending = requestedMark(request({ at: 1000, index: "orders" }));
+  const failed = { kind: "failed", op: "reindex", key: "op.refused", detail: null };
+  marks.update(
+    "prod",
+    new Map([
+      [cellKey("users", "primary"), done],
+      [cellKey("orders", "primary"), pending],
+      [rowKey("users"), failed],
+    ]),
+  );
+  const seen = polled([usersOn("seeded"), usersOn("backfilling"), usersOn("seeded")]);
+  marks.settle("prod", seen);
+  assert.deepEqual([...marks.of("prod").keys()], [cellKey("orders", "primary"), rowKey("users")]);
+  marks.settle("prod", polled([usersOn("seeded")]));
+  assert.equal(marks.of("prod").has(cellKey("users", "primary")), false);
+});
+
+test("settling with nothing done keeps the same map and tells no one", () => {
+  const marks = new MarkStore();
+  marks.update("prod", new Map([[cellKey("users", "primary"), requestedMark(request())]]));
+  const heard = [];
+  marks.subscriber("prod")(() => heard.push("prod"));
+  const before = marks.of("prod");
+  marks.settle("prod", polled([usersOn("seeded")]));
+  assert.equal(marks.of("prod"), before);
+  assert.deepEqual(heard, []);
+});
+
+test("each instance's marks have one subscribe, the same on every call, heard by that instance only", () => {
+  const marks = new MarkStore();
+  assert.equal(marks.subscriber("prod"), marks.subscriber("prod"));
+  const heard = [];
+  const stop = marks.subscriber("prod")(() => heard.push("prod"));
+  marks.subscriber("staging")(() => heard.push("staging"));
+  marks.update("prod", new Map([[rowKey("users"), { kind: "sending", op: "reindex" }]]));
+  stop();
+  marks.update("prod", new Map([[rowKey("users"), null]]));
+  assert.deepEqual(heard, ["prod"]);
+});
+
 // --- reading the fields the matrix shows ------------------------------------------------------
 
 test("every field the matrix reads is checked as flusso writes it", () => {
@@ -387,6 +458,11 @@ test("every field the matrix reads is checked as flusso writes it", () => {
   assert.equal(readStatus(withSink({ changes_committed: null })).misfit, "sinks.primary.changes_committed");
   assert.equal(readStatus(withSink({ applied_position: 1 })).misfit, "sinks.primary.applied_position");
   assert.equal(readStatus(withSink({ searchable_position: undefined })).misfit, "sinks.primary.searchable_position");
+  assert.equal(readStatus(withSink({ backfill: null })).misfit, "sinks.primary.backfill");
+  assert.equal(
+    readStatus({ ...status(), sinks: { primary: without(status().sinks.primary, "backfill") } }).misfit,
+    "sinks.primary.backfill",
+  );
   const nulls = withSink({ applied_position: null, searchable_position: null });
   assert.equal(readStatus(nulls), nulls);
 });
@@ -404,6 +480,10 @@ const memoryStore = () => {
   };
 };
 
+/// A login checked alone: begun, then answered.
+const login = (sessions, instance, user, authorization, status, error) =>
+  sessions.finish(instance, sessions.begin(instance, user), user, authorization, status, error);
+
 test("the Basic header encodes the name and password as UTF-8", () => {
   assert.equal(basicAuthorization("admin", "flusso"), "Basic YWRtaW46Zmx1c3Nv");
   assert.equal(basicAuthorization("zoë", "pässword"), `Basic ${Buffer.from("zoë:pässword").toString("base64")}`);
@@ -413,9 +493,9 @@ test("a 200 signs in and keeps the credentials in the store, for that instance o
   const store = memoryStore();
   const sessions = new Sessions(store);
   assert.deepEqual(sessions.get("prod"), { kind: "signedOut", failure: null });
-  sessions.begin("prod", "admin");
+  const attempt = sessions.begin("prod", "admin");
   assert.deepEqual(sessions.get("prod"), { kind: "checking", user: "admin" });
-  sessions.finish("prod", "admin", "Basic abc", 200, null);
+  sessions.finish("prod", attempt, "admin", "Basic abc", 200, null);
   assert.deepEqual(sessions.get("prod"), { kind: "signedIn", user: "admin" });
   assert.equal(sessions.authorization("prod"), "Basic abc");
   assert.equal(sessions.authorization("staging"), null);
@@ -426,19 +506,48 @@ test("a 200 signs in and keeps the credentials in the store, for that instance o
 test("a 401 reports wrong credentials, anything else that the check failed; neither keeps them", () => {
   const store = memoryStore();
   const sessions = new Sessions(store);
-  sessions.finish("prod", "admin", "Basic bad", 401, null);
+  login(sessions, "prod", "admin", "Basic bad", 401, null);
   assert.deepEqual(sessions.get("prod"), { kind: "signedOut", failure: { kind: "wrong" } });
-  sessions.finish("prod", "admin", "Basic abc", 502, "unreachable");
+  login(sessions, "prod", "admin", "Basic abc", 502, "unreachable");
   assert.deepEqual(sessions.get("prod"), { kind: "signedOut", failure: { kind: "unavailable", error: "unreachable" } });
   assert.equal(store.map.size, 0);
   assert.equal(sessions.authorization("prod"), null);
 });
 
+test("of two sign-ins on one instance, the later decides and the earlier's answer is dropped", () => {
+  const store = memoryStore();
+  const sessions = new Sessions(store);
+  const first = sessions.begin("prod", "admin");
+  const second = sessions.begin("prod", "ops");
+  sessions.finish("prod", first, "admin", "Basic old", 200, null);
+  assert.deepEqual(sessions.get("prod"), { kind: "checking", user: "ops" });
+  assert.equal(store.map.size, 0);
+  sessions.finish("prod", second, "ops", "Basic new", 401, null);
+  assert.deepEqual(sessions.get("prod"), { kind: "signedOut", failure: { kind: "wrong" } });
+  sessions.finish("prod", first, "admin", "Basic old", 200, null);
+  assert.equal(sessions.authorization("prod"), null);
+});
+
+test("a login check the proxy couldn't make says why, beside the proxy's own words", () => {
+  const unreachable = { error: "instance unreachable", instance: "prod", reason: "connection refused" };
+  assert.equal(loginError(502, unreachable), "instance unreachable: connection refused");
+  assert.equal(loginError(502, { error: "instance unreachable" }), "instance unreachable");
+  assert.equal(loginError(503, { error: "busy" }), "busy");
+  assert.equal(loginError(500, null), "HTTP 500");
+  assert.equal(loginError(0, null), null);
+});
+
+test("each instance's login has one subscribe, the same on every call", () => {
+  const sessions = new Sessions(null);
+  assert.equal(sessions.subscriber("prod"), sessions.subscriber("prod"));
+  assert.notEqual(sessions.subscriber("prod"), sessions.subscriber("staging"));
+});
+
 test("a 401 on an operation signs the instance out as expired; signing out by hand says nothing", () => {
   const store = memoryStore();
   const sessions = new Sessions(store);
-  sessions.finish("prod", "admin", "Basic abc", 200, null);
-  sessions.finish("staging", "ops", "Basic def", 200, null);
+  login(sessions, "prod", "admin", "Basic abc", 200, null);
+  login(sessions, "staging", "ops", "Basic def", 200, null);
   sessions.signOut("prod", true);
   assert.deepEqual(sessions.get("prod"), { kind: "signedOut", failure: { kind: "expired" } });
   assert.equal(store.map.has(storageKey("prod")), false);
@@ -450,8 +559,8 @@ test("a 401 on an operation signs the instance out as expired; signing out by ha
 test("a listener hears only its own instance, and an unchanged login is the same object", () => {
   const sessions = new Sessions(memoryStore());
   const heard = [];
-  const stop = sessions.subscribe("prod", () => heard.push("prod"));
-  sessions.subscribe("staging", () => heard.push("staging"));
+  const stop = sessions.subscriber("prod")(() => heard.push("prod"));
+  sessions.subscriber("staging")(() => heard.push("staging"));
   assert.equal(sessions.get("prod"), sessions.get("prod"));
   sessions.begin("prod", "admin");
   stop();
@@ -483,7 +592,7 @@ test("a store that refuses keeps the login in memory for the page's life", () =>
   };
   for (const store of [refusing, null]) {
     const sessions = new Sessions(store);
-    sessions.finish("prod", "admin", "Basic abc", 200, null);
+    login(sessions, "prod", "admin", "Basic abc", 200, null);
     assert.equal(sessions.authorization("prod"), "Basic abc");
     sessions.signOut("prod", true);
     assert.equal(sessions.authorization("prod"), null);

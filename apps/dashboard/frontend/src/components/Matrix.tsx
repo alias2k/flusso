@@ -42,6 +42,9 @@ export function Matrix({ name, view }: { name: string; view: InstanceView }) {
 
   const samples = view.window.samples();
   const last = samples[samples.length - 1];
+  useEffect(() => {
+    operations.marks.settle(name, view.window.samples());
+  }, [name, view.window, last?.at]);
   const status = view.poll.kind === "ok" ? view.poll.status : last?.status;
   const stale = view.poll.kind !== "ok";
   const matrix = status ? readMatrix(status, view.window.series()) : null;
@@ -303,7 +306,7 @@ function OperationMenu({
 }
 
 /// What a cell or row shows of its operation: sending, requested with the time since, or why it
-/// failed. A request `/status` shows done is not shown.
+/// failed. A request `/status` shows done is not shown, and the matrix takes it from the store.
 function MarkLine({
   instance,
   markKey,
@@ -335,9 +338,9 @@ function MarkLine({
       return (
         <Note>
           <span role="status">
-            {mark.request.op === "reattach" ? t("op.reattachRequested") : t("op.reindexRequested")}{" "}
-            <Elapsed since={mark.request.at} />
+            {mark.request.op === "reattach" ? t("op.reattachRequested") : t("op.reindexRequested")}
           </span>
+          <Elapsed since={mark.request.at} />
           {dismiss}
         </Note>
       );

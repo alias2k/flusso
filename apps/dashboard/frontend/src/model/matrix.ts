@@ -6,13 +6,10 @@
 //
 // Which operation applies where follows the manual's HTTP reference ("POST /indexes/<name>/reindex",
 // "A reindex that is skipped", "POST /indexes/<name>/reattach"):
-// - reindex: on every lane of a sink that can backfill, except one whose rebuild is under way
-//   (`rebuilding` or `attaching`), which flusso would skip;
-// - reattach: only on a detached lane of a `backfill = false` sink, not already attaching.
-//
-// `/status` doesn't say whether a sink has `backfill = false`. It shows it two ways: the sink's
-// other indexes read `live_only`, and a detached lane's `reason` says `live only` or
-// `backfill = false`. A sink that shows neither is taken as one that can backfill.
+// - reindex: on every lane of a sink that can backfill, except one whose rebuild is starting
+//   (`attaching`) or running on an open lane, which flusso would skip; a rebuild whose lane is
+//   parked or restaging keeps the offer, since a reindex detaches it again and rebuilds;
+// - reattach: only on a detached lane of a sink whose `backfill` is `false`, not already attaching.
 //
 //   const matrix = readMatrix(status);
 //   cellOperations(matrix.cells.get(cellKey("users", "primary")));
@@ -65,7 +62,7 @@ export interface Cell {
   state: string | null;
   /// The lane, absent while the sink has none for the index (still starting, or no lanes at all).
   lane: Lane | null;
-  /// Whether the sink has `backfill = false`, as far as `/status` shows it.
+  /// Whether the sink has `backfill = false`.
   liveOnly: boolean;
 }
 
@@ -115,7 +112,6 @@ export function readMatrix(status: Status, series: readonly Sample[] = []): Matr
   for (const name of sinks) {
     const sink = status.sinks[name];
     if (!sink) continue;
-    const liveOnlySink = Object.values(sink.indexes).includes("live_only");
     for (const { index } of rows) {
       const lane = sink.lanes?.[index] ?? null;
       cells.set(cellKey(index, name), {
@@ -123,16 +119,11 @@ export function readMatrix(status: Status, series: readonly Sample[] = []): Matr
         sink: name,
         state: sink.indexes[index] ?? null,
         lane,
-        liveOnly: liveOnlySink || saysLiveOnly(lane),
+        liveOnly: !sink.backfill,
       });
     }
   }
   return { rows, columns: sinks.map((sink) => column(status, sink, series)), cells };
-}
-
-function saysLiveOnly(lane: Lane | null): boolean {
-  const reason = lane?.health === "detached" ? (lane.reason ?? "") : "";
-  return reason.includes("live only") || reason.includes("backfill = false");
 }
 
 function column(status: Status, sink: string, series: readonly Sample[]): Column {
@@ -163,9 +154,10 @@ export function laneTroubled(lane: Lane | null): lane is Lane {
   return lane !== null && lane.health !== "open";
 }
 
-/// Whether a rebuild of the lane's index is under way, so a reindex would be skipped.
+/// Whether flusso would skip a reindex of the lane: its rebuild is starting, or running on an open
+/// lane (`reindex_refusal`). A rebuild parked or restaging is detached again and rebuilt.
 function rebuildUnderWay(lane: Lane | null): boolean {
-  return lane?.attaching === true || lane?.rebuilding !== undefined;
+  return lane?.attaching === true || (lane?.rebuilding !== undefined && lane.health === ("open" satisfies LaneHealth));
 }
 
 /// The operations a cell offers, in the order its menu lists them.

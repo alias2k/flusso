@@ -4,11 +4,12 @@
 // means they are wrong, anything else that the check couldn't be made. Signed in, the
 // `Authorization` header is kept in `sessionStorage` (never `localStorage`, never a cookie), so it
 // lives as long as the tab and is sent only by the page itself. A `401` on any operation signs
-// that instance out.
+// that instance out. Of two logins checked at once on one instance, the later one decides: the
+// earlier one's answer is dropped.
 //
 //   const sessions = new Sessions(browserSessionStorage());
-//   sessions.begin("prod", "admin");
-//   sessions.finish("prod", "admin", basicAuthorization("admin", password), response.status, null);
+//   const attempt = sessions.begin("prod", "admin");
+//   sessions.finish("prod", attempt, "admin", basicAuthorization("admin", password), response.status, null);
 //   sessions.authorization("prod"); // "Basic …" once signed in
 
 /// Why the latest login didn't sign in, or why the instance was signed out.
@@ -56,6 +57,17 @@ export function browserSessionStorage(): KeyValueStore | null {
   }
 }
 
+/// What a login check that failed says, read off its answer: the proxy's `error` with its `reason`
+/// beside it when the proxy couldn't reach the instance, else `HTTP <status>`; `null` when no
+/// answer came (`status` 0).
+export function loginError(status: number, body: unknown): string | null {
+  const b = typeof body === "object" && body !== null ? (body as Record<string, unknown>) : {};
+  const error = typeof b.error === "string" ? b.error : null;
+  const reason = typeof b.reason === "string" ? b.reason : null;
+  if (status === 502 && error !== null && reason !== null) return `${error}: ${reason}`;
+  return error ?? (status === 0 ? null : `HTTP ${status}`);
+}
+
 const SIGNED_OUT: Session = { kind: "signedOut", failure: null };
 
 /// Every instance's login, kept in `store` (`null`: nowhere, so a login lasts until the page
@@ -64,6 +76,8 @@ export class Sessions {
   private readonly memory = new Map<string, Stored>();
   private readonly views = new Map<string, Session>();
   private readonly listeners = new Map<string, Set<() => void>>();
+  private readonly subscribers = new Map<string, (listener: () => void) => () => void>();
+  private readonly attempts = new Map<string, number>();
   private readonly store: KeyValueStore | null;
 
   constructor(store: KeyValueStore | null) {
@@ -86,13 +100,25 @@ export class Sessions {
     return this.get(instance).kind === "signedIn" ? (this.read(instance)?.authorization ?? null) : null;
   }
 
-  /// A login as `user` is being checked.
-  begin(instance: string, user: string): void {
+  /// A login as `user` is being checked: the attempt's number, which its answer hands back.
+  begin(instance: string, user: string): number {
+    const attempt = (this.attempts.get(instance) ?? 0) + 1;
+    this.attempts.set(instance, attempt);
     this.set(instance, { kind: "checking", user });
+    return attempt;
   }
 
-  /// The check's answer: `status` (0: none came) and, when it failed, its `error`.
-  finish(instance: string, user: string, authorization: string, status: number, error: string | null): void {
+  /// The check's answer to `attempt`: `status` (0: none came) and, when it failed, its `error`.
+  /// An answer to an attempt a later one replaced is dropped.
+  finish(
+    instance: string,
+    attempt: number,
+    user: string,
+    authorization: string,
+    status: number,
+    error: string | null,
+  ): void {
+    if (attempt !== this.attempts.get(instance)) return;
     if (status === 200) {
       this.write(instance, { user, authorization });
       this.set(instance, { kind: "signedIn", user });
@@ -112,14 +138,23 @@ export class Sessions {
     this.set(instance, expired ? { kind: "signedOut", failure: { kind: "expired" } } : SIGNED_OUT);
   }
 
-  subscribe(instance: string, listener: () => void): () => void {
-    let set = this.listeners.get(instance);
-    if (!set) {
-      set = new Set();
-      this.listeners.set(instance, set);
+  /// The `subscribe` of `instance`'s login, the same function on every call, so a reader
+  /// subscribes once per instance.
+  subscriber(instance: string): (listener: () => void) => () => void {
+    let subscribe = this.subscribers.get(instance);
+    if (!subscribe) {
+      subscribe = (listener) => {
+        let set = this.listeners.get(instance);
+        if (!set) {
+          set = new Set();
+          this.listeners.set(instance, set);
+        }
+        set.add(listener);
+        return () => set.delete(listener);
+      };
+      this.subscribers.set(instance, subscribe);
     }
-    set.add(listener);
-    return () => set.delete(listener);
+    return subscribe;
   }
 
   private set(instance: string, session: Session): void {

@@ -75,6 +75,7 @@ const lane = (item: Record<string, unknown>, at: string) =>
 const sink = (item: Record<string, unknown>, at: string) =>
   firstMisfit(item, at, {
     phase: string,
+    backfill: boolean,
     documents_quarantined: number,
     changes_committed: number,
     changes_in_flight: number,

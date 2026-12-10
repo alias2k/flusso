@@ -2,7 +2,8 @@
 // cell's "requested" mark is done.
 //
 // Answers are owned by the manual's HTTP reference ("POST /indexes/<name>/reindex",
-// "POST /indexes/<name>/reattach"). A `202` marks every sink it reached as requested; a `409`'s
+// "POST /indexes/<name>/reattach"). A `202` marks every sink it reached as requested (on a row,
+// only those whose cell offered a reindex: `queued_on` lists live-only sinks too); a `409`'s
 // `skipped` entries land on their own cells, each with its reason; `401` signs the instance out;
 // every other answer is an error shown where the operation was asked.
 //
@@ -10,13 +11,14 @@
 // again, its index seeded (or live only, after a reattach). The start counts too, so a request on
 // a lane already settled waits until it has been seen unsettled. A reindex of a small index can
 // start and end between two polls; a lane seen settled in every sample for `QUIET_MS` after the
-// request is taken as done.
+// request is taken as done. A sample where the sink is `failed` or `starting` doesn't count towards
+// that span: the span starts over after it.
 //
 //   const answer = readAnswer("reindex", "primary", response.status, body);
 //   const marks = marksAfter({ op: "reindex", index: "users", sink: "primary" }, answer, cells, now);
 //   requestDone(mark.request, window.samples()); // once true, the mark goes
 
-import { cellKey, type Cell, type Operation } from "./matrix.ts";
+import { cellKey, cellOperations, type Cell, type Operation } from "./matrix.ts";
 import type { Status } from "./status.ts";
 import type { Sample } from "./window.ts";
 
@@ -105,8 +107,9 @@ export function readAnswer(op: Operation, sink: string | null, status: number, b
         ? { kind: "failed", key: "op.stopping", status, error }
         : { kind: "failed", key: "op.unavailable", status, error };
     case 0:
-    case 502:
       return { kind: "failed", key: "op.unreachable", status, error };
+    case 502:
+      return { kind: "failed", key: "op.unreachable", status, error: text(b.reason) ?? error };
     default:
       return { kind: "failed", key: "op.failed", status, error };
   }
@@ -129,10 +132,18 @@ function settledIn(status: Status, index: string, sink: string): boolean | null 
 /// Whether `/status`, polled as `samples` (the window, oldest first), shows `request` done.
 export function requestDone(request: Request, samples: readonly Sample[]): boolean {
   let seenUnsettled = !request.fromSettled;
+  let quietFrom = request.at;
   let first: number | null = null;
   let latest: { at: number; settled: boolean } | null = null;
   for (const sample of samples) {
     if (sample.at <= request.at) continue;
+    const phase = sample.status.sinks[request.sink]?.phase;
+    if (phase === "failed" || phase === "starting") {
+      quietFrom = sample.at;
+      first = null;
+      latest = null;
+      continue;
+    }
     const now = settledIn(sample.status, request.index, request.sink);
     if (now === null) continue;
     first ??= sample.at;
@@ -140,7 +151,7 @@ export function requestDone(request: Request, samples: readonly Sample[]): boole
     latest = { at: sample.at, settled: now };
   }
   if (latest === null || first === null || !latest.settled) return false;
-  return seenUnsettled || (latest.at > first && latest.at - request.at >= QUIET_MS);
+  return seenUnsettled || (latest.at > first && latest.at - quietFrom >= QUIET_MS);
 }
 
 /// The marks an answer to `target` leaves, keyed by `targetKey`/`cellKey`, given the cells as
@@ -163,6 +174,7 @@ export function marksAfter(
     case "accepted":
       for (const sink of answer.sinks) {
         const cell = cells.get(cellKey(target.index, sink));
+        if (target.sink === null && !cellOperations(cell).includes("reindex")) continue;
         const fromSettled = cell ? settled(cell.state, cell.lane) === true : false;
         marks.set(cellKey(target.index, sink), {
           kind: "requested",
