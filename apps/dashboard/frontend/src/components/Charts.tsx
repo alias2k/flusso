@@ -1,0 +1,120 @@
+import { type ReactNode, useMemo } from "react";
+import { formatBytes, formatDuration } from "../format";
+import { type Translate, useT } from "../i18n";
+import type { InstanceView } from "../monitor";
+import { type Chart, drainEta, flushLatency, inFlight, latestMetrics, slotLag, throughput } from "../model/charts";
+import { LineChart, type LineStyle } from "./LineChart";
+
+/// The instance's four live charts, drawn from its rolling window: throughput, changes in flight,
+/// slot lag with its drain ETA, and flush latency. Each sink keeps one colour across the charts.
+export function Charts({ view }: { view: InstanceView }) {
+  const { t, lang } = useT();
+  const { window } = view;
+  const samples = window.samples();
+  const charts = useMemo(() => {
+    const series = window.series();
+    return {
+      throughput: throughput(samples),
+      inFlight: inFlight(samples),
+      slotLag: slotLag(samples),
+      flushLatency: flushLatency(samples),
+      eta: drainEta(series),
+      metrics: latestMetrics(series),
+    };
+  }, [samples, window]);
+
+  const sinks = JSON.stringify(charts.inFlight.lines.map((line) => line.sink));
+  const formats = useMemo(() => {
+    const number = new Intl.NumberFormat(lang, { maximumFractionDigits: 1 });
+    return {
+      rate: (v: number) => t("unit.perSecond", { n: number.format(v) }),
+      count: (v: number) => number.format(v),
+      bytes: (v: number) => formatBytes(v, lang, t),
+      seconds: (v: number) =>
+        v >= 1 ? formatDuration(v, lang, t) : t("unit.milliseconds", { n: number.format(v * 1000) }),
+    };
+  }, [lang, t]);
+  const metrics = charts.metrics;
+
+  return (
+    <section aria-label={t("charts.label")} className="grid gap-4 md:grid-cols-2">
+      <Card title={t("charts.throughput")}>
+        <Plot chart={charts.throughput} sinks={sinks} format={formats.rate} />
+      </Card>
+      <Card title={t("charts.inFlight")}>
+        <Plot chart={charts.inFlight} sinks={sinks} format={formats.count} />
+      </Card>
+      <Card
+        title={t("charts.slotLag")}
+        note={
+          charts.eta !== null && (
+            <span className="text-muted-foreground">
+              {t("charts.drainEta", { duration: formatDuration(charts.eta, lang, t) })}
+            </span>
+          )
+        }
+      >
+        <Plot chart={charts.slotLag} sinks={sinks} format={formats.bytes} />
+      </Card>
+      <Card
+        title={t("charts.flushLatency")}
+        note={
+          metrics?.kind === "failed" && (
+            <span className="text-warn">
+              {metrics.error === null
+                ? t("charts.metricsTimeout")
+                : t("charts.metricsFailed", { error: metrics.error })}
+            </span>
+          )
+        }
+      >
+        {metrics === undefined ? (
+          <Empty>{t("charts.metricsWaiting")}</Empty>
+        ) : metrics.kind === "disabled" ? (
+          <Empty>{t("charts.metricsDisabled")}</Empty>
+        ) : charts.flushLatency.lines.length === 0 ? (
+          <Empty>{t("charts.noFlushes")}</Empty>
+        ) : (
+          <Plot chart={charts.flushLatency} sinks={sinks} format={formats.seconds} />
+        )}
+      </Card>
+    </section>
+  );
+}
+
+/// One chart, its lines labelled and coloured, each sink by its place in `sinks` (a JSON list of
+/// the window's sink names). The style is built again only when the lines change, so a poll that
+/// only adds values doesn't build the plot again.
+function Plot({ chart, sinks, format }: { chart: Chart; sinks: string; format: (value: number) => string }) {
+  const { t } = useT();
+  const lines = JSON.stringify(chart.lines.map((line) => [line.key, line.sink]));
+  const style = useMemo(() => lineStyle(lines, sinks, format, t), [lines, sinks, format, t]);
+  return <LineChart chart={chart} style={style} label={style.labels.join(", ")} />;
+}
+
+function lineStyle(lines: string, sinks: string, format: (value: number) => string, t: Translate): LineStyle {
+  const order = JSON.parse(sinks) as (string | null)[];
+  const parsed = JSON.parse(lines) as [string, string | null][];
+  return {
+    labels: parsed.map(([key, sink]) => t(key, { sink: sink ?? "" })),
+    colours: parsed.map(([, sink], i) => (sink === null ? 0 : order.indexOf(sink) + 1 || i + 1)),
+    dashed: parsed.map(([key]) => key === "chart.p99"),
+    format,
+  };
+}
+
+function Card({ title, note, children }: { title: string; note?: ReactNode; children: ReactNode }) {
+  return (
+    <div className="min-w-0 rounded-lg border border-border bg-card p-4">
+      <div className="mb-2 flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+        <h2 className="text-2xs tracking-caps text-muted-foreground uppercase">{title}</h2>
+        {note && <p className="text-xs">{note}</p>}
+      </div>
+      {children}
+    </div>
+  );
+}
+
+function Empty({ children }: { children: ReactNode }) {
+  return <p className="flex h-40 items-center justify-center text-sm text-muted-foreground">{children}</p>;
+}

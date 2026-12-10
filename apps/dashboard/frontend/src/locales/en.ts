@@ -63,6 +63,28 @@ export const en: Record<string, string> = {
   "unit.minutes": "{n}m",
   "unit.hours": "{n}h",
   "unit.days": "{n}d",
+  "unit.perSecond": "{n}/s",
+  "unit.milliseconds": "{n} ms",
+
+  // charts
+  "charts.label": "Live charts, last 15 minutes",
+  "charts.time": "Time",
+  "charts.throughput": "Throughput",
+  "charts.inFlight": "In flight",
+  "charts.slotLag": "Slot lag",
+  "charts.flushLatency": "Flush latency",
+  "charts.drainEta": "Drains in about {duration}",
+  "charts.metricsWaiting": "Reading /metrics…",
+  "charts.metricsDisabled": "Metrics are disabled on this instance.",
+  "charts.metricsFailed": "Couldn't read /metrics: {error}",
+  "charts.metricsTimeout": "/metrics didn't answer in time.",
+  "charts.noFlushes": "No flush yet.",
+  "chart.captured": "captured",
+  "chart.committed": "committed on {sink}",
+  "chart.inFlightSink": "{sink}",
+  "chart.slotLag": "slot lag",
+  "chart.p50": "p50 on {sink}",
+  "chart.p99": "p99 on {sink}",
 
   // header strip
   "header.label": "Instance summary",

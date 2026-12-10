@@ -64,6 +64,28 @@ export const it: Record<string, string> = {
   "unit.minutes": "{n}m",
   "unit.hours": "{n}h",
   "unit.days": "{n}g",
+  "unit.perSecond": "{n}/s",
+  "unit.milliseconds": "{n} ms",
+
+  // charts
+  "charts.label": "Grafici dal vivo, ultimi 15 minuti",
+  "charts.time": "Ora",
+  "charts.throughput": "Throughput",
+  "charts.inFlight": "In corso",
+  "charts.slotLag": "Ritardo dello slot",
+  "charts.flushLatency": "Latenza dei flush",
+  "charts.drainEta": "Si svuota in circa {duration}",
+  "charts.metricsWaiting": "Lettura di /metrics…",
+  "charts.metricsDisabled": "Le metriche sono disattivate su questa istanza.",
+  "charts.metricsFailed": "Impossibile leggere /metrics: {error}",
+  "charts.metricsTimeout": "/metrics non ha risposto in tempo.",
+  "charts.noFlushes": "Ancora nessun flush.",
+  "chart.captured": "catturate",
+  "chart.committed": "scritte su {sink}",
+  "chart.inFlightSink": "{sink}",
+  "chart.slotLag": "ritardo dello slot",
+  "chart.p50": "p50 su {sink}",
+  "chart.p99": "p99 su {sink}",
 
   // header strip
   "header.label": "Riepilogo dell'istanza",

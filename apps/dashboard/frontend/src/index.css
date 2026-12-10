@@ -7,3 +7,40 @@
 @theme inline {
   --color-ok: var(--ok);
 }
+
+/* The chart lines' colours, one per line in order (the canvas reads `--chart-*` itself), each
+   readable on the card in either theme. */
+@theme inline {
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
+}
+
+@layer components {
+  :root {
+    --chart-1: #34d399;
+    --chart-2: #22d3ee;
+    --chart-3: #a78bfa;
+    --chart-4: #f472b6;
+    --chart-5: #fbbf24;
+  }
+
+  :root[data-theme="light"] {
+    --chart-1: #047857;
+    --chart-2: #0e7490;
+    --chart-3: #6d28d9;
+    --chart-4: #be185d;
+    --chart-5: #a16207;
+  }
+
+  /* uPlot's legend and axes in the page's type, not its own. */
+  .uplot {
+    font-family: inherit;
+  }
+  .uplot .u-legend {
+    font-size: 0.75rem;
+    color: var(--muted);
+  }
+}

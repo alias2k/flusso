@@ -1,6 +1,8 @@
 // The poll loops: one per instance, outside React, each with its own rolling window.
 //
-// The selected instance is polled every 2 s, the others every 10 s (`/status` only). A loop waits
+// The selected instance is polled every 2 s, `/status` and `/metrics` at once; the others every
+// 10 s, `/status` only. The `/metrics` answer is read into the sample (`MetricsPoll`) and the text
+// dropped; a failed one shows on the charts alone, never in the instance's health. A loop waits
 // for its answer before scheduling the next poll, so one slow instance never stacks requests.
 // While the tab is hidden nothing is polled; on return every instance is polled at once.
 //
@@ -12,6 +14,7 @@
 
 import { useSyncExternalStore } from "react";
 import { health, type Health } from "./model/health.ts";
+import { parseFlushDurations, type MetricsPoll } from "./model/metrics.ts";
 import { readStatus } from "./model/read.ts";
 import type { Poll } from "./model/status.ts";
 import { RollingWindow } from "./model/window.ts";
@@ -115,12 +118,15 @@ export class Monitor {
     const request = new AbortController();
     loop.request = request;
     const timeout = setTimeout(() => request.abort(), REQUEST_TIMEOUT_MS);
-    const answer = await fetchStatus(name, request.signal);
+    const [answer, metrics] = await Promise.all([
+      fetchStatus(name, request.signal),
+      name === this.selected ? fetchMetrics(name, request.signal) : undefined,
+    ]);
     clearTimeout(timeout);
     if (loop.request !== request) return;
     loop.request = null;
     if (!this.running) return;
-    this.land(loop, answer);
+    this.land(loop, answer, metrics);
     if (!document.hidden) {
       const every = name === this.selected ? SELECTED_EVERY_MS : OTHERS_EVERY_MS;
       loop.timer = setTimeout(() => {
@@ -130,12 +136,12 @@ export class Monitor {
     }
   }
 
-  private land(loop: Loop, poll: Poll): void {
+  private land(loop: Loop, poll: Poll, metrics: MetricsPoll | undefined): void {
     const window = loop.view.window;
     let pushed = false;
     try {
       if (poll.kind === "ok") {
-        window.push(performance.now(), poll.status, Date.now());
+        window.push(performance.now(), poll.status, Date.now(), metrics);
         pushed = true;
       }
       loop.view = { poll, health: health(poll, window.series()), window };
@@ -174,6 +180,17 @@ async function fetchStatus(name: string, signal: AbortSignal): Promise<Poll> {
   return "misfit" in read
     ? { kind: "unreadable", field: read.misfit || null, error: null }
     : { kind: "ok", status: read };
+}
+
+async function fetchMetrics(name: string, signal: AbortSignal): Promise<MetricsPoll> {
+  try {
+    const response = await fetch(`/api/instances/${encodeURIComponent(name)}/metrics`, { signal, cache: "no-store" });
+    if (response.status === 404) return { kind: "disabled" };
+    if (!response.ok) return { kind: "failed", error: await failure(response) };
+    return { kind: "ok", flush: parseFlushDurations(await response.text()) };
+  } catch (error) {
+    return { kind: "failed", error: signal.aborted ? null : messageOf(error) };
+  }
 }
 
 function messageOf(error: unknown): string {

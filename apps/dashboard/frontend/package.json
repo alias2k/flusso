@@ -15,7 +15,8 @@
     "@flusso/ui": "*",
     "lucide-react": "^1.70.0",
     "react": "^19.3.1",
-    "react-dom": "^19.3.1"
+    "react-dom": "^19.3.1",
+    "uplot": "1.6.32"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.5",
