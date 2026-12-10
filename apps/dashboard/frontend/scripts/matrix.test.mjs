@@ -122,6 +122,18 @@ test("a rebuild starting, or running on an open lane, offers nothing: flusso wou
   assert.deepEqual(cellOperations(cell(withLane({ health: "open", rebuilding: 1 }))), []);
 });
 
+test("a rebuild parked on its seed offers nothing: flusso would skip the reindex", () => {
+  const seed = withLane({
+    health: "blocked",
+    reason: "blocked: the new generation …",
+    rebuilding: 2,
+    seed_blocked: true,
+  });
+  assert.deepEqual(cellOperations(cell(seed)), []);
+  const seedAlone = withLane({ health: "blocked", reason: "blocked: the new generation …", seed_blocked: true });
+  assert.deepEqual(cellOperations(cell(seedAlone)), ["reindex"], "a seed parked with no rebuild is reindexed");
+});
+
 test("a rebuild whose lane is parked or restaging keeps its reindex: flusso detaches it again and rebuilds", () => {
   for (const health of ["refused", "blocked", "restaging"]) {
     assert.deepEqual(cellOperations(cell(withLane({ health, reason: "r", rebuilding: 2 }))), ["reindex"], health);
@@ -459,6 +471,11 @@ test("every field the matrix reads is checked as flusso writes it", () => {
   assert.equal(readStatus(withSink({ applied_position: 1 })).misfit, "sinks.primary.applied_position");
   assert.equal(readStatus(withSink({ searchable_position: undefined })).misfit, "sinks.primary.searchable_position");
   assert.equal(readStatus(withSink({ backfill: null })).misfit, "sinks.primary.backfill");
+  assert.equal(readStatus(withLane({ seed_blocked: "yes" })).misfit, "sinks.primary.lanes.users.seed_blocked");
+  assert.equal(
+    readStatus(withSink({ lanes: { users: without(openLane(), "seed_blocked") } })).misfit,
+    "sinks.primary.lanes.users.seed_blocked",
+  );
   assert.equal(
     readStatus({ ...status(), sinks: { primary: without(status().sinks.primary, "backfill") } }).misfit,
     "sinks.primary.backfill",

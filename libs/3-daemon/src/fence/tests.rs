@@ -487,6 +487,7 @@ fn the_status_document_carries_the_positions() {
             "searchable_position": "19",
             "outstanding": 0,
             "health": "open",
+            "seed_blocked": false,
         })
     );
 }

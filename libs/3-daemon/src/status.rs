@@ -344,6 +344,7 @@ impl SinkStatus {
                             reason: None,
                             rebuilding: None,
                             attaching: false,
+                            seed_blocked: false,
                             gaps: Vec::new(),
                         },
                     )
@@ -1215,6 +1216,7 @@ impl Status {
                         entry.parked_since = Some(rfc3339(view.since));
                         entry.next_probe = view.next_probe.map(rfc3339);
                         entry.reason = Some(view.reason.clone());
+                        entry.seed_blocked = view.seed_blocked;
                     }
                     if view.state == LaneHealthState::Detached {
                         snapshot.detached_lanes.push(lane.index.as_ref().to_owned());
@@ -1706,6 +1708,9 @@ pub struct LaneSnapshot {
     /// The lane waits for its attach (a rebuild starting, or a reattach).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub attaching: bool,
+    /// The lane is parked on its seed: the new generation is built and the
+    /// old one can't leave the aliases. Always written.
+    pub seed_blocked: bool,
     /// The changes each reattach accepted as missing (O16), oldest first: a
     /// fence refuses a position inside any of them. Absent while none, and
     /// once a reindex rebuilt the index.

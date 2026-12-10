@@ -7,6 +7,7 @@ export const openLane = () => ({
   outstanding: 0,
   stall_seconds: 0,
   health: "open",
+  seed_blocked: false,
 });
 
 /// An index the ingest side builds as usual.

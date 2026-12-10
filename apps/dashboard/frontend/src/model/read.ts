@@ -68,7 +68,7 @@ const lane = (item: Record<string, unknown>, at: string) =>
   firstMisfit(
     item,
     at,
-    { health: string, outstanding: number },
+    { health: string, outstanding: number, seed_blocked: boolean },
     { stall_seconds: number, reason: string, rebuilding: number, attaching: boolean },
   );
 

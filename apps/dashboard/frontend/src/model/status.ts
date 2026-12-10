@@ -32,6 +32,8 @@ export interface Lane {
   reason?: string;
   rebuilding?: number;
   attaching?: boolean;
+  /// Whether the lane is `blocked` on its seed (the old generation can't leave the aliases).
+  seed_blocked: boolean;
   gaps?: Gap[];
   backfill_checkpoints?: number;
 }

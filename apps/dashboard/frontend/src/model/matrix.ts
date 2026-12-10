@@ -7,8 +7,9 @@
 // Which operation applies where follows the manual's HTTP reference ("POST /indexes/<name>/reindex",
 // "A reindex that is skipped", "POST /indexes/<name>/reattach"):
 // - reindex: on every lane of a sink that can backfill, except one whose rebuild is starting
-//   (`attaching`) or running on an open lane, which flusso would skip; a rebuild whose lane is
-//   parked or restaging keeps the offer, since a reindex detaches it again and rebuilds;
+//   (`attaching`), running on an open lane, or parked on its seed (`seed_blocked`), which flusso
+//   would skip; a rebuild whose lane is parked or restaging for another reason keeps the offer,
+//   since a reindex detaches it again and rebuilds;
 // - reattach: only on a detached lane of a sink whose `backfill` is `false`, not already attaching.
 //
 //   const matrix = readMatrix(status);
@@ -154,10 +155,12 @@ export function laneTroubled(lane: Lane | null): lane is Lane {
   return lane !== null && lane.health !== "open";
 }
 
-/// Whether flusso would skip a reindex of the lane: its rebuild is starting, or running on an open
-/// lane (`reindex_refusal`). A rebuild parked or restaging is detached again and rebuilt.
+/// Whether flusso would skip a reindex of the lane: its rebuild is starting, running on an open
+/// lane, or parked on its seed (`reindex_refusal`). A rebuild parked or restaging for another reason
+/// is detached again and rebuilt.
 function rebuildUnderWay(lane: Lane | null): boolean {
-  return lane?.attaching === true || (lane?.rebuilding !== undefined && lane.health === ("open" satisfies LaneHealth));
+  if (lane?.attaching === true) return true;
+  return lane?.rebuilding !== undefined && (lane.health === "open" || lane.seed_blocked);
 }
 
 /// The operations a cell offers, in the order its menu lists them.
