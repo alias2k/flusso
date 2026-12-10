@@ -11,7 +11,8 @@
 // While the tab is hidden nothing is polled; on return every instance is polled at once.
 //
 // Components subscribe to one instance (`useInstance`) and get a new `InstanceView` only when that
-// instance's poll lands, so a poll re-renders that instance's dot and page, nothing else.
+// instance's `/status` or `/metrics` answer lands, so an answer re-renders that instance's dot and
+// page, nothing else.
 //
 // A loop outlives any answer: one that isn't a `/status` document as flusso writes it shows as
 // `unreadable`, and the next poll is scheduled as usual.

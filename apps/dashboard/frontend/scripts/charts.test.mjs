@@ -31,6 +31,9 @@ const flushText = (count) =>
   `flusso_flush_duration_seconds_count{sink="primary"} ${count}\n`;
 const metrics = (count) => ({ kind: "ok", flush: parseFlushDurations(flushText(count)) });
 
+/// `values` to six decimals, so float noise doesn't fail a comparison.
+const rounded = (values) => values.map((v) => (v === null ? null : Math.round(v * 1e6) / 1e6));
+
 test("throughput is the growth per second between consecutive samples", () => {
   const window = new RollingWindow();
   window.push(0, run(1, 100, 1000), 1_700_000_000_000);
@@ -87,7 +90,7 @@ test("a counter that went down within a series draws a gap, never a negative rat
   assert.deepEqual(throughput(window.samples()).lines[1].values, [null, null]);
 });
 
-test("flush latency is read only between two samples that both carry the histogram", () => {
+test("flush latency is read between two answers that arrived, skipping polls without one", () => {
   const window = new RollingWindow();
   window.push(0, run(1, 100, 0), 0);
   window.push(2000, run(1, 102, 0), 2000, metrics(10));
@@ -97,13 +100,36 @@ test("flush latency is read only between two samples that both carry the histogr
 
   const chart = flushLatency(window.samples());
 
+  assert.deepEqual(chart.x, [2, 4, 8]);
   assert.deepEqual(
-    chart.lines.map((line) => [line.key, line.sink, line.values]),
+    chart.lines.map((line) => [line.key, line.sink, rounded(line.values)]),
     [
-      ["chart.p50", "primary", [null, null, 0.05, null, null]],
-      ["chart.p99", "primary", [null, null, 0.099, null, null]],
+      ["chart.p50", "primary", [null, 0.05, 0.05]],
+      ["chart.p99", "primary", [null, 0.099, 0.099]],
     ],
   );
+});
+
+test("a /metrics slower than the poll, answering every other sample, still draws a line", () => {
+  const window = new RollingWindow();
+  for (let i = 0; i < 6; i++)
+    window.push(i * 2000, run(1, 100 + i * 2, 0), i * 2000, i % 2 ? undefined : metrics(i * 4));
+
+  const values = rounded(flushLatency(window.samples()).lines[0].values);
+
+  assert.deepEqual(values, [null, 0.05, 0.05]);
+});
+
+test("no flush latency is read across a restart between two answers", () => {
+  const window = new RollingWindow();
+  window.push(0, run(1, 100, 0), 0, metrics(4));
+  window.push(2000, run(2, 1, 0), 2000);
+  window.push(4000, run(2, 3, 0), 4000, metrics(500));
+  window.push(6000, run(2, 5, 0), 6000, metrics(504));
+
+  const values = rounded(flushLatency(window.samples()).lines[0].values);
+
+  assert.deepEqual(values, [null, null, null, 0.05]);
 });
 
 test("the flush counters starting over at a restart draw a gap in the latency", () => {

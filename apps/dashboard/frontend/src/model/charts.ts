@@ -6,8 +6,8 @@
 // - slot lag: `slot_lag_bytes`, with the drain ETA (`drainEta`);
 // - flush latency: p50 and p99 per sink, from the flush-duration histogram's deltas.
 //
-// A rate or a percentile is read between two consecutive samples of one series only, so a
-// restart never gives a negative rate. Between two series the axis gets an extra point where
+// A rate is read between two consecutive samples of one series only, a percentile between two
+// consecutive `/metrics` answers of one series, so a restart never gives a negative rate. Between two series the axis gets an extra point where
 // every line is `null`, so no line joins two runs of flusso.
 //
 // The axis is in seconds since the epoch for the labels, but spaced by the monotonic clock: each
@@ -122,11 +122,14 @@ export function slotLag(samples: readonly Sample[]): Chart {
   };
 }
 
-/// The p50 and p99 of each sink's flushes between two polls, in seconds.
+/// The p50 and p99 of each sink's flushes between two `/metrics` answers, in seconds. Its points
+/// are the samples carrying an answer that arrived: one slower than the poll lands on some samples
+/// only, and a sample without one would leave every pair beside it unread.
 export function flushLatency(samples: readonly Sample[]): Chart {
-  const { x, points } = timeline(samples);
+  const answered = samples.filter((sample) => sample.metrics?.kind === "ok");
+  const { x, points } = timeline(answered);
   const sinks = new Set<string>();
-  for (const sample of samples)
+  for (const sample of answered)
     if (sample.metrics?.kind === "ok") for (const s of Object.keys(sample.metrics.flush)) sinks.add(s);
   const quantile = (sink: string, q: number) => (now: Sample, before: Sample | null) =>
     before?.metrics?.kind === "ok" && now.metrics?.kind === "ok"
