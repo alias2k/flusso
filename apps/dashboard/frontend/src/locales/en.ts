@@ -119,4 +119,70 @@ export const en: Record<string, string> = {
   "problem.readsFrozen": "Reads of this index on this sink are frozen until it is rebuilt or reattached.",
   "problem.scriptLast": "Last: document {id}, field {field}, at {time}",
   "problem.scriptPosition": "line {line}:{column}",
+
+  // flusso's index states, and a sink's failed phase
+  "phase.failed": "failed",
+  "state.pending": "pending",
+  "state.seeded": "seeded",
+  "state.backfilling": "backfilling",
+  "state.rebuilding": "rebuilding",
+  "state.unseeded": "unseeded",
+  "state.liveOnly": "live only",
+  "state.detached": "detached",
+  "state.disabled": "disabled",
+
+  // sinks × indexes matrix
+  "matrix.title": "Sinks × indexes",
+  "matrix.index": "Index",
+  "matrix.inFlight": "In flight",
+  "matrix.committed": "Written",
+  "matrix.perSecond": "{n}/s",
+  "matrix.searchableGap": "Searchable gap",
+  "matrix.notMaintained": "not on this sink",
+  "matrix.rowMenu": "Operations on {index}",
+  "matrix.cellMenu": "Operations on {index} on {sink}",
+
+  // operations
+  "op.reindex": "Reindex",
+  "op.reindexEverySink": "Reindex on every sink",
+  "op.reattach": "Reattach, accepting the gap",
+  "op.sending": "Sending…",
+  "op.reindexRequested": "Reindex requested",
+  "op.reattachRequested": "Reattach requested",
+  "op.dismiss": "Dismiss",
+  "op.invalid": "Refused as invalid",
+  "op.notFound": "Not found",
+  "op.stopping": "flusso is stopping; ask again once it has restarted",
+  "op.unavailable": "flusso can't take it right now",
+  "op.unreachable": "The instance didn't answer",
+  "op.failed": "Failed",
+  "op.refused": "Not done",
+  "op.skipped": "Skipped on this sink",
+
+  // login
+  "login.signIn": "Sign in",
+  "login.signOut": "Sign out",
+  "login.signedInAs": "Signed in as {user}",
+  "login.title": "Sign in to {instance}",
+  "login.description":
+    "Reindex and reattach need the login of this instance's private surface. It is kept in this tab only, until the tab is closed.",
+  "login.user": "User",
+  "login.password": "Password",
+  "login.checking": "Checking…",
+  "login.wrong": "Wrong user or password.",
+  "login.expired": "flusso refused the login; sign in again.",
+  "login.unavailable": "The login couldn't be checked: {error}",
+  "login.needed": "sign in first",
+
+  // dialogs
+  "dialog.close": "Close",
+  "dialog.cancel": "Cancel",
+  "confirm.reindexTitle": "Reindex {index}?",
+  "confirm.reindexBody":
+    "{count, plural, one {On sink {sinks}} other {On sinks {sinks}}}: a new generation is built and backfilled, and reads stay on the current one until it is seeded.",
+  "confirm.reattachTitle": "Reattach {index} on {sinks}?",
+  "confirm.reattachBody":
+    "This sink can't rebuild the index (backfill = false). The lane is attached again and written from now on.",
+  "confirm.gap": "The changes made while it was detached never reach it: the index keeps that gap.",
+  "confirm.gapSince": "The changes made since {time}, while it was detached, never reach it: the index keeps that gap.",
 };

@@ -121,4 +121,71 @@ export const it: Record<string, string> = {
     "Le letture di questo indice su questo sink sono ferme finché non viene ricostruito o riattaccato.",
   "problem.scriptLast": "Ultimo: documento {id}, campo {field}, alle {time}",
   "problem.scriptPosition": "riga {line}:{column}",
+
+  // flusso's index states, and a sink's failed phase
+  "phase.failed": "fallito",
+  "state.pending": "in attesa",
+  "state.seeded": "popolato",
+  "state.backfilling": "in popolamento",
+  "state.rebuilding": "in ricostruzione",
+  "state.unseeded": "non popolato",
+  "state.liveOnly": "solo live",
+  "state.detached": "staccato",
+  "state.disabled": "disattivato",
+
+  // sinks × indexes matrix
+  "matrix.title": "Sink × indici",
+  "matrix.index": "Indice",
+  "matrix.inFlight": "In corso",
+  "matrix.committed": "Scritte",
+  "matrix.perSecond": "{n}/s",
+  "matrix.searchableGap": "Ritardo di ricerca",
+  "matrix.notMaintained": "non su questo sink",
+  "matrix.rowMenu": "Operazioni su {index}",
+  "matrix.cellMenu": "Operazioni su {index} su {sink}",
+
+  // operations
+  "op.reindex": "Reindicizza",
+  "op.reindexEverySink": "Reindicizza su ogni sink",
+  "op.reattach": "Riattacca, accettando il buco",
+  "op.sending": "Invio…",
+  "op.reindexRequested": "Reindicizzazione richiesta",
+  "op.reattachRequested": "Riattacco richiesto",
+  "op.dismiss": "Chiudi",
+  "op.invalid": "Rifiutata perché non valida",
+  "op.notFound": "Non trovato",
+  "op.stopping": "flusso si sta fermando; richiedi di nuovo dopo il riavvio",
+  "op.unavailable": "flusso non può accettarla ora",
+  "op.unreachable": "L'istanza non ha risposto",
+  "op.failed": "Non riuscita",
+  "op.refused": "Non eseguita",
+  "op.skipped": "Saltata su questo sink",
+
+  // login
+  "login.signIn": "Accedi",
+  "login.signOut": "Esci",
+  "login.signedInAs": "Accesso come {user}",
+  "login.title": "Accedi a {instance}",
+  "login.description":
+    "Reindicizzare e riattaccare richiedono le credenziali della superficie privata di questa istanza. Restano solo in questa scheda, finché non viene chiusa.",
+  "login.user": "Utente",
+  "login.password": "Password",
+  "login.checking": "Verifica…",
+  "login.wrong": "Utente o password errati.",
+  "login.expired": "flusso ha rifiutato le credenziali; accedi di nuovo.",
+  "login.unavailable": "Impossibile verificare le credenziali: {error}",
+  "login.needed": "accedi prima",
+
+  // dialogs
+  "dialog.close": "Chiudi",
+  "dialog.cancel": "Annulla",
+  "confirm.reindexTitle": "Reindicizzare {index}?",
+  "confirm.reindexBody":
+    "{count, plural, one {Sul sink {sinks}} other {Sui sink {sinks}}}: viene costruita e popolata una nuova generazione, e le letture restano sull'attuale finché non è popolata.",
+  "confirm.reattachTitle": "Riattaccare {index} su {sinks}?",
+  "confirm.reattachBody":
+    "Questo sink non può ricostruire l'indice (backfill = false). La corsia viene riattaccata e scritta da ora in poi.",
+  "confirm.gap": "Le modifiche fatte mentre era staccato non lo raggiungono mai: l'indice conserva quel buco.",
+  "confirm.gapSince":
+    "Le modifiche fatte dalle {time}, mentre era staccato, non lo raggiungono mai: l'indice conserva quel buco.",
 };

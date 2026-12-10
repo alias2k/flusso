@@ -53,7 +53,9 @@ test("a column shows the sink's phase, a word this dashboard doesn't know raw, a
 test("a column's write rate is read over the last 30 s of the latest series", () => {
   const window = new RollingWindow();
   const committed = [0, 100, 200, 400, 600];
-  committed.forEach((n, i) => window.push(i * 10_000, withSink({ changes_committed: n }, { uptime_seconds: 412 + i * 10 })));
+  committed.forEach((n, i) =>
+    window.push(i * 10_000, withSink({ changes_committed: n }, { uptime_seconds: 412 + i * 10 })),
+  );
   const latest = window.series().at(-1).status;
   assert.equal(readMatrix(latest, window.series()).columns[0].committedPerSecond, (600 - 100) / 30);
   assert.equal(readMatrix(latest, []).columns[0].committedPerSecond, null);
@@ -124,10 +126,13 @@ test("a sink with backfill = false offers no reindex, and a reattach only on a d
   for (const health of ["refused", "blocked", "restaging"]) {
     assert.deepEqual(cellOperations(cell(twoSinks({ health, reason: "r" }), "users", "audit")), [], health);
   }
-  const detached = twoSinks({ health: "detached", reason: "the detach record says detached, live only" }, {
-    orders: "live_only",
-    users: "detached",
-  });
+  const detached = twoSinks(
+    { health: "detached", reason: "the detach record says detached, live only" },
+    {
+      orders: "live_only",
+      users: "detached",
+    },
+  );
   assert.deepEqual(cellOperations(cell(detached, "users", "audit")), ["reattach"]);
   const attaching = twoSinks({ health: "detached", attaching: true }, { orders: "live_only", users: "detached" });
   assert.deepEqual(cellOperations(cell(attaching, "users", "audit")), []);
@@ -266,7 +271,12 @@ test("a 202 marks each sink it reached as requested and each it skipped with its
 test("a 409 on a row marks the row with its reason and every skipped cell; on a cell, the cell", () => {
   const cells = readMatrix(twoSinks()).cells;
   const body = { error: "e", reason: "first", skipped: [{ sink: "primary", reason: "first" }] };
-  const row = marksAfter({ op: "reindex", index: "users", sink: null }, readAnswer("reindex", null, 409, body), cells, 0);
+  const row = marksAfter(
+    { op: "reindex", index: "users", sink: null },
+    readAnswer("reindex", null, 409, body),
+    cells,
+    0,
+  );
   assert.deepEqual(row.get(rowKey("users")), { kind: "failed", op: "reindex", key: "op.refused", detail: "first" });
   assert.equal(row.get(cellKey("users", "primary")).detail, "first");
   const one = marksAfter(
@@ -276,7 +286,12 @@ test("a 409 on a row marks the row with its reason and every skipped cell; on a 
     0,
   );
   assert.deepEqual(Object.fromEntries(one), {
-    [cellKey("users", "audit")]: { kind: "failed", op: "reattach", key: "op.refused", detail: "the lane is not detached" },
+    [cellKey("users", "audit")]: {
+      kind: "failed",
+      op: "reattach",
+      key: "op.refused",
+      detail: "the lane is not detached",
+    },
   });
 });
 
@@ -303,7 +318,14 @@ const polled = (statuses) => {
   statuses.forEach((s, i) => window.push(i * 2000, s));
   return window.samples();
 };
-const request = (patch = {}) => ({ op: "reindex", index: "users", sink: "primary", at: 1000, fromSettled: true, ...patch });
+const request = (patch = {}) => ({
+  op: "reindex",
+  index: "users",
+  sink: "primary",
+  at: 1000,
+  fromSettled: true,
+  ...patch,
+});
 const users = (state, lane = {}) => withLane(lane, { indexes: { orders: "seeded", users: state } });
 const usersOn = (state, lane = {}) => {
   const s = withLane(lane);

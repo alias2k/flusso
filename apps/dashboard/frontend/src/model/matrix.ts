@@ -23,14 +23,7 @@ import type { Lane, LaneHealth, SinkPhase, Status } from "./status.ts";
 import { rate, type Sample } from "./window.ts";
 
 export type IndexState =
-  | "pending"
-  | "seeded"
-  | "backfilling"
-  | "rebuilding"
-  | "unseeded"
-  | "live_only"
-  | "detached"
-  | "disabled";
+  "pending" | "seeded" | "backfilling" | "rebuilding" | "unseeded" | "live_only" | "detached" | "disabled";
 
 /// The catalog key of each index state.
 export const STATE_KEY: Record<IndexState, string> = {
@@ -177,7 +170,7 @@ function rebuildUnderWay(lane: Lane | null): boolean {
 
 /// The operations a cell offers, in the order its menu lists them.
 export function cellOperations(cell: Cell | undefined): Operation[] {
-  if (!cell || cell.state === null) return [];
+  if (cell?.state === undefined || cell.state === null) return [];
   if (cell.liveOnly) {
     return cell.lane?.health === ("detached" satisfies LaneHealth) && cell.lane.attaching !== true ? ["reattach"] : [];
   }
