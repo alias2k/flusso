@@ -41,7 +41,12 @@ function subscribe(listener: () => void): () => void {
   };
 }
 
-const snapshot = () => now;
+// While the clock is stopped the last tick grows old, and a first subscriber renders before its
+// `subscribe` runs: it reads a fresh time instead, kept for a second so repeated reads agree.
+function snapshot(): Now {
+  if (timer === null && performance.now() - now.monotonic >= 1000) now = read();
+  return now;
+}
 
 /// The time at the page clock's last tick, re-rendering the caller once a second while mounted.
 export function useSecondTick(): Now {
