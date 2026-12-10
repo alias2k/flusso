@@ -25,7 +25,7 @@
 
 import type { Problem } from "./health.ts";
 import { cellKey, laneTroubled, rowReindexes, type Cell, type Matrix, type Row } from "./matrix.ts";
-import { settled } from "./operation.ts";
+import { rowKey, settled } from "./operation.ts";
 
 /// Where a row stands, in the order the matrix lists them.
 export type Standing = "red" | "amber" | "busy" | "settled";
@@ -185,9 +185,9 @@ export const FOLD_LINE = "fold";
 /// The body's lines in order: the open rows, the fold line when rows fold, and the folded rows
 /// while unfolded. Each row is keyed by its index, whichever group holds it.
 export function bodyLines(arranged: Pick<Arranged, "open" | "folded">, unfolded: boolean): BodyLine[] {
-  const lines: BodyLine[] = arranged.open.map((row) => ({ key: JSON.stringify([row.index]), row }));
+  const lines: BodyLine[] = arranged.open.map((row) => ({ key: rowKey(row.index), row }));
   if (arranged.folded.length > 0) lines.push({ key: FOLD_LINE, row: null });
-  if (unfolded) for (const row of arranged.folded) lines.push({ key: JSON.stringify([row.index]), row });
+  if (unfolded) for (const row of arranged.folded) lines.push({ key: rowKey(row.index), row });
   return lines;
 }
 

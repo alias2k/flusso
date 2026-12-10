@@ -154,8 +154,14 @@ export function Matrix({ name, view }: { name: string; view: InstanceView }) {
       (button) => button.isConnected,
       () => table.current?.querySelector<HTMLElement>(`[data-menu-key="${CSS.escape(key)}"]`) ?? null,
       boxOf,
+      (box) => inSight(box, table.current),
     );
     if (next.kind === "stay") return;
+    if (next.kind === "hidden") {
+      if (focusLost()) next.button.focus({ preventScroll: true });
+      setMenu(null);
+      return;
+    }
     if (next.kind === "close") {
       if (focusLost()) landOnRow(table.current, menu.index);
       setMenu(null);
@@ -744,6 +750,14 @@ function Elapsed({ since }: { since: number }) {
 function boxOf(element: HTMLElement): MenuAnchor {
   const { left, top, width, height } = element.getBoundingClientRect();
   return { left, top, width, height };
+}
+
+/// Whether some of `box` lies inside the viewport and the part of the page that scrolls around `table`.
+function inSight(box: MenuAnchor, table: HTMLTableElement | null): boolean {
+  const view = table?.closest("main")?.getBoundingClientRect();
+  const top = Math.max(0, view?.top ?? 0);
+  const bottom = Math.min(window.innerHeight, view?.bottom ?? Infinity);
+  return box.top + box.height > top && box.top < bottom;
 }
 
 /// Whether nothing holds the focus, or a menu does, which is about to go.

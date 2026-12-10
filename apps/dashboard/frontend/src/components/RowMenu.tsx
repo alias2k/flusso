@@ -41,7 +41,7 @@ export function RowMenu({
   locked: boolean;
   onPick: (target: Target) => void;
   onClose: () => void;
-  /// The page scrolled on its own: the menu's anchor may have moved.
+  /// The page scrolled on its own, or the window was resized: the menu's anchor may have moved.
   onShift: () => void;
 }) {
   const { t } = useT();
@@ -86,7 +86,9 @@ export function RowMenu({
     const inputs = ["wheel", "touchmove", "keydown", "pointerdown"] as const;
     for (const kind of inputs) window.addEventListener(kind, onInput, { capture: true, passive: true });
     window.addEventListener("scroll", onScroll, { capture: true, passive: true });
+    window.addEventListener("resize", onShift);
     return () => {
+      window.removeEventListener("resize", onShift);
       cancelAnimationFrame(frame);
       for (const kind of inputs) window.removeEventListener(kind, onInput, { capture: true });
       window.removeEventListener("scroll", onScroll, { capture: true });

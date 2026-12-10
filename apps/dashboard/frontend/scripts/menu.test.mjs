@@ -99,6 +99,7 @@ const follow = (from, anchor, page) =>
     (b) => b.connected,
     () => page.find((b) => b.key === from.key) ?? null,
     (b) => box(b.top),
+    (seen) => seen.top + seen.height > 0 && seen.top < 800,
   );
 
 test("a menu whose `⋯` stays put stays", () => {
@@ -125,6 +126,15 @@ test("a menu moves with its `⋯` when the row moves, and to the new `⋯` when 
 test("a menu whose `⋯` is gone from the page closes", () => {
   const gone = { ...button(menuKey("orders", "primary"), 300), connected: false };
   assert.deepEqual(follow(gone, box(300), [button(menuKey("orders", "audit"), 300)]), { kind: "close" });
+});
+
+test("a menu whose `⋯` moves out of sight closes onto it", () => {
+  const b = button(menuKey("orders", "primary"), 300);
+  const below = { ...b, top: 900 };
+  assert.deepEqual(follow(below, box(300), [below]), { kind: "hidden", button: below });
+  const gone = { ...b, connected: false };
+  const fresh = button(b.key, -40);
+  assert.deepEqual(follow(gone, box(300), [fresh]), { kind: "hidden", button: fresh });
 });
 
 test("a row's and each cell's `⋯` carry different keys", () => {

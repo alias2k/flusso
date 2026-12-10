@@ -12,7 +12,7 @@
 //
 // - An open menu follows the `⋯` it was opened from (`followMenu`): a row re-rendered elsewhere, or
 //   mounted anew, still carries the same key (`menuKey`), so the menu moves with it and hands it
-//   its state; a `⋯` gone from the page closes the menu.
+//   its state; a `⋯` gone from the page, or moved out of sight, closes the menu.
 //
 //   const sections = menuSections(row, "primary", (sink) => sending.has(sink));
 //   // [{ kind: "cell", title: "primary", items: [...] }, { kind: "row", title: "orders", items: [...] }]
@@ -63,21 +63,28 @@ export function menuKey(index: string, sink: string | null): string {
 }
 
 /// What an open menu does after a render: stay, move to its `⋯` where it is now (another element
-/// when its row was mounted anew), or close when no `⋯` with its key is left.
-export type Follow<E> = { kind: "stay" } | { kind: "move"; button: E; anchor: MenuAnchor } | { kind: "close" };
+/// when its row was mounted anew), close when no `⋯` with its key is left, or close onto its `⋯`
+/// when that is out of sight (`hidden`), so no key acts on a row the reader can't see.
+export type Follow<E> =
+  | { kind: "stay" }
+  | { kind: "move"; button: E; anchor: MenuAnchor }
+  | { kind: "close" }
+  | { kind: "hidden"; button: E };
 
 /// Where the menu opened from `button` at `anchor` goes now: `find` looks its key up in the page,
-/// `box` measures a button.
+/// `box` measures a button, `seen` tells whether a box is in sight.
 export function followMenu<E>(
   button: E,
   anchor: MenuAnchor,
   connected: (button: E) => boolean,
   find: () => E | null,
   box: (button: E) => MenuAnchor,
+  seen: (box: MenuAnchor) => boolean,
 ): Follow<E> {
   const live = connected(button) ? button : find();
   if (live === null) return { kind: "close" };
   const now = box(live);
+  if (!seen(now)) return { kind: "hidden", button: live };
   if (live === button && sameBox(now, anchor)) return { kind: "stay" };
   return { kind: "move", button: live, anchor: now };
 }
