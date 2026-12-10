@@ -56,12 +56,13 @@ test("a plot wide enough for two time labels shows two, its first and last insta
   assert.equal(timeSplits(min, min + 900, 110, 52).length <= 1, true);
 });
 
-test("one sample spans the chart's window ending at it, so the first poll's labels are its own times", () => {
+test("one sample spans the chart's window ending at it, and none the window ending now", () => {
   const at = 1_765_000_000;
-  assert.deepEqual(timeRange(at, at, 900), [at - 900, at]);
-  assert.deepEqual(timeRange(at - 4, at, 900), [at - 4, at]);
-  assert.deepEqual(timeRange(null, null, 900), [null, null]);
-  const [min, max] = timeRange(at, at, 900);
+  assert.deepEqual(timeRange(at, at, 900, at + 2), [at - 900, at]);
+  assert.deepEqual(timeRange(at - 4, at, 900, at + 2), [at - 4, at]);
+  assert.deepEqual(timeRange(null, null, 900, at), [at - 900, at]);
+  assert.deepEqual(timeRange(Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 900, at), [at - 900, at]);
+  const [min, max] = timeRange(at, at, 900, at + 2);
   const splits = timeSplits(min, max, 320, 52);
   assert.ok(splits.length >= 2 && splits.every((s) => s >= at - 900 && s <= at), JSON.stringify(splits));
 });

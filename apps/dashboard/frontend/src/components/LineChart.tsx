@@ -71,7 +71,10 @@ export function LineChart({ chart, style, label }: { chart: Chart; style: LineSt
           value: (_: uPlot, v: number | null) => (v === null ? "–" : style.format(v)),
         })),
       ],
-      scales: { x: { range: (_, min, max) => timeRange(min, max, WINDOW_MS / 1000) }, y: { range: (_, __, max) => [0, max > 0 ? max * 1.1 : 1] } },
+      scales: {
+        x: { range: (_, min, max) => timeRange(min, max, WINDOW_MS / 1000, Date.now() / 1000) },
+        y: { range: (_, __, max) => [0, max > 0 ? max * 1.1 : 1] },
+      },
       axes: [
         {
           ...axis,
@@ -94,14 +97,15 @@ export function LineChart({ chart, style, label }: { chart: Chart; style: LineSt
   // Before the build below, so a plot built on this render starts from these columns.
   useEffect(() => {
     latest.current = data;
-    plot.current?.setData(data);
+    if (plot.current) showData(plot.current, data);
   }, [data]);
 
   useEffect(() => {
     const element = host.current;
     if (!element) return;
     const size = () => ({ width: element.clientWidth, height: remToPixels(HEIGHT_REM) });
-    const built = new uPlot({ ...options, ...size() }, latest.current, element);
+    const built = new uPlot({ ...options, ...size() }, [], element);
+    showData(built, latest.current);
     plot.current = built;
     const observer = new ResizeObserver(() => built.setSize(size()));
     observer.observe(element);
@@ -117,6 +121,15 @@ export function LineChart({ chart, style, label }: { chart: Chart; style: LineSt
   }, [label, options]);
 
   return <div ref={host} className="w-full min-w-0" />;
+}
+
+/// Hands `plot` its columns, the time axis spanning them (`timeRange`): uPlot's own pads one
+/// instant to a day, labelling the first poll with one clock time on dates far apart.
+function showData(plot: uPlot, data: uPlot.AlignedData) {
+  plot.setData(data);
+  const xs = data[0];
+  const [min, max] = timeRange(xs[0] ?? null, xs[xs.length - 1] ?? null, WINDOW_MS / 1000, Date.now() / 1000);
+  plot.setScale("x", { min, max });
 }
 
 /// Instants whose labels are as wide as any, in most fonts: every digit place at its widest.

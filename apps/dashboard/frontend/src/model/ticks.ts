@@ -34,11 +34,11 @@ export function timeStep(range: number, width: number, labelWidth: number): numb
 }
 
 /// The time axis's range (seconds since the epoch) for data from `min` to `max`: the data's own,
-/// or, while one instant is all there is (the first poll), the `span` seconds ending at it, where
-/// uPlot would pad it to years either side.
-export function timeRange(min: number | null, max: number | null, span: number): [number | null, number | null] {
-  if (min === null || max === null || !Number.isFinite(max) || max > min) return [min, max];
-  return [max - span, max];
+/// or, while one instant is all there is (the first poll), the `span` seconds ending at it, and with
+/// no data yet the `span` ending `now`, where uPlot would pad to years either side or start at 1970.
+export function timeRange(min: number | null, max: number | null, span: number, now: number): [number, number] {
+  if (min === null || max === null || !Number.isFinite(min) || !Number.isFinite(max)) return [now - span, now];
+  return max > min ? [min, max] : [max - span, max];
 }
 
 /// The time ticks (seconds since the epoch) between `min` and `max` on a plot `width` pixels wide,
