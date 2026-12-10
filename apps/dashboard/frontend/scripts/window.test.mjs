@@ -134,3 +134,17 @@ test("the time between samples is read off the monotonic clock, never the wall c
     50,
   );
 });
+
+test("dropping the newest sample takes back the series it started", () => {
+  const w = new RollingWindow();
+  w.push(0, status({ uptime_seconds: 100 }));
+  w.push(5_000, status({ uptime_seconds: 1 }));
+  assert.equal(w.series()[0].series, 1);
+  w.dropNewest();
+  assert.equal(w.samples().length, 1);
+  w.push(10_000, status({ uptime_seconds: 110 }));
+  assert.deepEqual(
+    w.series().map((s) => s.at),
+    [0, 10_000],
+  );
+});

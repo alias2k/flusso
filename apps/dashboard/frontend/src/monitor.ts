@@ -132,10 +132,17 @@ export class Monitor {
 
   private land(loop: Loop, poll: Poll): void {
     const window = loop.view.window;
+    let pushed = false;
     try {
-      if (poll.kind === "ok") window.push(performance.now(), poll.status, Date.now());
+      if (poll.kind === "ok") {
+        window.push(performance.now(), poll.status, Date.now());
+        pushed = true;
+      }
       loop.view = { poll, health: health(poll, window.series()), window };
     } catch (error) {
+      // A sample kept here would be read by every later judgement: as the first of its series
+      // it would break each one until it left the window.
+      if (pushed) window.dropNewest();
       const unreadable: Poll = { kind: "unreadable", field: null, error: messageOf(error) };
       loop.view = { poll: unreadable, health: health(unreadable, []), window };
     }

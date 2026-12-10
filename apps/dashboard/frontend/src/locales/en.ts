@@ -38,6 +38,8 @@ export const en: Record<string, string> = {
   "health.unknownPhase": "Unknown state {word}",
   "health.unknownSinkPhase": "Sink {sink} is in an unknown state {word}",
   "health.unknownLane": "{index} on {sink} is in an unknown state {word}",
+  "health.unknownIndexState": "{index} is in an unknown state {word}",
+  "health.unknownBackfillState": "The backfill of {index} is in an unknown state {word}",
 
   // flusso's state words
   "phase.starting": "starting",

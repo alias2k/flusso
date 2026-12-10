@@ -75,6 +75,15 @@ export class RollingWindow {
     return sample;
   }
 
+  /// Take back the newest sample, as if it never landed: the health rules couldn't read it.
+  dropNewest(): void {
+    if (this.size === 0) return;
+    this.ring[(this.head + this.size - 1) % this.ring.length] = undefined;
+    this.size--;
+    this.latestSeries = this.at(this.size - 1)?.series ?? this.latestSeries;
+    this.cached = null;
+  }
+
   /// Every sample in the window, oldest first.
   samples(): readonly Sample[] {
     if (this.cached === null) {

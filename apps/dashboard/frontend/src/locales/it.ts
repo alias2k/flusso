@@ -39,6 +39,8 @@ export const it: Record<string, string> = {
   "health.unknownPhase": "Stato sconosciuto {word}",
   "health.unknownSinkPhase": "Il sink {sink} è in uno stato sconosciuto {word}",
   "health.unknownLane": "{index} su {sink} è in uno stato sconosciuto {word}",
+  "health.unknownIndexState": "{index} è in uno stato sconosciuto {word}",
+  "health.unknownBackfillState": "Il backfill di {index} è in uno stato sconosciuto {word}",
 
   // le parole di stato di flusso
   "phase.starting": "avvio",

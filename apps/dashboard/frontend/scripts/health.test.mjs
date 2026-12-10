@@ -338,3 +338,12 @@ test("every problem's key and state words are in every catalog", () => {
     assert.ok(key in italian, key);
   }
 });
+
+test("an index or backfill state this dashboard doesn't know is amber, naming the word", () => {
+  const odd = { ...runningIndex(), state: "paused", backfill: { state: "throttled" } };
+  const h = judge(status({ ingest: { indexes: { orders: odd } } }));
+  assert.deepEqual(keys(h), ["health.unknownIndexState", "health.unknownBackfillState"]);
+  assert.deepEqual(h.problems[0].vars, { word: "paused", index: "orders" });
+  assert.deepEqual(h.problems[1].vars, { word: "throttled", index: "orders" });
+  assert.equal(h.level, "amber");
+});

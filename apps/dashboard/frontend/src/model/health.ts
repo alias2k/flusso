@@ -224,6 +224,14 @@ function amberProblems(status: Status, series: readonly Sample[]): Problem[] {
   }
   if (lagGrows(series)) out.push({ level: "amber", key: "health.lagGrowing", kind: "lagGrowing" });
   for (const [index, ingest] of Object.entries(status.ingest.indexes)) {
+    if (!INGEST_STATES.includes(ingest.state)) {
+      out.push(unknownState("health.unknownIndexState", ingest.state, null, index));
+    }
+    if (ingest.backfill !== null && !BACKFILL_STATES.includes(ingest.backfill.state)) {
+      out.push(unknownState("health.unknownBackfillState", ingest.backfill.state, null, index));
+    }
+  }
+  for (const [index, ingest] of Object.entries(status.ingest.indexes)) {
     if (ingest.backfill?.state !== "retrying") continue;
     out.push({
       level: "amber",
@@ -275,6 +283,9 @@ function amberProblems(status: Status, series: readonly Sample[]): Problem[] {
   }
   return out;
 }
+
+const INGEST_STATES: readonly string[] = ["running", "down"];
+const BACKFILL_STATES: readonly string[] = ["walking", "retrying", "waiting"];
 
 function unknownState(key: string, word: string, sink: string | null, index: string | null): Problem {
   return {

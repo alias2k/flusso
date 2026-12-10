@@ -116,3 +116,32 @@ test("a jump of the wall clock between two polls doesn't read as a restart", asy
   assert.equal(samples[1].wall - samples[0].wall, 3_600_000 + SELECTED_EVERY_MS);
   monitor.stop();
 });
+
+test("a sample the health rules throw on is dropped, so the polls after it are judged", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let reads = 0;
+  const throwing = status();
+  Object.defineProperty(throwing, "errors", {
+    enumerable: true,
+    get() {
+      reads++;
+      if (reads > 1) throw new Error("the health rules broke");
+      return 0;
+    },
+  });
+  serve(t, [throwing, status({ uptime_seconds: 414 })]);
+
+  const monitor = new Monitor(["a"]);
+  monitor.select("a");
+  monitor.start();
+  await settle();
+  assert.equal(monitor.view("a").poll.kind, "unreadable");
+  assert.equal(monitor.view("a").window.samples().length, 0);
+
+  t.mock.timers.tick(SELECTED_EVERY_MS);
+  await settle();
+  assert.equal(monitor.view("a").poll.kind, "ok");
+  assert.equal(monitor.view("a").health.level, "green");
+  assert.equal(monitor.view("a").window.samples().length, 1);
+  monitor.stop();
+});
