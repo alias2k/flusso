@@ -78,11 +78,14 @@ export const without = (object, key) => Object.fromEntries(Object.entries(object
 /// The name of the `n`th index of `atScale`, sorting in its order.
 export const scaledName = (n) => `index-${String(n).padStart(3, "0")}`;
 
+/// The one mixed-case name `atScale` gives, in place of `scaledName(149)`.
+export const MIXED = "index-149-EU";
+
 /// A live instance shaped like a large deployment: `count` indexes on one sink, every one seeded
 /// and open, as a flusso older than `sinks.<name>.backfill` and `lanes.<index>.seed_blocked`
-/// writes it (neither field present). `lanes` overrides chosen lanes by index name.
+/// writes it (neither field present), the 150th named `MIXED`. `lanes` overrides chosen lanes by index name.
 export const atScale = ({ count = 150, lanes = {} } = {}) => {
-  const names = Array.from({ length: count }, (_, i) => scaledName(i));
+  const names = Array.from({ length: count }, (_, i) => (i === 149 ? MIXED : scaledName(i)));
   const each = (value) => Object.fromEntries(names.map((name) => [name, value(name)]));
   const s = status({
     ingest: { indexes: each(() => runningIndex()) },

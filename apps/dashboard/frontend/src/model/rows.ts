@@ -2,14 +2,16 @@
 // needs a look first and folds the rest.
 //
 // - Each row stands where its worst problem puts it (`health`'s problems naming its index): red,
-//   then amber; then `busy` rows, with no problem but not settled (an index still backfilling, a
-//   rebuild, an operation's mark); then `settled` rows, every lane written as usual and the index
-//   seeded or live only. Within a standing, rows go by name.
-// - The name filter keeps the rows whose name holds it, ignoring case and surrounding spaces.
+//   then amber; then `busy` rows, with no problem of their own but not settled (an index still
+//   backfilling, a rebuild, an operation's mark, a cell on a sink with a problem of its own: failed,
+//   quarantining, in a phase this page doesn't know); then `settled` rows: the index disabled, or
+//   seeded or live only with every lane written as usual. Within a standing, rows go by name.
+// - The name filter keeps the rows whose name holds it, ignoring case and surrounding spaces, and
+//   counts the red and amber rows it hides.
 // - When more than `FOLD_ABOVE` rows match, the settled ones fold behind one summary line, if at
 //   least two would: one row is never swapped for a line about it.
-// - A row's `signature` changes only when what the row shows changes, so a poll re-renders only
-//   the rows whose data moved.
+// - A row's `signature` holds only what the row shows or decides its operations with, so a poll
+//   re-renders only the rows whose data moved: never a lane's positions, which move with any WAL.
 //
 //   const rows = listRows(readMatrix(status), health.problems, markedIndexes(marks));
 //   const { open, folded } = arrange(rows, filter);
@@ -43,6 +45,8 @@ export interface Arranged {
   folded: ListedRow[];
   /// How many rows the filter kept, open and folded.
   matching: number;
+  /// How many red or amber rows the filter left out.
+  hidden: number;
 }
 
 /// The indexes with a mark on their row or one of its cells, from the mark store's keys.
@@ -59,41 +63,62 @@ export function markedIndexes(marks: ReadonlyMap<string, unknown>): Set<string> 
 /// `marked` (the indexes with an operation's mark).
 export function listRows(matrix: Matrix, problems: readonly Problem[], marked: ReadonlySet<string>): ListedRow[] {
   const worst = new Map<string, "red" | "amber">();
+  const troubledSinks = new Set<string>();
   for (const problem of problems) {
     const index = "index" in problem ? problem.index : null;
-    if (index === null || worst.get(index) === "red") continue;
+    if (index === null) {
+      if ("sink" in problem && problem.sink !== null) troubledSinks.add(problem.sink);
+      continue;
+    }
+    if (worst.get(index) === "red") continue;
     worst.set(index, problem.level);
   }
   const rows = matrix.rows.map(({ index, state }): ListedRow => {
     const cells = matrix.columns.map(({ sink }) => matrix.cells.get(cellKey(index, sink)) ?? null);
+    const quietCell = (cell: Cell) =>
+      cell.state === null || (settled(cell.state, cell.lane) === true && !troubledSinks.has(cell.sink));
     const quiet =
-      (state === null || state === "seeded" || state === "live_only") &&
-      cells.every((cell) => cell === null || settled(cell.state, cell.lane) !== false);
+      state === "disabled" ||
+      ((state === null || state === "seeded" || state === "live_only") &&
+        cells.every((cell) => cell === null || quietCell(cell)));
     const standing = worst.get(index) ?? (quiet && !marked.has(index) ? "settled" : "busy");
     const reindexes = rowReindexes(matrix, index);
-    return {
-      index,
-      state,
-      standing,
-      reindexes,
-      cells,
-      signature: JSON.stringify([state, standing, reindexes, cells]),
-    };
+    return { index, state, standing, reindexes, cells, signature: signature(state, standing, reindexes, cells) };
   });
   return rows.sort((a, b) => RANK[a.standing] - RANK[b.standing] || (a.index < b.index ? -1 : 1));
+}
+
+/// What a row shows of its cells (`Matrix.tsx`'s `CellView`) and decides its operations with
+/// (`cellOperations`), and nothing else.
+function signature(state: string | null, standing: Standing, reindexes: boolean, cells: readonly (Cell | null)[]) {
+  const shown = cells.map((cell) => {
+    if (cell === null) return null;
+    const lane = cell.lane;
+    return [
+      cell.state,
+      cell.liveOnly,
+      lane === null
+        ? null
+        : [lane.health, lane.stall_seconds, lane.reason, lane.rebuilding, lane.attaching, lane.seed_blocked],
+    ];
+  });
+  return JSON.stringify([state, standing, reindexes, shown]);
 }
 
 /// The rows `filter` keeps, the settled ones folded when more than `FOLD_ABOVE` match.
 export function arrange(rows: readonly ListedRow[], filter: string): Arranged {
   const wanted = filter.trim().toLowerCase();
-  const matching = wanted === "" ? [...rows] : rows.filter((row) => row.index.toLowerCase().includes(wanted));
+  const kept = (row: ListedRow) => wanted === "" || row.index.toLowerCase().includes(wanted);
+  const matching = rows.filter(kept);
+  const hidden = rows.filter((row) => (row.standing === "red" || row.standing === "amber") && !kept(row)).length;
   const settledRows = matching.filter((row) => row.standing === "settled");
   if (matching.length <= FOLD_ABOVE || settledRows.length < 2) {
-    return { open: matching, folded: [], matching: matching.length };
+    return { open: matching, folded: [], matching: matching.length, hidden };
   }
   return {
     open: matching.filter((row) => row.standing !== "settled"),
     folded: settledRows,
     matching: matching.length,
+    hidden,
   };
 }

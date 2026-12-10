@@ -77,7 +77,7 @@ export function Matrix({ name, view }: { name: string; view: InstanceView }) {
       if (answer.kind === "signedOut") setDialog({ kind: "login", then: target });
     });
   };
-  const { open, folded, matching } = arrange(rows, filter);
+  const { open, folded, matching, hidden } = arrange(rows, filter);
   const shownMark = (key: string) => (done.has(key) ? undefined : marks.get(key));
   const rowView = (row: ListedRow) => (
     <MatrixRow
@@ -124,11 +124,10 @@ export function Matrix({ name, view }: { name: string; view: InstanceView }) {
           placeholder={t("matrix.filterPlaceholder")}
           className="max-w-xs"
         />
-        {filter.trim() !== "" && (
-          <span role="status" className="text-xs text-muted-foreground">
-            {matching === 0 ? t("matrix.noMatch") : t("matrix.matching", { count: matching })}
-          </span>
-        )}
+        <span role="status" className="text-xs text-muted-foreground">
+          {filter.trim() === "" ? "" : matching === 0 ? t("matrix.noMatch") : t("matrix.matching", { count: matching })}
+          {hidden > 0 && <span className="ml-2 text-warn">{t("matrix.hiddenTroubled", { count: hidden })}</span>}
+        </span>
       </div>
       <div className={cn("overflow-x-auto", stale && "opacity-60")}>
         <table className="w-full border-collapse text-sm">

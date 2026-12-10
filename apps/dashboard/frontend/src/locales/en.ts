@@ -105,8 +105,8 @@ export const en: Record<string, string> = {
   "header.unknown": "unknown",
   "header.errors": "Engine errors",
   "header.lastError": "Last engine error",
-  "header.countRed": "{count, plural, one {# unhealthy} other {# unhealthy}}",
-  "header.countAmber": "{count, plural, one {# needs a look} other {# need a look}}",
+  "header.countRed": "{count, plural, one {# critical} other {# critical}}",
+  "header.countAmber": "{count, plural, one {# warning} other {# warnings}}",
 
   // problems
   "problems.title": "{count, plural, one {# problem} other {# problems}}",
@@ -161,7 +161,9 @@ export const en: Record<string, string> = {
   "matrix.filterPlaceholder": "Filter by name",
   "matrix.matching": "{count, plural, one {# index matches} other {# indexes match}}",
   "matrix.noMatch": "No index matches",
-  "matrix.folded": "{count, plural, one {# index} other {# indexes}} seeded or live only, every lane open",
+  "matrix.folded": "{count, plural, one {# index settled} other {# indexes settled}}",
+  "matrix.hiddenTroubled":
+    "{count, plural, one {# needing a look hidden by the filter} other {# needing a look hidden by the filter}}",
   "matrix.showFolded": "Show",
   "matrix.hideFolded": "Hide",
 

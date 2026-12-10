@@ -8,13 +8,13 @@ import { test } from "node:test";
 
 import { en } from "../src/locales/en.ts";
 import { it as italian } from "../src/locales/it.ts";
-import { groupProblems, GROUP_KEY, GROUP_OPEN_MAX, levelCounts } from "../src/model/groups.ts";
+import { groupIsOpen, groupProblems, GROUP_KEY, GROUP_OPEN_MAX, levelCounts } from "../src/model/groups.ts";
 import { health } from "../src/model/health.ts";
 import { cellKey, cellOperations, readMatrix } from "../src/model/matrix.ts";
 import { rowKey } from "../src/model/operation.ts";
 import { readStatus } from "../src/model/read.ts";
 import { arrange, FOLD_ABOVE, listRows, markedIndexes } from "../src/model/rows.ts";
-import { atScale, runningIndex, scaledName, status, withLane, withSink, without } from "./fixtures.mjs";
+import { atScale, MIXED, runningIndex, scaledName, status, withLane, withSink, without } from "./fixtures.mjs";
 
 const RED_LANE = scaledName(120);
 const DOWN = scaledName(42);
@@ -127,23 +127,126 @@ test("the filter keeps the rows whose name holds it, any case, and folds what st
   assert.deepEqual(names(hundred.open), [DOWN, RESTAGING, REBUILDING, BACKFILLING]);
   assert.equal(hundred.folded.length, 96);
   assert.equal(hundred.matching, 100);
-  assert.deepEqual(arrange(rows, "nothing like it"), { open: [], folded: [], matching: 0 });
+  assert.deepEqual(arrange(rows, "nothing like it"), { open: [], folded: [], matching: 0, hidden: 4 });
+});
+
+test("the filter matches a mixed-case name whatever the case typed", () => {
+  const rows = listed(troubled());
+  for (const typed of ["eu", "EU", "149-Eu"]) assert.deepEqual(names(arrange(rows, typed).open), [MIXED]);
+});
+
+test("the filter says how many rows needing a look it hides", () => {
+  const rows = listed(troubled());
+  assert.equal(arrange(rows, "").hidden, 0);
+  assert.equal(arrange(rows, "index-1").hidden, 3);
+  assert.equal(arrange(rows, "index-12").hidden, 3);
+  assert.equal(arrange(rows, "index-120").hidden, 3);
+  assert.equal(arrange(rows, "index-0").hidden, 1);
+});
+
+// --- a sink's own problems, and disabled indexes -----------------------------------------------
+
+/// `atScale` with a second sink, `audit`, maintaining the first ten indexes only.
+const twoSinks = (phase, quarantined = 0) => {
+  const s = atScale();
+  const ten = Array.from({ length: 10 }, (_, i) => scaledName(i));
+  s.sinks.audit = {
+    ...s.sinks.primary,
+    phase,
+    documents_quarantined: quarantined,
+    indexes: Object.fromEntries(ten.map((name) => [name, "seeded"])),
+    lanes: Object.fromEntries(ten.map((name) => [name, s.sinks.primary.lanes[name]])),
+  };
+  return s;
+};
+
+test("rows with a cell on a failed, quarantining or unknown sink stay open; the rest fold", () => {
+  for (const s of [twoSinks("failed"), twoSinks("live", 4), twoSinks("melting")]) {
+    const { open, folded } = arrange(listed(s), "");
+    assert.deepEqual(
+      names(open),
+      Array.from({ length: 10 }, (_, i) => scaledName(i)),
+    );
+    assert.ok(open.every((row) => row.standing === "busy"));
+    assert.equal(folded.length, 140);
+  }
+  assert.equal(arrange(listed(twoSinks("live")), "").folded.length, 150);
+});
+
+test("a disabled index folds with the settled rows", () => {
+  const s = atScale();
+  for (const name of [scaledName(10), scaledName(11)]) {
+    s.indexes[name] = "disabled";
+    delete s.ingest.indexes[name];
+    delete s.sinks.primary.indexes[name];
+    delete s.sinks.primary.lanes[name];
+  }
+  const { open, folded } = arrange(listed(s), "");
+  assert.deepEqual(open, []);
+  assert.equal(folded.length, 150);
 });
 
 // --- rows keep their identity while their data holds ----------------------------------------
 
 test("a row's signature holds across polls until its own data changes", () => {
   const before = listed(atScale());
-  const after = listed(atScale({ lanes: { [scaledName(5)]: { outstanding: 3 } } }));
+  const after = listed(atScale({ lanes: { [scaledName(5)]: { stall_seconds: 3 } } }));
   const changed = before.filter((row, i) => row.signature !== after[i].signature);
   assert.deepEqual(names(changed), [scaledName(5)]);
+});
+
+test("positions moving on every lane change no row's signature", () => {
+  const s = troubled();
+  const moved = structuredClone(s);
+  for (const lane of Object.values(moved.sinks.primary.lanes)) {
+    lane.applied_position = "0/9A0000";
+    lane.searchable_position = "0/9B0000";
+  }
+  const before = listed(s);
+  const after = listed(moved);
+  assert.notDeepEqual(before[0].cells[0].lane, after[0].cells[0].lane);
+  assert.deepEqual(
+    before.filter((row, i) => row.signature !== after[i].signature),
+    [],
+  );
+});
+
+test("what a row shows or decides with changes its signature", () => {
+  const signature = (lane) =>
+    listed(atScale({ lanes: { [scaledName(5)]: lane } })).find((row) => row.index === scaledName(5)).signature;
+  const base = signature({});
+  for (const lane of [
+    { health: "refused" },
+    { stall_seconds: 12 },
+    { reason: "why" },
+    { rebuilding: 1 },
+    { attaching: true },
+    { seed_blocked: true },
+  ]) {
+    assert.notEqual(signature(lane), base, JSON.stringify(lane));
+  }
+  assert.notEqual(signature({ health: "refused" }), signature({ health: "blocked" }));
+  const red = (patch) => {
+    const s = twoSinks("live");
+    const name = scaledName(5);
+    s.sinks.primary.lanes[name] = { ...s.sinks.primary.lanes[name], health: "refused", ...patch.lane };
+    Object.assign(s.sinks.audit, patch.audit);
+    if (patch.state) s.sinks.audit.indexes = { ...s.sinks.audit.indexes, [name]: patch.state };
+    const row = listed(s).find((r) => r.index === name);
+    assert.deepEqual([row.standing, row.reindexes], ["red", true]);
+    return row.signature;
+  };
+  for (const patch of [{ lane: { rebuilding: 1 } }, { lane: { attaching: true } }, { audit: { backfill: false } }]) {
+    assert.notEqual(red(patch), red({}), JSON.stringify(patch));
+  }
+  assert.notEqual(red({ state: "backfilling" }), red({}));
 });
 
 // --- problems grouped by kind ---------------------------------------------------------------
 
 test("a reindex of everything is one group of 150, folded", () => {
-  const lanes = Object.fromEntries(Array.from({ length: 150 }, (_, i) => [scaledName(i), { rebuilding: 1 }]));
-  const s = atScale({ lanes });
+  const s = atScale();
+  for (const lane of Object.values(s.sinks.primary.lanes)) lane.rebuilding = 1;
   const groups = groupProblems(health({ kind: "ok", status: s }, []).problems);
   assert.equal(groups.length, 1);
   const [group] = groups;
@@ -180,6 +283,20 @@ test(`a group of up to ${GROUP_OPEN_MAX} problems is listed open, a larger one f
   };
   assert.equal(group(GROUP_OPEN_MAX).open, true);
   assert.equal(group(GROUP_OPEN_MAX + 1).open, false);
+});
+
+test("a group the user didn't open or close follows its size as it grows; their choice stays", () => {
+  const group = (n) => {
+    const lanes = Object.fromEntries(Array.from({ length: n }, (_, i) => [scaledName(i), { attaching: true }]));
+    return groupProblems(health({ kind: "ok", status: atScale({ lanes }) }, []).problems)[0];
+  };
+  const small = group(2);
+  const large = group(150);
+  assert.equal(small.key, large.key);
+  assert.equal(groupIsOpen(null, small), true);
+  assert.equal(groupIsOpen(null, large), false);
+  assert.equal(groupIsOpen(true, large), true);
+  assert.equal(groupIsOpen(false, small), false);
 });
 
 test("problems that can repeat have a group title in every locale", () => {

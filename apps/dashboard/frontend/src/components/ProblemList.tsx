@@ -4,7 +4,7 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@flusso/ui/
 import { cn } from "@flusso/ui/cn";
 import { formatDuration, formatInstant } from "../format";
 import { useT } from "../i18n";
-import { groupProblems, type ProblemGroup } from "../model/groups";
+import { groupIsOpen, groupProblems, type ProblemGroup } from "../model/groups";
 import type { Problem } from "../model/health";
 import { summary } from "./summary";
 
@@ -43,11 +43,12 @@ export function ProblemList({ problems }: { problems: Problem[] }) {
 /// A group's title with its size, and its problems below it, open or folded.
 function Group({ group }: { group: ProblemGroup }) {
   const { t } = useT();
-  const [open, setOpen] = useState(group.open);
+  const [chosen, setChosen] = useState<boolean | null>(null);
+  const open = groupIsOpen(chosen, group);
   if (group.title === null) return null;
   const words = Object.fromEntries(Object.entries(group.title.words).map(([name, key]) => [name, t(key)]));
   return (
-    <Collapsible open={open} onOpenChange={setOpen}>
+    <Collapsible open={open} onOpenChange={setChosen}>
       <CollapsibleTrigger className="flex items-center gap-1 text-left font-medium">
         {open ? <ChevronDown aria-hidden className="size-4" /> : <ChevronRight aria-hidden className="size-4" />}
         {t(group.title.key, { ...group.title.vars, ...words })}

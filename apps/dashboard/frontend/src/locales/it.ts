@@ -107,7 +107,7 @@ export const it: Record<string, string> = {
   "header.errors": "Errori del motore",
   "header.lastError": "Ultimo errore del motore",
   "header.countRed": "{count, plural, one {# critico} other {# critici}}",
-  "header.countAmber": "{count, plural, one {# da controllare} other {# da controllare}}",
+  "header.countAmber": "{count, plural, one {# avviso} other {# avvisi}}",
 
   // problems
   "problems.title": "{count, plural, one {# problema} other {# problemi}}",
@@ -116,7 +116,7 @@ export const it: Record<string, string> = {
   "groups.indexDown": "{n} indici sono fermi; flusso li riavvia",
   "groups.sinkFailed": "{n} sink sono falliti; flusso li riavvia",
   "groups.quarantined": "Documenti in quarantena su {n} sink",
-  "groups.lane": "{n} coppie indice-sink: {health}",
+  "groups.lane": "{n} coppie indice-sink in stato «{health}»",
   "groups.scriptFailures": "Documenti di {n} indici non costruiti",
   "groups.laneAttaching": "{n} coppie indice-sink attendono di essere riattaccate",
   "groups.laneRebuilding": "{n} coppie indice-sink sono in ricostruzione",
@@ -163,8 +163,9 @@ export const it: Record<string, string> = {
   "matrix.filterPlaceholder": "Filtra per nome",
   "matrix.matching": "{count, plural, one {# indice corrisponde} other {# indici corrispondono}}",
   "matrix.noMatch": "Nessun indice corrisponde",
-  "matrix.folded":
-    "{count, plural, one {# indice popolato o solo live} other {# indici popolati o solo live}}, aperti su ogni sink",
+  "matrix.folded": "{count, plural, one {# indice a posto} other {# indici a posto}}",
+  "matrix.hiddenTroubled":
+    "{count, plural, one {# da controllare nascosto dal filtro} other {# da controllare nascosti dal filtro}}",
   "matrix.showFolded": "Mostra",
   "matrix.hideFolded": "Nascondi",
 

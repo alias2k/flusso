@@ -1,8 +1,9 @@
 // Reading a `/status` answer: the JSON becomes a `Status` only when every field the dashboard
 // reads has the shape flusso writes (absent where flusso omits it, null where it writes null), so
 // the health rules never meet a document they would throw on. A flusso older than
-// `sinks.<name>.backfill` and `lanes.<index>.seed_blocked` writes neither, and still reads. Anything else is a misfit naming
-// the first field out of shape (`""`: the answer isn't a JSON object at all).
+// `sinks.<name>.backfill` and `lanes.<index>.seed_blocked` writes neither, and still reads.
+// Anything else is a misfit naming the first field out of shape (`""`: the answer isn't a JSON
+// object at all).
 //
 //   const read = readStatus(await response.json());
 //   if ("misfit" in read) show(read.misfit); else use(read);

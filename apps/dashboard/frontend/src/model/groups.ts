@@ -39,7 +39,7 @@ export interface ProblemGroup {
   /// The group's title, `null` for a group of one (its problem's own summary stands).
   title: { key: string; vars: { n: number }; words: Record<string, string> } | null;
   problems: Problem[];
-  /// Whether the group is listed open at first.
+  /// Whether the group is listed open until the user opens or closes it.
   open: boolean;
 }
 
@@ -67,6 +67,12 @@ export function groupProblems(problems: readonly Problem[]): ProblemGroup[] {
       open: list.length <= GROUP_OPEN_MAX,
     };
   });
+}
+
+/// Whether `group` is shown open: as the user `chosen` (`null` until they open or close it), else
+/// by its size now, so a group that grows past `GROUP_OPEN_MAX` folds.
+export function groupIsOpen(chosen: boolean | null, group: ProblemGroup): boolean {
+  return chosen ?? group.open;
 }
 
 /// How many problems each level has.
