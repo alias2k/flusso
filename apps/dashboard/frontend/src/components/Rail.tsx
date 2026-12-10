@@ -13,8 +13,9 @@ import { HealthDot } from "./HealthDot";
 const THEME_KEY = "flusso-dashboard.theme";
 
 /// The rail: every configured instance with its health, and the page's theme and language. From
-/// `md` up it is a column left of the page; on a phone a bar above it (the title and the controls,
-/// then the instances in one row that scrolls sideways), so the page keeps the screen's width.
+/// `md` up it is a column left of the page; on a phone a bar above it (the title, then the
+/// instances in one row that scrolls sideways beside the controls), so the page keeps the screen's
+/// width. Both read in the order the elements come, so Tab follows what is seen.
 export function Rail({ monitor, names, selected }: { monitor: Monitor; names: string[]; selected: string }) {
   const { t } = useT();
   return (
@@ -22,13 +23,11 @@ export function Rail({ monitor, names, selected }: { monitor: Monitor; names: st
       aria-label={t("rail.instances")}
       className="flex shrink-0 flex-wrap items-center border-b border-border bg-card md:w-44 md:flex-col md:flex-nowrap md:items-stretch md:border-r md:border-b-0 lg:w-56"
     >
-      <div className="flex-1 px-4 py-3 text-sm font-semibold md:flex-none md:border-b md:border-border">
-        {t("app.title")}
-      </div>
+      <div className="w-full px-4 py-3 text-sm font-semibold md:border-b md:border-border">{t("app.title")}</div>
       <div className="hidden px-4 pt-3 pb-1 text-2xs tracking-caps-wide text-muted-foreground uppercase md:block">
         {t("rail.instances")}
       </div>
-      <ul className="order-last flex w-full gap-1 overflow-x-auto px-2 pb-2 md:order-none md:flex-1 md:flex-col md:gap-0 md:overflow-y-auto">
+      <ul className="flex min-w-0 flex-1 gap-1 overflow-x-auto px-2 py-2 md:flex-col md:gap-0 md:overflow-y-auto md:pt-0">
         {names.map((name) => (
           <RailItem key={name} monitor={monitor} name={name} current={name === selected} />
         ))}
