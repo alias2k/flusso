@@ -208,6 +208,16 @@ impl Proxy {
     }
 
     async fn forward(&self, name: &str, call: Call<'_>) -> Response {
+        // HAZARD: the URL builder drops a `.` or `..` segment instead of
+        // encoding it, so `indexes/../reindex` would reach `/indexes/reindex`,
+        // a flusso route the allow-list doesn't name.
+        if call
+            .path
+            .iter()
+            .any(|segment| matches!(*segment, "" | "." | ".."))
+        {
+            return unknown_route();
+        }
         let Some(instance) = self.instance(name) else {
             return error(
                 StatusCode::NOT_FOUND,
@@ -291,6 +301,10 @@ fn bad_gateway(instance: &str, reason: &str) -> Response {
 }
 
 async fn no_such_route() -> Response {
+    unknown_route()
+}
+
+fn unknown_route() -> Response {
     error(
         StatusCode::NOT_FOUND,
         json!({ "error": "no such dashboard route" }),

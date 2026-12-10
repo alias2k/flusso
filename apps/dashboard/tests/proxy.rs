@@ -430,6 +430,39 @@ async fn an_index_name_stays_one_path_segment() {
     assert_eq!(stub.last().path, "/indexes/a%2F..%2Fb/reindex");
 }
 
+/// Sends `path` as written on the request line, which an HTTP client would
+/// normalize first, and returns the status line.
+async fn raw_post(dashboard: &str, path: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let address = dashboard.trim_start_matches("http://");
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: {BASIC}\r\n\
+         Content-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).await.unwrap();
+    answer.lines().next().unwrap_or_default().to_owned()
+}
+
+#[tokio::test]
+async fn an_index_of_dots_never_reaches_flusso() {
+    let stub = Stub::start().await;
+    let dashboard = dashboard(&stub).await;
+
+    for index in ["..", "%2e%2e", "%2E%2e", ".", "%2E"] {
+        for operation in ["reindex", "reattach"] {
+            let path = format!("/api/instances/prod/indexes/{index}/{operation}");
+            let status = raw_post(&dashboard, &path).await;
+            assert!(status.contains(" 404 "), "{path}: {status}");
+        }
+    }
+
+    assert!(stub.received().is_empty(), "{:?}", stub.received());
+}
+
 #[tokio::test]
 async fn a_call_past_its_timeout_answers_502() {
     let stub = Stub::start().await;
