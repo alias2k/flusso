@@ -101,6 +101,25 @@ export function Matrix({ name, view }: { name: string; view: InstanceView }) {
       was?.returnTo === button ? null : { index, sink, anchor: { left, top, width, height }, returnTo: button },
     );
   }, []);
+  const closeMenu = useCallback(() => setMenu(null), []);
+  const shownMark = (key: string) => (done.has(key) ? undefined : marks.get(key));
+  const sending = (index: string) => (sink: string | null) =>
+    shownMark(sink === null ? rowKey(index) : cellKey(index, sink))?.kind === "sending";
+  const sectionsOf = (index: string, sink: string | null) => {
+    const row = rows.find((row) => row.index === index);
+    return row ? menuSections(row, sink, sending(index)) : [];
+  };
+  const menuShown = menu === null ? [] : sectionsOf(menu.index, menu.sink);
+  // A menu whose operations went away on a poll is closed for good, so it can't come back on its
+  // own when they return and take the focus from whatever has it then.
+  const menuGone = menu !== null && menuShown.length === 0;
+  useEffect(() => {
+    if (!menuGone) return;
+    const lost = document.activeElement === null || document.activeElement === document.body;
+    const back = menu?.returnTo;
+    if (lost && back?.isConnected) back.focus({ preventScroll: true });
+    setMenu(null);
+  }, [menuGone, menu]);
   if (!matrix) return null;
 
   const send = (target: Target) => {
@@ -111,13 +130,6 @@ export function Matrix({ name, view }: { name: string; view: InstanceView }) {
   };
   const { open, folded, matching, hidden } = arrange(rows, filter, sort);
   const sortBy = (key: SortKey) => setSort((was) => nextSort(was, key));
-  const shownMark = (key: string) => (done.has(key) ? undefined : marks.get(key));
-  const sending = (index: string) => (sink: string | null) =>
-    shownMark(sink === null ? rowKey(index) : cellKey(index, sink))?.kind === "sending";
-  const sectionsOf = (index: string, sink: string | null) => {
-    const row = rows.find((row) => row.index === index);
-    return row ? menuSections(row, sink, sending(index)) : [];
-  };
   const ask = (target: Target) => setDialog(signedIn ? { kind: "confirm", target } : { kind: "login", then: target });
   const onContextMenu = (event: MouseEvent<HTMLTableSectionElement>) => {
     if (!(event.target instanceof Element)) return;
@@ -134,7 +146,6 @@ export function Matrix({ name, view }: { name: string; view: InstanceView }) {
       returnTo: focused instanceof HTMLElement && focused !== document.body ? focused : null,
     });
   };
-  const menuShown = menu === null ? [] : sectionsOf(menu.index, menu.sink);
   const rowView = (row: ListedRow) => (
     <MatrixRow
       key={row.index}
@@ -194,7 +205,7 @@ export function Matrix({ name, view }: { name: string; view: InstanceView }) {
           </span>
         </div>
         <div
-          className={cn("overflow-x-auto", stale && "opacity-60")} // colours: state fade
+          className={cn("relative overflow-x-auto", stale && "opacity-60")} // colours: state fade
         >
           <table className="w-full border-collapse text-sm">
             <thead>
@@ -244,11 +255,16 @@ export function Matrix({ name, view }: { name: string; view: InstanceView }) {
           <RowMenu
             key={`${menu.index}/${menu.sink ?? ""}@${menu.anchor.left},${menu.anchor.top}`}
             sections={menuShown}
+            label={
+              menu.sink === null
+                ? t("matrix.rowMenu", { index: menu.index })
+                : t("matrix.cellMenu", { index: menu.index, sink: menu.sink })
+            }
             anchor={menu.anchor}
             returnTo={menu.returnTo}
             locked={!signedIn}
             onPick={ask}
-            onClose={() => setMenu(null)}
+            onClose={closeMenu}
           />
         )}
         {dialog?.kind === "login" && (
@@ -594,7 +610,8 @@ function Until({ at }: { at: string }) {
   return <>{t("allSinks.retryIn", { duration: formatDuration(left, lang, t) })}</>;
 }
 
-/// A `⋯` opening the row menu (`RowMenu`), disabled while its operation is being sent.
+/// A `⋯` opening the row menu (`RowMenu`), disabled while its operation is being sent. It renders
+/// closed; the open menu sets its `aria-expanded` and `aria-controls`.
 function MenuButton({ label, busy, onOpen }: { label: string; busy: boolean; onOpen: (button: HTMLElement) => void }) {
   return (
     <Button
@@ -602,6 +619,7 @@ function MenuButton({ label, busy, onOpen }: { label: string; busy: boolean; onO
       size="icon-xs"
       aria-label={label}
       aria-haspopup="menu"
+      aria-expanded={false}
       disabled={busy}
       onClick={(event) => onOpen(event.currentTarget)}
     >
