@@ -1,0 +1,127 @@
+# Default values for the flusso-dashboard chart.
+
+image:
+  # Docker Hub is the primary registry; ghcr.io/alias2k/flusso-dashboard is an equivalent mirror.
+  repository: alias2k/flusso-dashboard
+  # Defaults to the chart's appVersion when empty.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+# The dashboard keeps no state of its own (each browser keeps its charts'
+# window and its logins), so it can run more than one pod.
+replicaCount: 1
+
+# The port the dashboard listens on, on every interface in the pod.
+port: 8080
+
+# How the dashboard gets its configuration.
+#   create: true  → render `dashboard.toml` from `instances` (+ `caFile`) into a
+#                   ConfigMap and mount it at `mountPath`.
+#   create: false → mount `existingConfigMap` instead; it must hold a
+#                   `dashboard.toml` key. Its `listen` and `assets` are
+#                   ignored: the chart sets the port and the image's page.
+config:
+  create: true
+  existingConfigMap: ""
+  mountPath: /config
+  # The flusso instances the dashboard watches, in rail order. Each needs a
+  # unique `name` (the only part the page shows), the base URL of its public
+  # surface (`/status`, `/metrics`) and of its private one (`/indexes` and the
+  # operations; the page signs in to it per instance). The URLs are reached
+  # from the dashboard's pod, never from the browser.
+  instances:
+    - name: flusso
+      publicUrl: http://flusso:9464
+      privateUrl: http://flusso:9465
+
+# A private CA an `https://` instance is signed by. The certificates (PEM) are
+# read from `key` in the Secret `existingSecret`, mounted read-only, and
+# trusted beside the Mozilla roots. A missing or unreadable file stops the pod
+# at start. Only used with config.create; with existingConfigMap, mount the
+# Secret yourself (extraVolumes) and name it in your file's `ca_file`.
+caFile:
+  existingSecret: ""
+  key: ca.crt
+  mountPath: /etc/flusso-dashboard/ca
+
+# Extra plain environment variables, e.g. RUST_LOG.
+env:
+  RUST_LOG: info
+# Extra envFrom sources (ConfigMaps/Secrets).
+envFrom: []
+# Extra volumes and mounts, e.g. a CA bundle for an existingConfigMap.
+extraVolumes: []
+extraVolumeMounts: []
+
+service:
+  type: ClusterIP
+  port: 8080
+  annotations: {}
+
+# The page drives reindexes and reattaches (each needs the instance's
+# credentials, which the browser sends): restrict who reaches it here, with
+# your ingress controller's authentication.
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: flusso-dashboard.local
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+  #  - secretName: flusso-dashboard-tls
+  #    hosts:
+  #      - flusso-dashboard.local
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+# Probes hit GET /healthz, which answers 200 while the server runs and calls
+# no instance, so a flusso that is down never restarts the dashboard.
+livenessProbe:
+  httpGet:
+    path: /healthz
+    port: http
+  initialDelaySeconds: 2
+  periodSeconds: 10
+readinessProbe:
+  httpGet:
+    path: /healthz
+    port: http
+  initialDelaySeconds: 1
+  periodSeconds: 5
+
+resources:
+  requests:
+    cpu: 10m
+    memory: 32Mi
+  # limits:
+  #   memory: 128Mi
+
+podAnnotations: {}
+podLabels: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

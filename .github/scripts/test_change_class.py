@@ -197,6 +197,7 @@ class PathRules(unittest.TestCase):
         ("scripts", "deploy/**"): "deploy/helm/flusso/values.yaml",
         ("scripts", "dev/prometheus/**"): "dev/prometheus/prometheus.yml",
         ("alerts", "deploy/helm/flusso/**"): "deploy/helm/flusso/values.yaml",
+        ("alerts", "deploy/helm/flusso-dashboard/**"): "deploy/helm/flusso-dashboard/values.yaml",
         ("alerts", "dev/prometheus/**"): "dev/prometheus/rules/flusso.rules.yml",
     }
 

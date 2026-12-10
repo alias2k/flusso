@@ -208,6 +208,7 @@ NOTHING_RUST = (
     "dev/README.md",
     "dev/grafana/**",
     "dev/prometheus/**",  # the alerts job's
+    "dev/dashboard/**",  # the compose stack's dashboard config
     "dev/changes.sql",  # `just` recipes and the compose stack's init, no crate reads them
     "dev/load.sql",
     "dev/postgres/init/**",  # beyond RUST_READS
@@ -262,8 +263,8 @@ PATH_JOBS = {
         "deploy/**",
         "dev/prometheus/**",
     ),
-    # What the alerts job's check mounts: the chart and the dev Prometheus config.
-    "alerts": ("deploy/helm/flusso/**", "dev/prometheus/**"),
+    # What the alerts job's check mounts: the two charts and the dev Prometheus config.
+    "alerts": ("deploy/helm/flusso/**", "deploy/helm/flusso-dashboard/**", "dev/prometheus/**"),
 }
 
 # Jobs that run on an affected crate. A job that builds no tests follows normal and build
@@ -314,7 +315,7 @@ SKIPPED = {
     "other-platforms": "the CLI check on this platform",
     "manual": "the book build, its link check and the repo's deep links into it",
     "scripts": "the CI scripts' unit tests",
-    "alerts": "promtool over the alert rules, helm lint and the chart's rendered rules",
+    "alerts": "promtool over the alert rules, helm lint of both charts and the flusso chart's rendered rules",
     "scenarios": "the scenarios, the component benches and their history point",
 }
 JOBS = tuple(SKIPPED)

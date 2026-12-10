@@ -1,0 +1,25 @@
+{{- if .Values.config.create }}
+{{- if not .Values.config.instances }}
+{{- fail "config.instances needs at least one instance" }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "flusso-dashboard.configMapName" . }}
+  labels:
+    {{- include "flusso-dashboard.labels" . | nindent 4 }}
+data:
+  # `listen` and `assets` are left out: the chart sets the port and the image
+  # serves its own page (FLUSSO_DASHBOARD_LISTEN / FLUSSO_DASHBOARD_ASSETS).
+  dashboard.toml: |
+    {{- with .Values.caFile.existingSecret }}
+    ca_file = {{ printf "%s/%s" $.Values.caFile.mountPath $.Values.caFile.key | toJson }}
+    {{- end }}
+    {{- range .Values.config.instances }}
+
+    [[instance]]
+    name = {{ required "each config.instances entry needs a name" .name | toJson }}
+    public_url = {{ required "each config.instances entry needs a publicUrl" .publicUrl | toJson }}
+    private_url = {{ required "each config.instances entry needs a privateUrl" .privateUrl | toJson }}
+    {{- end }}
+{{- end }}

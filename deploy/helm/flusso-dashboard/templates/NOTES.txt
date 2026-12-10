@@ -1,0 +1,19 @@
+The flusso dashboard is watching {{ if .Values.config.create }}{{ len .Values.config.instances }} instance(s){{ else }}the instances in ConfigMap {{ .Values.config.existingConfigMap }}{{ end }}.
+
+{{- if .Values.ingress.enabled }}
+
+Open it through the ingress:
+{{- range .Values.ingress.hosts }}
+  http{{ if $.Values.ingress.tls }}s{{ end }}://{{ .host }}/
+{{- end }}
+{{- else }}
+
+Port-forward to open it locally:
+  kubectl --namespace {{ .Release.Namespace }} port-forward svc/{{ include "flusso-dashboard.fullname" . }} {{ .Values.service.port }}:{{ .Values.service.port }}
+  # then open http://localhost:{{ .Values.service.port }}/
+{{- end }}
+
+The page signs in to each instance's private surface for reindex and reattach:
+that surface must be reachable from this pod (the flusso chart binds it to
+localhost by default). The dashboard has no login of its own; restrict who
+reaches it at the ingress.
