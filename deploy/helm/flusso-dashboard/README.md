@@ -24,7 +24,9 @@ config:
       privateUrl: http://flusso-staging-private.staging.svc:9465
 ```
 
-The private surface must be reachable from the dashboard's pod for reindex and reattach. The `flusso` chart binds it to `127.0.0.1` in its pod unless you set `http.privateInCluster: true` and `service.private.enabled: true` there ([The private surface in the cluster](../flusso/README.md#the-private-surface-in-the-cluster)); it is then the Service `<release>-private` on port 9465, the default `privateUrl` for a release named `flusso`. Without it the dashboard only reads status.
+The private surface must be reachable from the dashboard's pod for reindex and reattach. The `flusso` chart binds it to `127.0.0.1` in its pod unless you set `http.privateInCluster: true` and `service.private.enabled: true` there ([The private surface in the cluster](../flusso/README.md#the-private-surface-in-the-cluster)); it is then the Service `<fullname>-private` on port 9465 (`<fullname>` is the release name when it contains `flusso`), the default `privateUrl` for a release named `flusso`. Without it the dashboard only reads status.
+
+That chart refuses `http.privateInCluster` until it sees an admin password other than the default `flusso`. Keep that password in a Secret named by its `secrets.existingSecret`, not in plain text in its values: the dashboard passes the browser's sign-in through, so whoever reaches the private Service with the password can reindex.
 
 ## A private CA
 

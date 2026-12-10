@@ -24,7 +24,13 @@ docker run --rm --entrypoint promtool -v "$P:/p:ro" \
 echo "== the chart, PrometheusRule on"
 docker run --rm -v "$CHART:/chart:ro" "$HELM" lint /chart --set prometheusRule.enabled=true
 docker run --rm -v "$CHART:/chart:ro" "$HELM" lint /chart \
-  --set http.privateInCluster=true --set service.private.enabled=true
+  --set http.privateInCluster=true --set service.private.enabled=true \
+  --set secrets.existingSecret=flusso-admin
+if docker run --rm -v "$CHART:/chart:ro" "$HELM" template flusso /chart \
+  --set http.privateInCluster=true >/dev/null 2>&1; then
+  echo "the chart exposed the private surface with no admin password" >&2
+  exit 1
+fi
 
 echo "== the chart's rendered rules"
 docker run --rm -v "$CHART:/chart:ro" "$HELM" \

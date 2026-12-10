@@ -7,6 +7,33 @@
 {{- if and .Values.service.private.enabled (not .Values.http.privateInCluster) }}
 {{- fail "service.private.enabled needs http.privateInCluster: the private surface is bound to 127.0.0.1 in the pod otherwise" }}
 {{- end }}
+{{- if .Values.http.privateInCluster }}
+{{- /* Kubernetes takes `env` over `envFrom`, and a later `envFrom` source over an earlier one: the chart's secret comes first, `.Values.envFrom` after it. A source whose contents the chart can't see is trusted. */ -}}
+{{- $env := .Values.env | default dict }}
+{{- $data := .Values.secrets.data | default dict }}
+{{- $seen := "" }}
+{{- $where := "" }}
+{{- if hasKey $env "FLUSSO_ADMIN_PASSWORD" }}
+{{- $seen = toString (get $env "FLUSSO_ADMIN_PASSWORD") }}
+{{- $where = "env.FLUSSO_ADMIN_PASSWORD" }}
+{{- else if or .Values.envFrom .Values.secrets.existingSecret }}
+{{- $seen = "trusted" }}
+{{- else if and .Values.secrets.create (hasKey $data "FLUSSO_ADMIN_PASSWORD") }}
+{{- $seen = toString (get $data "FLUSSO_ADMIN_PASSWORD") }}
+{{- $where = "secrets.data.FLUSSO_ADMIN_PASSWORD" }}
+{{- end }}
+{{- if eq $seen "" }}
+{{- if $where }}
+{{- fail (printf "http.privateInCluster needs an admin password: %s is empty" $where) }}
+{{- else if .Values.secrets.create }}
+{{- fail "http.privateInCluster needs an admin password: secrets.create is set but secrets.data has no FLUSSO_ADMIN_PASSWORD, so the private surface would answer to admin/flusso. Set it in secrets.existingSecret (recommended) or secrets.data" }}
+{{- else }}
+{{- fail "http.privateInCluster needs an admin password: none of secrets.existingSecret, secrets.create or env sets FLUSSO_ADMIN_PASSWORD, so the private surface would answer to admin/flusso. Put it in a Secret named by secrets.existingSecret (recommended)" }}
+{{- end }}
+{{- else if eq $seen "flusso" }}
+{{- fail (printf "http.privateInCluster needs an admin password other than the default: %s is \"flusso\"" $where) }}
+{{- end }}
+{{- end }}
 {{- $useConfig := or .Values.config.create .Values.config.existingConfigMap -}}
 apiVersion: apps/v1
 kind: Deployment

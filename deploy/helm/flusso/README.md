@@ -46,17 +46,29 @@ secrets:
 
 ## The private surface in the cluster
 
-The private surface (`/indexes`, reindex, reattach) listens on `127.0.0.1` in the pod, so only `kubectl port-forward` reaches it. To let the [flusso-dashboard chart](../flusso-dashboard/README.md) run reindex and reattach, set the admin password in `secrets`, then:
+The private surface (`/indexes`, reindex, reattach) listens on `127.0.0.1` in the pod, so only `kubectl port-forward` reaches it. To let the [flusso-dashboard chart](../flusso-dashboard/README.md) run reindex and reattach, put the admin password in a Secret you manage, then:
 
 ```yaml
 http:
   privateInCluster: true   # bind it to 0.0.0.0 in the pod
 service:
   private:
-    enabled: true          # Service `<release>-private` on port 9465
+    enabled: true          # Service `<fullname>-private` on port 9465
+secrets:
+  existingSecret: flusso-secrets   # holds FLUSSO_ADMIN_PASSWORD
 ```
 
-The chart refuses `service.private.enabled` without `http.privateInCluster`. The private Service is separate from the public one, so a NetworkPolicy can admit only the dashboard to it.
+`<fullname>` is the release name, with `-flusso` appended unless the release name already contains it (or `fullnameOverride`).
+
+The chart refuses `http.privateInCluster` until it knows the private surface won't answer to the default `admin`/`flusso`:
+
+- `env.FLUSSO_ADMIN_PASSWORD`, if set, decides (Kubernetes takes `env` over `envFrom`): empty or `flusso` is refused.
+- Otherwise a Secret the chart can't read is trusted: `secrets.existingSecret`, or any `envFrom` source. Make sure it holds `FLUSSO_ADMIN_PASSWORD`; the pod logs a warning when it runs on the default.
+- Otherwise `secrets.create` must carry `FLUSSO_ADMIN_PASSWORD` in `secrets.data`, not empty and not `flusso`.
+
+Prefer `secrets.existingSecret`: a password in `secrets.data` or `env` sits in plain text in your values file and in the release Helm stores.
+
+The chart also refuses `service.private.enabled` without `http.privateInCluster`. The private Service is separate from the public one, so a NetworkPolicy can admit only the dashboard to it.
 
 ## Stopping
 

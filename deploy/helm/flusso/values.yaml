@@ -87,7 +87,10 @@ http:
   privatePort: 9465
   # Bind the private surface to 0.0.0.0 in the pod instead of 127.0.0.1, so
   # something in the cluster (the flusso-dashboard chart) can reach it. Pair it
-  # with `service.private.enabled`, and set the admin password first.
+  # with `service.private.enabled`. The chart refuses it until it sees an admin
+  # password other than `flusso`: FLUSSO_ADMIN_PASSWORD in `env` or
+  # `secrets.data`, or a Secret it trusts unseen (`secrets.existingSecret`,
+  # recommended, or an `envFrom` source).
   privateInCluster: false
 
 # Secrets injected as environment variables (resolved by `{ env = "VAR" }`
@@ -114,8 +117,9 @@ service:
   annotations: {}
   # A second Service, `<fullname>-private`, on the private surface. Needs
   # `http.privateInCluster` (the chart fails otherwise). Kept apart from the
-  # public Service so a NetworkPolicy, an ingress or a ServiceMonitor that picks
-  # the public one never reaches the control routes.
+  # public Service so a NetworkPolicy or an ingress can treat the control routes
+  # on their own. The ServiceMonitor selects it too, by the same labels, but
+  # scrapes only a port named `http`, which this Service doesn't have.
   private:
     enabled: false
     type: ClusterIP
