@@ -354,7 +354,7 @@ const MatrixRow = memo(function MatrixRow({ instance, row, marks, onMenu }: RowP
         </td>
       ))}
       <td className={cn(CELL, "whitespace-nowrap tabular-nums")}>
-        {row.waiting ? <WaitingView waiting={row.waiting} /> : <Zero />}
+        {row.waiting ? <WaitingView waiting={row.waiting} /> : row.waitingReported ? <Zero /> : <NotReported />}
       </td>
       <td className={cn(CELL, "tabular-nums")}>
         {row.failures && row.failures.count > 0 ? <FailuresView failures={row.failures} /> : <Zero />}
@@ -379,7 +379,30 @@ const MatrixRow = memo(function MatrixRow({ instance, row, marks, onMenu }: RowP
 /// A muted `0`, where nothing waits or failed.
 function Zero() {
   const { lang } = useT();
-  return <span className="text-muted-foreground">{new Intl.NumberFormat(lang).format(0)}</span>;
+  return <span className="text-muted-foreground">{zeroIn(lang)}</span>;
+}
+
+const ZEROS = new Map<string, string>();
+
+/// `0` as `lang` writes it, formatted once per language.
+function zeroIn(lang: string): string {
+  let zero = ZEROS.get(lang);
+  if (zero === undefined) {
+    zero = new Intl.NumberFormat(lang).format(0);
+    ZEROS.set(lang, zero);
+  }
+  return zero;
+}
+
+/// A muted dash, where the instance doesn't say the figure (an older flusso).
+function NotReported() {
+  const { t } = useT();
+  return (
+    <span className="text-muted-foreground" title={t("matrix.notReported")}>
+      <span aria-hidden>–</span>
+      <span className="sr-only">{t("matrix.notReported")}</span>
+    </span>
+  );
 }
 
 function CellView({

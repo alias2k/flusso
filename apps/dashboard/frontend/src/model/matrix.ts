@@ -111,10 +111,14 @@ export interface Row {
   /// The index's state across sinks (`indexes` at the top level).
   state: string | null;
   tags: IngestTag[];
-  /// `null` while nothing has waited a whole second.
+  /// `null` while nothing has waited a whole second, or while the instance doesn't say.
   waiting: Waiting | null;
+  /// Whether the instance says what waits of the index: an older flusso, or an index with no
+  /// ingest entry, doesn't, and then "nothing waits" isn't known.
+  waitingReported: boolean;
   backfill: BackfillDetail | null;
-  /// `null` until a document of the index fails to build.
+  /// `null` until a document of the index fails to build: flusso lists only indexes with a
+  /// failure, so none listed is known to be none.
   failures: ScriptFailure | null;
 }
 
@@ -145,6 +149,7 @@ export function readMatrix(status: Status, series: readonly Sample[] = []): Matr
       state: status.indexes[index] ?? null,
       tags: ingest ? ingestTags(ingest) : [],
       waiting: ingest ? waiting(ingest) : null,
+      waitingReported: ingest?.backlog_seconds !== undefined,
       backfill: ingest ? backfillDetail(ingest) : null,
       failures: status.script_failures?.[index] ?? null,
     };

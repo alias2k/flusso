@@ -153,8 +153,8 @@ function signature(row: Row, standing: Standing, reindexes: boolean, cells: read
         : [lane.health, stall, lane.reason, lane.rebuilding, lane.attaching, lane.seed_blocked, lane.outstanding],
     ];
   });
-  const { state, tags, waiting, backfill, failures } = row;
-  return JSON.stringify([state, tags, waiting, backfill, failures, standing, reindexes, shown]);
+  const { state, tags, waiting, waitingReported, backfill, failures } = row;
+  return JSON.stringify([state, tags, waiting, waitingReported, backfill, failures, standing, reindexes, shown]);
 }
 
 function compare(a: ListedRow, b: ListedRow, sort: Sort): number {

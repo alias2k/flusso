@@ -155,6 +155,7 @@ export const en: Record<string, string> = {
   "matrix.perSecond": "{n}/s",
   "matrix.searchableGap": "Searchable gap",
   "matrix.notMaintained": "not on this sink",
+  "matrix.notReported": "Not reported by this flusso",
   "matrix.operations": "Operations",
   "matrix.rowMenu": "Operations on {index}",
   "matrix.cellMenu": "Operations on {index} on {sink}",

@@ -90,6 +90,18 @@ test("what waits shows once the oldest change has waited a whole second, in whol
   });
 });
 
+test("what waits is known only where the instance says it, so nothing waiting isn't told from unknown", () => {
+  const s = status();
+  s.ingest.indexes.orders = { ...runningIndex(), documents_waiting: 0, backlog_seconds: 0 };
+  s.ingest.indexes.users = { state: "running", last_error: { live: null, backfill: null }, backfill: null };
+  s.indexes.products = "seeded";
+  const rows = readMatrix(s).rows;
+  const of = (index) => rows.find((r) => r.index === index);
+  assert.deepEqual([of("orders").waiting, of("orders").waitingReported], [null, true]);
+  assert.deepEqual([of("users").waiting, of("users").waitingReported], [null, false]);
+  assert.deepEqual([of("products").waiting, of("products").waitingReported], [null, false]);
+});
+
 test("a backfill's detail: running, a retry with its due time, waiting for the index, or a word unknown", () => {
   const with_ = (backfill) => backfillDetail({ ...runningIndex(), backfill });
   assert.equal(with_(null), null);
