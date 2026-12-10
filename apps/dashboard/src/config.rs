@@ -57,7 +57,8 @@ use url::Url;
 pub const DEFAULT_LISTEN: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080);
 
 /// The folder of the built page when nothing names one: where the frontend's
-/// build writes it, beside the config file.
+/// build writes it, beside the config file, or in the working directory when
+/// there is none.
 pub const DEFAULT_ASSETS: &str = "dist";
 
 /// The name of the instance given by flag or environment when nothing names
@@ -123,7 +124,10 @@ pub struct Overrides {
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     /// The file could not be read.
-    #[error("reading the dashboard config {}", path.display())]
+    #[error(
+        "reading the dashboard config {} (FLUSSO_DASHBOARD_CONFIG, --config)",
+        path.display()
+    )]
     Read {
         /// The file.
         path: PathBuf,
@@ -136,13 +140,16 @@ pub enum ConfigError {
     Parse(#[source] toml::de::Error),
     /// No instance is given, and no file holds one.
     #[error(
-        "no flusso to watch: there is no config file at {} (FLUSSO_DASHBOARD_CONFIG, --config). \
+        "no flusso to watch: there is no config file at {}{} (FLUSSO_DASHBOARD_CONFIG, --config). \
          Write one, or set {PUBLIC_URL} and {PRIVATE_URL} to watch one flusso",
-        path.display()
+        path.display(),
+        if *folder { ", which is a folder" } else { "" }
     )]
     Unconfigured {
         /// Where the file was looked for.
         path: PathBuf,
+        /// Whether a folder is there instead.
+        folder: bool,
     },
     /// An instance is given, and there is a config file too.
     #[error(
@@ -192,16 +199,15 @@ pub enum ConfigError {
         #[source]
         source: url::ParseError,
     },
-    /// An instance URL parses but is not a plain HTTP base.
-    #[error("{}{key} {url:?} {problem}", in_instance(instance.as_deref()))]
+    /// An instance URL parses but is not a plain HTTP base. The URL itself is
+    /// left out: it may hold a password, and the error is logged.
+    #[error("{}{key} {problem}", in_instance(instance.as_deref()))]
     UnsupportedUrl {
         /// The file's instance, or `None` for the given one.
         instance: Option<String>,
         /// `public_url` or `private_url`, or the given one's flag and
         /// variable.
         key: &'static str,
-        /// The URL as written.
-        url: String,
         /// What is wrong with it.
         problem: &'static str,
     },
@@ -289,6 +295,7 @@ impl Config {
             }),
             (None, false) => Err(ConfigError::Unconfigured {
                 path: path.to_owned(),
+                folder: path.is_dir(),
             }),
         }
     }
@@ -365,7 +372,14 @@ impl Config {
 fn holds_file(path: &Path) -> Result<bool, ConfigError> {
     match std::fs::metadata(path) {
         Ok(found) => Ok(!found.is_dir()),
-        Err(failure) if failure.kind() == ErrorKind::NotFound => Ok(false),
+        Err(failure)
+            if matches!(
+                failure.kind(),
+                ErrorKind::NotFound | ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(false)
+        }
         Err(source) => Err(ConfigError::Read {
             path: path.to_owned(),
             source,
@@ -378,7 +392,6 @@ fn base_url(instance: Option<&str>, key: &'static str, written: &str) -> Result<
     let unsupported = |problem| ConfigError::UnsupportedUrl {
         instance: instance.map(str::to_owned),
         key,
-        url: written.to_owned(),
         problem,
     };
     let url = Url::parse(written).map_err(|source| ConfigError::InvalidUrl {

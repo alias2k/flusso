@@ -43,12 +43,12 @@ pub(crate) struct Args {
 
     /// The public address of the one flusso to watch, in place of a config
     /// file. Needs `--private-url` too.
-    #[arg(long, env = "FLUSSO_DASHBOARD_PUBLIC_URL")]
+    #[arg(long, env = "FLUSSO_DASHBOARD_PUBLIC_URL", hide_env_values = true)]
     public_url: Option<String>,
 
     /// The private address of the one flusso to watch, in place of a config
     /// file. Needs `--public-url` too.
-    #[arg(long, env = "FLUSSO_DASHBOARD_PRIVATE_URL")]
+    #[arg(long, env = "FLUSSO_DASHBOARD_PRIVATE_URL", hide_env_values = true)]
     private_url: Option<String>,
 
     /// The name shown for the one flusso to watch [default: flusso].

@@ -244,6 +244,18 @@ fn a_folder_at_the_config_path_is_no_config_file() {
 }
 
 #[test]
+fn a_config_path_through_a_file_is_no_config_file_and_one_that_cant_be_read_stops_the_start() {
+    let both = || given(Some(PUBLIC), Some(PRIVATE), None);
+    let too_long = PathBuf::from("a".repeat(5000));
+
+    assert!(load(&a_file().join("dashboard.toml"), both()).is_ok());
+    assert!(matches!(
+        load(&too_long, both()),
+        Err(ConfigError::Read { .. })
+    ));
+}
+
+#[test]
 fn no_url_and_no_file_is_refused_naming_both_ways() {
     let failure = load(&no_file(), GivenInstance::default()).expect_err("nothing given");
 
@@ -277,6 +289,7 @@ fn a_given_url_that_is_not_a_plain_http_base_is_refused_naming_its_variable() {
         for (loaded, variable) in [(public, PUBLIC_URL), (private, PRIVATE_URL)] {
             let text = loaded.expect_err("a bad URL").to_string();
             assert!(text.starts_with(variable), "{text}");
+            assert!(!text.contains("secret"), "a password in: {text}");
         }
     }
 }
