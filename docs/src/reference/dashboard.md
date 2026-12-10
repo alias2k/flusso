@@ -103,10 +103,25 @@ The problem list groups repeats (150 lanes being rebuilt are one line) and puts 
 
 ## The sinks × indexes matrix
 
-One row per index, one column per sink. A column's header shows the sink's phase, changes in flight, write rate, and how far its searchable position trails its applied one. A cell shows the sink's [index state](http.md#index-states) and its lane's health when the lane isn't `open`.
+The page ends with one card per sink, then the matrix: one row per index; a column per sink, then **Waiting**, **Failed docs** and **All sinks**.
 
-- **Row order.** Red rows first, then amber (a problem naming the index), then busy rows (backfilling, rebuilding, an operation pending, a sink with a problem of its own), then settled rows (seeded or live only with every lane `open`, or disabled). By name within each.
+**Sink cards** show the sink's phase (`sinks.<name>.phase`), with a dot when it isn't `live`: red for `failed` or `stopped`, amber otherwise. Beside it: changes in flight, the write rate over the last 30 s, and how far its searchable position trails its applied one.
+
+**Columns:**
+
+| Column | Shows | From |
+| --- | --- | --- |
+| Index | The name and its menu. A tag after the name when the ingest side is unusual, none otherwise: `down` (hover: the last live failure and the live restarts), `exempt` or `frozen`, `held: budget` or `held: lane`, `not working` (left out when `down`). | `ingest.indexes.<index>`: `state`, `last_error.live`, `restarts.live`, `exemption`, `held_by`, `working` |
+| One per sink | The sink's [index state](http.md#index-states) and its menu; `N queued` while the lane holds items not written yet; the lane's health when it isn't `open`, with its stall and reason. | `sinks.<name>.indexes.<index>`, `sinks.<name>.lanes.<index>`: `outstanding`, `health`, `stall_seconds`, `reason` |
+| Waiting | Documents not yet built and how long the oldest change has waited, e.g. `1,204 · 12s`. Blank until the oldest change has waited a whole second: under steady writes documents wait a few milliseconds, which would flicker. | `ingest.indexes.<index>`: `documents_waiting`, `backlog_seconds` |
+| Failed docs | Documents that failed to build (hover: the last one's id, field, message and time). Blank at 0. | `script_failures.<index>` |
+| All sinks | The index's state across sinks. A backfill adds `· retry in 30s` (`retry due` once past), or `· waits for the index`. | `indexes.<index>`, `ingest.indexes.<index>.backfill`: `state`, `retry_at` |
+
+`seeded`, `live only` and `disabled` are muted; `unseeded` and `detached` show at warning strength; every other state at full strength, so what isn't settled stands out. A flusso that doesn't send a field shows nothing for it.
+
+- **Row order.** Red rows first, then amber (a problem naming the index), then busy rows (backfilling, rebuilding, an operation pending, a sink with a problem of its own, an ingest tag, something in Waiting), then settled rows (seeded or live only with every lane `open`, or disabled). By name within each.
 - **Folding.** Past 10 matching rows, the settled ones fold behind one line, when at least two would. The name filter counts the red and amber rows it hides.
+- **Sorting.** A click on Index, Waiting or Failed docs sorts every matching row by it: names A to Z first, numbers largest first; a second click reverses, a third goes back to the default order. Waiting sorts by documents, then by seconds. Ties go by name. While a sort is on, nothing folds.
 - **Reindex** is offered on every lane of a sink that can backfill, except where flusso would [skip it](http.md#a-reindex-that-is-skipped): a rebuild starting, running on an open lane, or parked on its seed (`seed_blocked`). A row's menu reindexes on every sink.
 - **Reattach** is offered only on a `detached` lane of a sink with `backfill = false` (`sinks.<name>.backfill`), not already attaching. It always sends `accept_gap=true`, after a confirmation naming the gap.
 - **A requested mark** stays on the cell until `/status` shows the operation's end: the lane `open` again and the index seeded (live only, after a reattach).

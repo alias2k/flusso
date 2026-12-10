@@ -78,22 +78,23 @@ export interface IndexFailure {
   at: string;
 }
 
-/// `ingest.indexes.<index>`: what the ingest side knows of one enabled index.
+/// `ingest.indexes.<index>`: what the ingest side knows of one enabled index. The optional fields
+/// are absent from an older flusso.
 export interface IndexIngest {
-  documents_waiting: number;
-  backlog_seconds: number;
+  documents_waiting?: number;
+  backlog_seconds?: number;
   state: "running" | "down";
   down_since?: string;
   last_error: { live: IndexFailure | null; backfill: IndexFailure | null };
-  restarts: { live: number; backfill: number };
-  exemption: "none" | "exempt" | "frozen";
+  restarts?: { live: number; backfill: number };
+  exemption?: "none" | "exempt" | "frozen";
   exemption_since?: string;
-  working: boolean;
-  held_by: "budget" | "lane" | null;
+  working?: boolean;
+  held_by?: "budget" | "lane" | null;
   held_sinks?: string[];
   held_since?: string;
   backfill: { state: "walking" | "retrying" | "waiting"; sinks?: string[]; retry_at?: string } | null;
-  pacing_reader: boolean;
+  pacing_reader?: boolean;
 }
 
 /// What holds the replication slot back the most: a lane, or (`sink: null`) an index's backlog.

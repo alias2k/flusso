@@ -1,4 +1,4 @@
-import { ChevronDown, ChevronRight, Lock, MoreHorizontal, X } from "lucide-react";
+import { ArrowDown, ArrowUp, ChevronDown, ChevronRight, Lock, MoreHorizontal, X } from "lucide-react";
 import { memo, useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Button } from "@flusso/ui/components/button";
 import { Input } from "@flusso/ui/components/input";
@@ -8,8 +8,9 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@flusso/ui/components/dropdown-menu";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@flusso/ui/components/tooltip";
 import { cn } from "@flusso/ui/cn";
-import { formatBytes, formatDuration } from "../format";
+import { formatDuration, formatInstant } from "../format";
 import { useT } from "../i18n";
 import type { InstanceView } from "../monitor";
 import { LEVEL_KEY } from "../model/health";
@@ -19,25 +20,32 @@ import {
   laneShown,
   laneTroubled,
   readMatrix,
+  settledWord,
   stateShown,
+  warningWord,
+  type BackfillDetail,
   type Cell,
-  type Column,
+  type IngestTag,
   type Operation,
-  type Word,
+  type Waiting,
 } from "../model/matrix";
 import { requestDone, rowKey, type Mark, type Target } from "../model/operation";
-import { arrange, listRows, markedIndexes, type ListedRow } from "../model/rows";
+import { arrange, listRows, markedIndexes, nextSort, type ListedRow, type Sort, type SortKey } from "../model/rows";
+import type { ScriptFailure } from "../model/status";
 import { operations, sessions, useMarks, useSession } from "../operations";
 import { HealthDot } from "./HealthDot";
 import { ConfirmDialog, LoginDialog } from "./OperationDialogs";
+import { SinkCards } from "./SinkCards";
+import { WordText } from "./WordText";
 
 type Dialog = { kind: "login"; then: Target | null } | { kind: "confirm"; target: Target } | null;
 
-/// The sinks × indexes matrix of one instance: what each sink found of each index, its lane when
-/// it isn't written as usual, and the reindex and reattach operations behind a per-instance login.
-/// Viewing needs no login; while signed out the operations are shown locked and open the login.
-/// Rows needing a look come first; with many indexes the settled ones fold behind one line
-/// (`model/rows.ts`), and a name filter narrows the rows.
+/// The sink cards, then the sinks × indexes matrix of one instance: what each sink found of each
+/// index, its lane when it isn't written as usual, what waits and failed on the ingest side, the
+/// index's state across sinks, and the reindex and reattach operations behind a per-instance
+/// login. Viewing needs no login; while signed out the operations are shown locked and open the
+/// login. Rows needing a look come first; with many indexes the settled ones fold behind one line
+/// (`model/rows.ts`), a name filter narrows the rows, and a click on a sortable header sorts them.
 export function Matrix({ name, view }: { name: string; view: InstanceView }) {
   const { t } = useT();
   const session = useSession(name);
@@ -45,6 +53,7 @@ export function Matrix({ name, view }: { name: string; view: InstanceView }) {
   const [dialog, setDialog] = useState<Dialog>(null);
   const [filter, setFilter] = useState("");
   const [unfolded, setUnfolded] = useState(false);
+  const [sort, setSort] = useState<Sort | null>(null);
 
   const samples = view.window.samples();
   const last = samples[samples.length - 1];
@@ -77,7 +86,8 @@ export function Matrix({ name, view }: { name: string; view: InstanceView }) {
       if (answer.kind === "signedOut") setDialog({ kind: "login", then: target });
     });
   };
-  const { open, folded, matching, hidden } = arrange(rows, filter);
+  const { open, folded, matching, hidden } = arrange(rows, filter, sort);
+  const sortBy = (key: SortKey) => setSort((was) => nextSort(was, key));
   const shownMark = (key: string) => (done.has(key) ? undefined : marks.get(key));
   const rowView = (row: ListedRow) => (
     <MatrixRow
@@ -94,107 +104,152 @@ export function Matrix({ name, view }: { name: string; view: InstanceView }) {
   );
 
   return (
-    <section aria-labelledby="matrix-title" className="rounded-lg border border-border bg-card p-4">
-      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-        <h2 id="matrix-title" className="text-sm font-semibold">
-          {t("matrix.title")}
-        </h2>
-        <div className="flex items-center gap-2 text-xs text-muted-foreground">
-          {signedIn ? (
-            <>
-              <span>{t("login.signedInAs", { user: session.user })}</span>
-              <Button variant="ghost" size="xs" onClick={() => sessions.signOut(name)}>
-                {t("login.signOut")}
+    <>
+      <SinkCards columns={matrix.columns} />
+      <section aria-labelledby="matrix-title" className="rounded-lg border border-border bg-card p-4">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <h2 id="matrix-title" className="text-sm font-semibold">
+            {t("matrix.title")}
+          </h2>
+          <div className="flex items-center gap-2 text-xs text-muted-foreground">
+            {signedIn ? (
+              <>
+                <span>{t("login.signedInAs", { user: session.user })}</span>
+                <Button variant="ghost" size="xs" onClick={() => sessions.signOut(name)}>
+                  {t("login.signOut")}
+                </Button>
+              </>
+            ) : (
+              <Button variant="secondary" size="xs" onClick={() => setDialog({ kind: "login", then: null })}>
+                <Lock aria-hidden />
+                {t("login.signIn")}
               </Button>
-            </>
-          ) : (
-            <Button variant="secondary" size="xs" onClick={() => setDialog({ kind: "login", then: null })}>
-              <Lock aria-hidden />
-              {t("login.signIn")}
-            </Button>
-          )}
-        </div>
-      </div>
-      <div className="mb-3 flex flex-wrap items-center gap-2">
-        <Input
-          type="search"
-          value={filter}
-          onChange={(event) => setFilter(event.target.value)}
-          aria-label={t("matrix.filter")}
-          placeholder={t("matrix.filterPlaceholder")}
-          className="max-w-xs"
-        />
-        <span role="status" className="text-xs text-muted-foreground">
-          {filter.trim() === "" ? "" : matching === 0 ? t("matrix.noMatch") : t("matrix.matching", { count: matching })}
-          {hidden > 0 && <span className="ml-2 text-warn">{t("matrix.hiddenTroubled", { count: hidden })}</span>}
-        </span>
-      </div>
-      <div className={cn("overflow-x-auto", stale && "opacity-60")}>
-        <table className="w-full border-collapse text-sm">
-          <thead>
-            <tr>
-              <th scope="col" className="border-b border-border p-2 text-left align-bottom">
-                <span className="text-2xs tracking-caps text-muted-foreground uppercase">{t("matrix.index")}</span>
-              </th>
-              {matrix.columns.map((column) => (
-                <ColumnHeader key={column.sink} column={column} />
-              ))}
-            </tr>
-          </thead>
-          <tbody>
-            {open.map(rowView)}
-            {folded.length > 0 && (
-              <tr>
-                <td colSpan={matrix.columns.length + 1} className="border-b border-border p-2">
-                  <Button
-                    variant="ghost"
-                    size="xs"
-                    aria-expanded={unfolded}
-                    onClick={() => setUnfolded((was) => !was)}
-                    className="text-muted-foreground"
-                  >
-                    {unfolded ? <ChevronDown aria-hidden /> : <ChevronRight aria-hidden />}
-                    {t("matrix.folded", { count: folded.length })}
-                    <span className="text-foreground">
-                      {unfolded ? t("matrix.hideFolded") : t("matrix.showFolded")}
-                    </span>
-                  </Button>
-                </td>
-              </tr>
             )}
-            {unfolded && folded.map(rowView)}
-          </tbody>
-        </table>
-      </div>
-      {dialog?.kind === "login" && (
-        <LoginDialog
-          instance={name}
-          onClose={() => setDialog(null)}
-          onSignedIn={() => setDialog(dialog.then ? { kind: "confirm", target: dialog.then } : null)}
-        />
-      )}
-      {dialog?.kind === "confirm" && (
-        <ConfirmDialog
-          target={dialog.target}
-          sinks={
-            dialog.target.sink === null
-              ? matrix.columns
-                  .map((c) => c.sink)
-                  .filter((sink) =>
-                    cellOperations(matrix.cells.get(cellKey(dialog.target.index, sink))).includes("reindex"),
-                  )
-              : [dialog.target.sink]
-          }
-          cell={
-            dialog.target.sink === null
-              ? null
-              : (matrix.cells.get(cellKey(dialog.target.index, dialog.target.sink)) ?? null)
-          }
-          onCancel={() => setDialog(null)}
-          onConfirm={() => send(dialog.target)}
-        />
-      )}
-    </section>
+          </div>
+        </div>
+        <div className="mb-3 flex flex-wrap items-center gap-2">
+          <Input
+            type="search"
+            value={filter}
+            onChange={(event) => setFilter(event.target.value)}
+            aria-label={t("matrix.filter")}
+            placeholder={t("matrix.filterPlaceholder")}
+            className="max-w-xs"
+          />
+          <span role="status" className="text-xs text-muted-foreground">
+            {filter.trim() === ""
+              ? ""
+              : matching === 0
+                ? t("matrix.noMatch")
+                : t("matrix.matching", { count: matching })}
+            {hidden > 0 && <span className="ml-2 text-warn">{t("matrix.hiddenTroubled", { count: hidden })}</span>}
+          </span>
+        </div>
+        <div className={cn("overflow-x-auto", stale && "opacity-60")}>
+          <table className="w-full border-collapse text-sm">
+            <thead>
+              <tr>
+                <SortHeader label={t("matrix.index")} sortKey="index" sort={sort} onSort={sortBy} />
+                {matrix.columns.map(({ sink }) => (
+                  <th key={sink} scope="col" className={HEADER}>
+                    <span className={CAPS}>{sink}</span>
+                  </th>
+                ))}
+                <SortHeader label={t("matrix.waiting")} sortKey="waiting" sort={sort} onSort={sortBy} />
+                <SortHeader label={t("matrix.failedDocs")} sortKey="failures" sort={sort} onSort={sortBy} />
+                <th scope="col" className={HEADER}>
+                  <span className={CAPS}>{t("matrix.allSinks")}</span>
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {open.map(rowView)}
+              {folded.length > 0 && (
+                <tr>
+                  <td colSpan={matrix.columns.length + 4} className="border-b border-border px-2 py-1">
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      aria-expanded={unfolded}
+                      onClick={() => setUnfolded((was) => !was)}
+                      className="text-muted-foreground"
+                    >
+                      {unfolded ? <ChevronDown aria-hidden /> : <ChevronRight aria-hidden />}
+                      {t("matrix.folded", { count: folded.length })}
+                      <span className="text-foreground">
+                        {unfolded ? t("matrix.hideFolded") : t("matrix.showFolded")}
+                      </span>
+                    </Button>
+                  </td>
+                </tr>
+              )}
+              {unfolded && folded.map(rowView)}
+            </tbody>
+          </table>
+        </div>
+        {dialog?.kind === "login" && (
+          <LoginDialog
+            instance={name}
+            onClose={() => setDialog(null)}
+            onSignedIn={() => setDialog(dialog.then ? { kind: "confirm", target: dialog.then } : null)}
+          />
+        )}
+        {dialog?.kind === "confirm" && (
+          <ConfirmDialog
+            target={dialog.target}
+            sinks={
+              dialog.target.sink === null
+                ? matrix.columns
+                    .map((c) => c.sink)
+                    .filter((sink) =>
+                      cellOperations(matrix.cells.get(cellKey(dialog.target.index, sink))).includes("reindex"),
+                    )
+                : [dialog.target.sink]
+            }
+            cell={
+              dialog.target.sink === null
+                ? null
+                : (matrix.cells.get(cellKey(dialog.target.index, dialog.target.sink)) ?? null)
+            }
+            onCancel={() => setDialog(null)}
+            onConfirm={() => send(dialog.target)}
+          />
+        )}
+      </section>
+    </>
+  );
+}
+
+const CAPS = "text-2xs tracking-caps text-muted-foreground uppercase";
+const HEADER = "border-b border-border px-2 py-1 text-left font-normal whitespace-nowrap";
+const CELL = "border-b border-border px-2 py-1 leading-6";
+
+/// A header the rows can be sorted by: a click moves through its directions and back to the
+/// default order (`nextSort`).
+function SortHeader({
+  label,
+  sortKey,
+  sort,
+  onSort,
+}: {
+  label: string;
+  sortKey: SortKey;
+  sort: Sort | null;
+  onSort: (key: SortKey) => void;
+}) {
+  const dir = sort?.by === sortKey ? sort.dir : null;
+  return (
+    <th scope="col" aria-sort={dir === "asc" ? "ascending" : dir === "desc" ? "descending" : "none"} className={HEADER}>
+      <button
+        type="button"
+        onClick={() => onSort(sortKey)}
+        className={cn(CAPS, "inline-flex items-center gap-1 hover:text-foreground", dir && "text-foreground")}
+      >
+        {label}
+        {dir === "asc" && <ArrowUp aria-hidden className="size-3" />}
+        {dir === "desc" && <ArrowDown aria-hidden className="size-3" />}
+      </button>
+    </th>
   );
 }
 
@@ -215,8 +270,8 @@ const MatrixRow = memo(
     const flagged = row.standing === "red" || row.standing === "amber" ? row.standing : null;
     return (
       <tr className="align-top">
-        <th scope="row" className="border-b border-border p-2 text-left font-normal">
-          <div className="flex items-center gap-1">
+        <th scope="row" className={cn(CELL, "text-left font-normal")}>
+          <div className="flex items-center gap-1 whitespace-nowrap">
             {flagged && (
               <>
                 <HealthDot level={flagged} />
@@ -234,12 +289,14 @@ const MatrixRow = memo(
                 onPick={() => onAsk({ op: "reindex", index: row.index, sink: null })}
               />
             )}
+            {row.tags.map((tag) => (
+              <TagView key={tag.kind} tag={tag} />
+            ))}
           </div>
-          {row.state !== null && <WordText word={stateShown(row.state)} className="text-xs" />}
           <MarkLine instance={instance} markKey={rowKey(row.index)} mark={rowMark ?? undefined} />
         </th>
         {row.cells.map((cell, i) => (
-          <td key={cell?.sink ?? i} className="border-b border-border p-2">
+          <td key={cell?.sink ?? i} className={CELL}>
             {cell && (
               <CellView
                 instance={instance}
@@ -251,6 +308,14 @@ const MatrixRow = memo(
             )}
           </td>
         ))}
+        <td className={cn(CELL, "whitespace-nowrap tabular-nums")}>
+          {row.waiting && <WaitingView waiting={row.waiting} />}
+        </td>
+        <td className={cn(CELL, "tabular-nums")}>{row.failures && <FailuresView failures={row.failures} />}</td>
+        <td className={cn(CELL, "whitespace-nowrap")}>
+          {row.state !== null && <StateWord state={row.state} />}
+          {row.backfill && <BackfillView detail={row.backfill} />}
+        </td>
       </tr>
     );
   },
@@ -262,37 +327,6 @@ const MatrixRow = memo(
     a.marks.length === b.marks.length &&
     a.marks.every((mark, i) => mark === b.marks[i]),
 );
-
-function ColumnHeader({ column }: { column: Column }) {
-  const { t, lang } = useT();
-  const rate = column.committedPerSecond;
-  return (
-    <th scope="col" className="border-b border-border p-2 text-left align-bottom font-normal">
-      <div className="font-medium">{column.sink}</div>
-      <WordText word={column.phase} className="text-xs" />
-      <dl className="mt-1 flex flex-col text-xs text-muted-foreground">
-        <Figure label={t("matrix.inFlight")}>{new Intl.NumberFormat(lang).format(column.inFlight)}</Figure>
-        <Figure label={t("matrix.committed")}>
-          {rate === null
-            ? t("header.none")
-            : t("matrix.perSecond", { n: new Intl.NumberFormat(lang, { maximumFractionDigits: 1 }).format(rate) })}
-        </Figure>
-        <Figure label={t("matrix.searchableGap")}>
-          {column.searchableGapBytes === null ? t("header.none") : formatBytes(column.searchableGapBytes, lang, t)}
-        </Figure>
-      </dl>
-    </th>
-  );
-}
-
-function Figure({ label, children }: { label: string; children: ReactNode }) {
-  return (
-    <div className="flex justify-between gap-2">
-      <dt>{label}</dt>
-      <dd className="text-foreground">{children}</dd>
-    </div>
-  );
-}
 
 function CellView({
   instance,
@@ -311,10 +345,11 @@ function CellView({
   if (cell.state === null) return <span className="text-muted-foreground">{t("matrix.notMaintained")}</span>;
   const offered = cellOperations(cell);
   const lane = laneTroubled(cell.lane) ? cell.lane : null;
+  const queued = cell.lane?.outstanding ?? 0;
   return (
-    <div className="flex min-w-40 flex-col gap-0.5">
-      <div className="flex items-center gap-1">
-        <WordText word={stateShown(cell.state)} />
+    <div className="flex flex-col">
+      <div className="flex items-center gap-1 whitespace-nowrap">
+        <StateWord state={cell.state} />
         {offered.length > 0 && (
           <OperationMenu
             label={t("matrix.cellMenu", { index: cell.index, sink: cell.sink })}
@@ -324,6 +359,11 @@ function CellView({
             everySink={false}
             onPick={onPick}
           />
+        )}
+        {queued > 0 && (
+          <span className="text-xs text-muted-foreground tabular-nums">
+            {t("matrix.queued", { n: new Intl.NumberFormat(lang).format(queued) })}
+          </span>
         )}
       </div>
       {lane && (
@@ -340,7 +380,7 @@ function CellView({
             </span>
           )}
           {lane.reason !== undefined && (
-            <p className="line-clamp-2 break-words text-muted-foreground" title={lane.reason}>
+            <p className="line-clamp-2 max-w-64 break-words text-muted-foreground" title={lane.reason}>
               {lane.reason}
             </p>
           )}
@@ -351,15 +391,132 @@ function CellView({
   );
 }
 
-/// A state word, translated, or raw beside a translated "unknown".
-function WordText({ word, className }: { word: Word; className?: string }) {
-  const { t } = useT();
-  if ("key" in word) return <span className={className}>{t(word.key)}</span>;
+/// A state word muted when settled (`settledWord`), at warning strength when it leaves the sink
+/// without the index, at full strength otherwise, so what isn't settled stands out.
+function StateWord({ state }: { state: string }) {
   return (
-    <span className={className}>
-      <code>{word.unknown}</code> <span className="text-warn">({t("header.unknown")})</span>
-    </span>
+    <WordText
+      word={stateShown(state)}
+      className={settledWord(state) ? "text-muted-foreground" : warningWord(state) ? "text-warn" : undefined}
+    />
   );
+}
+
+const TAG = "rounded bg-muted px-1 text-2xs text-muted-foreground";
+
+/// An ingest tag after the index name; `down` names its last live failure and restarts on hover.
+function TagView({ tag }: { tag: IngestTag }) {
+  const { t, lang } = useT();
+  switch (tag.kind) {
+    case "exemption":
+      return <WordText word={tag.word} className={TAG} />;
+    case "held":
+      return (
+        <span className={TAG}>
+          {tag.by === "budget"
+            ? t("ingest.heldBudget")
+            : tag.by === "lane"
+              ? t("ingest.heldLane")
+              : t("ingest.held", { by: tag.by })}
+        </span>
+      );
+    case "notWorking":
+      return <span className={TAG}>{t("ingest.notWorking")}</span>;
+    case "down":
+      return (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <button type="button" className={cn(TAG, "cursor-help")}>
+              {t("ingest.down")}
+            </button>
+          </TooltipTrigger>
+          <TooltipContent className="max-w-sm">
+            <p className="break-words">
+              {tag.error === null
+                ? t("ingest.noFailure")
+                : t("ingest.lastFailure", { message: tag.error.message, time: formatInstant(tag.error.at, lang) })}
+            </p>
+            {tag.restarts !== null && <p>{t("ingest.restarts", { count: tag.restarts })}</p>}
+          </TooltipContent>
+        </Tooltip>
+      );
+  }
+}
+
+function WaitingView({ waiting }: { waiting: Waiting }) {
+  const { t, lang } = useT();
+  return (
+    <>
+      {t("matrix.waitingValue", {
+        documents: new Intl.NumberFormat(lang).format(waiting.documents),
+        duration: formatDuration(waiting.seconds, lang, t),
+      })}
+    </>
+  );
+}
+
+/// How many documents failed to build, the last failure on hover.
+function FailuresView({ failures }: { failures: ScriptFailure }) {
+  const { t, lang } = useT();
+  if (failures.count === 0) return null;
+  const count = new Intl.NumberFormat(lang).format(failures.count);
+  const last = failures.last;
+  if (last === null) return <span className="text-warn">{count}</span>;
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <button type="button" className="cursor-help text-warn">
+          {count}
+        </button>
+      </TooltipTrigger>
+      <TooltipContent className="max-w-sm">
+        <p>{t("problem.scriptLast", { id: last.id, field: last.field, time: formatInstant(last.at, lang) })}</p>
+        <p className="break-words">{last.message}</p>
+      </TooltipContent>
+    </Tooltip>
+  );
+}
+
+/// The detail a backfill adds after the state across sinks: a retry's countdown, or that it
+/// waits for the index to restart. A backfill that runs adds nothing to `backfilling`.
+function BackfillView({ detail }: { detail: BackfillDetail }) {
+  const { t } = useT();
+  switch (detail.kind) {
+    case "walking":
+      return null;
+    case "retrying":
+      return (
+        <span className="text-muted-foreground">
+          {" · "}
+          {detail.retryAt === null ? t("allSinks.retrying") : <Until at={detail.retryAt} />}
+        </span>
+      );
+    case "waiting":
+      return <span className="text-muted-foreground"> · {t("allSinks.waitsForIndex")}</span>;
+    case "unknown":
+      return (
+        <span className="text-muted-foreground">
+          {" · "}
+          <WordText word={{ unknown: detail.word }} />
+        </span>
+      );
+  }
+}
+
+/// "retry in 30s" until `at` (RFC 3339), then "retry due", ticking every second on its own so the
+/// row doesn't re-render for it.
+function Until({ at }: { at: string }) {
+  const { t, lang } = useT();
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  const due = new Date(at).getTime();
+  if (Number.isNaN(due)) return <>{t("allSinks.retrying")}</>;
+  const left = Math.ceil((due - now) / 1000);
+  if (left <= 0) return <>{t("allSinks.retryDue")}</>;
+  return <>{t("allSinks.retryIn", { duration: formatDuration(left, lang, t) })}</>;
 }
 
 function OperationMenu({

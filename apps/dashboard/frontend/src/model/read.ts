@@ -1,7 +1,8 @@
 // Reading a `/status` answer: the JSON becomes a `Status` only when every field the dashboard
 // reads has the shape flusso writes (absent where flusso omits it, null where it writes null), so
 // the health rules never meet a document they would throw on. A flusso older than
-// `sinks.<name>.backfill` and `lanes.<index>.seed_blocked` writes neither, and still reads.
+// `sinks.<name>.backfill`, `lanes.<index>.seed_blocked` or the per-index ingest figures
+// (`documents_waiting`, `exemption`, …) writes none of them, and still reads.
 // Anything else is a misfit naming the first field out of shape (`""`: the answer isn't a JSON
 // object at all).
 //
@@ -94,7 +95,23 @@ const sink = (item: Record<string, unknown>, at: string) =>
 const indexFailure: Check = (v) => isObject(v) && string(v.message) && string(v.at);
 
 const ingestIndex = (item: Record<string, unknown>, at: string) =>
-  firstMisfit(item, at, { state: string, last_error: object, backfill: nullable(object) }, { down_since: string }) ??
+  firstMisfit(
+    item,
+    at,
+    { state: string, last_error: object, backfill: nullable(object) },
+    {
+      down_since: string,
+      documents_waiting: number,
+      backlog_seconds: number,
+      restarts: object,
+      exemption: string,
+      working: boolean,
+      held_by: nullable(string),
+    },
+  ) ??
+  ("restarts" in item
+    ? firstMisfit(item.restarts as Record<string, unknown>, `${at}restarts.`, { live: number, backfill: number })
+    : null) ??
   firstMisfit(item.last_error as Record<string, unknown>, `${at}last_error.`, {
     live: nullable(indexFailure),
     backfill: nullable(indexFailure),
@@ -104,7 +121,15 @@ const ingestIndex = (item: Record<string, unknown>, at: string) =>
     : firstMisfit(item.backfill as Record<string, unknown>, `${at}backfill.`, { state: string }, { retry_at: string }));
 
 const scriptFailure = (item: Record<string, unknown>, at: string) =>
-  firstMisfit(item, at, { count: number, last: nullable(object) });
+  firstMisfit(item, at, { count: number, last: nullable(object) }) ??
+  (item.last === null
+    ? null
+    : firstMisfit(item.last as Record<string, unknown>, `${at}last.`, {
+        id: string,
+        field: string,
+        message: string,
+        at: string,
+      }));
 
 /// `value` as a `Status`, or the first field that isn't as flusso writes it.
 export function readStatus(value: unknown): Status | { misfit: string } {
