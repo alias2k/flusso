@@ -34,8 +34,8 @@
 use std::future::Future;
 use std::time::Duration;
 
+use crate::sql_pool::SqlPool;
 use source::{Result, SourceError};
-use sqlx::PgPool;
 
 /// A snapshot as `pg_current_snapshot()` prints it: `xmin:xmax:xip,…`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -248,7 +248,7 @@ type WaitingSession = (
 /// The source's own visibility, read through the capture's SQL pool.
 #[derive(Debug, Clone)]
 pub(crate) struct PgVisibility {
-    pub(crate) pool: PgPool,
+    pub(crate) pool: SqlPool,
     pub(crate) application_name: String,
     pub(crate) slot: String,
 }
@@ -256,7 +256,7 @@ pub(crate) struct PgVisibility {
 impl Visibility for PgVisibility {
     async fn snapshot(&self) -> Result<Snapshot> {
         let text: String = sqlx::query_scalar("SELECT pg_current_snapshot()::text")
-            .fetch_one(&self.pool)
+            .fetch_one(self.pool.get())
             .await
             .map_err(|e| SourceError::Query(format!("reading a snapshot: {e}")))?;
         Snapshot::parse(&text)
@@ -270,7 +270,7 @@ impl Visibility for PgVisibility {
               JOIN pg_stat_replication r ON r.pid = s.active_pid WHERE s.slot_name = $1)",
         )
         .bind(&self.slot)
-        .fetch_one(&self.pool)
+        .fetch_one(self.pool.get())
         .await
         .map_err(query)?;
         // The setting decides it for any role. The walsender's row is a
@@ -291,7 +291,7 @@ impl Visibility for PgVisibility {
                  extract(epoch FROM clock_timestamp() - state_change)::float8 \
                  FROM pg_stat_activity WHERE wait_event = 'SyncRep' ORDER BY pid",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(self.pool.get())
         .await
         .map_err(query)?;
         let held = xid.to_string();

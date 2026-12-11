@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use crate::sql_pool::SqlPool;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use pgwire_replication::{Lsn, ReplicationClient, ReplicationConfig};
@@ -11,7 +12,7 @@ use source::{
     CaptureProvisioning, CoverageReport, PreImageColumns, PreImageReport, QualifiedTable, Result,
     SourceError,
 };
-use sqlx::{PgPool, Row};
+use sqlx::Row;
 use tokio::sync::OnceCell;
 
 use super::ack::{Listeners, Positions};
@@ -76,7 +77,7 @@ pub struct WalChangeCapture {
     /// out-of-band [`lag`](Self::lag) polling, so periodic status probes reuse
     /// connections instead of opening and tearing one down each time. Shared
     /// across clones (an `Arc`), opened on first use.
-    admin_pool: Arc<OnceCell<PgPool>>,
+    admin_pool: Arc<OnceCell<SqlPool>>,
     /// Every table the enabled indexes read — the set the publication must
     /// cover. Empty unless set via [`with_publication_management`](Self::with_publication_management).
     required_tables: BTreeSet<QualifiedTable>,
@@ -109,7 +110,7 @@ pub struct WalChangeCapture {
     hold_clock: stream::HoldClock,
     /// The snapshot reads' own connection, opened on first use: a read never
     /// queues behind a catalog lookup or a lag probe on the admin pool.
-    visibility_pool: Arc<OnceCell<PgPool>>,
+    visibility_pool: Arc<OnceCell<SqlPool>>,
     /// The document builder's column types, dropped per table as each
     /// stream reads its `Relation`; set via
     /// [`with_column_types`](Self::with_column_types).
@@ -220,7 +221,7 @@ impl WalChangeCapture {
         let (in_recovery, names): (bool, String) = sqlx::query_as(
             "SELECT pg_is_in_recovery(), current_setting('synchronous_standby_names')",
         )
-        .fetch_one(self.admin_pool().await?)
+        .fetch_one(self.admin_pool().await?.get())
         .await
         .map_err(|e| SourceError::Query(format!("checking the source server: {e}")))?;
         self.judge_server(in_recovery, &names)
@@ -333,14 +334,13 @@ impl WalChangeCapture {
 
     /// The snapshot reads' own pool of one connection, its acquire bounded by
     /// the read timeout.
-    async fn visibility_pool(&self) -> Result<&PgPool> {
+    async fn visibility_pool(&self) -> Result<&SqlPool> {
         self.visibility_pool
             .get_or_try_init(|| async {
-                sqlx::postgres::PgPoolOptions::new()
+                let options = sqlx::postgres::PgPoolOptions::new()
                     .max_connections(1)
-                    .acquire_timeout(stream::READ_TIMEOUT)
-                    .connect_lazy(&self.connection_url)
-                    .map_err(|e| SourceError::Connection(e.to_string()))
+                    .acquire_timeout(stream::READ_TIMEOUT);
+                SqlPool::connect_lazy(&self.connection_url, options)
             })
             .await
     }
@@ -348,14 +348,11 @@ impl WalChangeCapture {
     /// The shared admin pool, opened on first call and reused thereafter. Kept
     /// deliberately small — it serves only the slot check, lag probes, and
     /// catalog introspection, not the change or snapshot paths.
-    pub(super) async fn admin_pool(&self) -> Result<&PgPool> {
+    pub(super) async fn admin_pool(&self) -> Result<&SqlPool> {
         self.admin_pool
             .get_or_try_init(|| async {
-                sqlx::postgres::PgPoolOptions::new()
-                    .max_connections(2)
-                    .connect(&self.connection_url)
-                    .await
-                    .map_err(|e| SourceError::Connection(e.to_string()))
+                let options = sqlx::postgres::PgPoolOptions::new().max_connections(2);
+                SqlPool::connect(&self.connection_url, options).await
             })
             .await
     }
@@ -367,7 +364,7 @@ impl WalChangeCapture {
         let pool = self.admin_pool().await?;
         let row = sqlx::query("SELECT plugin FROM pg_replication_slots WHERE slot_name = $1")
             .bind(&self.config.slot)
-            .fetch_optional(pool)
+            .fetch_optional(pool.get())
             .await
             .map_err(|e| SourceError::Query(e.to_string()))?;
         let Some(row) = row else {
@@ -401,7 +398,7 @@ impl WalChangeCapture {
              WHERE s.slot_name = $1 AND s.active",
         )
         .bind(&self.config.slot)
-        .fetch_optional(pool)
+        .fetch_optional(pool.get())
         .await;
         let Ok(Some(row)) = row else {
             return Ok(());
@@ -433,7 +430,7 @@ impl WalChangeCapture {
                  WHERE slot_name = $1",
             )
             .bind(&self.config.slot)
-            .fetch_optional(pool)
+            .fetch_optional(pool.get())
             .await
             .map_err(|e| SourceError::Query(e.to_string()))?;
             let text: Option<String> = match row {
@@ -472,7 +469,7 @@ impl WalChangeCapture {
         let pool = self.admin_pool().await?;
         sqlx::query("SELECT pg_create_logical_replication_slot($1, 'pgoutput')")
             .bind(&self.config.slot)
-            .execute(pool)
+            .execute(pool.get())
             .await
             .map_err(|e| {
                 SourceError::Connection(format!(
@@ -644,7 +641,7 @@ impl ChangeCapture for WalChangeCapture {
              FROM pg_replication_slots WHERE slot_name = $1",
         )
         .bind(&self.config.slot)
-        .fetch_optional(pool)
+        .fetch_optional(pool.get())
         .await
         .map_err(|e| SourceError::Query(e.to_string()))?;
 

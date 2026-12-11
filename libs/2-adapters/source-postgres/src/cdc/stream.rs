@@ -45,12 +45,12 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use crate::sql_pool::SqlPool;
 use futures::stream::{self, BoxStream};
 use kernel::{ColumnName, TableName};
 use pgwire_replication::{Lsn, PgWireError, ReplicationClient, ReplicationEvent};
 use source::cdc::{ChangeEvent, LiveChange};
 use source::{PreImageColumns, QualifiedTable, Result, RowKey, SourceError};
-use sqlx::PgPool;
 use tokio::time::Instant;
 
 use super::ack::Positions;
@@ -169,7 +169,7 @@ impl Replication for ReplicationClient {
 struct State<C, V> {
     client: C,
     /// Catalog connection for the per-relation primary-key lookup.
-    catalog: PgPool,
+    catalog: SqlPool,
     visibility: V,
     decode: DecodeState,
     read_ahead: usize,
@@ -445,7 +445,7 @@ impl DecodeState {
 /// and a fence on a position past the last watched commit still passes.
 pub(crate) fn build<C: Replication, V: Visibility>(
     client: C,
-    catalog: PgPool,
+    catalog: SqlPool,
     visibility: V,
     settings: Settings,
     ack: Arc<Positions>,
@@ -755,7 +755,7 @@ impl<C: Replication, V: Visibility> State<C, V> {
 /// replica identity instead. A domain column is retyped to its base type, so
 /// its values decode as the document builder reads them back.
 async fn key_relations(
-    catalog: &PgPool,
+    catalog: &SqlPool,
     state: &mut DecodeState,
 ) -> std::result::Result<(), SourceError> {
     for oid in std::mem::take(&mut state.unkeyed) {
@@ -789,7 +789,7 @@ async fn key_relations(
 /// names it by its base type: left as text, a domain key would miss its
 /// document (issue #295). Only columns of a type `typed_value` doesn't
 /// already decode are looked up.
-async fn retype_domains(catalog: &PgPool, columns: &mut [pgoutput::Column]) -> Result<()> {
+async fn retype_domains(catalog: &SqlPool, columns: &mut [pgoutput::Column]) -> Result<()> {
     let unknown: Vec<i64> = columns
         .iter()
         .filter(|column| !crate::text_value::is_decoded(column.type_oid))
@@ -809,7 +809,7 @@ async fn retype_domains(catalog: &PgPool, columns: &mut [pgoutput::Column]) -> R
          WHERE t.typtype <> 'd'",
     )
     .bind(unknown)
-    .fetch_all(catalog)
+    .fetch_all(catalog.get())
     .await
     .map_err(|e| SourceError::Query(e.to_string()))?;
     for column in columns {

@@ -13,6 +13,7 @@
 //! reference — `information_schema.constraint_column_usage` does not guarantee
 //! that pairing.
 
+use crate::sql_pool::SqlPool;
 use async_trait::async_trait;
 use kernel::common::ColumnName;
 use kernel::{DatabaseSchema, FlussoType, TableName};
@@ -20,7 +21,7 @@ use source::{
     ColumnShape, ForeignKey, RelationalCatalog, Result, SchemaIntrospection, SourceError,
     TableShape,
 };
-use sqlx::{PgPool, Row};
+use sqlx::Row;
 use std::collections::BTreeMap;
 
 use super::WalChangeCapture;
@@ -47,11 +48,11 @@ struct FkRows {
 
 /// Read the relational catalog from `pool` — the query/assembly the trait
 /// method delegates to, kept free of `self` so it depends only on a pool.
-async fn introspect_catalog(pool: &PgPool) -> Result<RelationalCatalog> {
+async fn introspect_catalog(pool: &SqlPool) -> Result<RelationalCatalog> {
     let mut tables: BTreeMap<TableKey, TableShape> = BTreeMap::new();
 
     for row in sqlx::query(COLUMNS_SQL)
-        .fetch_all(pool)
+        .fetch_all(pool.get())
         .await
         .map_err(query_err)?
     {
@@ -72,7 +73,7 @@ async fn introspect_catalog(pool: &PgPool) -> Result<RelationalCatalog> {
     }
 
     for row in sqlx::query(PRIMARY_KEY_SQL)
-        .fetch_all(pool)
+        .fetch_all(pool.get())
         .await
         .map_err(query_err)?
     {
@@ -94,7 +95,7 @@ async fn introspect_catalog(pool: &PgPool) -> Result<RelationalCatalog> {
     // and the composite columns accumulate in `WITH ORDINALITY` order.
     let mut foreign_keys: BTreeMap<(TableKey, String), FkRows> = BTreeMap::new();
     for row in sqlx::query(FOREIGN_KEY_SQL)
-        .fetch_all(pool)
+        .fetch_all(pool.get())
         .await
         .map_err(query_err)?
     {

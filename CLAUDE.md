@@ -4260,6 +4260,12 @@ Two CI guards in the `designer-frontend` job enforce this and will fail the buil
   fails the start). The sink's bulk retry skips a refused certificate (`transport::is_certificate_error`,
   typed: the `rustls::Error` inside nested `io::Error`s, opened with `get_ref`). The
   OTLP exporter builds its own client and reads the OS store.
+- **Every SQL pool on the source is a `SqlPool`** (`source-postgres`'s `src/sql_pool.rs`): sqlx keeps
+  the first TLS setup it reads for a pool's life, so `SqlPool::get`, which every query goes through,
+  makes a new connection read the certificate files again (guard: the `tls` e2e's
+  `a_rotated_certificate_is_read_by_the_next_connection`); and it refuses to open while `PGHOSTADDR`
+  names another address than the URL's host, which sqlx would prefer and the replication stream
+  doesn't read (guard: the CLI's `host_address` binary).
 - **The whole workspace publishes to crates.io** (so `cargo install flusso-cli` works), under a
   `flusso-*` package namespace. Every crate is published **except** `dev/search-api`
   (`flusso-dev-search-api`), `dev/query-e2e` (`flusso-query-e2e`), `dev/query-manual`

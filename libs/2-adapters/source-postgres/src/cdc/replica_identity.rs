@@ -56,9 +56,10 @@
 //! dropped identity index make Postgres refuse the partition's updates and
 //! deletes once it is published, and are set too.
 
+use crate::sql_pool::SqlPool;
 use kernel::ColumnName;
 use source::{PreImageColumns, PreImageGap, PreImageReport, QualifiedTable, Result, SourceError};
-use sqlx::{PgPool, Row};
+use sqlx::Row;
 
 use super::quote_ident;
 
@@ -198,10 +199,10 @@ async fn members<'e>(
 /// partitioned table is checked across its whole tree: the parent's identity
 /// flags the columns of the relation pgoutput announces, while each
 /// partition's decides what its WAL actually logs.
-pub(crate) async fn inspect(pool: &PgPool, required: &PreImageColumns) -> Result<PreImageReport> {
+pub(crate) async fn inspect(pool: &SqlPool, required: &PreImageColumns) -> Result<PreImageReport> {
     let mut report = PreImageReport::default();
     for (table, columns) in required {
-        let members = members(pool, table)
+        let members = members(pool.get(), table)
             .await
             .map_err(|e| SourceError::Query(e.to_string()))?;
         let Some(gap) = shortfall(table, columns, &members) else {
@@ -354,7 +355,11 @@ const LOCK_TIMEOUT: &str = "5s";
 /// busy partition neither holds the parent's lock while it waits nor undoes its
 /// siblings. A timeout or a denied grant is a [`SourceError::Setup`] naming the
 /// table; the rest still run.
-pub(crate) async fn apply(pool: &PgPool, gap: &PreImageGap, required: &[ColumnName]) -> Result<()> {
+pub(crate) async fn apply(
+    pool: &SqlPool,
+    gap: &PreImageGap,
+    required: &[ColumnName],
+) -> Result<()> {
     if gap.kept.is_some() {
         return Ok(());
     }
@@ -364,7 +369,7 @@ pub(crate) async fn apply(pool: &PgPool, gap: &PreImageGap, required: &[ColumnNa
             gap.table
         ))
     };
-    let members = members(pool, &gap.table).await.map_err(setup)?;
+    let members = members(pool.get(), &gap.table).await.map_err(setup)?;
     let Some(plan) = plan(required, &members) else {
         return Ok(());
     };
@@ -381,8 +386,8 @@ pub(crate) async fn apply(pool: &PgPool, gap: &PreImageGap, required: &[ColumnNa
 }
 
 /// `REPLICA IDENTITY FULL` on one relation, in its own transaction.
-async fn alter(pool: &PgPool, member: &Member) -> std::result::Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
+async fn alter(pool: &SqlPool, member: &Member) -> std::result::Result<(), sqlx::Error> {
+    let mut tx = pool.get().begin().await?;
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'"
     )))
