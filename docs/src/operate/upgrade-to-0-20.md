@@ -14,6 +14,7 @@
 
 - **A `json` value holding the key `$serde_json::private::RawValue` is indexed as written**; some used to crash flusso or stall their index: [A JSON key that crashed flusso](#a-json-key-that-crashed-flusso).
 - **JSON flusso can't read no longer stalls an index set to `skip`**; its document is left out instead: [JSON flusso can't read is decided by on_error](#json-flusso-cant-read-is-decided-by-on_error).
+- **Three kinds of row that stalled their index no longer do**, an integer overflow in an aggregate among them: [Values that stalled an index](#values-that-stalled-an-index).
 
 **Code that embeds the crates**
 
@@ -128,6 +129,26 @@ env -u PGHOSTADDR flusso run
 - **`skip`** leaves the document out and goes on.
 
 **What to do.** Nothing. An index on `skip` that was stalled goes on after the upgrade, without that document. To hear of such documents, alert on `flusso_script_failures_total` ([Handle rejected documents](rejected-documents.md#options-and-variations)).
+
+## Values that stalled an index
+
+**What was wrong.** Some values made Postgres refuse the query that builds documents, so their index stalled whatever `on_error` said (issue #606).
+
+**What changed.** Three of them no longer do:
+
+| The row holds | 0.20 |
+| --- | --- |
+| integers that overflow in an [aggregate expression](../reference/aggregates.md#arithmetic-input), `quantity * unit_price` past 2³¹ | the true value is indexed |
+| in a document or an object level of more than 50 fields: a `json` value with `\u0000`, half of a surrogate pair or a huge number | built as on a smaller level: `\u0000` is indexed, and the other two are [JSON flusso can't read](../reference/index-and-on-error.md#documents-that-fail-to-build), for `on_error` to decide |
+| in an `array: true` field with `transforms`, over a `json` column: a string with `\u0000` or half of a surrogate pair | the document fails, naming the field, and `on_error` decides |
+
+The [values that still stall](../reference/index-and-on-error.md#values-postgres-refuses) now say so: the error names the index and the usual causes.
+
+**What to do.** Nothing: a stalled index goes on after the upgrade, and no index is rebuilt. Three things can look different:
+
+- **A sum too big for its `value_type`** can now reach OpenSearch, which refuses the document: an item-level rejection `on_error` decides. Declare a wider type.
+- **An aggregate expression over integers** costs Postgres somewhat more. Where nothing overflowed, its value is the same, and a `1.0 * …` written against overflow can go, unless the expression divides: without it, integer division truncates.
+- **A number with an exponent** (`1e2`), on a level of more than 50 fields, can be spelled differently in `_source` the next time its document is built. Such levels used to rewrite it without one (`100`).
 
 ## Unreadable responses are Error::Decode
 

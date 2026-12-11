@@ -326,7 +326,7 @@ curl -s localhost:9464/indexes/orders/status | jq '{state, down_since, last_erro
 | --- | --- | --- |
 | ``document `42` in index `orders` could not be built: …`` | The row [can't be built](../reference/index-and-on-error.md#documents-that-fail-to-build), under `on_error = "stop"`. The message goes on with the field and why. It fails every time. | Fix the row, or the script if one failed ([Run scripts in production](../author/scripts/production.md)). To let the index go on first, set `on_error = "skip"` for it and restart. |
 | A query Postgres refuses, naming the index and `flusso check` | The schema and the database disagree: a column dropped or retyped, a link Postgres can't compare. | Run `flusso check`, then fix the schema or the database. The next retry builds it, with no restart. |
-| An integer out of range | An [aggregate expression](../reference/aggregates.md) overflows on one row. | Fix the schema or the row. |
+| ``… Postgres refused a value while reading index `orders` …`` | SQL the index depends on fails on some row: [what can cause it](../reference/index-and-on-error.md#values-postgres-refuses). Postgres's own error leads the message. | Find the row and fix it, or fix the SQL. `on_error = "skip"` doesn't help. |
 | A connection lost, a timeout | Postgres was briefly unreachable for that build. | Usually nothing: the next retry builds it. Many in a row mean the database, not the index. |
 
 **What to do.**
