@@ -31,7 +31,9 @@ The top-level `on_error` is the default for every index; an `[[index]]` entry's 
 A document fails to build when one of its fields:
 
 - **has a [script that fails](scripts.md#failures)** on it;
-- **is an [`array: true`](field-types.md#array) column** holding an object or an array as an element;
+- **is an [`array: true`](field-types.md#array) column** holding an element it can't take:
+  - an object or an array;
+  - a string with `\u0000` or half of a surrogate pair, if the field has [`transforms`](field-types.md#transforms): they run in Postgres, which can't hold either as text;
 - **holds JSON flusso can't read**, most often in a `json` or `map` field:
   - **Nested too deep.** flusso reads at most 127 levels of objects and arrays in a whole document. The document itself is the first, so a `json` field at the root can hold 126.
   - **A number past a `double`'s range** (about ±1.8 × 10^308), unless the field is a `decimal`.
@@ -61,10 +63,22 @@ Every other failure is handled the same way under either policy, and no document
 | Failure | Example | What happens |
 | --- | --- | --- |
 | The index refuses writes for now | a [write block](sink-opensearch.md#write-blocks), a closed index, a role without write permission on that index | The lane parks as `blocked` and is probed with the same backoff; it resumes once the refusal is lifted. |
-| Postgres refuses to build a document | an integer overflow in an [aggregate](aggregates.md) | The change is retried after a wait, and fails again until the row or the schema is fixed. With two or more indexes only its index waits ([A failing index](config-toml.md#a-failing-index)). |
+| Postgres [refuses a value](#values-postgres-refuses) while building documents | a raw filter that divides by zero on one row | The build is retried after a wait, and fails again until the row, the database or the schema is fixed. With two or more indexes only its index waits ([A failing index](config-toml.md#a-failing-index)). |
 | The index's target is gone | its generation [deleted while flusso runs](sink-opensearch.md#seeding) | That index alone is staged again and backfilled; the other indexes keep being written. |
 | The destination is busy | HTTP 429 or 503, including the flood-stage disk block | [Resent](sink-opensearch.md#retries); a write that runs out of retries fails like the row below. |
 | The destination fails the whole write | unreachable, credentials refused, the whole request refused | The sink's run stops and restarts with backoff; the batch is redelivered. Every index on that sink waits. |
+
+### Values Postgres refuses
+
+Postgres sometimes fails the whole query that builds documents because of one value. The index then waits and tries again, under `skip` too. What can cause it:
+
+- **SQL of yours that fails on some row:** a raw filter, a view, a function, a row-level security policy, a domain's check, a virtual generated column.
+- **A float overflow** in an [aggregate](aggregates.md#arithmetic-input).
+- **A document over 1 GB.**
+
+`skip` can't leave the bad document out, because Postgres doesn't say which one it is. It may even run your SQL on rows no document reads, so a guess could drop healthy documents.
+
+The error, in the log and in `/status`'s `last_error`, names the index: [When an index is down](../operate/stalled-lane.md#when-an-index-is-down-or-its-backfill-keeps-failing) has the fixes.
 
 ## sinks
 

@@ -2308,3 +2308,389 @@ fields:
         other => panic!("expected the build failure, got {other:?}"),
     }
 }
+
+/// A database of `statements`, and a builder of the index `things` over it.
+async fn things(
+    statements: &[&str],
+    schema: &str,
+) -> (test_postgres::Container, sqlx::PgPool, PgDocumentBuilder) {
+    let container = test_postgres::image().start().await.unwrap();
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    for statement in statements {
+        run(&pool, statement).await;
+    }
+    let spec = SourceSpec::new(BTreeMap::from([(
+        index_name("things"),
+        schema_from(schema),
+    )]));
+    let builder = PgDocumentBuilder::connect(&url, Arc::new(spec))
+        .await
+        .unwrap();
+    (container, pool, builder)
+}
+
+async fn run(pool: &sqlx::PgPool, statement: &str) {
+    sqlx::query(sqlx::AssertSqlSafe(statement.to_owned()))
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// The text a built document holds for `field`.
+fn text_of(document: &Document, field: &str) -> Option<String> {
+    let Document::Upsert {
+        body: GenericValue::Map(body),
+        ..
+    } = document
+    else {
+        panic!("expected an upsert, got {document:?}");
+    };
+    match body.get(field).unwrap() {
+        GenericValue::Null => None,
+        GenericValue::BigDecimal(number) => Some(number.as_str().to_owned()),
+        other => panic!("expected a decimal, got {other:?}"),
+    }
+}
+
+/// A `things` schema with one `decimal` aggregate of `lines` per entry, named
+/// `f0`, `f1`, ….
+fn aggregates_schema(aggregates: &[(&str, String)]) -> String {
+    let mut schema = "version: 1\ntable: things\nprimary_key: id\nfields:\n".to_owned();
+    for (index, (op, column)) in aggregates.iter().enumerate() {
+        schema.push_str(&format!(
+            "  - {op}: f{index}\n    table: lines\n    foreign_key: thing_id\n    \
+             column: \"{column}\"\n"
+        ));
+        if *op != "avg" {
+            schema.push_str("    value_type: decimal\n");
+        }
+    }
+    schema
+}
+
+/// An aggregate over integers past their type is its true value.
+// Regression: #606.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn an_integer_overflow_in_an_aggregate_is_indexed_as_its_true_value() {
+    let aggregates = [
+        ("sum", "a * b".to_owned()),
+        ("min", "a * b / 7".to_owned()),
+        ("max", "big * big".to_owned()),
+        ("sum", "small * small * price".to_owned()),
+        ("sum", "a + 2147483647".to_owned()),
+    ];
+    let (_container, _pool, builder) = things(
+        &[
+            "CREATE DOMAIN qty AS int",
+            "CREATE TABLE things (id int PRIMARY KEY)",
+            "CREATE TABLE lines (id int PRIMARY KEY, thing_id int, a int, b qty, big bigint, \
+             small smallint, price numeric(10, 2))",
+            "INSERT INTO things SELECT generate_series(1, 20)",
+            "INSERT INTO lines SELECT g, g, 1, 2, 3, 4, 1.50 FROM generate_series(1, 20) g",
+            "INSERT INTO lines VALUES (100, 3, 2000000000, 3, 9223372036854775807, 32767, 0.25)",
+        ],
+        &aggregates_schema(&aggregates),
+    )
+    .await;
+
+    let built = assert_both_builds_agree(&builder, &int_ids("things", 1..=20)).await;
+
+    let values: Vec<Option<String>> = (0..5)
+        .map(|index| text_of(&built[2], &format!("f{index}")))
+        .collect();
+    let expected = [
+        "6000000002",
+        "0",
+        "85070591730234615847396907784232501249",
+        "268419096.25",
+        "6294967295",
+    ];
+    for (value, expected) in values.iter().zip(expected) {
+        assert_eq!(value.as_deref(), Some(expected), "{values:?}");
+    }
+    assert_eq!(text_of(&built[0], "f0").as_deref(), Some("2"));
+}
+
+/// An expression no integer overflows in builds what Postgres computes for
+/// it as written, digit for digit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn an_aggregate_expression_builds_what_postgres_computes_natively() {
+    let columns = ["s", "i", "b", "d", "n", "r", "f"];
+    let mut inputs = Vec::new();
+    for left in columns {
+        for right in columns.into_iter().chain(["3", "2.5"]) {
+            for op in ["+", "-", "*", "/"] {
+                inputs.push(format!("{left} {op} {right}"));
+            }
+        }
+        inputs.push(format!("-{left} / 2 * 3"));
+        inputs.push(format!("({left} + 1) / (i - 2) / 2"));
+        inputs.push(format!("i / 2 * {left}"));
+    }
+    inputs.extend(
+        [
+            "day - i - since",
+            "(day - since + i) / 7",
+            "(day - since) / i",
+        ]
+        .map(str::to_owned),
+    );
+    let aggregates: Vec<(&str, String)> = inputs
+        .iter()
+        .zip(["sum", "min", "avg"].into_iter().cycle())
+        .map(|(input, op)| (op, input.clone()))
+        .collect();
+    let (_container, pool, builder) = things(
+        &[
+            "CREATE DOMAIN qty AS int",
+            "CREATE TABLE things (id int PRIMARY KEY)",
+            "CREATE TABLE lines (id int PRIMARY KEY, thing_id int, s smallint, i int, b bigint, \
+             d qty, n numeric, r real, f double precision, day date DEFAULT '2026-01-20', \
+             since date DEFAULT '2026-01-01')",
+            "INSERT INTO things VALUES (1), (2)",
+            "INSERT INTO lines (id, thing_id, s, i, b, d, n, r, f) VALUES \
+             (1, 1, 7, -7, 1234567890, 5, 19.99, 1.1, 0.1), \
+             (2, 1, -3, 2, -8, 0, -0.005, -2.5, 1e-9), \
+             (3, 1, 1, 40001, 2147483648, NULL, 3, 0.3, 12345.678)",
+        ],
+        &aggregates_schema(&aggregates),
+    )
+    .await;
+
+    let built = assert_both_builds_agree(&builder, &int_ids("things", 1..=2)).await;
+
+    for (index, (op, input)) in aggregates.iter().enumerate() {
+        // A divisor is wrapped as flusso wraps it.
+        let mut native = input.clone();
+        for divisor in ["(i - 2)", "2.5", "2", "3"].into_iter().chain(columns) {
+            native = native.replace(&format!("/ {divisor}"), &format!("/ NULLIF({divisor}, 0)"));
+        }
+        let expected: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT to_json({op}({native}))::text FROM lines WHERE thing_id = 1"
+        )))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let field = format!("f{index}");
+        if *op == "avg" {
+            let Document::Upsert { body, .. } = &built[0] else {
+                panic!("expected an upsert");
+            };
+            let expected = expected.map(|text| text.parse::<f64>().unwrap());
+            assert_eq!(
+                sink::to_json(body)[&field].as_f64(),
+                expected,
+                "avg({native})"
+            );
+        } else {
+            assert_eq!(text_of(&built[0], &field), expected, "{op}({native})");
+        }
+    }
+}
+
+/// A column of an aggregate expression that changes type under a running
+/// builder is computed as its new type by the next build.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn an_expression_column_changing_type_is_computed_as_its_new_type_at_once() {
+    let aggregates = [("sum", "a / b".to_owned()), ("max", "a * 1".to_owned())];
+    let (_container, pool, builder) = things(
+        &[
+            "CREATE TABLE things (id int PRIMARY KEY)",
+            "CREATE TABLE lines (id int PRIMARY KEY, thing_id int, a int, b int)",
+            "INSERT INTO things SELECT generate_series(1, 20)",
+            "INSERT INTO lines SELECT g, g, 7, 2 FROM generate_series(1, 20) g",
+        ],
+        &aggregates_schema(&aggregates),
+    )
+    .await;
+    let ids = int_ids("things", 1..=20);
+
+    for (change, quotient) in [
+        (None, "3"),
+        (Some("a TYPE double precision"), "3.5"),
+        (Some("a TYPE int"), "3"),
+        (Some("b TYPE real"), "3.5"),
+        (Some("a TYPE numeric"), "3.5"),
+        (Some("b TYPE bigint"), "3.5000000000000000"),
+        (Some("a TYPE smallint"), "3"),
+    ] {
+        if let Some(change) = change {
+            run(&pool, &format!("ALTER TABLE lines ALTER COLUMN {change}")).await;
+        }
+        let batch = builder.build_many(&ids).await.unwrap();
+        assert_eq!(batch.len(), 20);
+        for document in &batch {
+            assert_eq!(
+                text_of(document, "f0").as_deref(),
+                Some(quotient),
+                "{change:?}"
+            );
+        }
+        assert_both_builds_agree(&builder, &ids).await;
+    }
+
+    // The single build meets the change first.
+    run(
+        &pool,
+        "ALTER TABLE lines ALTER COLUMN b TYPE double precision",
+    )
+    .await;
+    let document = builder.build(&ids[0]).await.unwrap();
+    assert_eq!(text_of(&document, "f0").as_deref(), Some("3.5"));
+}
+
+/// A level past 50 fields holds a `json` value `jsonb` refuses, at the
+/// root and in a list, and one flusso can't read fails its document alone.
+// Regression: #606.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn a_wide_level_holds_json_that_jsonb_refuses() {
+    let wide = |indent: &str, json: &str| {
+        let mut fields: String = (0..60)
+            .map(|n| {
+                format!("{indent}- integer: n{n}\n{indent}  column: n\n{indent}  required: false\n")
+            })
+            .collect();
+        fields.push_str(&format!(
+            "{indent}- json: {json}\n{indent}  required: false\n"
+        ));
+        fields
+    };
+    let schema = format!(
+        "version: 1\ntable: things\nprimary_key: id\nfields:\n{}  - has_many: parts\n    \
+         table: parts\n    foreign_key: thing_id\n    primary_key: id\n    fields:\n{}",
+        wide("  ", "doc") + "  - integer: flusso_row\n    required: false\n",
+        wide("      ", "payload"),
+    );
+    let (_container, _pool, builder) = things(
+        &[
+            "CREATE TABLE things (id int PRIMARY KEY, n int, doc json, flusso_row int)",
+            "CREATE TABLE parts (id int PRIMARY KEY, thing_id int, n int, payload json)",
+            "INSERT INTO things SELECT g, g, '{\"a\": 1}' FROM generate_series(1, 20) g",
+            "INSERT INTO parts SELECT g, g, g, '[2]' FROM generate_series(1, 20) g",
+            r#"UPDATE things SET doc = '{"a": "x\u0000y"}' WHERE id = 2"#,
+            r#"UPDATE parts SET payload = '["\u0000"]' WHERE id = 3"#,
+            r#"UPDATE things SET doc = '["\ud800"]' WHERE id = 4"#,
+            r#"UPDATE parts SET payload = '[1e400]' WHERE id = 5"#,
+        ],
+        &schema,
+    )
+    .await;
+
+    let built = assert_both_builds_agree(&builder, &int_ids("things", 1..=20)).await;
+
+    let rendered = |at: usize| match &built[at] {
+        Document::Upsert { body, .. } => sink::to_json(body),
+        other => panic!("expected an upsert, got {other:?}"),
+    };
+    assert_eq!(rendered(0)["n59"], 1);
+    assert_eq!(rendered(1)["doc"]["a"], "x\0y");
+    assert_eq!(rendered(2)["parts"][0]["payload"][0], "\0");
+    let failed: Vec<(usize, &str)> = built
+        .iter()
+        .enumerate()
+        .filter_map(|(at, document)| match document {
+            Document::Failed { failure, .. } => Some((at, failure.field.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(failed, [(3, "doc"), (4, "parts[0].payload")]);
+}
+
+/// A string an array column's `transforms` can't take fails its own
+/// document; one that only looks like it is transformed.
+// Regression: #606.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn an_array_element_postgres_cannot_decode_fails_its_own_document() {
+    let bad = [
+        r#"["A", "b\u0000"]"#,
+        r#"["\ud83d"]"#,
+        r#"["\uDE00 A"]"#,
+        r#"["\ude00\ud83d"]"#,
+        r#"["\ud83d\\\ude00"]"#,
+        r#"["\\\u0000"]"#,
+        r#"["😀\ud83d"]"#,
+        r#""lone\u0000""#,
+    ];
+    let good = [
+        (r#"[" A\\u0000 "]"#, r#"["a\\u0000"]"#),
+        (r#"["😀 A"]"#, r#"["😀 a"]"#),
+        (r#"["\\\\ud800"]"#, r#"["\\\\ud800"]"#),
+        (r#"["\\ud800"]"#, r#"["\\ud800"]"#),
+        (r#"["éA", null, 1.50]"#, r#"["éa", 1.5]"#),
+        (r#""ONE""#, r#"["one"]"#),
+        ("[]", "[]"),
+    ];
+    let schema = "version: 1\ntable: things\nprimary_key: id\nfields:\n  - keyword: tags\n    \
+                  array: true\n    required: false\n    transforms: [lowercase, trim]\n";
+    let (_container, pool, builder) = things(
+        &["CREATE TABLE things (id int PRIMARY KEY, tags json)"],
+        schema,
+    )
+    .await;
+    let values = bad
+        .iter()
+        .copied()
+        .chain(good.iter().map(|(json, _)| *json));
+    for (index, json) in values.enumerate() {
+        sqlx::query("INSERT INTO things VALUES ($1, $2::json)")
+            .bind(i32::try_from(index + 1).unwrap())
+            .bind(json)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let count = i32::try_from(bad.len() + good.len()).unwrap();
+
+    let built = assert_both_builds_agree(&builder, &int_ids("things", 1..=count)).await;
+
+    let (failed, upserted) = built.split_at(bad.len());
+    for (document, json) in failed.iter().zip(bad) {
+        let Document::Failed { failure, .. } = document else {
+            panic!("{json}: {document:?}");
+        };
+        assert_eq!(failure.field, "tags", "{json}");
+        assert!(failure.message.contains("transforms"), "{failure:?}");
+    }
+    for (document, (json, expected)) in upserted.iter().zip(good) {
+        let Document::Upsert { body, .. } = document else {
+            panic!("{json}: {document:?}");
+        };
+        let expected: serde_json::Value = serde_json::from_str(expected).unwrap();
+        assert_eq!(sink::to_json(body)["tags"], expected, "{json}");
+    }
+}
+
+/// A value a raw filter refuses fails the whole query, which says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn a_query_postgres_refuses_over_a_value_names_the_index() {
+    let schema = "version: 1\ntable: things\nprimary_key: id\nfilters:\n  - raw: '10 / n > 0'\n\
+                  fields:\n  - integer: n\n    required: true\n";
+    let (_container, _pool, builder) = things(
+        &[
+            "CREATE TABLE things (id int PRIMARY KEY, n int NOT NULL)",
+            "INSERT INTO things VALUES (1, 1), (2, 0)",
+        ],
+        schema,
+    )
+    .await;
+
+    let error = builder
+        .build_many(&int_ids("things", 1..=2))
+        .await
+        .unwrap_err()
+        .to_string();
+
+    assert!(error.contains("division by zero"), "{error}");
+    assert!(
+        error.contains("index `things`") && error.contains("on_error"),
+        "{error}"
+    );
+}

@@ -85,6 +85,23 @@ pub(super) fn collect_value_columns(
     }
 }
 
+/// Collect every aggregate input that is more than a plain column, with the
+/// table it reads, at any depth.
+pub(super) fn collect_expressions<'a>(
+    fields: &'a [Field],
+    out: &mut Vec<(&'a TableName, &'a Expression)>,
+) {
+    for field in fields {
+        if let FieldSource::Relation(Relation::Aggregate(aggregate)) = &field.source
+            && let Some(input) = aggregate.op.input()
+            && input.as_column().is_none()
+        {
+            out.push((&aggregate.table, input));
+        }
+        collect_expressions(field.children(), out);
+    }
+}
+
 /// Collect every `(table, column)` a value filter compares against, at any
 /// depth. A relation's filters run against its own target table and a
 /// junction's filters against the junction, so each

@@ -58,29 +58,49 @@ pub(super) fn transformed(expr: String, transforms: &[Transform]) -> String {
         })
 }
 
+/// The key of the object [`element_transformed`] writes in place of a string
+/// element Postgres can't decode; the reader fails the document on it.
+pub(in crate::document) const UNDECODABLE: &str = "flusso:undecodable";
+
 /// An array column's value with `transforms` applied to each string element,
-/// in order, as `jsonb`. With no transforms, the column as it is.
+/// in order, as `json`. With no transforms, the column as it is.
 ///
-/// - Read through `to_jsonb`, so a `[]` column and a `json`/`jsonb` one share
-///   this path.
-/// - A value that is not an array is wrapped first: `jsonb_array_elements`
+/// - Read through `to_json`, so a `[]` column and a `json`/`jsonb` one share
+///   this path. `jsonb` would refuse, with the whole query, a `json` value
+///   holding what its own text can't (`\u0000`).
+/// - A value that is not an array is wrapped first: `json_array_elements`
 ///   fails on a scalar.
 /// - A non-string element passes through, for the decoder to judge.
+/// - A string Postgres can't decode, which no transform takes, becomes
+///   `{"flusso:undecodable": null}`, which fails the document.
 /// - SQL `NULL` and a JSON `null` stay null; an empty array stays empty.
 pub(super) fn element_transformed(column: String, transforms: &[Transform]) -> String {
     if transforms.is_empty() {
         return column;
     }
-    let value = format!("to_jsonb({column})");
+    let value = format!("to_json({column})");
     let element = transformed("e.v #>> '{}'".to_owned(), transforms);
+    let undecodable = undecodable("e.v::text");
     format!(
-        "CASE WHEN coalesce(jsonb_typeof({value}), 'null') = 'null' THEN NULL ELSE coalesce((\
-         SELECT jsonb_agg(CASE WHEN jsonb_typeof(e.v) = 'string' THEN to_jsonb({element}) \
-         ELSE e.v END ORDER BY e.o) \
-         FROM jsonb_array_elements(CASE jsonb_typeof({value}) WHEN 'array' THEN {value} \
-         ELSE jsonb_build_array({value}) END) WITH ORDINALITY AS e(v, o)\
-         ), '[]'::jsonb) END"
+        "CASE WHEN coalesce(json_typeof({value}), 'null') = 'null' THEN NULL ELSE coalesce((\
+         SELECT json_agg(CASE WHEN json_typeof(e.v) <> 'string' THEN e.v \
+         WHEN {undecodable} THEN json_build_object('{UNDECODABLE}', NULL) \
+         ELSE to_json({element}) END ORDER BY e.o) \
+         FROM json_array_elements(CASE json_typeof({value}) WHEN 'array' THEN {value} \
+         ELSE json_build_array({value}) END) WITH ORDINALITY AS e(v, o)\
+         ), '[]'::json) END"
     )
+}
+
+/// Whether the JSON string `text` holds an escape Postgres can't turn into
+/// text: `\u0000`, or one half of a surrogate pair. An escaped backslash is
+/// blanked out first, then every whole pair, so neither reads as one.
+fn undecodable(text: &str) -> String {
+    let escapes = format!(r"replace({text}, E'\\\\', ' ')");
+    let unpaired = format!(
+        r"regexp_replace({escapes}, E'\\\\u[dD][89abAB][0-9a-fA-F]{{2}}\\\\u[dD][c-fC-F][0-9a-fA-F]{{2}}', ' ', 'g')"
+    );
+    format!(r"(position(E'\\u' IN {text}) > 0 AND {unpaired} ~ E'\\\\u(0000|[dD][89a-fA-F])')")
 }
 
 /// A `geo_point` value: `{ "lat": …, "lon": … }`, or SQL `NULL` when either
@@ -207,18 +227,19 @@ pub(super) fn limit_clause(limit: Option<u64>) -> String {
     limit.map(|n| format!(" LIMIT {n}")).unwrap_or_default()
 }
 
-/// The scalar aggregate expression for `op` over rows aliased `alias`. `ids` is
-/// handled separately ([`ids_agg`]) because its emitted SQL shape varies by key
-/// (direct vs through) — only the column-folding ops flow through here.
-pub(super) fn agg_function(op: &AggregateOp, alias: &str) -> String {
+/// The scalar aggregate expression for `op` over rows aliased `alias`, with
+/// `input` rendering what it folds. `ids` is handled separately ([`ids_agg`])
+/// because its emitted SQL shape varies by key (direct vs through) — only the
+/// column-folding ops flow through here.
+pub(super) fn agg_function(op: &AggregateOp, input: impl Fn(&Expression) -> String) -> String {
     match op {
         AggregateOp::Count => "count(*)".to_owned(),
         // The builder wraps the subquery in `EXISTS`; the selected value is unread.
         AggregateOp::Exists => "1".to_owned(),
-        AggregateOp::Sum(input) => format!("sum({})", arithmetic(input, alias)),
-        AggregateOp::Avg(input) => format!("avg({})", arithmetic(input, alias)),
-        AggregateOp::Min(input) => format!("min({})", arithmetic(input, alias)),
-        AggregateOp::Max(input) => format!("max({})", arithmetic(input, alias)),
+        AggregateOp::Sum(expression) => format!("sum({})", input(expression)),
+        AggregateOp::Avg(expression) => format!("avg({})", input(expression)),
+        AggregateOp::Min(expression) => format!("min({})", input(expression)),
+        AggregateOp::Max(expression) => format!("max({})", input(expression)),
         // The `ids` arms emit through `ids_agg`; reaching here is a builder bug.
         AggregateOp::Ids { .. } => "null".to_owned(),
     }
@@ -250,6 +271,52 @@ pub(super) fn arithmetic(expression: &Expression, alias: &str) -> String {
             op.symbol(),
             arithmetic(right, alias)
         ),
+    }
+}
+
+/// [`arithmetic`] with every integer in it carried as `numeric`, so no step
+/// overflows an integer type. Dividing an integer by an integer still
+/// truncates (`div`), and the result has the digits integers would give.
+pub(super) fn exact_arithmetic(
+    expression: &Expression,
+    alias: &str,
+    is_integer: &impl Fn(&ColumnName) -> bool,
+) -> String {
+    exact(expression, alias, is_integer).0
+}
+
+/// An expression's SQL, and whether Postgres computes it in integers when no
+/// column is cast.
+fn exact(
+    expression: &Expression,
+    alias: &str,
+    is_integer: &impl Fn(&ColumnName) -> bool,
+) -> (String, bool) {
+    match expression {
+        Expression::Column(column) if is_integer(column) => {
+            (format!("{}::numeric", qcol(alias, column)), true)
+        }
+        Expression::Column(column) => (qcol(alias, column), false),
+        // A literal past `bigint` is a `numeric` to Postgres.
+        Expression::Number(number) if number.as_str().parse::<i64>().is_ok() => {
+            (format!("{}::numeric", number.as_str()), true)
+        }
+        Expression::Number(number) => (number.as_str().to_owned(), false),
+        Expression::Negate(inner) => {
+            let (inner, integer) = exact(inner, alias, is_integer);
+            (format!("(-({inner}))"), integer)
+        }
+        Expression::Binary { op, left, right } => {
+            let (left, left_integer) = exact(left, alias, is_integer);
+            let (right, right_integer) = exact(right, alias, is_integer);
+            let integer = left_integer && right_integer;
+            let sql = match op {
+                BinaryOp::Divide if integer => format!("div({left}, NULLIF({right}, 0))"),
+                BinaryOp::Divide => format!("({left} / NULLIF({right}, 0))"),
+                _ => format!("({left} {} {right})", op.symbol()),
+            };
+            (sql, integer)
+        }
     }
 }
 

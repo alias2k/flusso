@@ -97,7 +97,7 @@ fn columns_only() {
         &[(c("id"), GenericValue::Int(7))],
         &HashMap::new(),
         &id_types(),
-        &ByteColumns::new(),
+        &ValueColumns::default(),
     )
     .unwrap();
     assert_eq!(
@@ -119,7 +119,7 @@ fn keyed_predicate_casts_a_uuid_primary_key() {
         &[(c("id"), key.clone())],
         &HashMap::new(),
         &col_types,
-        &ByteColumns::new(),
+        &ValueColumns::default(),
     )
     .unwrap();
     assert!(
@@ -136,7 +136,7 @@ fn keyed_predicate_casts_a_uuid_primary_key() {
         &[key],
         &HashMap::new(),
         &col_types,
-        &ByteColumns::new(),
+        &ValueColumns::default(),
         constructor(&RootKey::Unique),
     )
     .unwrap();
@@ -164,7 +164,7 @@ fn root_filters_fold_into_both_query_forms() {
         &[(c("id"), GenericValue::Int(7))],
         &HashMap::new(),
         &col_types,
-        &ByteColumns::new(),
+        &ValueColumns::default(),
     )
     .unwrap();
     assert_eq!(
@@ -185,7 +185,7 @@ fn root_filters_fold_into_both_query_forms() {
         &[GenericValue::Int(7)],
         &HashMap::new(),
         &col_types,
-        &ByteColumns::new(),
+        &ValueColumns::default(),
         constructor(&RootKey::Unique),
     )
     .unwrap();
@@ -230,7 +230,7 @@ fn has_many_with_order_and_limit() {
         &[(c("id"), GenericValue::Int(1))],
         &pks,
         &id_types(),
-        &ByteColumns::new(),
+        &ValueColumns::default(),
     )
     .unwrap();
     assert_eq!(
@@ -268,7 +268,7 @@ fn belongs_to_correlates_on_the_parent_column() {
         &[(c("id"), GenericValue::Int(1))],
         &pks,
         &id_types(),
-        &ByteColumns::new(),
+        &ValueColumns::default(),
     )
     .unwrap();
     // The target is matched by ITS primary key against the parent's own
@@ -302,7 +302,7 @@ fn aggregate_count() {
         &[(c("id"), GenericValue::Int(1))],
         &HashMap::new(),
         &id_types(),
-        &ByteColumns::new(),
+        &ValueColumns::default(),
     )
     .unwrap();
     assert_eq!(
@@ -338,7 +338,7 @@ fn aggregate_ids_direct_collects_the_related_pk() {
         &[(c("id"), GenericValue::Int(1))],
         &pks,
         &id_types(),
-        &ByteColumns::new(),
+        &ValueColumns::default(),
     )
     .unwrap();
     assert_eq!(
@@ -389,7 +389,7 @@ fn through_aggregate_sql(
         &[(c("id"), GenericValue::Int(1))],
         &pks,
         &types(&[("users", "id", "bigint"), ("order_items", "status", "text")]),
-        &ByteColumns::new(),
+        &ValueColumns::default(),
     )
     .unwrap();
     sql.as_str().to_owned()
@@ -500,7 +500,7 @@ fn many_to_many_join_applies_junction_filters() {
         &[(c("id"), GenericValue::Int(1))],
         &pks,
         &id_types(),
-        &ByteColumns::new(),
+        &ValueColumns::default(),
     )
     .unwrap();
     assert!(
@@ -526,7 +526,7 @@ fn soft_delete_folds_into_where() {
         &[(c("id"), GenericValue::Int(1))],
         &HashMap::new(),
         &id_types(),
-        &ByteColumns::new(),
+        &ValueColumns::default(),
     )
     .unwrap();
     assert!(sql.as_str().contains(
@@ -546,7 +546,7 @@ fn keys_bound_as_different_types_are_different_statements() {
             &[(c("id"), key.clone())],
             &HashMap::new(),
             &id_types(),
-            &ByteColumns::new(),
+            &ValueColumns::default(),
         )
         .unwrap();
         let (batched, _) = documents_query(
@@ -555,7 +555,7 @@ fn keys_bound_as_different_types_are_different_statements() {
             &[key.clone()],
             &HashMap::new(),
             &id_types(),
-            &ByteColumns::new(),
+            &ValueColumns::default(),
             constructor(&RootKey::Unique),
         )
         .unwrap();
@@ -589,7 +589,7 @@ fn documents_query_pairs_each_key_with_its_position() {
         &[GenericValue::Int(7), GenericValue::Int(9)],
         &HashMap::new(),
         &id_types(),
-        &ByteColumns::new(),
+        &ValueColumns::default(),
         constructor(&RootKey::Unique),
     )
     .unwrap();
@@ -623,7 +623,7 @@ fn documents_query_folds_soft_delete_into_the_root_lookup() {
         &[GenericValue::Int(1)],
         &HashMap::new(),
         &id_types(),
-        &ByteColumns::new(),
+        &ValueColumns::default(),
         constructor(&RootKey::Unique),
     )
     .unwrap();
@@ -671,7 +671,7 @@ fn soft_delete_field_inside_a_relation_reads_the_root_column() {
         &[GenericValue::Int(1)],
         &pks,
         &id_types(),
-        &ByteColumns::new(),
+        &ValueColumns::default(),
         constructor(&RootKey::Unique),
     )
     .unwrap();
@@ -685,10 +685,9 @@ fn soft_delete_field_inside_a_relation_reads_the_root_column() {
 }
 
 #[test]
-fn wide_document_chunks_into_jsonb_concatenation() {
+fn a_wide_document_is_a_rows_json() {
     // Postgres caps a function call at 100 arguments; `json_build_object` spends
-    // two per field, so a document past 50 fields must split into chunks stitched
-    // with jsonb `||` rather than overflow a single call.
+    // two per field, so a document past 50 fields is written from a row instead.
     let fields: Vec<Field> = (0..120)
         .map(|i| col_field(&format!("f{i}"), &format!("c{i}")))
         .collect();
@@ -698,18 +697,15 @@ fn wide_document_chunks_into_jsonb_concatenation() {
         &[(c("id"), GenericValue::Int(7))],
         &HashMap::new(),
         &id_types(),
-        &ByteColumns::new(),
+        &ValueColumns::default(),
     )
     .unwrap();
     let sql = sql.as_str();
-    // 120 fields → three chunks of 50/50/20, each its own `jsonb_build_object`.
-    assert_eq!(sql.matches("jsonb_build_object(").count(), 3);
-    assert_eq!(sql.matches(" || ").count(), 2);
-    assert!(!sql.contains("json_build_object("));
-    // No single call exceeds 100 arguments: 50 pairs = 100 args, 49 commas in
-    // the longest chunk between the 50 key/value tokens.
-    assert!(sql.contains("'f0', \"root\".\"c0\""));
-    assert!(sql.contains("'f119', \"root\".\"c119\""));
+    assert!(!sql.contains("jsonb"), "{sql}");
+    assert!(sql.starts_with(
+        r#"SELECT (SELECT row_to_json(flusso_row.*) FROM (SELECT "root"."c0" AS "f0", "#
+    ));
+    assert!(sql.contains(r#""root"."c119" AS "f119") AS flusso_row) AS "document""#));
 }
 
 #[test]
@@ -724,7 +720,7 @@ fn document_at_the_chunk_boundary_stays_a_single_call() {
         &[(c("id"), GenericValue::Int(7))],
         &HashMap::new(),
         &id_types(),
-        &ByteColumns::new(),
+        &ValueColumns::default(),
     )
     .unwrap();
     let sql = sql.as_str();
@@ -747,7 +743,7 @@ fn a_key_carried_as_text_is_cast_from_text() {
         &[(c("id"), key.clone())],
         &HashMap::new(),
         &col_types,
-        &ByteColumns::new(),
+        &ValueColumns::default(),
     )
     .unwrap();
     assert!(
@@ -763,7 +759,7 @@ fn a_key_carried_as_text_is_cast_from_text() {
         &[key.clone()],
         &HashMap::new(),
         &col_types,
-        &ByteColumns::new(),
+        &ValueColumns::default(),
         constructor(&RootKey::Unique),
     )
     .unwrap();
@@ -846,7 +842,7 @@ fn aggregate_sql(aggregate: Aggregate) -> String {
             ("projects", "archived", "boolean"),
             ("tasks", "status", "text"),
         ]),
-        &ByteColumns::new(),
+        &ValueColumns::default(),
     )
     .unwrap();
     sql.as_str().to_owned()
@@ -1046,7 +1042,7 @@ fn on_pairs_join_every_join_kind_to_its_parent_row_at_any_depth() {
         &[(c("id"), GenericValue::Int(1))],
         &pks,
         &id_types(),
-        &ByteColumns::new(),
+        &ValueColumns::default(),
     )
     .unwrap();
     assert_eq!(
@@ -1138,6 +1134,104 @@ fn an_expression_renders_qualified_quoted_and_fully_grouped() {
     }
 }
 
+/// Integers compute in `numeric`, and an integer divided by an integer
+/// still truncates; a column of any other type is left as it is.
+#[test]
+fn an_exact_expression_carries_its_integers_as_numeric() {
+    use super::sql::exact_arithmetic;
+    let is_integer = |column: &ColumnName| ["a", "b"].contains(&column.as_ref());
+    for (input, sql) in [
+        ("a * b", r#"("q"."a"::numeric * "q"."b"::numeric)"#),
+        ("-a * 2", r#"((-("q"."a"::numeric)) * 2::numeric)"#),
+        (
+            "a / b",
+            r#"div("q"."a"::numeric, NULLIF("q"."b"::numeric, 0))"#,
+        ),
+        (
+            "(a + 1) / 2",
+            r#"div(("q"."a"::numeric + 1::numeric), NULLIF(2::numeric, 0))"#,
+        ),
+        ("a / 2.0", r#"("q"."a"::numeric / NULLIF(2.0, 0))"#),
+        (
+            "a / price",
+            r#"("q"."a"::numeric / NULLIF("q"."price", 0))"#,
+        ),
+        (
+            "a / 9223372036854775808",
+            r#"("q"."a"::numeric / NULLIF(9223372036854775808, 0))"#,
+        ),
+    ] {
+        assert_eq!(
+            exact_arithmetic(&expr(input), "q", &is_integer),
+            sql,
+            "{input}"
+        );
+    }
+}
+
+/// The document of a query that relied on a column's type is a JSON null,
+/// not an SQL one (a tombstone), once the column has another type.
+#[test]
+fn a_query_relying_on_column_types_checks_them() {
+    let schema = index(
+        Some("id"),
+        None,
+        vec![aggregate_field(
+            "worked",
+            AggregateOp::Sum(expr("hours * rate")),
+        )],
+    );
+    let number = |column: &str, integer, type_oid| {
+        (
+            ("tasks".to_owned(), column.to_owned()),
+            Number { integer, type_oid },
+        )
+    };
+    let values = ValueColumns {
+        numbers: BTreeMap::from([number("hours", true, 23), number("rate", false, 1700)]),
+        ..ValueColumns::default()
+    };
+    let (sql, _) = document_query(
+        &schema,
+        &[(c("id"), GenericValue::Int(7))],
+        &HashMap::new(),
+        &id_types(),
+        &values,
+    )
+    .unwrap();
+    let sql = sql.as_str();
+    assert!(
+        sql.starts_with(
+            r#"SELECT CASE WHEN (SELECT pg_typeof((NULL::"public"."tasks")."hours")::oid = 23 AND pg_typeof((NULL::"public"."tasks")."rate")::oid = 1700) THEN json_build_object("#
+        ),
+        "{sql}"
+    );
+    assert!(
+        sql.contains(r#") ELSE 'null'::json END AS "document""#),
+        "{sql}"
+    );
+    assert!(
+        sql.contains(r#"sum(("rel1"."hours"::numeric * "rel1"."rate"))"#),
+        "{sql}"
+    );
+}
+
+fn aggregate_field(name: &str, op: AggregateOp) -> Field {
+    Field {
+        source: FieldSource::Relation(Relation::Aggregate(Aggregate {
+            table: t("tasks"),
+            op,
+            key: AggregateKey::Direct(c("user_id")),
+            value_type: None,
+            filters: None,
+            distinct: false,
+            via: Vec::new(),
+            on: vec![],
+        })),
+        ..col_field(name, name)
+    }
+}
+
 #[test]
 fn every_folding_op_wraps_the_expression() {
     for (op, name) in [
@@ -1224,7 +1318,7 @@ fn an_array_column_without_transforms_reads_the_column_and_leaves_its_default_to
         &[(c("id"), GenericValue::Int(7))],
         &HashMap::new(),
         &id_types(),
-        &ByteColumns::new(),
+        &ValueColumns::default(),
     )
     .unwrap();
     assert_eq!(
@@ -1249,16 +1343,18 @@ fn an_array_column_applies_its_transforms_to_each_string_element() {
         &[(c("id"), GenericValue::Int(7))],
         &HashMap::new(),
         &id_types(),
-        &ByteColumns::new(),
+        &ValueColumns::default(),
     )
     .unwrap();
     let column = r#""root"."tags""#;
-    let value = format!("to_jsonb({column})");
+    let value = format!("to_json({column})");
+    let undecodable = r"(position(E'\\u' IN e.v::text) > 0 AND regexp_replace(replace(e.v::text, E'\\\\', ' '), E'\\\\u[dD][89abAB][0-9a-fA-F]{2}\\\\u[dD][c-fC-F][0-9a-fA-F]{2}', ' ', 'g') ~ E'\\\\u(0000|[dD][89a-fA-F])')";
     let expected = format!(
-        "CASE WHEN coalesce(jsonb_typeof({value}), 'null') = 'null' THEN NULL ELSE coalesce((SELECT jsonb_agg(CASE WHEN \
-         jsonb_typeof(e.v) = 'string' THEN to_jsonb(lower(trim(e.v #>> '{{}}'))) ELSE e.v END \
-         ORDER BY e.o) FROM jsonb_array_elements(CASE jsonb_typeof({value}) WHEN 'array' THEN \
-         {value} ELSE jsonb_build_array({value}) END) WITH ORDINALITY AS e(v, o)), '[]'::jsonb) END"
+        "CASE WHEN coalesce(json_typeof({value}), 'null') = 'null' THEN NULL ELSE coalesce((SELECT json_agg(CASE WHEN \
+         json_typeof(e.v) <> 'string' THEN e.v WHEN {undecodable} THEN \
+         json_build_object('flusso:undecodable', NULL) ELSE to_json(lower(trim(e.v #>> '{{}}'))) END \
+         ORDER BY e.o) FROM json_array_elements(CASE json_typeof({value}) WHEN 'array' THEN \
+         {value} ELSE json_build_array({value}) END) WITH ORDINALITY AS e(v, o)), '[]'::json) END"
     );
     assert!(
         sql.as_str().contains(&format!("'tags', {expected})")),
@@ -1289,14 +1385,21 @@ fn root_keys_query_casts_each_link_from_its_bound_type() {
     assert_eq!(params.len(), 2);
 }
 
-fn bytes(entries: &[(&str, &str, Bytes)]) -> ByteColumns {
-    entries
-        .iter()
-        .map(|(table, column, kind)| (((*table).to_owned(), (*column).to_owned()), *kind))
-        .collect()
+fn bytes(entries: &[(&str, &str, Bytes)]) -> ValueColumns {
+    ValueColumns {
+        bytes: entries
+            .iter()
+            .map(|(table, column, kind)| (((*table).to_owned(), (*column).to_owned()), *kind))
+            .collect(),
+        ..ValueColumns::default()
+    }
 }
 
-fn bytes_sql(fields: Vec<Field>, pks: &HashMap<String, ColumnName>, bytes: &ByteColumns) -> String {
+fn bytes_sql(
+    fields: Vec<Field>,
+    pks: &HashMap<String, ColumnName>,
+    bytes: &ValueColumns,
+) -> String {
     let schema = index(Some("id"), None, fields);
     let (single, _) = document_query(
         &schema,
@@ -1391,7 +1494,7 @@ fn an_array_field_over_a_bytea_applies_its_transforms_to_the_hex_text() {
         &bytes(&[("users", "blob", Bytes::Scalar)]),
     );
     assert!(
-        sql.contains(&format!(r#"to_jsonb(({HEX}"root"."blob", 'hex')))"#)),
+        sql.contains(&format!(r#"to_json(({HEX}"root"."blob", 'hex')))"#)),
         "{sql}"
     );
 }
@@ -1483,7 +1586,7 @@ fn a_shared_key_picks_the_row_its_tie_break_orders_first() {
         &[(c("id"), GenericValue::Int(7))],
         &HashMap::new(),
         &id_types(),
-        &ByteColumns::new(),
+        &ValueColumns::default(),
     )
     .unwrap();
     assert!(first_row(single, &by_primary_key).as_str().ends_with(
@@ -1495,7 +1598,7 @@ fn a_shared_key_picks_the_row_its_tie_break_orders_first() {
         &[GenericValue::Int(7)],
         &HashMap::new(),
         &id_types(),
-        &ByteColumns::new(),
+        &ValueColumns::default(),
         constructor(&RootKey::Shared(by_primary_key)),
     )
     .unwrap();
@@ -1516,7 +1619,7 @@ fn a_shared_key_picks_the_row_its_tie_break_orders_first() {
         &[(c("id"), GenericValue::Int(7))],
         &HashMap::new(),
         &id_types(),
-        &ByteColumns::new(),
+        &ValueColumns::default(),
     )
     .unwrap();
     assert!(
@@ -1529,7 +1632,7 @@ fn a_shared_key_picks_the_row_its_tie_break_orders_first() {
         &[(c("id"), GenericValue::Int(7))],
         &HashMap::new(),
         &id_types(),
-        &ByteColumns::new(),
+        &ValueColumns::default(),
     )
     .unwrap();
     assert!(
@@ -1550,7 +1653,7 @@ fn a_batch_paired_by_key_selects_each_rows_key_and_no_join() {
         &[GenericValue::Int(7), GenericValue::Int(9)],
         &HashMap::new(),
         &id_types(),
-        &ByteColumns::new(),
+        &ValueColumns::default(),
         (constructor(&RootKey::Unique), "pg_catalog.int8", "int8"),
     )
     .unwrap();
@@ -1579,7 +1682,7 @@ fn keys_of_several_kinds_keep_their_positions() {
         ],
         &HashMap::new(),
         &id_types(),
-        &ByteColumns::new(),
+        &ValueColumns::default(),
         constructor(&RootKey::Unique),
     )
     .unwrap();
@@ -1622,7 +1725,7 @@ fn a_tie_break_with_nothing_to_order_by_renders_no_order() {
         &[(c("id"), GenericValue::Int(7))],
         &HashMap::new(),
         &id_types(),
-        &ByteColumns::new(),
+        &ValueColumns::default(),
     )
     .unwrap();
     let single = first_row(single, &any_row);
@@ -1639,7 +1742,7 @@ fn a_tie_break_with_nothing_to_order_by_renders_no_order() {
         &[GenericValue::Int(7)],
         &HashMap::new(),
         &id_types(),
-        &ByteColumns::new(),
+        &ValueColumns::default(),
         constructor(&RootKey::Shared(any_row)),
     )
     .unwrap();
@@ -1680,7 +1783,7 @@ fn a_large_batch_passes_its_keys_as_one_array_per_kind() {
         &[GenericValue::Int(7), GenericValue::Int(9)],
         &HashMap::new(),
         &id_types(),
-        &ByteColumns::new(),
+        &ValueColumns::default(),
         parameters,
     )
     .unwrap();
@@ -1708,7 +1811,7 @@ fn a_large_batch_passes_its_keys_as_one_array_per_kind() {
         ],
         &HashMap::new(),
         &id_types(),
-        &ByteColumns::new(),
+        &ValueColumns::default(),
         parameters,
     )
     .unwrap();
@@ -1726,7 +1829,7 @@ fn a_large_batch_passes_its_keys_as_one_array_per_kind() {
         &[GenericValue::Int(7), GenericValue::Int(9)],
         &HashMap::new(),
         &id_types(),
-        &ByteColumns::new(),
+        &ValueColumns::default(),
         (parameters, "pg_catalog.int8", "int8"),
     )
     .unwrap();

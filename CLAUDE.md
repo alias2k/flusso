@@ -2774,6 +2774,13 @@ is the one concrete piece.
   one too (issue #600)**: past 127 levels, a lone surrogate, a number past `f64`
   (`value.rs`'s `Malformed`, named by the deepest field the read got to). JSON broken outside every
   field's value is the query's doing and stays a query error, as does everything Postgres refuses.
+  **So the document query must not fail on a row's values (issue #606)**: integer expressions run in
+  `numeric`, levels past 50 fields are `row_to_json` (no `jsonb`), array `transforms` read `json` and
+  pass on what Postgres can't decode (`sql::UNDECODABLE`, a `Failed` document). What still fails (a raw
+  filter, a view, `float8` overflow) is never traced to a document: Postgres may run user SQL on rows
+  no document reads, so probing blamed healthy ones. `query_failed` says so. Guards: `integration`'s
+  `an_integer_overflow_in_an_aggregate_*`, `a_wide_level_holds_json_that_jsonb_refuses`,
+  `an_array_element_postgres_cannot_decode_*`, `flusso-cli`'s `refused_values` e2e.
   Guards: `integration`'s `a_row_holding_json_flusso_cannot_read_fails_its_own_document_alone`,
   `value::tests`' `an_unreadable_document_names_the_deepest_field_the_read_got_to` and
   `json_broken_outside_every_field_is_a_query_error`, `flusso-cli`'s `unreadable_documents` e2e.
@@ -3396,7 +3403,14 @@ renders `- -a`) so every accepted tree re-parses from its lock. An expression's
 `sum`/`min`/`max` takes only a numeric `value_type`, rejected at load.
 `sql::arithmetic` renders every `/` as `(left / NULLIF(right, 0))` (issue #202): a zero divisor
 nulls that row, which the aggregate skips, instead of failing the document query and stalling the
-deployment; integer overflow stays a Postgres error.
+deployment. **An expression over an integer column is computed in `numeric`**
+(`sql::exact_arithmetic`, issue #606), so it can't overflow; integer / integer is `div()`, which
+truncates as integers do. Which columns are integers comes from the column-type cache, so such a query
+checks every column of the expression itself (`Builder::document`: `pg_typeof` of the column through a
+null row of its table against the cached OID) and returns a JSON `null` document (never an SQL one, a
+tombstone) when one differs: `Stale::NumberType`, types read again, built again once. Guards:
+`integration`'s `an_aggregate_expression_builds_what_postgres_computes_natively` and
+`an_expression_column_changing_type_is_computed_as_its_new_type_at_once`.
 `AggregateOp::input()` is the one accessor (`sql::arithmetic`, `relation_columns`,
 `validate_indexes`, designer codegen); the designer checks input through `POST /api/expression`,
 the same parser. Guards: `a_plain_column_aggregate_keeps_its_content_hash`, the
@@ -3462,7 +3476,7 @@ pattern moves two more sets once (issue #291): `BINARY_ENCODING_REVISION` (a `bi
 `ids` of `binary`; the document query renders a `bytea` inside its JSON as `\x…` hex text, which
 `document/value.rs`'s `coerce_scalar` turns back into `GenericValue::Bytes` for `sink::Json` to
 base64). That text is rendered **in the query, not by the session's `bytea_output`** (issue #298: a
-transaction-mode pooler drops a session `SET`): `PgDocumentBuilder::byte_columns` finds every value
+transaction-mode pooler drops a session `SET`): `PgDocumentBuilder::value_columns` finds every value
 column whose base type is `bytea`, or an array whose element is (`ColumnMeta.element_name`: `typelem`
 then every domain, so `blob[]` of a domain `blob` counts) (`fields::collect_value_columns`: column
 fields at any depth, `min`/`max` over a plain column, an `ids` key) from the cached catalog lookup, and
@@ -3603,13 +3617,13 @@ order with no script; out-of-set values sort after. Parsing lives in
 
 **Array columns (issue #276).** `array: true` on a scalar/`enum`/`custom`/`json` column field is
 `Column.array` (hashed only when set), projected to `ResolvedField.array`; the mapping stays the
-element type. The Postgres builder renders `transforms` per string element over `to_jsonb(column)`
+element type. The Postgres builder renders `transforms` per string element over `to_json(column)`
 (`sql::element_transformed`, one path for `[]` and `json`/`jsonb`) and leaves an array `default`
 (a list) to the decoder. `value::coerce_document` reads the row's raw `document` JSON bytes in one
 pass (a schema-guided `DeserializeSeed`: `Level`/`FieldSeed`/`Joined`, no intermediate `Value` tree)
 through a per-index `DocumentPlan` the builder builds once (the first field declared under each name:
 a key resolves in one lookup in any order, and a namesake reads through its first declaration even
-when `jsonb` sorted the keys of a >50-field document), and is **fallible**
+when `jsonb` sorted the keys, which only a level past 1,600 fields still does), and is **fallible**
 (`DocumentError::Failed(BuildFailure)`, with the field path; `Malformed` inside a field's value fails the document too, #600). **Only a
 declared `decimal` reads differently from a `serde_json::Value` walk** (issue #327): a column, array
 element, `sum`/`min`/`max`, `ids` key or `map` value of `decimal` reads its raw number text
