@@ -68,3 +68,34 @@ fn a_folder_this_user_may_not_write_names_the_folder_and_the_user() {
     assert!(check_readable(&folder.join("flusso.toml")).is_ok());
     std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
+
+/// A save writes beside the file a linked `flusso.toml` leads to.
+#[cfg(unix)]
+#[test]
+fn a_linked_config_is_saved_in_the_folder_it_leads_to() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    if rustix::process::getuid().is_root() {
+        return;
+    }
+    let folder = scratch("linked");
+    let (link, target) = (folder.join("link"), folder.join("target"));
+    std::fs::create_dir(&link).unwrap();
+    std::fs::create_dir(&target).unwrap();
+    std::fs::write(target.join("flusso.toml"), "").unwrap();
+    let config = link.join("flusso.toml");
+    symlink(target.join("flusso.toml"), &config).unwrap();
+    let allow = |folder: &Path, mode| {
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+
+    allow(&link, 0o555);
+    assert_eq!(crate::api::unsavable(&config), None);
+    allow(&link, 0o755);
+    allow(&target, 0o555);
+    let problem = crate::api::unsavable(&config).unwrap();
+    allow(&target, 0o755);
+
+    let named = target.canonicalize().unwrap();
+    assert!(problem.contains(&named.display().to_string()), "{problem}");
+}

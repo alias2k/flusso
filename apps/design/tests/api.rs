@@ -147,8 +147,6 @@ fn project_previews_saves_and_reopens() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// A move into a fresh subfolder creates it; moving the file back out prunes
-/// the now-empty subfolder. The old path is never left orphaned.
 /// `--config`'s help: the file is created on the first save.
 #[test]
 fn a_folder_with_no_config_opens_empty_and_the_first_save_writes_it() {
@@ -234,6 +232,75 @@ fn an_unreadable_schema_outside_the_folder_says_so() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A save of a schema file in the config's folder and one beside it, with
+/// either folder read-only.
+#[cfg(unix)]
+#[test]
+fn a_failed_save_says_outside_only_of_the_file_it_failed_on() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = own_fixture("outside-save");
+    let project = dir.join("project");
+    for folder in ["project/inside", "beside"] {
+        std::fs::create_dir_all(dir.join(folder)).unwrap();
+    }
+    let allow = |folder: &str, mode| {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(dir.join(folder), mode).unwrap();
+    };
+    let schemas = [
+        ("users", "inside/users.schema.yml"),
+        ("products", "../beside/products.schema.yml"),
+    ];
+    for (index, path) in schemas {
+        std::fs::copy(dir.join(format!("{index}.schema.yml")), project.join(path)).unwrap();
+    }
+    std::fs::copy(
+        dir.join("orders.schema.yml"),
+        project.join("orders.schema.yml"),
+    )
+    .unwrap();
+    let mut config = api::load_project(&dir.join("flusso.toml")).unwrap().config;
+    config = config_with(&config, &schemas);
+    std::fs::write(
+        project.join("flusso.toml"),
+        toml::to_string(&config).unwrap(),
+    )
+    .unwrap();
+    let config_path = project.join("flusso.toml");
+
+    for (folder, outside) in [("project/inside", false), ("beside", true)] {
+        allow(folder, 0o555);
+        if std::fs::write(dir.join(folder).join("root"), "").is_ok() {
+            return;
+        }
+        let page = api::open_project(&config_path).unwrap();
+        let ops = schemas.map(|(index, path)| op(OpKind::Upsert, index, path, None, index));
+
+        let error = api::save_project(
+            &config_path,
+            SaveRequest {
+                config: page.config,
+                ops: ops.into(),
+                digests: page.digests,
+                skip: Vec::new(),
+                identity: None,
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        allow(folder, 0o755);
+
+        assert!(error.contains("schema.yml"), "{error}");
+        assert_eq!(
+            error.contains("outside the config's folder"),
+            outside,
+            "{error}"
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn a_save_in_a_folder_this_user_may_not_write_names_the_user() {
@@ -274,6 +341,8 @@ fn a_save_in_a_folder_this_user_may_not_write_names_the_user() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A move into a fresh subfolder creates it; moving the file back out prunes
+/// the now-empty subfolder. The old path is never left orphaned.
 #[test]
 fn save_moves_and_prunes() {
     let dir = own_fixture("prune");

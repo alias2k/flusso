@@ -8,6 +8,8 @@
 )]
 
 use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(unix)]
+use std::net::TcpListener;
 use std::net::TcpStream;
 use std::path::Path;
 #[cfg(unix)]
@@ -210,4 +212,29 @@ fn a_stop_delivered_twice_is_one_stop_and_a_third_forces() {
 
         assert_eq!(ended, Some(code), "{signals:?}: {logged}");
     }
+}
+
+/// A new project's tables come from the database its environment names.
+#[cfg(unix)]
+#[test]
+fn a_folder_with_no_config_reads_its_tables_from_the_environments_database() {
+    let database = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("postgres://me@{}/shop", database.local_addr().unwrap());
+    let running = Running::start(&[("SOURCE_POSTGRES_CONNECTION_URL", &url)]);
+    let mut asking = TcpStream::connect(&running.address).unwrap();
+    write!(
+        asking,
+        "GET /api/catalog HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n"
+    )
+    .unwrap();
+
+    database.set_nonblocking(true).unwrap();
+    let asked = (0..100).any(|_| {
+        std::thread::sleep(Duration::from_millis(100));
+        database.accept().is_ok()
+    });
+
+    running.signal("KILL");
+    let (_, logged) = running.ended();
+    assert!(asked, "the database was never asked: {logged}");
 }

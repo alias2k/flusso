@@ -148,7 +148,7 @@ pub(crate) mod state;
 #[cfg(test)]
 mod tests;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
 
@@ -235,6 +235,43 @@ impl std::fmt::Display for Changed {
 }
 
 impl std::error::Error for Changed {}
+
+/// The step of a save that failed, and the file or folder it failed on.
+#[derive(Debug)]
+pub(crate) struct FailedStep {
+    /// The file or folder.
+    pub(crate) path: PathBuf,
+    message: String,
+}
+
+impl FailedStep {
+    /// `doing` (a verb: "writing") to `path` failed with `error`.
+    fn new(doing: &str, path: &Path, error: impl std::fmt::Display) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            message: format!("{doing} {}: {error}", path.display()),
+        }
+    }
+}
+
+impl std::fmt::Display for FailedStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for FailedStep {}
+
+/// `failed` with `more` after its message, still a [`FailedStep`] if it was one.
+fn with_more(failed: anyhow::Error, more: &str) -> anyhow::Error {
+    match failed.downcast::<FailedStep>() {
+        Ok(mut step) => {
+            step.message.push_str(more);
+            step.into()
+        }
+        Err(failed) => anyhow!("{failed:#}{more}"),
+    }
+}
 
 /// How far [`run`] got: the writes renamed into place and the files removed.
 #[derive(Debug, Default)]
@@ -333,23 +370,26 @@ pub(crate) fn commit(
         }
         return Err(match undone {
             Ok(kept) => with_kept(failed, kept),
-            Err(left) => anyhow!(
-                "{failed:#}; restoring the project failed too ({}); the previous files are kept at: {}. \
+            Err(left) => with_more(
+                failed,
+                &format!(
+                    "; restoring the project failed too ({}); the previous files are kept at: {}. \
                  The designer finishes restoring them the next time it opens this project",
-                left.problems
-                    .iter()
-                    .map(|p| format!(
-                        "{}: {}",
-                        p.path.display(),
-                        p.detail.as_deref().unwrap_or("not restored")
-                    ))
-                    .collect::<Vec<_>>()
-                    .join("; "),
-                left.leftovers
-                    .iter()
-                    .map(|p| p.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                    left.problems
+                        .iter()
+                        .map(|p| format!(
+                            "{}: {}",
+                            p.path.display(),
+                            p.detail.as_deref().unwrap_or("not restored")
+                        ))
+                        .collect::<Vec<_>>()
+                        .join("; "),
+                    left.leftovers
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
             ),
         });
     }
@@ -420,13 +460,16 @@ fn with_kept(failed: anyhow::Error, kept: Vec<recover::Kept>) -> anyhow::Error {
             }
             Changed(files).into()
         }
-        Err(failed) => anyhow!(
-            "{failed:#}; nothing was saved, and {} changed meanwhile and kept what it holds",
-            kept.iter()
-                .map(|k| k.path.display().to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
+        Err(failed) => {
+            let kept: Vec<String> = kept.iter().map(|k| k.path.display().to_string()).collect();
+            with_more(
+                failed,
+                &format!(
+                    "; nothing was saved, and {} changed meanwhile and kept what it holds",
+                    kept.join(", ")
+                ),
+            )
+        }
     }
 }
 
@@ -452,49 +495,49 @@ fn run(
 
     for dir in &steps.dirs {
         disk.create_dir(dir)
-            .map_err(|e| anyhow!("creating {}: {e}", dir.display()))?;
+            .map_err(|e| FailedStep::new("creating", dir, e))?;
     }
     for (planned, write) in steps.writes.iter().zip(writes) {
         disk.write(&planned.temp, write.text.as_bytes(), Some(&planned.dest))
-            .map_err(|e| anyhow!("staging {}: {e}", planned.dest.display()))?;
+            .map_err(|e| FailedStep::new("staging", &planned.dest, e))?;
     }
     for planned in &steps.writes {
         if let Some(backup) = &planned.backup {
             disk.keep(&planned.dest, backup)
-                .map_err(|e| anyhow!("keeping a copy of {}: {e}", planned.dest.display()))?;
+                .map_err(|e| FailedStep::new("keeping a copy of", &planned.dest, e))?;
         }
     }
     let folders = steps.folders();
     for folder in &folders {
         disk.sync_dir(folder)
-            .map_err(|e| anyhow!("flushing {}: {e}", folder.display()))?;
+            .map_err(|e| FailedStep::new("flushing", folder, e))?;
     }
 
     for planned in &steps.writes {
         let unchanged = disk
             .holds(&planned.dest, planned.before.as_ref())
-            .map_err(|e| anyhow!("reading {}: {e}", planned.dest.display()))?;
+            .map_err(|e| FailedStep::new("reading", &planned.dest, e))?;
         if !unchanged {
             return Err(Changed(vec![(planned.dest.clone(), planned.before.clone())]).into());
         }
         disk.rename(&planned.temp, &planned.dest)
-            .map_err(|e| anyhow!("writing {}: {e}", planned.dest.display()))?;
+            .map_err(|e| FailedStep::new("writing", &planned.dest, e))?;
         progress.renamed += 1;
     }
     for removal in &steps.removals {
         let unchanged = disk
             .holds(&removal.path, Some(&removal.before))
-            .map_err(|e| anyhow!("reading {}: {e}", removal.path.display()))?;
+            .map_err(|e| FailedStep::new("reading", &removal.path, e))?;
         if !unchanged {
             return Err(Changed(vec![(removal.path.clone(), Some(removal.before.clone()))]).into());
         }
         disk.rename(&removal.path, &removal.backup)
-            .map_err(|e| anyhow!("removing {}: {e}", removal.path.display()))?;
+            .map_err(|e| FailedStep::new("removing", &removal.path, e))?;
         progress.removed += 1;
     }
     for folder in &folders {
         disk.sync_dir(folder)
-            .map_err(|e| anyhow!("flushing {}: {e}", folder.display()))?;
+            .map_err(|e| FailedStep::new("flushing", folder, e))?;
     }
     Ok(())
 }

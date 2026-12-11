@@ -105,7 +105,7 @@ pub async fn serve(
 ) -> Result<()> {
     let access = Access::new(options.address, options.login)?;
     folder::check_readable(&options.config_path)?;
-    if let Some(problem) = folder::unwritable(folder::of(&options.config_path)) {
+    if let Some(problem) = api::unsavable(&options.config_path) {
         tracing::warn!("{problem}");
     }
     let config_path = options.config_path.clone();
