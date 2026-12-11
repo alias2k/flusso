@@ -16,6 +16,7 @@
 **Code that embeds the crates**
 
 - **`flusso-query`'s `diesel-async` feature needs diesel-async 0.10** and diesel 2.4 (breaking), `flusso-script`'s `Zone::Named` holds jiff 1's `TimeZone` (breaking), and the crates need newer `serde_json`, `rustls` and `webpki-root-certs`: [Dependencies of the crates](#dependencies-of-the-crates).
+- **A response `flusso-query` can't parse is `Error::Decode`**, no longer `Error::Http` (breaking for code that matches or retries on it): [Unreadable responses are Error::Decode](#unreadable-responses-are-errordecode).
 
 ## Index states say what each sink found
 
@@ -92,6 +93,21 @@ env -u PGHOSTADDR flusso run
 | text holding JSON with that key again, about 400 times over | flusso crashed | indexed as written |
 
 **What to do.** Nothing: a stalled index goes on after the upgrade. A document indexed wrong is corrected when its row changes, or by a [reindex](reindex.md).
+
+## Unreadable responses are Error::Decode
+
+**What changed.** `flusso-query` returns `Error::Decode`, naming the request's path, where it returned `Error::Http` for:
+
+- **A response that isn't the JSON expected:** an HTML page from a proxy, an empty body, JSON that stops halfway.
+- **A document that doesn't fit the struct**, fetched with `get`. A search already returned `Error::Decode` for one.
+
+`Error::Http` stays for a request that fails in transport, a connection dropped in the middle of a body included.
+
+**Who is affected.** Code that matches or retries on `Error::Http` to handle one of these.
+
+**What to do.** Match `Error::Decode` for them. The `serde_json::Error` inside is of category `Data` whatever the cause, so its `is_eof()` and `is_syntax()` don't tell them apart.
+
+The same release reads a key that starts with `$serde_json::private::` [with a mark in front](../query/document-structs.md#flusso-types-to-rust-types).
 
 ## Dependencies of the crates
 

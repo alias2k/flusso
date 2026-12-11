@@ -4064,6 +4064,15 @@ database. The `diesel`/`diesel-async` features add `position::{diesel,diesel_asy
 failure `pg_current_wal_lsn()` for the rest of the process (both failing returns the marker's error). Guarded by
 `tests::fence` (a local TCP stub standing in for both servers).
 
+**A response reads serde_json's private keys with `U+FDD0` in front (issue #601).** A consumer's build may
+turn on serde_json's `raw_value` or `arbitrary_precision`, whose `Value` claims an object whose first key is
+`$serde_json::private::{RawValue,Number}`, failing the page. So `json.rs` marks every key starting with
+`$serde_json::private::` in the text before anything parses it, in every build, and nothing takes the mark
+off; a stored mark gets another, and text with no such key is parsed as it arrived. Read JSON from outside
+only through `json::read` (a response) or `json::from_slice`, never `response.json()` (a fence's
+reply, which holds no `Value`, aside). Guards:
+`json::tests`, `tests/private_keys.rs` (also run it with `--features serde_json/arbitrary_precision`).
+
 **Read-time fields (issue #381, ADR 0011).** A root names a context type
 (`#[flusso(index = …, context = Viewing)]`; `FlussoRoot::Context`, `()` for a plain root) and declares
 `#[flusso(rules = f)]` / `#[flusso(computed = f)]` fields, decided when a document is read

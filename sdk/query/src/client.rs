@@ -15,6 +15,7 @@ use url::Url;
 
 use crate::error::{Error, Result};
 use crate::fence::{After, FenceConfig, Level};
+use crate::json;
 
 /// A connection to an OpenSearch cluster.
 ///
@@ -359,7 +360,7 @@ impl Client {
                 body: response.text().await.unwrap_or_default(),
             });
         }
-        Ok(response.json::<Value>().await?)
+        json::read(response).await
     }
 
     /// Fetch a single document by id from `<index>_<hash>/_doc/<id>`. Returns `None`
@@ -423,10 +424,10 @@ impl Client {
         // Only a root with read-time fields stops at JSON, to have them
         // written in before it decodes.
         let source = if computation.is_empty() {
-            let doc: GetResponse<T> = response.json().await?;
+            let doc: GetResponse<T> = json::read(response).await?;
             doc.source.filter(|_| doc.found)
         } else {
-            let doc: GetResponse<Value> = response.json().await?;
+            let doc: GetResponse<Value> = json::read(response).await?;
             match doc.source.filter(|_| doc.found) {
                 Some(mut source) => {
                     computation.apply(&mut source)?;
