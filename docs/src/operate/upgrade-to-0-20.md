@@ -12,6 +12,7 @@
 **Running flusso**
 
 - **A `json` value holding the key `$serde_json::private::RawValue` is indexed as written**; some used to crash flusso or stall their index: [A JSON key that crashed flusso](#a-json-key-that-crashed-flusso).
+- **JSON flusso can't read no longer stalls an index set to `skip`**; its document is left out instead: [JSON flusso can't read is decided by on_error](#json-flusso-cant-read-is-decided-by-on_error).
 
 **Code that embeds the crates**
 
@@ -93,6 +94,17 @@ env -u PGHOSTADDR flusso run
 | text holding JSON with that key again, about 400 times over | flusso crashed | indexed as written |
 
 **What to do.** Nothing: a stalled index goes on after the upgrade. A document indexed wrong is corrected when its row changes, or by a [reindex](reindex.md).
+
+## JSON flusso can't read is decided by on_error
+
+**What was wrong.** A row holding [JSON flusso can't read](../reference/index-and-on-error.md#documents-that-fail-to-build), such as a value nested more than 127 levels deep, stalled its index whatever `on_error` said.
+
+**What changed.** It fails its own document, and the index's `on_error` decides:
+
+- **`stop`** still stalls the index. The error now names the document and the field.
+- **`skip`** leaves the document out and goes on.
+
+**What to do.** Nothing. An index on `skip` that was stalled goes on after the upgrade, without that document. To hear of such documents, alert on `flusso_script_failures_total` ([Handle rejected documents](rejected-documents.md#options-and-variations)).
 
 ## Unreadable responses are Error::Decode
 

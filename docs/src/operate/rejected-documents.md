@@ -57,7 +57,7 @@ Three refusals look similar and are **not** rejections. `on_error` never sees th
 - **Batches beside a rejected one can land.** With several [writes](../reference/config-toml.md#concurrency) per sink, batches of the same index for other documents, written beside the rejected one or started while it was in flight, can land before the lane parks. The confirmed position stays before the rejected batch, so nothing is lost.
 - **A restart retries first.** A new process writes its oldest unconfirmed batch alone before anything else. When that is an older batch already written, a few batches past the rejected one can land again before the lane parks; writing them again is harmless.
 - **The sink never retries a rejection**: re-sending re-rejects. Only transient failures are retried, per `max_retries`. See [Retries](../reference/sink-opensearch.md#retries).
-- **A script that fails on a document** is governed by the same policy, one step earlier: `skip` publishes nothing for it, so it keeps its indexed version on every sink. It's counted in `flusso_script_failures_total`, not as a quarantine; alert on it too: `increase(flusso_script_failures_total[10m]) > 0`. See [Script fields](../reference/scripts.md#failures).
+- **A document that [fails to build](../reference/index-and-on-error.md#documents-that-fail-to-build)** (a script fails on it, its JSON can't be read) is governed by the same policy, one step earlier: `skip` publishes nothing for it, so it keeps its indexed version on every sink. It's counted in `flusso_script_failures_total`, not as a quarantine; alert on it too: `increase(flusso_script_failures_total[10m]) > 0`.
 
 ## Related
 
