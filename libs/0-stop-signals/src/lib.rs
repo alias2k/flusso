@@ -6,12 +6,16 @@ use std::time::Duration;
 /// A signal flusso stops on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopSignal {
+    /// `SIGINT`: Ctrl-C.
     Interrupt,
+    /// `SIGTERM`.
     Terminate,
+    /// `SIGHUP`: the terminal closed.
     Hangup,
 }
 
 impl StopSignal {
+    /// The signal's name, as `kill -l` lists it.
     pub fn name(self) -> &'static str {
         match self {
             Self::Interrupt => "SIGINT",
@@ -32,7 +36,7 @@ impl StopSignal {
 
 /// Who sent a stop signal, when the platform says: the sending process's
 /// id, `0` for a sender outside this pid namespace (`docker stop`, a
-/// Kubernetes termination), or [`KERNEL`] for the kernel (a terminal's Ctrl-C
+/// Kubernetes termination), or `-1` for the kernel (a terminal's Ctrl-C
 /// or hang-up). `None` when it can't be known.
 ///
 /// The process, not its user: a user signalling a process group that holds
@@ -160,6 +164,10 @@ fn hangup_ignored(status: &str) -> bool {
 impl Signals {
     /// Catch the stop signals. Until this runs, each one ends the process
     /// the default way, at once.
+    ///
+    /// # Errors
+    ///
+    /// When the system refuses to hand the signals over.
     pub fn install() -> anyhow::Result<Self> {
         let (sent, received) = tokio::sync::mpsc::unbounded_channel();
         #[cfg(unix)]
@@ -254,7 +262,7 @@ fn sender_of(origin: &signal_hook::low_level::siginfo::Origin) -> Sender {
     }
 }
 
-/// The stop signal that forces the exit, by [`Repeats`]: `first` is when and
+/// The stop signal that forces the exit, by `Repeats`: `first` is when and
 /// from whom the stop came (no sender: it wasn't a signal). Every other
 /// repeat is handed to `repeated`, to tell the sender the stop goes on.
 pub async fn forced(

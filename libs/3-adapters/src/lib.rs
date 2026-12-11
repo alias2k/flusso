@@ -42,6 +42,10 @@ fn known_kinds(port: Port) -> String {
 
 /// Instantiate every port entry's adapter config, and every index's per-sink
 /// config, without connecting.
+///
+/// # Errors
+///
+/// The first entry that isn't its adapter's config, naming its table.
 pub fn validate(config: &Config) -> anyhow::Result<()> {
     validate_ports(config)?;
     for (index, entry) in &config.indexes {
@@ -54,6 +58,10 @@ pub fn validate(config: &Config) -> anyhow::Result<()> {
 
 /// [`validate`] over a parsed but unloaded `flusso.toml`: the per-index sink
 /// options come from its `[[index]]` entries, with no schema file read.
+///
+/// # Errors
+///
+/// As [`validate`].
 pub fn validate_draft(draft: &config::toml::ConfigToml) -> anyhow::Result<()> {
     let config = Config::from(draft.clone());
     validate_ports(&config)?;
@@ -75,13 +83,21 @@ fn validate_ports(config: &Config) -> anyhow::Result<()> {
 }
 
 /// One index's options for one sink, as that sink's adapter reads them.
+///
+/// Exhaustive on purpose: `flusso` matches every variant to build the adapter,
+/// so a new one doesn't compile until it decides.
 #[derive(Debug, Clone)]
 pub enum IndexSinkConfig {
+    /// An `opensearch` sink's options for the index.
     Opensearch(OpensearchIndexConfig),
 }
 
 /// The `[index.sinks.<sink>]` table of `index` as its sink's per-index config.
-/// The sink must be declared and its adapter must take per-index options.
+///
+/// # Errors
+///
+/// When no sink is named `sink`, its adapter takes no per-index options, or
+/// `options` aren't that adapter's.
 pub fn index_sink_config(
     config: &Config,
     index: &IndexName,
@@ -113,6 +129,11 @@ pub fn index_sink_config(
 }
 
 /// The source entry as its adapter's typed config.
+///
+/// # Errors
+///
+/// When no adapter of that port has the entry's `type`, or its options aren't
+/// that adapter's.
 pub fn source_config(config: &Config) -> anyhow::Result<PostgresConfig> {
     let entry = &config.source;
     match entry.kind.as_str() {
@@ -123,6 +144,11 @@ pub fn source_config(config: &Config) -> anyhow::Result<PostgresConfig> {
 }
 
 /// The stream entry as its adapter's typed config.
+///
+/// # Errors
+///
+/// When no adapter of that port has the entry's `type`, or its options aren't
+/// that adapter's.
 pub fn stream_config(config: &Config) -> anyhow::Result<ChannelConfig> {
     let entry = &config.stream;
     match entry.kind.as_str() {
@@ -133,13 +159,23 @@ pub fn stream_config(config: &Config) -> anyhow::Result<ChannelConfig> {
 }
 
 /// One sink entry as its adapter's typed config.
+///
+/// Exhaustive on purpose: `flusso` matches every variant to build the adapter,
+/// so a new one doesn't compile until it decides.
 #[derive(Debug, Clone)]
 pub enum SinkConfig {
+    /// An `opensearch` sink.
     Opensearch(Box<OpensearchConfig>),
+    /// A `stdout` sink.
     Stdout(StdoutConfig),
 }
 
 /// The sink entry `name` as its adapter's typed config.
+///
+/// # Errors
+///
+/// When no adapter of that port has the entry's `type`, or its options aren't
+/// that adapter's.
 pub fn sink_config(name: &SinkName, entry: &PortEntry) -> anyhow::Result<SinkConfig> {
     let table = format!("[sinks.{name}]");
     match entry.kind.as_str() {

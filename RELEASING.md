@@ -188,3 +188,7 @@ for each in turn: the second replaces the first, so the folder inside is always
 A new crate is unpublished, so its group's next release publishes it like any other version. Add it to
 its group in `release-groups.toml` first; the version rules fail CI until every publishable crate
 is in one. Versions are permanent: a published version can be yanked, never reused.
+
+The token's account owns a new crate alone: add the other owners after its first publish
+(`cargo owner --add <login> flusso-…`). The token needs the **publish-new** scope, and no list of
+crates that leaves the new one out. Not published yet: `flusso-adapters`, `flusso-stop-signals`.

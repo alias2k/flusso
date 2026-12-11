@@ -10,6 +10,7 @@ Every library crate, its layer, and what it holds. The numeric prefix on each di
 | --- | --- | --- | --- | --- |
 | 0 | kernel | `kernel` | [`0-kernel`](0-kernel) | The vocabulary every crate trades in: `GenericValue`, the validated newtypes, `IndexSchema`/`IndexMapping`, `FailurePolicy`, `Secret`, the `Options` tree, `AdapterConfig`. Names no adapter and no file format. |
 | 0 | kernel | `kernel_derive` | [`0-kernel/derive`](0-kernel/derive) | `#[derive(AdapterConfig)]`, re-exported by `kernel` behind its `derive` feature. |
+| 0 | programs | `stop_signals` | [`0-stop-signals`](0-stop-signals) | The signals `flusso run` and `flusso-design` stop on, and which repeat of one forces the exit. Depends on nothing of flusso. |
 | 1 | port | `source` | [`1-ports/source`](1-ports/source) | The source port: `ChangeCapture`, `DocumentBuilder`, `SourceSpec`, `CaptureProvisioning`, `SchemaIntrospection`. |
 | 1 | port | `stream` | [`1-ports/stream`](1-ports/stream) | The stream port: the producer/consumer contract between the ingest side and each sink. |
 | 1 | port | `sink` | [`1-ports/sink`](1-ports/sink) | The sink port: the `Sink` trait and the JSON rendering of documents. |
