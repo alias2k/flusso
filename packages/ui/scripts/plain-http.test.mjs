@@ -29,24 +29,31 @@ test("an id needs no secure context and no two are alike", () => {
   for (const id of ids) assert.match(id, /^[0-9a-f]{32}$/);
 });
 
+/// A document whose copy command works as WebKit's does: with nothing selected,
+/// it runs only where the page prevented `beforecopy`.
+function webkitDocument(clipboard) {
+  const page = new EventTarget();
+  page.execCommand = (command) => {
+    const before = new Event(`before${command}`, { cancelable: true });
+    page.dispatchEvent(before);
+    if (!before.defaultPrevented) return false;
+    const event = new Event(command, { cancelable: true });
+    event.clipboardData = { setData: (type, text) => clipboard.push([type, text]) };
+    page.dispatchEvent(event);
+    return event.defaultPrevented;
+  };
+  return page;
+}
+
 test("text is copied through the copy command where there is no clipboard", async () => {
-  let listener;
-  const copied = [];
+  const clipboard = [];
+  const page = webkitDocument(clipboard);
   stand("navigator", {});
-  stand("document", {
-    addEventListener: (_, f) => (listener = f),
-    removeEventListener: () => (listener = undefined),
-    execCommand: () =>
-      listener({
-        clipboardData: { setData: (type, text) => copied.push([type, text]) },
-        preventDefault() {},
-        stopImmediatePropagation() {},
-      }),
-  });
+  stand("document", page);
 
   assert.equal(await copyText("a: 1\n"), true);
-  assert.deepEqual(copied, [["text/plain", "a: 1\n"]]);
-  assert.equal(listener, undefined);
+  assert.deepEqual(clipboard, [["text/plain", "a: 1\n"]]);
+  assert.equal(page.execCommand("copy"), false, "the page's own copies are left alone");
 });
 
 test("a copy the browser refuses answers false", async () => {

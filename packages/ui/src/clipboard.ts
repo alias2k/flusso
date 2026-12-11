@@ -16,16 +16,21 @@ export async function copyText(text: string): Promise<boolean> {
 /// while a click is being handled.
 function copyByCommand(text: string): boolean {
   let copied = false;
+  // WebKit runs the command with nothing selected only where `beforecopy` was
+  // prevented.
+  const allow = (event: Event) => event.preventDefault();
   const answer = (event: ClipboardEvent) => {
     event.clipboardData?.setData("text/plain", text);
     event.preventDefault();
     event.stopImmediatePropagation();
     copied = event.clipboardData !== null;
   };
+  document.addEventListener("beforecopy", allow, { capture: true });
   document.addEventListener("copy", answer, { capture: true });
   try {
     document.execCommand("copy");
   } finally {
+    document.removeEventListener("beforecopy", allow, { capture: true });
     document.removeEventListener("copy", answer, { capture: true });
   }
   return copied;
