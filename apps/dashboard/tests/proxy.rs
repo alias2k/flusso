@@ -646,6 +646,27 @@ async fn a_missing_hashed_asset_is_a_404_never_cached_for_good() {
     assert_eq!(cache_control(&missing), Some("no-cache"));
 }
 
+// Regression: #594.
+#[tokio::test]
+async fn a_browser_that_refuses_every_encoding_gets_the_file_uncompressed() {
+    let stub = Stub::start().await;
+    let dashboard = dashboard(&stub).await;
+    let file = std::fs::read(assets().join(HASHED)).expect("the test asset");
+
+    for encoding in ["*;q=0", "identity;q=0", "identity;q=0, *;q=0"] {
+        let found = get_accepting(format!("{dashboard}/{HASHED}"), encoding).await;
+        let missing =
+            get_accepting(format!("{dashboard}/assets/index-0ld0ld00.js"), encoding).await;
+
+        assert_eq!(found.status(), StatusCode::OK, "{encoding}");
+        assert_eq!(content_encoding(&found), None, "{encoding}");
+        assert_eq!(cache_control(&found), Some(IMMUTABLE), "{encoding}");
+        assert_eq!(found.bytes().await.expect("a body"), file, "{encoding}");
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND, "{encoding}");
+        assert_eq!(cache_control(&missing), Some("no-cache"), "{encoding}");
+    }
+}
+
 #[tokio::test]
 async fn the_page_is_revalidated_on_every_load() {
     let stub = Stub::start().await;
