@@ -5296,4 +5296,46 @@ mod tests {
         save_project(&fixture.config(), fixture.swap()).unwrap();
         assert!(old.exists());
     }
+
+    // Regression: #601.
+    #[test]
+    fn a_sample_holding_serde_jsons_private_key_is_shown_as_written() {
+        use kernel::GenericValue;
+
+        let schema = parse_schema_text(
+            "version: 1\ntable: t\nfields:\n  - json: payload\n    required: false\n",
+        )
+        .unwrap();
+        for value in ["x", "[1,2]"] {
+            let payload = std::iter::once((
+                "$serde_json::private::RawValue".to_owned(),
+                GenericValue::String(value.to_owned()),
+            ));
+            let price = kernel::BigDecimal::parse("1000000000000000000000000000000.50").unwrap();
+            let built = GenericValue::Map(
+                [
+                    ("payload".to_owned(), GenericValue::Map(payload.collect())),
+                    ("price".to_owned(), GenericValue::BigDecimal(price)),
+                ]
+                .into_iter()
+                .collect(),
+            );
+            let written = serde_json::to_string(&sink::Json(&built)).unwrap();
+            let index = IndexName::try_new("t").unwrap();
+            let SampleOutcome::Document { document, .. } =
+                run_sample_scripts(&index, &schema, built)
+            else {
+                panic!("not a document");
+            };
+            let shown = serde_json::to_string(&SampleResponse {
+                document: Some(document),
+                ..SampleResponse::default()
+            })
+            .unwrap();
+            assert!(
+                shown.starts_with(&format!(r#"{{"document":{written},"#)),
+                "{shown}"
+            );
+        }
+    }
 }

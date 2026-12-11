@@ -68,6 +68,9 @@ diesel-async = { version = "0.10", default-features = false, optional = true }
 # OpenSearch sink lives in the unpublished `dev/query-e2e` crate, so the query
 # release train can't be dragged into a release by a libs bump.
 [dev-dependencies]
+# `raw_value`: makes `serde_json` keep a key for itself that a document may
+# hold (`tests::private_keys`).
+serde_json = { workspace = true, features = ["raw_value"] }
 serde = { workspace = true, features = ["derive"] }
 futures = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros", "net", "io-util", "time", "test-util"] }
