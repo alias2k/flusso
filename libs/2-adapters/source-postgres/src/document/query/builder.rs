@@ -74,7 +74,8 @@ impl Builder<'_> {
     /// fields. Past that the object is a one-row subquery's row, which
     /// `row_to_json` writes the same way. Past what a row holds it is built in
     /// chunks stitched together with `jsonb`'s `||` (`json` has none), which
-    /// alone fails the query over a `json` value `jsonb` can't hold.
+    /// alone fails the query over a `json` value `jsonb` can't hold. The row is
+    /// named `flusso_row.*`, which no column of that name can shadow.
     pub(super) fn object(
         &mut self,
         fields: &[Field],
@@ -103,7 +104,7 @@ impl Builder<'_> {
                 .map(|(name, value)| format!("{value} AS {}", qident(name)))
                 .collect();
             return Ok(format!(
-                "(SELECT row_to_json(flusso_row) FROM (SELECT {}) AS flusso_row)",
+                "(SELECT row_to_json(flusso_row.*) FROM (SELECT {}) AS flusso_row)",
                 columns.join(", ")
             ));
         }
@@ -359,15 +360,19 @@ impl Builder<'_> {
     }
 
     /// What an aggregate over `table` folds. An expression over an integer
-    /// column is computed in `numeric`, so it can't overflow.
+    /// column is computed in `numeric`, so it can't overflow, unless another of
+    /// its columns isn't a number.
     fn aggregate_input(&self, input: &Expression, table: &TableName, alias: &str) -> String {
-        let is_integer = |column: &ColumnName| {
+        let number = |column: &ColumnName| {
             self.values
                 .numbers
                 .get(&(table.to_string(), column.to_string()))
-                .is_some_and(|number| number.integer)
         };
-        let exact = input.as_column().is_none() && input.columns().into_iter().any(is_integer);
+        let is_integer = |column: &ColumnName| number(column).is_some_and(|number| number.integer);
+        let columns = input.columns();
+        let exact = input.as_column().is_none()
+            && columns.iter().all(|column| number(column).is_some())
+            && columns.iter().any(|column| is_integer(column));
         if exact {
             exact_arithmetic(input, alias, &is_integer)
         } else {

@@ -2431,6 +2431,14 @@ async fn an_aggregate_expression_builds_what_postgres_computes_natively() {
         inputs.push(format!("({left} + 1) / (i - 2) / 2"));
         inputs.push(format!("i / 2 * {left}"));
     }
+    inputs.extend(
+        [
+            "day - i - since",
+            "(day - since + i) / 7",
+            "(day - since) / i",
+        ]
+        .map(str::to_owned),
+    );
     let aggregates: Vec<(&str, String)> = inputs
         .iter()
         .zip(["sum", "min", "avg"].into_iter().cycle())
@@ -2441,9 +2449,10 @@ async fn an_aggregate_expression_builds_what_postgres_computes_natively() {
             "CREATE DOMAIN qty AS int",
             "CREATE TABLE things (id int PRIMARY KEY)",
             "CREATE TABLE lines (id int PRIMARY KEY, thing_id int, s smallint, i int, b bigint, \
-             d qty, n numeric, r real, f double precision)",
+             d qty, n numeric, r real, f double precision, day date DEFAULT '2026-01-20', \
+             since date DEFAULT '2026-01-01')",
             "INSERT INTO things VALUES (1), (2)",
-            "INSERT INTO lines VALUES \
+            "INSERT INTO lines (id, thing_id, s, i, b, d, n, r, f) VALUES \
              (1, 1, 7, -7, 1234567890, 5, 19.99, 1.1, 0.1), \
              (2, 1, -3, 2, -8, 0, -0.005, -2.5, 1e-9), \
              (3, 1, 1, 40001, 2147483648, NULL, 3, 0.3, 12345.678)",
@@ -2555,12 +2564,12 @@ async fn a_wide_level_holds_json_that_jsonb_refuses() {
     let schema = format!(
         "version: 1\ntable: things\nprimary_key: id\nfields:\n{}  - has_many: parts\n    \
          table: parts\n    foreign_key: thing_id\n    primary_key: id\n    fields:\n{}",
-        wide("  ", "doc"),
+        wide("  ", "doc") + "  - integer: flusso_row\n    required: false\n",
         wide("      ", "payload"),
     );
     let (_container, _pool, builder) = things(
         &[
-            "CREATE TABLE things (id int PRIMARY KEY, n int, doc json)",
+            "CREATE TABLE things (id int PRIMARY KEY, n int, doc json, flusso_row int)",
             "CREATE TABLE parts (id int PRIMARY KEY, thing_id int, n int, payload json)",
             "INSERT INTO things SELECT g, g, '{\"a\": 1}' FROM generate_series(1, 20) g",
             "INSERT INTO parts SELECT g, g, g, '[2]' FROM generate_series(1, 20) g",

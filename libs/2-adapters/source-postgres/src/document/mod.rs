@@ -1115,7 +1115,8 @@ impl PgDocumentBuilder {
 
     /// The columns `schema`'s documents read whose type shapes the query: those
     /// whose base type is `bytea` or `bytea[]`, and those of an aggregate
-    /// expression over an integer. Each type comes from the cached catalog
+    /// expression over numbers, one of them an integer. Any other type keeps
+    /// Postgres's own operators: a `date` takes an integer but no `numeric`. Each type comes from the cached catalog
     /// lookup validation already made.
     async fn value_columns(
         &self,
@@ -1143,15 +1144,17 @@ impl PgDocumentBuilder {
         fields::collect_expressions(&schema.fields, &mut expressions);
         for (table, expression) in expressions {
             let mut numbers = Vec::new();
+            let mut all_numbers = true;
             for column in expression.columns() {
                 let meta = self.column_meta(&schema.db_schema, table, column).await?;
+                all_numbers &= NUMBER_TYPES.contains(&meta.base_name.as_str());
                 let number = query::Number {
                     integer: matches!(meta.base_name.as_str(), "int2" | "int4" | "int8"),
                     type_oid: meta.type_oid,
                 };
                 numbers.push(((table.to_string(), column.to_string()), number));
             }
-            if numbers.iter().any(|(_, number)| number.integer) {
+            if all_numbers && numbers.iter().any(|(_, number)| number.integer) {
                 values.numbers.extend(numbers);
             }
         }
@@ -1463,8 +1466,12 @@ const DATATYPE_MISMATCH: &str = "42804";
 const UNDEFINED_COLUMN: &str = "42703";
 /// SQLSTATE `42P01`: no such table.
 const UNDEFINED_TABLE: &str = "42P01";
+/// The base types whose arithmetic takes a `numeric` operand.
+const NUMBER_TYPES: [&str; 6] = ["int2", "int4", "int8", "numeric", "float4", "float8"];
 /// SQLSTATE `P0001`: a function's `RAISE EXCEPTION`.
 const RAISE_EXCEPTION: &str = "P0001";
+/// SQLSTATE `54000`: a value is past one of Postgres's own limits, such as 1 GB.
+const PROGRAM_LIMIT_EXCEEDED: &str = "54000";
 /// SQLSTATE `23514`: a value breaks its domain's check.
 const CHECK_VIOLATION: &str = "23514";
 /// SQLSTATE `42501`: the role lacks a privilege.
@@ -1785,14 +1792,16 @@ pub(super) fn query_failed(index: &IndexName, error: sqlx::Error) -> SourceError
 }
 
 /// Whether the SQLSTATE `code` is Postgres refusing a value: a data exception
-/// (class 22), a value past one of its limits (class 54), an error a function
+/// (class 22), a value past one of its limits, an error a function
 /// raises, or a domain's check.
 ///
 /// <https://www.postgresql.org/docs/current/errcodes-appendix.html>
 fn refuses_a_value(code: &str) -> bool {
     code.starts_with("22")
-        || code.starts_with("54")
-        || matches!(code, RAISE_EXCEPTION | CHECK_VIOLATION)
+        || matches!(
+            code,
+            RAISE_EXCEPTION | PROGRAM_LIMIT_EXCEEDED | CHECK_VIOLATION
+        )
 }
 
 /// Primary-key column names of a table, in index order. `$1` binds the

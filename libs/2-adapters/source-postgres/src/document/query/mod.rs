@@ -188,8 +188,8 @@ pub(super) struct ValueColumns {
     /// them as hex text itself, so what a document holds never depends on the
     /// session's `bytea_output`.
     pub(super) bytes: HashMap<(String, String), Bytes>,
-    /// Every column of an aggregate expression that reads an integer column.
-    /// Ordered, so a statement's text is the same every time.
+    /// Every column of an aggregate expression over numbers, at least
+    /// one an integer. Ordered, so a statement's text is the same every time.
     pub(super) numbers: BTreeMap<(String, String), Number>,
 }
 

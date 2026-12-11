@@ -703,7 +703,7 @@ fn a_wide_document_is_a_rows_json() {
     let sql = sql.as_str();
     assert!(!sql.contains("jsonb"), "{sql}");
     assert!(sql.starts_with(
-        r#"SELECT (SELECT row_to_json(flusso_row) FROM (SELECT "root"."c0" AS "f0", "#
+        r#"SELECT (SELECT row_to_json(flusso_row.*) FROM (SELECT "root"."c0" AS "f0", "#
     ));
     assert!(sql.contains(r#""root"."c119" AS "f119") AS flusso_row) AS "document""#));
 }
