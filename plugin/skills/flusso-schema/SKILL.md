@@ -12,7 +12,7 @@ flusso syncs OpenSearch from Postgres off declarative files. You write two kinds
 
 `schema::load("flusso.toml")` reads the config and every schema it references, validates both, and produces the index mapping with no database needed.
 
-**Don't want to hand-write the grammar?** `flusso design --config flusso.toml` opens a local, database-aware web UI that authors both file kinds — pick tables and columns from the live database, preview the resulting document and mapping, and save the files in place (canonical regeneration: it preserves meaning, not comments). It's the no-grammar path to a correct schema; this skill is still the reference for what the files mean and for reviewing/refining them by hand.
+**Don't want to hand-write the grammar?** `flusso-design --config flusso.toml` (a program of its own: `cargo install flusso-design`, or the Docker image `alias2k/flusso-design`) opens a local, database-aware web UI that authors both file kinds — pick tables and columns from the live database, preview the resulting document and mapping, and save the files in place (a save writes only the edit, keeping comments and untouched formatting). It's the no-grammar path to a correct schema; this skill is still the reference for what the files mean and for reviewing/refining them by hand.
 
 ## First: wire live validation
 

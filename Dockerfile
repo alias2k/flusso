@@ -22,6 +22,11 @@
 #
 #   docker build --target dashboard -t alias2k/flusso-dashboard:VERSION .
 
+# The `design` target is the visual schema designer (apps/design), published as
+# `alias2k/flusso-design`; the project folder it edits is mounted.
+#
+#   docker build --target design -t alias2k/flusso-design:VERSION .
+
 # ---- chef (shared build base: official Rust + cargo-chef) ----
 # cargo-chef distills the dependency graph into a recipe and compiles ONLY the
 # dependencies as a standalone layer, so the CI `cache-to/from: type=gha` layer
@@ -53,12 +58,10 @@ RUN cargo chef cook --release --recipe-path recipe.json
 # ---- builder ----
 FROM cooked AS builder
 # Now the workspace itself. Its dependencies are already compiled in target/, so
-# this only builds the `flusso` binary. `--no-default-features` drops the visual
-# designer (`flusso design`): the server image only ever runs `flusso run`, so it
-# needs no embedded SPA, rust-embed, or browser-launcher. Copy the binary out to
-# a real path for the runtime stage.
+# this only builds the `flusso` binary. Copy it out to a real path for the
+# runtime stage.
 COPY . .
-RUN cargo build --release --locked -p flusso-cli --no-default-features \
+RUN cargo build --release --locked -p flusso-cli \
     && cp target/release/flusso /usr/local/bin/flusso
 
 # ---- flusso (the published image's contents) ----
@@ -161,6 +164,52 @@ ARG REVISION=unknown
 ARG CREATED=unknown
 LABEL org.opencontainers.image.title="flusso-dashboard" \
       org.opencontainers.image.description="A status page for several flusso instances, with reindex and reattach passed through to each one's private surface." \
+      org.opencontainers.image.source="https://github.com/alias2k/flusso" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}" \
+      org.opencontainers.image.created="${CREATED}"
+
+# ---- designer ----
+# The designer's page is committed built (apps/design/dist) and embedded in the
+# binary, so no Node stage is needed.
+FROM cooked AS design-builder
+COPY . .
+RUN cargo build --release --locked -p flusso-design \
+    && cp target/release/flusso-design /usr/local/bin/flusso-design \
+    && mkdir -p -m 1777 /rootfs/state \
+    && chmod 1777 /rootfs/state
+
+# ---- design (the published `flusso-design` image) ----
+# Distroless: no shell, no package manager. The sample preview's and the catalog's
+# Postgres connections carry their own root bundle, so the image needs no OS trust
+# store.
+FROM gcr.io/distroless/cc-debian13:nonroot AS design
+
+COPY --from=design-builder /usr/local/bin/flusso-design /usr/local/bin/flusso-design
+COPY --from=design-builder /usr/src/flusso/LICENSE /usr/share/doc/flusso-design/LICENSE
+# `/state` holds the records an interrupted save is recovered from; a volume there
+# keeps them when the container is replaced. Writable by any user, so the image
+# also runs as `--user "$(id -u):$(id -g)"`, who owns the mounted project.
+COPY --from=design-builder /rootfs/ /
+
+USER 65532:65532
+
+# Mount the project folder at /config. The designer listens on every interface, so
+# it needs FLUSSO_DESIGN_PASSWORD and refuses to start without one.
+ENV FLUSSO_CONFIG=/config/flusso.toml \
+    FLUSSO_DESIGN_ADDRESS=0.0.0.0:7700 \
+    FLUSSO_DESIGN_NO_OPEN=true \
+    XDG_STATE_HOME=/state
+EXPOSE 7700
+
+ENTRYPOINT ["/usr/local/bin/flusso-design"]
+
+ARG VERSION=0.0.0-dev
+ARG REVISION=unknown
+ARG CREATED=unknown
+LABEL org.opencontainers.image.title="flusso-design" \
+      org.opencontainers.image.description="A visual editor for flusso's config and schemas, over a mounted project folder." \
       org.opencontainers.image.source="https://github.com/alias2k/flusso" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.version="${VERSION}" \

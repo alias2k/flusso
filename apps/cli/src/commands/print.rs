@@ -16,7 +16,7 @@ use anyhow::Result;
 use config::{Config, IndexMapping, ResolvedField, SoftDelete};
 use kernel::{OptionValue, Port, PortEntry};
 
-use crate::adapters;
+use crate::clusters;
 use source::{CoverageReport, Diagnostic, PreImageGap, PreImageReport, Severity};
 
 /// When a report is coloured.
@@ -197,13 +197,13 @@ pub(crate) fn server(out: &mut impl Write, pen: Pen, problem: Option<&str>) -> R
     }
 }
 
-/// The OpenSearch sinks' clusters (`adapters::cluster_findings`): nothing
+/// The OpenSearch sinks' clusters (`clusters::cluster_findings`): nothing
 /// when no finding, else a section with each pair on one cluster (an error)
 /// and each sink not checked (a warning).
 pub(crate) fn clusters(
     out: &mut impl Write,
     pen: Pen,
-    findings: &[crate::adapters::ClusterFinding],
+    findings: &[clusters::ClusterFinding],
 ) -> Result<()> {
     if findings.is_empty() {
         return Ok(());

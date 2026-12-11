@@ -6,8 +6,8 @@
 #
 #   libs  — every libs/* crate: one engine, one version. pages.yml reads the editor schemas
 #           at the `flusso-config-v*` tag the publish pushes.
-#   cli   — flusso-cli + flusso-design. The designer SPA is embedded in the binary, and the
-#           `flusso-cli-v*` tag drives the Docker image and the prebuilt binaries.
+#   cli   — flusso-cli + flusso-design. The `flusso` and `flusso-design` binaries. The
+#           `flusso-cli-v*` tag drives the Docker images and the prebuilt binaries.
 #   query — flusso-query + flusso-query-derive. The derive is exact-pinned (`=x.y.z`),
 #           serde/serde_derive-style.
 #
@@ -21,6 +21,7 @@
 crates = [
     "flusso-kernel",
     "flusso-kernel-derive",
+    "flusso-stop-signals",
     "flusso-source",
     "flusso-stream",
     "flusso-sink",
@@ -31,6 +32,7 @@ crates = [
     "flusso-sink-stdout",
     "flusso-engine",
     "flusso-script",
+    "flusso-adapters",
     "flusso-daemon",
 ]
 

@@ -318,6 +318,8 @@ export interface ConfigToml {
 }
 
 export interface IndexFile {
+  /// Client only: the id of its row in `config.index`, which a rename keeps.
+  id?: string;
   name: string;
   enabled: boolean;
   schema_path: string;

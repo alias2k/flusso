@@ -12,12 +12,12 @@ name: prerelease
 #
 # The builds are the release ones, called with the pre-release version:
 # release.yml (dist) uploads into a draft, `<tag>-next`; docker-image.yml (shared
-# with docker.yml; flusso's image and the dashboard's, under the same tags) runs
+# with docker.yml; flusso's image, the dashboard's and the designer's, same tags) runs
 # only once the binaries are in. Only when the binaries and flusso's image passed
 # does `publish` replace the channel's earlier pre-release with the draft, so a
 # failed build leaves the previous one in place, and the next run builds again.
-# The dashboard's image is no part of the pre-release: its failure fails the run
-# and holds nothing back. The
+# The dashboard's and the designer's images are no part of the pre-release: the
+# failure of one fails the run and holds nothing back. The
 # pre-release's tag is created with the workflow token, which starts no workflow,
 # and never matches the stable `flusso-cli-vX.Y.Z` triggers of docker.yml,
 # release.yml or pages.yml. GitHub never marks a pre-release as the latest release.
@@ -139,6 +139,25 @@ jobs:
       labels: |
         org.opencontainers.image.title=flusso-dashboard
         org.opencontainers.image.description=A status page for several flusso instances, with reindex and reattach passed through to each one's private surface.
+      sha-tag: false
+    secrets: inherit
+
+  # The designer image, under the same tags too.
+  design:
+    needs: [plan, binaries]
+    uses: ./.github/workflows/docker-image.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      version: ${{ needs.plan.outputs.version }}
+      tags: ${{ needs.plan.outputs.docker_tags }}
+      target: design
+      image: flusso-design
+      environment: prerelease
+      labels: |
+        org.opencontainers.image.title=flusso-design
+        org.opencontainers.image.description=A visual editor for flusso's config and schemas, over a mounted project folder.
       sha-tag: false
     secrets: inherit
 

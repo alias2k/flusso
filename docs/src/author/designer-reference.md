@@ -1,10 +1,10 @@
 # Designer reference
 
-Every panel, control, and shortcut in `flusso design`, and how saving maps to files.
+Every panel, control, and shortcut in the visual designer, and how saving maps to files.
 
 ## Launch
 
-`flusso design` and its three flags are in the [CLI reference](../reference/cli.md#design). It binds to localhost and is absent from the server-only build (`--no-default-features`, which the registry image uses).
+[Design a schema visually](design-visually.md#open-the-designer) opens it. Its flags, login and Docker image are in [flusso-design](../reference/flusso-design.md).
 
 ## Layout
 
@@ -200,6 +200,7 @@ A journal is a file in the project, so anyone who can put a file there (a reposi
 | Linux and other Unix | `$XDG_STATE_HOME/flusso/design-saves/`, else `~/.local/state/flusso/design-saves/` |
 | macOS | `~/Library/Application Support/io.github.alias2k.flusso/design-saves/` |
 | Windows | `%APPDATA%\alias2k\flusso\data\design-saves\` |
+| the Docker image | `/state/flusso/design-saves/`, lost with the container unless `/state` is [a volume](../reference/flusso-design.md#image) |
 
 The folder is private to you (mode 0700, each record 0600). One that others can read or write, or that another user owns, is not used. Its `notices/` folder holds the notices of settled saves until you dismiss them, and after that while a copy one names is still on disk; the designer prunes them after 180 days.
 

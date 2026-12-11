@@ -2,6 +2,7 @@
 members = [
   "libs/0-kernel",
   "libs/0-kernel/derive",
+  "libs/0-stop-signals",
   "libs/1-ports/source",
   "libs/1-ports/stream",
   "libs/1-ports/sink",
@@ -12,6 +13,7 @@ members = [
   "libs/2-adapters/sink-stdout",
   "libs/2-engine",
   "libs/2-script",
+  "libs/3-adapters",
   "libs/3-daemon",
   "sdk/*",
   "apps/*",
@@ -166,6 +168,8 @@ criterion = { version = "0.8.*", features = ["async_tokio"] }
 loom = "0.7"
 proptest = { version = "1.*" }
 axum = { version = "0.8.*" }
+# Constant-time comparison (the designer's login).
+subtle = "2.6"
 # Static files for the dashboard's built SPA (`ServeDir` with an `index.html` fallback).
 tower-http = { version = "0.7.*" }
 # The sender of a stop signal (`siginfo`), which tokio's signals don't expose.
@@ -176,7 +180,7 @@ base64 = "0.23"
 # the working directory and tests are reproducible.
 rust-embed = { version = "8.*", features = ["debug-embed"] }
 mime_guess = "2.*"
-# Opens the designer URL in the user's browser on `flusso design` (best-effort).
+# Opens the designer's URL in the user's browser when it starts (best-effort).
 open = "5.*"
 # OpenTelemetry stack, shared by the CLI (traces) and the daemon (metrics).
 # Per-crate feature sets differ and are added at the use site; Cargo unifies
@@ -208,8 +212,9 @@ sink-stdout = { path = "libs/2-adapters/sink-stdout", version = "0.20", package 
 
 engine = { path = "libs/2-engine", version = "0.20", package = "flusso-engine" }
 script = { path = "libs/2-script", version = "0.20", package = "flusso-script" }
+stop-signals = { path = "libs/0-stop-signals", version = "0.20", package = "flusso-stop-signals" }
+adapters = { path = "libs/3-adapters", version = "0.20", package = "flusso-adapters" }
 daemon = { path = "libs/3-daemon", version = "0.20", package = "flusso-daemon" }
-design = { path = "apps/design", version = "0.20", package = "flusso-design" }
 # Unpublished test tooling: path-only (no `version`), so it may only be a
 # dev-dependency of a published crate, which `cargo publish` strips.
 test-postgres = { path = "dev/test-postgres", package = "flusso-test-postgres" }

@@ -1,4 +1,4 @@
-"""Tests for check-ahash-seed.py, the guard that keeps the flusso binary reproducible.
+"""Tests for check-ahash-seed.py, the guard that keeps the shipped binaries reproducible.
 
     python3 -m unittest discover -s .github/scripts -p 'test_*.py'
 
@@ -73,11 +73,11 @@ class Problem(unittest.TestCase):
 class EndToEnd(unittest.TestCase):
     """The guard over a fake `cargo` that answers each `cargo tree` call with a fixture."""
 
-    def run_guard(self, default: str, server: str | None = None, status: int = 0) -> subprocess.CompletedProcess:
+    def run_guard(self, cli: str, design: str | None = None, status: int = 0) -> subprocess.CompletedProcess:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = pathlib.Path(tmp)
-            (tmp_path / "default.txt").write_text(default)
-            (tmp_path / "server.txt").write_text(server if server is not None else default)
+            (tmp_path / "cli.txt").write_text(cli)
+            (tmp_path / "design.txt").write_text(design if design is not None else cli)
             cargo = tmp_path / "cargo"
             cargo.write_text(
                 textwrap.dedent(
@@ -85,8 +85,8 @@ class EndToEnd(unittest.TestCase):
                     #!/usr/bin/env bash
                     echo "$*" >> {tmp_path}/calls
                     case " $* " in
-                      *" --no-default-features "*) out={tmp_path}/server.txt ;;
-                      *) out={tmp_path}/default.txt ;;
+                      *" -p flusso-design "*) out={tmp_path}/design.txt ;;
+                      *) out={tmp_path}/cli.txt ;;
                     esac
                     if [ {status} -ne 0 ]; then cat "$out" >&2; exit {status}; fi
                     cat "$out"
@@ -103,23 +103,24 @@ class EndToEnd(unittest.TestCase):
             result.calls = (tmp_path / "calls").read_text().splitlines()
             return result
 
-    def test_the_fixed_tree_passes_both_builds(self) -> None:
+    def test_the_fixed_tree_passes_for_both_binaries(self) -> None:
         result = self.run_guard(GOOD)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(result.calls), 2)
         self.assertTrue(all("--offline" in call and "-i ahash" in call for call in result.calls))
         self.assertTrue(all("--color never" in call for call in result.calls), "CI forces colour on")
-        self.assertTrue(any("--no-default-features" in call for call in result.calls))
+        self.assertIn("-p flusso-cli ", result.calls[0])
+        self.assertIn("-p flusso-design ", result.calls[1])
 
     def test_main_s_tree_fails(self) -> None:
         result = self.run_guard(BAD)
         self.assertEqual(result.returncode, 1)
         self.assertIn("keep Rhai's default features", result.stderr)
 
-    def test_only_the_server_build_regressing_still_fails_and_is_named(self) -> None:
-        result = self.run_guard(GOOD, server=BAD)
+    def test_only_the_designer_regressing_still_fails_and_is_named(self) -> None:
+        result = self.run_guard(GOOD, design=BAD)
         self.assertEqual(result.returncode, 1)
-        self.assertIn("--no-default-features", result.stderr)
+        self.assertIn("flusso-design", result.stderr)
 
     def test_a_tree_it_cannot_read_never_passes(self) -> None:
         result = self.run_guard(BAD_COLORED)

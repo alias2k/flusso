@@ -53,6 +53,7 @@ import { CatalogBrowser } from "./components/CatalogBrowser";
 import { DiffView } from "./components/DiffView";
 import { diffStats, type DiffMode } from "./model/diff";
 import { parseJson, roundedFields } from "./model/exact";
+import { loadedFile } from "./model/loadedFile";
 import { flushPendingValues, hasPendingValues, subscribePendingValues } from "./model/pending";
 import { CommandPalette } from "./components/CommandPalette";
 import { ConfigPanel } from "./components/ConfigPanel";
@@ -658,7 +659,7 @@ export default function App() {
     // the schema: the buffer follows it too.
     if (s?.index === active && s.schema === at && s.base === activeText) return;
     if (!schema) {
-      const text = project?.indexes.find((i) => i.name === active)?.raw ?? "";
+      const text = loadedFile(project?.indexes ?? [], doc.config.index ?? [], active)?.raw ?? "";
       useUiStore.setState({ rawText: text, seed: { index: active, text, schema: at, base: activeText } });
       return;
     }
@@ -1356,6 +1357,8 @@ export default function App() {
       </>
     );
 
+  const unloaded = loadedFile(project.indexes, config.index ?? [], active)?.error;
+
   return (
     <div className="flex h-screen flex-col">
       <header className="topbar flex items-center gap-3 border-b border-border bg-card px-4 py-2.5">
@@ -1763,6 +1766,10 @@ export default function App() {
               </aside>
             )}
           </DesignProvider>
+        ) : unloaded ? (
+          <main className="col-start-2 row-start-2 p-10">
+            <p className="banner warn">{t("code.unloaded", { err: unloaded })}</p>
+          </main>
         ) : null}
 
         {/* The preview drawer works in both Visual and Code mode (hence outside

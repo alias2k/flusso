@@ -35,8 +35,7 @@
 //! `live` with each index declared `COPIES` times and the backfill skipped.
 //!
 //! Needs Docker (or the two env URLs) and the `flusso` binary: `--flusso-bin`
-//! or `FLUSSO_BIN`, else a release build of `flusso-cli --no-default-features`
-//! is made first.
+//! or `FLUSSO_BIN`, else a release build of `flusso-cli` is made first.
 
 mod attribution;
 mod flusso;
@@ -159,19 +158,12 @@ async fn main() -> Result<()> {
     }
 }
 
-/// `cargo build --release -p flusso-cli --no-default-features`, the server
-/// image's configuration, and return the binary path.
+/// `cargo build --release -p flusso-cli`, and return the binary path.
 async fn build_flusso() -> Result<PathBuf> {
     let root = workspace_root();
-    tracing::info!("building flusso (release, no designer)");
+    tracing::info!("building flusso (release)");
     let status = tokio::process::Command::new("cargo")
-        .args([
-            "build",
-            "--release",
-            "-p",
-            "flusso-cli",
-            "--no-default-features",
-        ])
+        .args(["build", "--release", "-p", "flusso-cli"])
         .current_dir(&root)
         .status()
         .await

@@ -184,9 +184,9 @@ class Schemas(unittest.TestCase):
 
 class PublishOrder(unittest.TestCase):
     def test_every_crate_comes_after_what_it_depends_on(self) -> None:
-        names = ["flusso-kernel", "flusso-kernel-derive", "flusso-source", "flusso-stream", "flusso-sink",
+        names = ["flusso-kernel", "flusso-kernel-derive", "flusso-stop-signals", "flusso-source", "flusso-stream", "flusso-sink",
                  "flusso-config", "flusso-source-postgres", "flusso-stream-channel", "flusso-sink-opensearch",
-                 "flusso-sink-stdout", "flusso-engine", "flusso-script", "flusso-daemon"]
+                 "flusso-sink-stdout", "flusso-engine", "flusso-script", "flusso-adapters", "flusso-daemon"]
 
         order = rg.publish_order(METADATA, names)
 
@@ -789,32 +789,40 @@ class RequireChecks(unittest.TestCase):
 
 
 class Binaries(unittest.TestCase):
-    PLAN = {"ci": {"github": {"artifacts_matrix": {"include": [
-        {"targets": ["aarch64-apple-darwin"]}, {"targets": ["x86_64-unknown-linux-gnu"]},
-        {"targets": ["x86_64-pc-windows-msvc"]},
-    ]}}}}
+    MAC, LINUX, WINDOWS = ("flusso-cli-aarch64-apple-darwin.tar.xz", "flusso-cli-x86_64-unknown-linux-gnu.tar.xz",
+                           "flusso-cli-x86_64-pc-windows-msvc.zip")
+    DESIGNER = "flusso-design-x86_64-unknown-linux-gnu.tar.xz"
+    PLAN = {"artifacts": {
+        **{name: {"kind": "executable-zip"} for name in (MAC, LINUX, WINDOWS, DESIGNER)},
+        f"{MAC}.sha256": {"kind": "checksum"}, "source.tar.gz": {"kind": "source-tarball"},
+    }}
 
-    def test_every_planned_target_needs_its_archive(self) -> None:
-        assets = ["flusso-cli-aarch64-apple-darwin.tar.xz", "flusso-cli-x86_64-unknown-linux-gnu.tar.xz",
-                  "flusso-cli-x86_64-pc-windows-msvc.zip", "flusso-cli-installer.sh", "sha256.sum"]
+    def test_every_planned_archive_must_be_there(self) -> None:
+        assets = [self.MAC, self.LINUX, self.WINDOWS, self.DESIGNER, "flusso-cli-installer.sh", "sha256.sum"]
 
         self.assertEqual(rg.missing_binaries(self.PLAN, assets), [])
 
+    def test_one_programs_archive_is_not_the_others(self) -> None:
+        self.assertEqual(rg.missing_binaries(self.PLAN, [self.MAC, self.LINUX, self.WINDOWS]), [self.DESIGNER])
+
+    def test_a_plan_with_no_archive_is_refused(self) -> None:
+        with self.assertRaisesRegex(rg.Refused, "planned no archive"):
+            rg.missing_binaries({"artifacts": {}}, [self.MAC])
+
     def test_a_missing_leg_is_named_even_beside_other_assets(self) -> None:
-        assets = ["flusso-cli-x86_64-unknown-linux-gnu.tar.xz", "flusso-cli-installer.sh",
-                  "flusso-cli-aarch64-apple-darwin.tar.xz.sha256"]
+        assets = [self.LINUX, self.DESIGNER, "flusso-cli-installer.sh", f"{self.MAC}.sha256"]
 
-        self.assertEqual(rg.missing_binaries(self.PLAN, assets), ["aarch64-apple-darwin", "x86_64-pc-windows-msvc"])
+        self.assertEqual(rg.missing_binaries(self.PLAN, assets), [self.MAC, self.WINDOWS])
 
-    def test_the_command_fails_naming_the_missing_targets(self) -> None:
+    def test_the_command_fails_naming_the_missing_archives(self) -> None:
         with tempfile.TemporaryDirectory() as base:
             plan = pathlib.Path(base) / "plan.json"
             plan.write_text(json.dumps(self.PLAN))
             result = subprocess.run([sys.executable, str(HERE / "release_groups.py"), "binaries-check", "--plan", str(plan)],
-                                    input="flusso-cli-x86_64-unknown-linux-gnu.tar.xz\n", capture_output=True, text=True)
+                                    input=f"{self.LINUX}\n{self.DESIGNER}\n", capture_output=True, text=True)
 
         self.assertEqual(result.returncode, 1)
-        self.assertIn("::error::the release holds no archive for aarch64-apple-darwin, x86_64-pc-windows-msvc", result.stdout)
+        self.assertIn(f"::error::the release lacks {self.MAC}, {self.WINDOWS}", result.stdout)
 
 
 class Errors(unittest.TestCase):

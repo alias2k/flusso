@@ -45,7 +45,7 @@ resolved through `[workspace.dependencies]`).
 
 **Jobs** (`JOBS`): `test` (build, lint, doctests and the test parts; `packages` names the affected
 crates, which `test-parts.py` scopes the parts to) runs on any affected crate or selected test;
-`other-platforms` on `flusso-cli`; `fuzz` on `flusso-source-postgres` (its `fuzz/` tree is in that
+`other-platforms` on `flusso-cli` or `flusso-design`; `fuzz` on `flusso-source-postgres` (its `fuzz/` tree is in that
 crate's directory), both through non-dev dependencies only; `bench` on a crate with an in-process bench or a bench script; `scenarios` on
 `flusso-cli` or `flusso-bench`, or a script of that job; `designer`, `dashboard`, `manual`, `scripts`
 and `alerts` on their path rules (`PATH_JOBS`) or a script of their job. `lock_check` (`cargo metadata
@@ -271,7 +271,7 @@ PATH_JOBS = {
 # dependencies only (`Plan.built`): a crate reached through a dev-dependency alone changes nothing
 # it compiles.
 CRATE_JOBS = {
-    "other-platforms": ("flusso-cli",),  # `cargo check -p flusso-cli`
+    "other-platforms": ("flusso-cli", "flusso-design"),  # `cargo check -p` both binaries
     "fuzz": ("flusso-source-postgres",),  # the fuzz crate builds on it
     "bench": ("flusso-engine", "flusso-source-postgres", "flusso-sink-opensearch", "flusso-script"),
     "scenarios": ("flusso-cli", "flusso-bench"),  # the release binary and the harness
@@ -306,13 +306,13 @@ UNGATED_WORKFLOWS = (
 
 # What each gated job leaves out when it is skipped, for its summary.
 SKIPPED = {
-    "test": "fmt, clippy, `cargo check --all-targets`, the server-only check, the hash-seed guard,"
+    "test": "fmt, clippy, `cargo check --all-targets`, the hash-seed guard,"
     " the nextest run (unit, integration, Postgres/OpenSearch e2e), workspace doctests and doc links",
     "fuzz": "the 60 s pgoutput fuzz run",
     "designer": "npm ci, format, lint, i18n, frontend tests, the SPA build and its drift check",
     "dashboard": "npm ci, the dashboard frontend's format, lint, i18n, tests, type check and build",
     "bench": "the in-process A/B against the base",
-    "other-platforms": "the CLI check on this platform",
+    "other-platforms": "the `flusso` and `flusso-design` check on this platform",
     "manual": "the book build, its link check and the repo's deep links into it",
     "scripts": "the CI scripts' unit tests",
     "alerts": "promtool over the alert rules, helm lint of both charts and the flusso chart's rendered rules",

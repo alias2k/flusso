@@ -18,9 +18,6 @@
 //! - [`check`](commands::check) validates the config and every schema, prints the fully-typed
 //!   mapping (database-free), and — unless `--offline` — also confirms the
 //!   declared types and nullability agree with the live database.
-//! - [`design`](commands::design) opens a local web UI that introspects the
-//!   configured source through the source abstraction, edits the `flusso.toml`
-//!   and `*.schema.yml` files in place, and previews the document/mapping.
 //! - [`schema_cmd`](commands::schema_cmd) prints an embedded JSON Schema for editor assist — the
 //!   `flusso.toml` config schema or the `*.schema.yml` index schema — so a user
 //!   can pin the schema that matches their installed version.
@@ -36,13 +33,14 @@
 #[cfg(test)]
 use {flusso_query as _, sqlx as _, test_postgres as _, testcontainers_modules as _};
 
-mod adapters;
 mod backends;
+mod clusters;
 mod commands;
 mod gaps;
 mod http;
 mod lock;
 mod memory;
+mod overrides;
 mod plain_json;
 mod shutdown;
 mod telemetry;
@@ -52,8 +50,6 @@ use clap::{Parser, Subcommand};
 use commands::admin::{IndexesArgs, ReattachArgs, ReindexArgs};
 use commands::build::BuildArgs;
 use commands::check::CheckArgs;
-#[cfg(feature = "design")]
-use commands::design::DesignArgs;
 use commands::run::RunArgs;
 use commands::schema_cmd::SchemaArgs;
 use commands::script::ScriptArgs;
@@ -84,9 +80,6 @@ enum Command {
     Check(CheckArgs),
     /// Print what the config declares: the deployment, or the typed mapping.
     Show(ShowArgs),
-    /// Open the visual schema designer (a local web UI).
-    #[cfg(feature = "design")]
-    Design(DesignArgs),
     /// Print an embedded JSON Schema for editor assist.
     Schema(SchemaArgs),
     /// Run an index's script fields over one document, to write and debug them.
@@ -120,8 +113,6 @@ async fn dispatch(command: Command) -> anyhow::Result<()> {
         Command::Run(args) => commands::run::execute(*args).await,
         Command::Check(args) => commands::check::execute(args).await,
         Command::Show(args) => commands::show::execute(args),
-        #[cfg(feature = "design")]
-        Command::Design(args) => commands::design::execute(args).await,
         Command::Schema(args) => commands::schema_cmd::execute(args),
         Command::Script(args) => commands::script::execute(args).await,
         Command::Indexes(args) => commands::admin::indexes(args).await,

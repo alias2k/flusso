@@ -1,6 +1,6 @@
 # CLI
 
-The `flusso` binary has ten subcommands. Seven work locally; `indexes`, `reindex` and `reattach` are HTTP clients for a running server's private surface. Every flag but `check --fix` and `reattach`'s `--sink` and `--accept-gap` also reads a `FLUSSO_*` variable, listed in [Environment variables](environment.md#cli-flags); the flag wins.
+The `flusso` binary has nine subcommands. Six work locally; `indexes`, `reindex` and `reattach` are HTTP clients for a running server's private surface. Every flag but `check --fix` and `reattach`'s `--sink` and `--accept-gap` also reads a `FLUSSO_*` variable, listed in [Environment variables](environment.md#cli-flags); the flag wins.
 
 | Command | Does | Needs a database? |
 | --- | --- | --- |
@@ -8,7 +8,6 @@ The `flusso` binary has ten subcommands. Seven work locally; `indexes`, `reindex
 | [`run`](#run) | Compile if a config is present, then backfill and follow. | yes |
 | [`check`](#check) | Check the config, the schemas, the lock and the capture; report what won't work. | optional |
 | [`show`](#show) | Print the deployment, or each index's typed mapping. | no |
-| [`design`](#design) | Open the visual designer. | optional |
 | [`schema`](#schema) | Print an editor-assist JSON Schema, or the adapters' Reference option tables. | no |
 | [`script run`](#script) | Run an index's script fields over one document. | optional |
 | [`indexes`](#indexes) | List a running server's indexes and states. | no (a running flusso) |
@@ -194,13 +193,7 @@ Index  users
 
 ## design
 
-Opens the visual designer, a local web UI over the config and its schemas. Binds to localhost and opens a browser tab. Absent from the server-only build (`--no-default-features`).
-
-| Flag | Default | Meaning |
-| --- | --- | --- |
-| `-c`, `--config <path>` | `flusso.toml` | Deployment to edit. May not exist yet. |
-| `--address <host:port>` | `127.0.0.1:7700` | Bind address. |
-| `--no-open` | off | Print the URL instead of opening a browser. |
+There is no `flusso design` since 0.20: the visual designer is a program of its own, [`flusso-design`](flusso-design.md). [How to switch](../operate/upgrade-to-0-20.md#the-designer-is-its-own-program).
 
 ## schema
 

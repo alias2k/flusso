@@ -1273,6 +1273,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "flusso-adapters"
+version = "0.20.0"
+dependencies = [
+ "anyhow",
+ "flusso-config",
+ "flusso-kernel",
+ "flusso-sink-opensearch",
+ "flusso-sink-stdout",
+ "flusso-source-postgres",
+ "flusso-stream-channel",
+ "serde_json",
+]
+
+[[package]]
 name = "flusso-bench"
 version = "0.0.0"
 dependencies = [
@@ -1301,9 +1315,9 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "clap",
+ "flusso-adapters",
  "flusso-config",
  "flusso-daemon",
- "flusso-design",
  "flusso-kernel",
  "flusso-query",
  "flusso-schema-check",
@@ -1313,6 +1327,7 @@ dependencies = [
  "flusso-sink-stdout",
  "flusso-source",
  "flusso-source-postgres",
+ "flusso-stop-signals",
  "flusso-stream",
  "flusso-stream-channel",
  "flusso-test-postgres",
@@ -1326,7 +1341,6 @@ dependencies = [
  "schemars 1.2.3",
  "serde",
  "serde_json",
- "signal-hook",
  "sqlx",
  "testcontainers-modules",
  "tokio",
@@ -1412,13 +1426,17 @@ version = "0.20.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.23.1",
+ "clap",
  "etcetera",
+ "flusso-adapters",
  "flusso-config",
  "flusso-kernel",
  "flusso-script",
  "flusso-sink",
  "flusso-source",
  "flusso-source-postgres",
+ "flusso-stop-signals",
  "libc",
  "mime_guess",
  "open",
@@ -1430,10 +1448,13 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "sha2 0.11.3",
+ "subtle",
  "tokio",
  "toml",
  "toml_edit",
+ "tower",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -1705,6 +1726,16 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "flusso-stop-signals"
+version = "0.20.0"
+dependencies = [
+ "anyhow",
+ "signal-hook",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

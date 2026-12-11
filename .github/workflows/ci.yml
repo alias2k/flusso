@@ -200,15 +200,10 @@ jobs:
       - name: Check all targets (benches, examples)
         run: cargo check --workspace --all-targets --features flusso-source-postgres/bench,flusso-sink-opensearch/bench
 
-      # The Docker runtime image builds the CLI without the designer; make sure
-      # that server-only configuration keeps compiling.
-      - name: Check server-only build (no designer)
-        run: cargo check -p flusso-cli --no-default-features
-
       # Here, not in `scripts`: it reads the resolved features with `cargo tree
       # --offline`, which needs this job's toolchain and fetched crates (under a
       # second; `scripts` has neither). Its unit test runs in `scripts`.
-      - name: Check the binary keeps a per-process hash seed (issue #355)
+      - name: Check the binaries keep a per-process hash seed (issue #355)
         run: .github/scripts/check-ahash-seed.py
 
       # The crate docs are a living reference (lots of intra-doc `[`links`]`), so
@@ -586,7 +581,7 @@ jobs:
 
       - name: Check the CLI
         if: steps.change.outputs.run != 'false'
-        run: cargo check -p flusso-cli --locked
+        run: cargo check -p flusso-cli -p flusso-design --locked
 
   designer-frontend:
     name: designer SPA (build + no drift)

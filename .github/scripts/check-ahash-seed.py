@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail when the flusso binary would bake a random hash seed into every build.
+"""Fail when a shipped binary would bake a random hash seed into every build.
 
     check-ahash-seed.py
 
@@ -10,8 +10,7 @@ two builds of the same tree have the same bytes, and the PR bench gate can't ski
 add `runtime-rng`, which wins, so the seed is drawn per process instead.
 
 Reads the resolved feature set with `cargo tree --offline --locked -e features -i ahash`
-for `flusso-cli` as installed and as the server image builds it
-(`--no-default-features`): no build, seconds, but the crates must already be fetched,
+for each shipped binary that runs scripts (`flusso`, `flusso-design`): no build, seconds, but the crates must already be fetched,
 so CI runs it after the build checks. `$CARGO` names the cargo to run (default `cargo`).
 
 Colour and charset are forced (CI sets `CARGO_TERM_COLOR=always`, which would hide every
@@ -28,7 +27,7 @@ import sys
 
 BUILDS = [
     ("flusso-cli", ["-p", "flusso-cli"]),
-    ("flusso-cli --no-default-features", ["-p", "flusso-cli", "--no-default-features"]),
+    ("flusso-design", ["-p", "flusso-design"]),
 ]
 
 FEATURE = re.compile(r'^[├└]── ahash feature "([^"]+)"')

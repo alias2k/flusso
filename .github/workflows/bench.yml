@@ -200,8 +200,8 @@ jobs:
           shared-key: bench
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Build flusso (release, no designer — the image configuration)
-        run: cargo build --release -p flusso-cli --no-default-features
+      - name: Build flusso (release)
+        run: cargo build --release -p flusso-cli
 
       - name: In-process benches
         run: |

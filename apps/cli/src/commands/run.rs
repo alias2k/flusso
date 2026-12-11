@@ -29,11 +29,12 @@ use daemon::{Daemon, DaemonOptions};
 use tokio::sync::oneshot;
 
 use crate::DEFAULT_LOCK;
-use crate::adapters;
 use crate::backends::FlussoBackends;
+use crate::clusters;
 use crate::http::{self, BasicAuth, DEFAULT_ADMIN_PASSWORD, DEFAULT_ADMIN_USER};
 use crate::lock::{ConfigPlan, plan_config};
-use crate::shutdown::{self, Cause, Drained, Progress, Signals};
+use crate::overrides;
+use crate::shutdown::{self, Cause, Drained, Progress};
 use crate::telemetry::observer::OtelObserver;
 use crate::telemetry::script_log::ScriptFailureLog;
 use crate::telemetry::{self, metrics};
@@ -309,9 +310,9 @@ pub(crate) async fn execute(args: RunArgs) -> anyhow::Result<()> {
 
     // Adapter knobs given as flags/env are laid over the file's entries, then
     // every entry is validated against its adapter before anything connects.
-    adapters::apply_overrides(
+    overrides::apply_overrides(
         &mut config,
-        &adapters::Overrides {
+        &overrides::Overrides {
             slot: args.slot.clone(),
             publication: args.publication.clone(),
             manage_publication: args.manage_publication,
@@ -406,7 +407,7 @@ pub(crate) async fn execute(args: RunArgs) -> anyhow::Result<()> {
         private_rx,
     ));
 
-    let mut signals = Signals::install()?;
+    let mut signals = stop_signals::Signals::install()?;
     let (stop, stop_rx) = oneshot::channel::<()>();
     let run = running.run(async {
         let _ = stop_rx.await;
@@ -492,7 +493,7 @@ pub(crate) async fn execute(args: RunArgs) -> anyhow::Result<()> {
         result
     };
     let mut shown = shutdown::Throttle::default();
-    let interrupt = shutdown::forced(&mut signals, (began, first_sender), |signal| {
+    let interrupt = stop_signals::forced(&mut signals, (began, first_sender), |signal| {
         if !shown.allow(tokio::time::Instant::now()) {
             return;
         }
@@ -752,7 +753,7 @@ async fn bind_then_compare_clusters(
 ) -> anyhow::Result<(tokio::net::TcpListener, tokio::net::TcpListener)> {
     let public_listener = http::bind("public", public_addr, Some(public_addr)).await?;
     let private_listener = http::bind("private", private_addr, None).await?;
-    adapters::distinct_clusters_online(config).await?;
+    clusters::distinct_clusters_online(config).await?;
     Ok((public_listener, private_listener))
 }
 

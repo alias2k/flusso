@@ -414,6 +414,27 @@ class WhatCounts(unittest.TestCase):
             self.assertEqual(self.bumped(line), {"cli": "0.19.1"})
             self.assertIn("openssl 0.10.72 for an advisory", line.changelog("apps/cli"))
 
+    def test_a_lock_change_only_another_shipped_program_reaches_counts(self) -> None:
+        for name in ("flusso-design", "flusso-dashboard"):
+            with self.subTest(program=name), Line() as line:
+                program = line.root / "apps/program"
+                program.mkdir()
+                (program / "Cargo.toml").write_text(
+                    f'[package]\nname = "{name}"\nversion = "0.19.0"\npublish = false\n\n[dependencies]\nopen = "5"\n')
+                root = line.root / "Cargo.toml"
+                root.write_text(root.read_text().replace('"apps/cli"', '"apps/cli", "apps/program"'))
+                lock = line.root / "Cargo.lock"
+                lock.write_text(lock.read_text() + f'\n[[package]]\nname = "{name}"\nversion = "0.19.0"\n'
+                                'dependencies = ["open"]\n'
+                                f'\n[[package]]\nname = "open"\nversion = "5.0.0"\nsource = "{REGISTRY}"\n')
+                line.git("add", "-A")
+                line.git("commit", "-qm", "chore: another program")
+                line.retag()
+                lock.write_text(lock.read_text().replace('version = "5.0.0"', 'version = "5.0.1"'))
+                line.git("commit", "-qam", "fix(deps): open 5.0.1 for an advisory")
+
+                self.assertEqual(self.bumped(line), {"cli": "0.19.1"})
+
     def test_a_lock_change_the_binary_never_reaches_moves_nothing(self) -> None:
         with Line() as line:
             lock = line.root / "Cargo.lock"

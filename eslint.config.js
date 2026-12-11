@@ -42,7 +42,23 @@ export default tseslint.config(
       "react-refresh/only-export-components": ["error", { allowConstantExport: true }],
       // TS handles prop typing; the new JSX transform needs no React in scope.
       "react/prop-types": "off",
+      // Both exist in a secure context alone (HTTPS, or loopback), and these
+      // pages are opened over plain HTTP too.
+      "no-restricted-properties": [
+        "error",
+        { property: "randomUUID", message: "Use randomId from @flusso/ui/id: this needs a secure context." },
+        {
+          object: "navigator",
+          property: "clipboard",
+          message: "Use copyText from @flusso/ui/clipboard: this needs a secure context.",
+        },
+      ],
     },
+  },
+  // The one place that tells whether there is a clipboard.
+  {
+    files: ["packages/ui/src/clipboard.ts"],
+    rules: { "no-restricted-properties": "off" },
   },
   // Library-style files that intentionally co-export non-components (shadcn ui
   // primitives ship their cva variants; the context modules export providers +

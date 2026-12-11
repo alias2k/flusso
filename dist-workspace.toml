@@ -20,12 +20,17 @@ install-updater = false
 # onto that existing release; it must not try to create it, or both would claim
 # the same tag.
 create-release = false
+# Where the installers download from: the `flusso-cli-vX.Y.Z` release, which holds
+# both programs' archives. A tag that names a package announces that package
+# alone, so release.yml hands dist the bare version (`vX.Y.Z`): it announces
+# every dist-able package at that version, flusso-cli and flusso-design.
+hosting = "simple"
+simple-download-url = "https://github.com/alias2k/flusso/releases/download/flusso-cli-{tag}"
 # Don't manage/verify the CI workflow. publish.yml pushes a per-crate tag for
-# every crate of the group it releases (release-groups.toml), but flusso-cli is
-# the only dist-able package; dist's default trigger glob would fire the Release
-# workflow on every library tag too (building nothing, then failing the empty
-# upload). release.yml is edited by hand: the trigger narrowed to the stable
-# flusso-cli tag, a workflow_call for nightlies and candidates and a
+# every crate of the group it releases (release-groups.toml), but one run builds
+# both programs (flusso-cli, flusso-design); dist's default trigger glob would
+# fire the Release workflow on every crate's tag. release.yml is edited by hand: the trigger narrowed to the stable
+# flusso-cli tag, the tag handed to dist (`dist-tag`), a workflow_call for nightlies and candidates and a
 # workflow_dispatch to attach binaries to an existing release, setup-python for
 # the release scripts, `--latest` on the host step, the `binaries uploaded` job,
 # and both `Install dist` steps retried (issue #540). dist must skip its "release.yml is out of date" self-check, which

@@ -33,9 +33,11 @@ use source_postgres::{
 
 use crate::commit::journal::Digest;
 use crate::commit::{
-    self, Changed, Direction, Disk, Expect, Fix, HandStep, Holds, LockError, Outcome, ProblemKind,
-    ProjectLock, Remove, Report, Settled, State, Unusable, Write, commit, recover_telling, strays,
+    self, Changed, Direction, Disk, Expect, FailedStep, Fix, HandStep, Holds, LockError, Outcome,
+    ProblemKind, ProjectLock, Remove, Report, Settled, State, Unusable, Write, commit,
+    recover_telling, strays,
 };
+use crate::folder;
 use crate::fspath::{MAX_PATH, on_disk};
 use crate::keep::{self, ConfigIdentity, Notice, Saved, SchemaIdentity};
 use crate::preview::{self, Preview};
@@ -83,24 +85,46 @@ pub struct IndexFile {
     pub error: Option<String>,
 }
 
+/// The `flusso.toml` a project without one starts from.
+const EMPTY_PROJECT: &str = "[source]\ntype = \"postgres\"\n";
+
+/// The `flusso.toml` at `config_path`, and its bytes; [`EMPTY_PROJECT`] and no
+/// bytes while there is no such file.
+fn read_config(config_path: &Path) -> Result<(Option<Vec<u8>>, ConfigToml)> {
+    folder::check_readable(config_path)?;
+    let bytes = match std::fs::read(config_path) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).with_context(|| format!("reading {}", config_path.display())),
+    };
+    let text = match &bytes {
+        Some(bytes) => std::str::from_utf8(bytes)
+            .with_context(|| format!("reading {}: not UTF-8", config_path.display()))?,
+        None => EMPTY_PROJECT,
+    };
+    let config = ConfigToml::try_parse(text)
+        .with_context(|| format!("parsing {}", config_path.display()))?;
+    Ok((bytes, config))
+}
+
 /// Load the project rooted at `config_path`.
 ///
 /// Each file is read once: its digest is of the bytes its part of the model
-/// was parsed from.
+/// was parsed from. A `flusso.toml` that isn't there yet is an empty project,
+/// which the first save creates.
+///
+/// # Errors
+///
+/// When the config's folder or the file can't be read, or the file isn't a
+/// `flusso.toml`.
 pub fn load_project(config_path: &Path) -> Result<Project> {
-    let bytes =
-        std::fs::read(config_path).with_context(|| format!("reading {}", config_path.display()))?;
+    let (bytes, config) = read_config(config_path)?;
     let paths = Paths::new(config_path)?;
     let mut digests = Digests::new();
     digests.insert(
         paths.relative_path(&paths.config),
-        Some(Digest::of(&bytes).hex().to_owned()),
+        bytes.as_deref().map(|b| Digest::of(b).hex().to_owned()),
     );
-    let raw = String::from_utf8(bytes)
-        .with_context(|| format!("reading {}: not UTF-8", config_path.display()))?;
-    let config = ConfigToml::try_parse(&raw)
-        .with_context(|| format!("parsing {}", config_path.display()))?;
-
     let base_dir = config_path.parent().unwrap_or(Path::new("."));
     let indexes = config
         .index
@@ -123,14 +147,15 @@ pub fn load_project(config_path: &Path) -> Result<Project> {
                     Err(_) => {}
                 }
             }
-            let raw = bytes.ok().and_then(|b| String::from_utf8(b).ok());
-            let (schema, error) = match raw.as_deref() {
-                Some(text) => match parse_schema_text(text) {
+            let raw = bytes.and_then(|b| String::from_utf8(b).map_err(std::io::Error::other));
+            let (schema, error) = match &raw {
+                Ok(text) => match parse_schema_text(text) {
                     Ok(s) => (Some(s), None),
                     Err(e) => (None, Some(format!("{e:#}"))),
                 },
-                None => (None, Some(format!("could not read {}", resolved.display()))),
+                Err(e) => (None, Some(paths.unreadable(schema_path, &resolved, e))),
             };
+            let raw = raw.ok();
             IndexFile {
                 name: entry.name.to_string(),
                 enabled: entry.enabled,
@@ -2215,6 +2240,41 @@ impl Paths {
         }
     }
 
+    /// Why the schema file `named` in the config, at `resolved`, can't be read.
+    fn unreadable(&self, named: &Path, resolved: &Path, error: &std::io::Error) -> String {
+        match self.at(named) {
+            Ok(path) if !path.starts_with(&self.base) => format!(
+                "could not read {}, which lies outside the config's folder {}: {error}",
+                path.display(),
+                self.base.display()
+            ),
+            _ => format!("could not read {}: {error}", resolved.display()),
+        }
+    }
+
+    /// Why the folder a save writes in, the one `flusso.toml` really is in,
+    /// can't be written; `None` when it can.
+    fn unsavable(&self) -> Option<String> {
+        folder::unwritable(&self.base)
+    }
+
+    /// A failed save's `error`. When the path it failed on lies outside the
+    /// config's folder it says so: the designer may not reach it.
+    fn unsaved(&self, error: anyhow::Error) -> anyhow::Error {
+        let outside = error
+            .downcast_ref::<FailedStep>()
+            .filter(|failed| !failed.path.starts_with(&self.base))
+            .map(|failed| failed.path.display().to_string());
+        let error = self.relative(error);
+        match outside {
+            Some(path) => anyhow::anyhow!(
+                "{error:#} ({path} lies outside the config's folder {})",
+                self.base.display()
+            ),
+            None => error,
+        }
+    }
+
     /// A [`Stale`] refusal of `files` in this project.
     fn stale(&self, files: Vec<StaleFile>) -> Stale {
         Stale {
@@ -2748,21 +2808,11 @@ fn stale_config(paths: &Paths, request: &SaveRequest, stale: StaleFile) -> OpDif
 /// huge tree can't stall the request. Sorted; the config directory itself is ""
 /// (not listed — the picker offers root separately).
 pub fn list_dirs(config_path: &Path) -> Vec<String> {
-    let base = dirs_base(config_path);
+    let base = folder::of(config_path);
     let mut out = Vec::new();
     collect_dirs(base, base, 0, &mut out);
     out.sort();
     out
-}
-
-/// The directory to walk for the picker. A relative config path like
-/// `flusso.toml` has an *empty* parent (not `None`), and `read_dir("")` fails —
-/// treat that as the current directory.
-fn dirs_base(config_path: &Path) -> &Path {
-    match config_path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    }
 }
 
 fn collect_dirs(base: &Path, dir: &Path, depth: usize, out: &mut Vec<String>) {
@@ -2819,6 +2869,12 @@ pub fn save_project(config_path: &Path, request: SaveRequest) -> Result<SaveResp
     save_with(config_path, &request, &mut Disk::default())
 }
 
+/// Why no save of the project at `config_path` can succeed, as far as its
+/// folder's permissions tell; `None` when one can.
+pub(crate) fn unsavable(config_path: &Path) -> Option<String> {
+    Paths::new(config_path).ok()?.unsavable()
+}
+
 fn save_with(config_path: &Path, request: &SaveRequest, disk: &mut Disk) -> Result<SaveResponse> {
     let paths = Paths::new(config_path)?;
     let config_stale = || -> Result<()> {
@@ -2834,7 +2890,11 @@ fn save_with(config_path: &Path, request: &SaveRequest, disk: &mut Disk) -> Resu
     let lock = match ProjectLock::acquire(&paths.base, LOCK_WAIT) {
         Ok(lock) => lock,
         Err(LockError::Busy) => return Err(Interrupted(SaveRecovery::busy()).into()),
-        Err(e) => bail!(paths.relative_text(&e.to_string())),
+        Err(e) => bail!(
+            paths
+                .unsavable()
+                .unwrap_or_else(|| paths.relative_text(&e.to_string()))
+        ),
     };
     let recovery = recover_locked(&paths, &lock, disk);
     if recovery.stops() {
@@ -2909,7 +2969,7 @@ fn save_with(config_path: &Path, request: &SaveRequest, disk: &mut Disk) -> Resu
                         .collect(),
                 )
                 .into(),
-            None => paths.relative(e),
+            None => paths.unsaved(e),
         }
     })?;
     // A stopped disk stands for a killed process, which remembers nothing.
@@ -2988,7 +3048,7 @@ pub struct CatalogResponse {
     pub error: Option<String>,
 }
 
-/// Introspect the source configured by the on-disk `config_path`. A failure to
+/// Introspect the source of the project at `config_path`. A failure to
 /// reach the database is reported in [`CatalogResponse::error`], not as an
 /// error result — the designer still works for offline authoring.
 pub async fn introspect(config_path: &Path) -> CatalogResponse {
@@ -3008,9 +3068,8 @@ pub async fn introspect(config_path: &Path) -> CatalogResponse {
 async fn introspect_inner(
     config_path: &Path,
 ) -> Result<(RelationalCatalog, Vec<JunctionCandidate>)> {
-    let config =
-        config::load(config_path).with_context(|| format!("loading {}", config_path.display()))?;
-    introspect_with(&config).await
+    let (_, config) = read_config(config_path)?;
+    introspect_with(&Config::from(config)).await
 }
 
 /// Introspect the source described by an *edited* (unsaved) config, so the UI
