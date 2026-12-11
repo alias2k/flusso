@@ -114,6 +114,7 @@ mod cursor;
 mod error;
 pub mod fence;
 mod handles;
+mod json;
 mod msearch;
 mod multi;
 mod path;

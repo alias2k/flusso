@@ -22,7 +22,6 @@ use kernel::common::{IndexName, SchemaPath};
 use kernel::{IndexSchema, ParseFrom};
 use script::{Printer, ScriptContext, Scripts};
 use serde::{Deserialize, Serialize};
-use serde_json::value::RawValue;
 use source::document::BuildFailure;
 use source::{
     Diagnostic, JunctionCandidate, RelationalCatalog, SchemaIntrospection, Severity, SourceSpec,
@@ -3192,7 +3191,7 @@ pub struct SampleResponse {
     /// not a real row.
     /// Written as the sink writes it, a `decimal` with every digit.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub document: Option<Box<RawValue>>,
+    pub document: Option<SampleDocument>,
     /// Whether `document` is synthesized from the schema (the root table had no
     /// rows) rather than built from a real row.
     pub synthetic: bool,
@@ -3214,12 +3213,34 @@ pub struct SampleResponse {
     pub printed: Vec<String>,
 }
 
+/// A sample document, written as the sink writes it: [`sink::Json`], every digit
+/// of a `decimal` kept, which a [`serde_json::Value`] would round.
+#[derive(Debug)]
+pub enum SampleDocument {
+    /// Built from a row.
+    Built(kernel::GenericValue),
+    /// Example data from the schema's types.
+    Example(serde_json::Value),
+}
+
+impl Serialize for SampleDocument {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            Self::Built(document) => sink::Json(document).serialize(serializer),
+            Self::Example(document) => document.serialize(serializer),
+        }
+    }
+}
+
 /// The outcome of a sample request against a reachable database.
 enum SampleOutcome {
     /// A real document built from a live row, finished by the scripts unless
     /// one failed on it.
     Document {
-        document: Box<RawValue>,
+        document: SampleDocument,
         failure: Option<ScriptErrorDto>,
         printed: Vec<String>,
     },
@@ -3261,7 +3282,7 @@ pub async fn sample(request: SampleRequest) -> SampleResponse {
             ..Default::default()
         },
         Ok(SampleOutcome::Synthetic(document)) => SampleResponse {
-            document: serde_json::value::to_raw_value(&document).ok(),
+            document: Some(SampleDocument::Example(document)),
             synthetic: true,
             db_reachable: true,
             note: Some(
@@ -3342,14 +3363,6 @@ async fn sample_inner(request: SampleRequest) -> Result<SampleOutcome> {
     )))
 }
 
-/// `document` as the sink writes it: [`sink::Json`], every digit of a
-/// `decimal` kept, which a [`serde_json::Value`] would round.
-fn as_written(document: &kernel::GenericValue) -> Box<RawValue> {
-    serde_json::value::to_raw_value(&sink::Json(document))
-        .or_else(|_| serde_json::value::to_raw_value(&sink::to_json(document)))
-        .unwrap_or_default()
-}
-
 /// Finish a sampled row with its index's scripts, keeping what they printed.
 fn run_sample_scripts(
     index: &IndexName,
@@ -3373,9 +3386,9 @@ fn run_sample_scripts(
             .map(ScriptErrorDto::from),
         Err(compile_error) => Some(compile_error),
     };
-    let document = if failure.is_some() { &built } else { &finished };
+    let document = if failure.is_some() { built } else { finished };
     SampleOutcome::Document {
-        document: as_written(document),
+        document: SampleDocument::Built(document),
         failure,
         printed: printed.lock().map(|l| l.clone()).unwrap_or_default(),
     }

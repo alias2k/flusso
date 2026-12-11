@@ -186,7 +186,7 @@ impl FromStr for PageCursor {
         let bytes = URL_SAFE_NO_PAD
             .decode(s.trim())
             .map_err(|_| malformed("not base64url"))?;
-        let token: Token = serde_json::from_slice(&bytes).map_err(|_| malformed("not a token"))?;
+        let token: Token = crate::json::from_slice(&bytes).map_err(|_| malformed("not a token"))?;
         if token.v != VERSION {
             return Err(malformed("unknown version"));
         }
