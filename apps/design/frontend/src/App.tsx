@@ -53,6 +53,7 @@ import { CatalogBrowser } from "./components/CatalogBrowser";
 import { DiffView } from "./components/DiffView";
 import { diffStats, type DiffMode } from "./model/diff";
 import { parseJson, roundedFields } from "./model/exact";
+import { loadedFile } from "./model/loadedFile";
 import { flushPendingValues, hasPendingValues, subscribePendingValues } from "./model/pending";
 import { CommandPalette } from "./components/CommandPalette";
 import { ConfigPanel } from "./components/ConfigPanel";
@@ -658,7 +659,7 @@ export default function App() {
     // the schema: the buffer follows it too.
     if (s?.index === active && s.schema === at && s.base === activeText) return;
     if (!schema) {
-      const text = project?.indexes.find((i) => i.name === active)?.raw ?? "";
+      const text = loadedFile(project?.indexes ?? [], doc.config.index ?? [], active)?.raw ?? "";
       useUiStore.setState({ rawText: text, seed: { index: active, text, schema: at, base: activeText } });
       return;
     }
@@ -1356,7 +1357,7 @@ export default function App() {
       </>
     );
 
-  const unloaded = project.indexes.find((i) => i.name === active)?.error;
+  const unloaded = loadedFile(project.indexes, config.index ?? [], active)?.error;
 
   return (
     <div className="flex h-screen flex-col">

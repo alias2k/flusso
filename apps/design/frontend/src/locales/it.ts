@@ -398,6 +398,7 @@ export const it: Record<string, string> = {
   "preview.copy": "copia",
   "preview.selectAll": "seleziona tutto",
   "preview.copied": "copiato",
+  "preview.copyFailed": "Il browser ha rifiutato la copia. Seleziona il testo e copialo a mano.",
   "preview.example": "esempio",
   "preview.building": "costruzione…",
   "preview.refresh": "aggiorna",

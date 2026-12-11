@@ -386,6 +386,7 @@ export const en: Record<string, string> = {
   "preview.copy": "copy",
   "preview.selectAll": "select all",
   "preview.copied": "copied",
+  "preview.copyFailed": "The browser refused to copy. Select the text and copy it yourself.",
   "preview.example": "example",
   "preview.building": "building…",
   "preview.refresh": "refresh",

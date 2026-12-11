@@ -16,6 +16,7 @@ import type {
 import { cloneJson, parseJson } from "../model/exact";
 import { dropPendingValues, flushPendingValues } from "../model/pending";
 import { adoptIds, stampIds, stripUids, uidSkeleton } from "../model/ids";
+import { withRowIds } from "../model/loadedFile";
 import { loadOverrides, type Positions, saveOverrides } from "../model/layout";
 import { type Graph, pathId, projectGraph } from "../model/tree";
 import { anchorSelection, followSelection } from "../model/selection";
@@ -228,7 +229,7 @@ export const useDesignStore = create<DesignState>()(
         persistUids(saved);
         for (const [name, schema] of Object.entries(doc.schemas)) reconcileViewState(name, projectGraph(schema));
         set({
-          project,
+          project: { ...project, indexes: withRowIds(project.indexes, config.index) },
           doc,
           saved,
           texts: {},

@@ -1,5 +1,5 @@
 import { Check, Copy, RefreshCw, TextSelect } from "lucide-react";
-import { Fragment, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { useT } from "../i18n";
 import { copyText } from "@flusso/ui/clipboard";
 import { jsonLine, yamlLine } from "./highlight";
@@ -24,7 +24,12 @@ export function CodeBlock({
   refreshing?: boolean;
 }) {
   const { t } = useT();
-  const [copied, setCopied] = useState(false);
+  const [copy, setCopy] = useState<"idle" | "copied" | "failed">("idle");
+  useEffect(() => {
+    if (copy === "idle") return;
+    const timer = setTimeout(() => setCopy("idle"), copy === "failed" ? 6000 : 1500);
+    return () => clearTimeout(timer);
+  }, [copy]);
   const preRef = useRef<HTMLPreElement>(null);
   const render = lang === "yaml" ? yamlLine : jsonLine;
   const selectAll = () => {
@@ -36,14 +41,18 @@ export function CodeBlock({
     sel.removeAllRanges();
     sel.addRange(range);
   };
-  const copy = async () => {
-    if (!(await copyText(text))) return;
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
-  };
+  const copyAll = async () => setCopy((await copyText(text)) ? "copied" : "failed");
   return (
     <div className="relative">
       <div className="absolute top-2 right-2 z-10 flex items-center gap-1.5">
+        {copy === "failed" && (
+          <span
+            role="alert"
+            className="rounded-md border border-warn-border bg-warn-surface px-2 py-1 text-xs text-warn"
+          >
+            {t("preview.copyFailed")}
+          </span>
+        )}
         {onRefresh && (
           <Tooltip>
             <TooltipTrigger asChild>
@@ -70,11 +79,11 @@ export function CodeBlock({
         </Tooltip>
         <Tooltip>
           <TooltipTrigger asChild>
-            <button type="button" aria-label={t("preview.copy")} onClick={() => void copy()} className={CORNER}>
-              {copied ? <Check className="size-3.5 text-primary" /> : <Copy className="size-3.5" />}
+            <button type="button" aria-label={t("preview.copy")} onClick={() => void copyAll()} className={CORNER}>
+              {copy === "copied" ? <Check className="size-3.5 text-primary" /> : <Copy className="size-3.5" />}
             </button>
           </TooltipTrigger>
-          <TooltipContent side="top">{copied ? t("preview.copied") : t("preview.copy")}</TooltipContent>
+          <TooltipContent side="top">{copy === "copied" ? t("preview.copied") : t("preview.copy")}</TooltipContent>
         </Tooltip>
       </div>
       <pre ref={preRef} className="yaml cursor-text">
