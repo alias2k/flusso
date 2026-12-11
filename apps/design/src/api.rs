@@ -2235,17 +2235,13 @@ impl Paths {
 
     /// Why the schema file `named` in the config, at `resolved`, can't be read.
     fn unreadable(&self, named: &Path, resolved: &Path, error: &std::io::Error) -> String {
-        let outside = self
-            .at(named)
-            .is_ok_and(|path| !path.starts_with(&self.base));
-        if outside {
-            format!(
+        match self.at(named) {
+            Ok(path) if !path.starts_with(&self.base) => format!(
                 "could not read {}, which lies outside the config's folder {}: {error}",
-                resolved.display(),
+                path.display(),
                 self.base.display()
-            )
-        } else {
-            format!("could not read {}: {error}", resolved.display())
+            ),
+            _ => format!("could not read {}: {error}", resolved.display()),
         }
     }
 

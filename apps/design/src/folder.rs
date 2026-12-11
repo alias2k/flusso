@@ -21,6 +21,12 @@ pub(crate) fn of(config_path: &Path) -> &Path {
     }
 }
 
+/// `folder` as a message names it: in full, wherever the designer started.
+fn shown(folder: &Path) -> String {
+    let full = std::path::absolute(folder);
+    full.as_deref().unwrap_or(folder).display().to_string()
+}
+
 /// Check that the folder of `config_path` can be read.
 ///
 /// # Errors
@@ -38,7 +44,7 @@ pub(crate) fn check_readable(config_path: &Path) -> anyhow::Result<()> {
     };
     Err(anyhow!(
         "the project's folder {} can't be read: {error}{mount}",
-        folder.display()
+        shown(folder)
     ))
 }
 
@@ -48,7 +54,7 @@ pub(crate) fn unwritable(folder: &Path) -> Option<String> {
     use rustix::fs::{Access, access};
 
     let error = access(folder, Access::WRITE_OK | Access::EXEC_OK).err()?;
-    let folder = folder.display();
+    let folder = shown(folder);
     let why = match error {
         rustix::io::Errno::ROFS => "it is mounted read-only".to_owned(),
         rustix::io::Errno::ACCESS => format!(
