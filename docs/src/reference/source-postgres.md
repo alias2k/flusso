@@ -39,6 +39,18 @@ password = { env = "PGPASSWORD" }
 
 Whichever shape is written, the override variable `SOURCE_POSTGRES_CONNECTION_URL` replaces it when set, and supplies it when `connection_url` is omitted. A parts table's `password` takes `SOURCE_POSTGRES_CONNECTION_URL_PASSWORD`. Precedence and the full rule set live in [Environment variables](environment.md#config-values).
 
+### PGHOSTADDR
+
+flusso refuses to connect while `PGHOSTADDR` is set to an IP address other than the URL's host: `run` doesn't start, and `check` fails (`check --offline`, which doesn't connect, still works).
+
+```text
+PGHOSTADDR is set to 10.0.0.2: SQL queries would go there, while the replication stream goes to the connection URL's host, db.internal. Unset PGHOSTADDR, or name the address in the connection URL
+```
+
+- **Why.** The SQL connections follow the variable over the URL, and the replication stream doesn't read it. flusso could then follow the changes of one server and build documents from another.
+- **A host name always differs.** `db.internal` is refused even when it resolves to that address. Write the address as the URL's host, or unset the variable.
+- **No effect** when the variable is empty or isn't an IP address, or when the URL names a Unix socket.
+
 ## TLS
 
 TLS settings come from two surfaces, merged: the URL's libpq parameters (`sslmode`, `sslrootcert`, `sslcert`, `sslkey`) and the flat `ssl_*` keys above. **A config key overrides its URL parameter.** With neither, the mode is `prefer`.

@@ -74,6 +74,7 @@ Every path outside `/healthz` and `/api` is read from `assets`:
 | any other path | `index.html`, so the page's own routes load it | `no-cache` |
 
 - **Compressed** as the browser's `Accept-Encoding` allows: brotli or gzip, else as is. Bodies under 32 bytes and images (SVG aside) go uncompressed.
+- **Checked cheaply.** Every file found carries an `ETag` and a `Last-Modified`, so checking one that hasn't changed answers `304` without the body.
 - **Why the split.** A hashed name never changes its content, so a browser keeps it for a year; `index.html` is checked on every load, so a new release reaches the next one. A `404` under `/assets/` stays uncached: the file may be deployed a moment later.
 
 ## Image
@@ -82,7 +83,7 @@ Every path outside `/healthz` and `/api` is read from `assets`:
 | --- | --- |
 | Repository | `alias2k/flusso-dashboard` on Docker Hub; `ghcr.io/alias2k/flusso-dashboard` mirrors it. |
 | Tags | The same as [flusso's image](../deploy/docker.md#steps), pushed by the same release: `flusso-dashboard:X.Y.Z` is built from the commit `flusso:X.Y.Z` is, and watches that flusso. `nightly` and `X.Y-rc` too. |
-| Base | `gcr.io/distroless/cc-debian12:nonroot`: no shell, no OS trust store (none needed, see `ca_file`). Runs as uid/gid 65532. |
+| Base | `gcr.io/distroless/cc-debian13:nonroot` (Debian 13): no shell, no OS trust store (none needed, see `ca_file`). Runs as uid/gid 65532. |
 | Entrypoint | `/usr/local/bin/flusso-dashboard` |
 | Port | `8080` |
 | Set in the image | `FLUSSO_DASHBOARD_CONFIG=/config/dashboard.toml`, `FLUSSO_DASHBOARD_LISTEN=0.0.0.0:8080`, `FLUSSO_DASHBOARD_ASSETS=/app/dist` (the page built into the image). So a mounted file's `listen` and `assets` are ignored. Don't empty one: it then counts as unset. An empty `FLUSSO_DASHBOARD_LISTEN` falls back to loopback (unless a mounted file sets `listen`), and nothing outside the container reaches the server. |
