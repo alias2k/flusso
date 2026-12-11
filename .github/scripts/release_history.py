@@ -18,10 +18,11 @@ the two never disagree about what "changed" means.
 - in the root `Cargo.toml`, a `[workspace.dependencies]` entry the crate inherits outside its
   dev-dependencies (a dev-dependency changes nothing a user builds), or a `[workspace.package]`
   key it inherits;
-- for `flusso-cli`, whose release ships the binaries and the Docker image, also: a `[profile.*]`
+- for `flusso-cli`, whose release ships every program (`PROGRAMS`: the binaries of `flusso` and
+  `flusso-design`, and the Docker images of those two and the dashboard), also: a `[profile.*]`
   change, `rust-toolchain.toml`, `.cargo/`, `Dockerfile`, `.dockerignore`, `dist-workspace.toml`,
-  and a `Cargo.lock` change to an external package `flusso-cli` reaches through normal and build
-  dependencies (`reached_from`). A library is published without the workspace lock its users
+  and a `Cargo.lock` change to an external package one of those programs reaches through normal and
+  build dependencies (`reached_from`). A library is published without the workspace lock its users
   resolve their own, so a lock change moves no other crate.
 
 **Links**: a commit's entry names the pull request whose merge brought it in (`Merge pull request
@@ -42,7 +43,9 @@ import tomllib  # noqa: E402
 BUMP_COMMIT = re.compile(r"^chore(?:\(release\)|: release v|: main is [0-9])")
 MERGED_PR = re.compile(r"^Merge pull request #([0-9]+) ")
 CHERRY_PICKED = re.compile(r"(?m)^\(cherry picked from commit ([0-9a-f]{7,40})\)\s*$")
-# What the binaries and the image are built from, beside the crate: a change moves `flusso-cli`.
+# What a `flusso-cli` release ships, by the crate it is built from.
+PROGRAMS = (rg.BINARY_CRATE, "flusso-design", "flusso-dashboard")
+# What the binaries and the images are built from, beside the crate: a change moves `flusso-cli`.
 BINARY_INPUTS = ("rust-toolchain.toml", "Dockerfile", ".dockerignore", "dist-workspace.toml")
 BINARY_INPUT_DIRS = (".cargo/",)
 DEFAULT_MAIN = "origin/main"
@@ -256,8 +259,8 @@ class History:
             reached.add(rg.BINARY_CRATE)
         return reached
 
-    def lock_reaches(self, sha: str, crate: str) -> bool:
-        """Whether a commit changed, in `Cargo.lock`, an external package `crate` reaches."""
+    def lock_reaches(self, sha: str, crates: tuple[str, ...]) -> bool:
+        """Whether a commit changed, in `Cargo.lock`, an external package one of `crates` reaches."""
         before, after = self.toml_at(f"{sha}^", "Cargo.lock"), self.toml_at(sha, "Cargo.lock")
 
         def external(lock: dict) -> set[tuple]:
@@ -269,8 +272,10 @@ class History:
         changed = {entry[0] for entry in external(before) ^ external(after)}
         if not changed:
             return False
-        reached = reached_from(crate, before, self.packages) | reached_from(crate, after, self.packages)
-        return bool(changed & reached)
+        return any(
+            changed & (reached_from(crate, before, self.packages) | reached_from(crate, after, self.packages))
+            for crate in crates
+        )
 
     def touches(self, commit: Commit, crate: str) -> bool:
         """Whether `commit` changes what `crate` publishes or, for the binary crate, what it ships."""
@@ -283,7 +288,7 @@ class History:
             return False
         if any(path in BINARY_INPUTS or path.startswith(BINARY_INPUT_DIRS) for path in commit.files):
             return True
-        return "Cargo.lock" in commit.files and self.lock_reaches(commit.sha, crate)
+        return "Cargo.lock" in commit.files and self.lock_reaches(commit.sha, PROGRAMS)
 
     def touching(self, crate: str, since: str | None) -> list[Commit]:
         """The commits since `since` that change `crate`, newest first."""

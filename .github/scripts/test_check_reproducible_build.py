@@ -40,6 +40,7 @@ FAKE_CARGO = textwrap.dedent(
         if [ -n "${FAKE_VARY:-}" ]; then echo "seed $n" > "$exe"; else echo "same" > "$exe"; fi
         echo "{\\"reason\\":\\"compiler-artifact\\",\\"target\\":{\\"name\\":\\"scripted\\"},\\"executable\\":null}"
         echo "{\\"reason\\":\\"compiler-artifact\\",\\"target\\":{\\"name\\":\\"flusso\\"},\\"executable\\":\\"$exe\\"}"
+        echo "{\\"reason\\":\\"compiler-artifact\\",\\"target\\":{\\"name\\":\\"flusso-design\\"},\\"executable\\":\\"$exe\\"}"
         echo "{\\"reason\\":\\"compiler-artifact\\",\\"target\\":{\\"name\\":\\"scripted\\"},\\"executable\\":\\"$exe\\"}"
         ;;
       *) echo "unexpected cargo $*" >&2; exit 2 ;;
@@ -81,6 +82,12 @@ class ReproducibleBuild(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual([call["cmd"] for call in result.calls], ["bench", "clean", "bench"])
         self.assertTrue(all(call["pwd"] == str(REPO) for call in result.calls), "runs at the workspace root")
+
+    def test_each_program_is_built_and_compared(self) -> None:
+        for program in ("cli", "design"):
+            with self.subTest(program=program):
+                self.assertEqual(self.run_script(program).returncode, 0)
+                self.assertEqual(self.run_script(program, FAKE_VARY="1").returncode, 1)
 
     def test_different_bytes_fail(self) -> None:
         result = self.run_script("scripted", FAKE_VARY="1")

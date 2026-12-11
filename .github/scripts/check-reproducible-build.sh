@@ -3,6 +3,7 @@
 #
 #   check-reproducible-build.sh [--full] scripted   # the `scripted` in-process bench
 #   check-reproducible-build.sh [--full] cli        # the `flusso` release binary
+#   check-reproducible-build.sh [--full] design     # the `flusso-design` release binary
 #
 # Two modes:
 #
@@ -30,7 +31,7 @@ if [ "${1:-}" = "--full" ]; then
   full=true
   shift
 fi
-what="${1:?usage: check-reproducible-build.sh [--full] scripted|cli}"
+what="${1:?usage: check-reproducible-build.sh [--full] scripted|cli|design}"
 cargo="${CARGO:-cargo}"
 
 case "$what" in
@@ -42,8 +43,12 @@ case "$what" in
     build=(build --release -p flusso-cli --message-format=json)
     select='select(.reason=="compiler-artifact" and .target.name=="flusso" and .executable != null) | .executable'
     ;;
+  design)
+    build=(build --release -p flusso-design --message-format=json)
+    select='select(.reason=="compiler-artifact" and .target.name=="flusso-design" and .executable != null) | .executable'
+    ;;
   *)
-    echo "unknown target: $what (scripted|cli)" >&2
+    echo "unknown target: $what (scripted|cli|design)" >&2
     exit 2
     ;;
 esac
