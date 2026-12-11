@@ -12,7 +12,7 @@ use std::str::FromStr;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use kernel::{
     Aggregate, AggregateOp, BigDecimal, Column, Field, FieldSource, FlussoType, GenericValue,
-    Relation,
+    PlainJson, Relation,
 };
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -513,7 +513,7 @@ impl<'de> DeserializeSeed<'de> for FieldSeed<'_> {
                 Ok(failed_as_null(read, &at, failures))
             }
             FieldSource::Column(column) if column.array => {
-                let json = serde_json::Value::deserialize(deserializer)?;
+                let PlainJson(json) = PlainJson::deserialize(deserializer)?;
                 Ok(failed_as_null(
                     coerce_array(json, column, &at),
                     &at,
@@ -625,10 +625,7 @@ fn scalar<'de, D: Deserializer<'de>>(
         FlussoType::Map { values } if **values == FlussoType::Decimal => {
             deserializer.deserialize_any(DecimalMap { at: *at })
         }
-        _ => Ok(coerce_scalar(
-            serde_json::Value::deserialize(deserializer)?,
-            ty,
-        )),
+        _ => Ok(coerce_scalar(PlainJson::deserialize(deserializer)?.0, ty)),
     }
 }
 
@@ -661,17 +658,15 @@ fn aggregated<'de, D: Deserializer<'de>>(
             let raw = <&RawValue>::deserialize(deserializer)?;
             raw_ids(raw.get(), at, element).map_err(D::Error::custom)
         }
-        AggregateOp::Ids { element_type } => {
-            Ok(match serde_json::Value::deserialize(deserializer)? {
-                serde_json::Value::Array(items) => GenericValue::Array(
-                    items
-                        .into_iter()
-                        .map(|item| coerce_scalar(item, element_type))
-                        .collect(),
-                ),
-                other => json_to_generic(other),
-            })
-        }
+        AggregateOp::Ids { element_type } => Ok(match PlainJson::deserialize(deserializer)?.0 {
+            serde_json::Value::Array(items) => GenericValue::Array(
+                items
+                    .into_iter()
+                    .map(|item| coerce_scalar(item, element_type))
+                    .collect(),
+            ),
+            other => json_to_generic(other),
+        }),
     }
 }
 

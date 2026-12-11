@@ -17,7 +17,7 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context, anyhow, bail};
 use clap::{Args, Subcommand};
 use config::Config;
-use kernel::{GenericValue, IndexName};
+use kernel::{GenericValue, IndexName, PlainJson};
 use script::{Printer, ScriptContext, Scripts};
 use source_postgres::{Built, PgDocumentBuilder};
 
@@ -194,7 +194,7 @@ async fn from_database(
 fn read_input(path: &Path, fields: &[kernel::Field]) -> anyhow::Result<GenericValue> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    let json: serde_json::Value =
+    let PlainJson(json) =
         serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
     Ok(script::input::document(fields, json))
 }
@@ -311,6 +311,22 @@ mod tests {
             "{shown}"
         );
         assert_eq!(error.to_string(), "the document failed to build");
+    }
+
+    // Regression: #594.
+    #[test]
+    fn an_input_holding_serde_jsons_private_key_is_read_as_written() {
+        let path = std::env::temp_dir().join(format!("flusso-input-{}.json", std::process::id()));
+        for value in [r#"" 1""#, r#""[1,2]""#, r#""x""#, "1"] {
+            let written = format!(r#"{{"raw":{{"$serde_json::private::RawValue":{value}}}}}"#);
+            std::fs::write(&path, &written).unwrap();
+
+            let input = read_input(&path, &[]).unwrap();
+
+            let shown = serde_json::to_string(&sink::Json(&input)).unwrap();
+            assert_eq!(shown, written);
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 
     /// A `decimal` is shown with every digit it will be written with.
