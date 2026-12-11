@@ -30,8 +30,9 @@ use config::Config;
 use source::{CoverageReport, Diagnostic, PreImageReport};
 use source_postgres::PgDocumentBuilder;
 
-use crate::adapters;
 use crate::backends::source_spec;
+use crate::clusters;
+use crate::overrides;
 
 use crate::commands::print;
 use crate::lock::{ConfigPlan, LockAt, LockState, plan_config};
@@ -120,13 +121,13 @@ pub(crate) async fn execute(args: CheckArgs) -> anyhow::Result<()> {
         }
         ConfigPlan::Missing(path) => anyhow::bail!("config file {} not found", path.display()),
     };
-    adapters::apply_overrides(
+    overrides::apply_overrides(
         &mut config,
-        &adapters::Overrides {
+        &overrides::Overrides {
             publication: args.publication.clone(),
             manage_publication: args.manage_publication,
             manage_replica_identity: args.manage_replica_identity,
-            ..adapters::Overrides::default()
+            ..overrides::Overrides::default()
         },
     );
     // Every entry must instantiate its adapter config, offline or not: a
@@ -174,9 +175,9 @@ async fn inspect(
 ) -> anyhow::Result<()> {
     let config = Arc::new(config);
     let clusters = if args.offline {
-        adapters::cluster_findings(&config)
+        clusters::cluster_findings(&config)
     } else {
-        adapters::cluster_findings_online(&config).await
+        clusters::cluster_findings_online(&config).await
     };
 
     let postgres = adapters::source_config(&config)?;
@@ -307,7 +308,7 @@ struct Report<'a> {
     fix: bool,
     diagnostics: &'a [Diagnostic],
     /// The OpenSearch sinks' clusters: two on one, or one not checked.
-    clusters: &'a [adapters::ClusterFinding],
+    clusters: &'a [clusters::ClusterFinding],
     /// `None` under `--offline`.
     online: Option<Online<'a>>,
 }
@@ -1311,11 +1312,11 @@ mod tests {
     fn sinks_on_one_cluster_are_an_error_and_an_unresolved_url_a_skipped_check() {
         let config = config();
         let sink = |name: &str| kernel::SinkName::try_new(name).unwrap();
-        let shared = [adapters::ClusterFinding::Shared {
+        let shared = [clusters::ClusterFinding::Shared {
             first: sink("primary"),
             second: sink("audit"),
             cluster: "https://search:9200".to_owned(),
-            compared: adapters::Compared::Url,
+            compared: clusters::Compared::Url,
         }];
         let report = Report {
             clusters: &shared,
@@ -1346,7 +1347,7 @@ mod tests {
             report.failure()
         );
 
-        let skipped = [adapters::ClusterFinding::Skipped {
+        let skipped = [clusters::ClusterFinding::Skipped {
             sink: sink("audit"),
             why: "the environment variable AUDIT_URL is not set".to_owned(),
         }];

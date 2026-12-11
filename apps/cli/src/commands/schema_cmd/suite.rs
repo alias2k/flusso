@@ -34,8 +34,6 @@ use sink_stdout::StdoutConfig;
 use source_postgres::PostgresConfig;
 use stream_channel::ChannelConfig;
 
-use crate::adapters;
-
 /// When set, the accepted corpus is written into this directory, one
 /// `flusso.toml` per file, for a TOML tool to lint against the schema.
 const CORPUS_DIR_VAR: &str = "FLUSSO_SCHEMA_CORPUS_DIR";

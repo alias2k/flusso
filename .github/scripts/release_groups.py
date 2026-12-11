@@ -1316,11 +1316,15 @@ def tag_and_release(
 
 
 def missing_binaries(plan: dict, assets: list[str]) -> list[str]:
-    """Each target dist planned to build that no archive among `assets` is named for."""
-    include = (((plan.get("ci") or {}).get("github") or {}).get("artifacts_matrix") or {}).get("include") or []
-    targets = sorted({target for leg in include for target in leg.get("targets", [])})
-    archives = [name for name in assets if name.endswith((".tar.xz", ".tar.gz", ".zip"))]
-    return [target for target in targets if not any(target in name for name in archives)]
+    """Each archive dist planned to build that isn't among `assets`.
+
+    Raises `Refused` for a plan with no archive.
+    """
+    planned = sorted(name for name, artifact in (plan.get("artifacts") or {}).items()
+                     if artifact.get("kind") == "executable-zip")
+    if not planned:
+        raise Refused("dist planned no archive")
+    return [name for name in planned if name not in assets]
 
 
 # ─── versions in manifests ────────────────────────────────────────────────────
@@ -1713,8 +1717,8 @@ def main(argv: list[str]) -> int:
         elif args.command == "binaries-check":
             missing = missing_binaries(json.loads(pathlib.Path(args.plan).read_text()), sys.stdin.read().split())
             if missing:
-                raise Refused(f"the release holds no archive for {', '.join(missing)}")
-            print("every planned target has its archive")
+                raise Refused(f"the release lacks {', '.join(missing)}")
+            print("the release holds every planned archive")
         elif args.command == "manual-tags":
             print("\n".join(manual_candidates(tag_names(sys.stdin.read()))))
         elif args.command == "schema-tags":

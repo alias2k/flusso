@@ -96,7 +96,7 @@ run-live: up
 # Bring the stack up, then open the visual schema designer at http://127.0.0.1:7700
 # (introspects the dev Postgres, edits dev/*.schema.yml + dev/flusso.toml live).
 design: up
-    cargo run -- design --config {{config}}
+    cargo run -p flusso-design -- --config {{config}}
 
 # Hot-reload dev for the designer UI: runs the backend (JSON API on :7700) plus
 # the Vite dev server (the SPA with HMR, proxying /api → :7700). Edit anything
@@ -106,7 +106,7 @@ design: up
 design-dev: up
     #!/usr/bin/env bash
     set -euo pipefail
-    cargo run -- design --config {{config}} --no-open &
+    cargo run -p flusso-design -- --config {{config}} --no-open &
     backend=$!
     trap 'kill $backend 2>/dev/null || true' EXIT
     npm install && npm run dev -w apps/design/frontend

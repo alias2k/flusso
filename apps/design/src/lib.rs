@@ -3,7 +3,9 @@
 // dependencies the library itself doesn't use; allow that in the test build.
 #![cfg_attr(test, allow(unused_crate_dependencies))]
 
+mod access;
 mod assets;
+mod cli;
 
 pub mod api;
 pub mod codegen;
@@ -14,4 +16,6 @@ pub mod preview;
 pub mod server;
 pub mod value;
 
+pub use access::Login;
+pub use cli::main;
 pub use server::{ConfigValidator, DesignOptions, serve};

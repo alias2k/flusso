@@ -38,6 +38,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -56,8 +57,10 @@ CALLS_WITH_SECRETS = {
     ("release-line.yml", "release"): SHARED,
     ("docker.yml", "image"): "docker-image.yml",
     ("docker.yml", "dashboard"): "docker-image.yml",
+    ("docker.yml", "design"): "docker-image.yml",
     ("prerelease.yml", "docker"): "docker-image.yml",
     ("prerelease.yml", "dashboard"): "docker-image.yml",
+    ("prerelease.yml", "design"): "docker-image.yml",
 }
 SECRET_HOMES = {
     "CARGO_REGISTRY_TOKEN": {(SHARED, "publish")},
@@ -604,6 +607,39 @@ exit 0'''
                 code, calls, said = self.publish(versions, {})
                 self.assertNotEqual(code, 0, said)
                 self.assertEqual(self.cargo(calls), [])
+
+
+class DistBuildsBothPrograms(Yaml):
+    """`release.yml` builds `flusso` and `flusso-design` on the one `flusso-cli-v*` release."""
+
+    def test_dist_is_handed_the_version_alone(self) -> None:
+        each = step("release.yml", "plan", "The tag dist reads")
+        for tag in ("v0.20.0", "v0.20.0-nightly"):
+            with self.subTest(tag=tag), tempfile.TemporaryDirectory() as base:
+                out = pathlib.Path(base) / "out"
+
+                code, _, said = run_step(each["run"], {"TAG": f"flusso-cli-{tag}", "GITHUB_OUTPUT": str(out)}, {},
+                                         pathlib.Path(base))
+
+                self.assertEqual(code, 0, said)
+                self.assertEqual(out.read_text(), f"tag={tag}\n")
+
+    def test_the_installers_download_from_the_release_of_the_cli_tag(self) -> None:
+        with (ROOT / "dist-workspace.toml").open("rb") as file:
+            dist = tomllib.load(file)["dist"]
+        self.assertEqual(dist["hosting"], "simple")
+        self.assertEqual(dist["simple-download-url"],
+                         "https://github.com/alias2k/flusso/releases/download/flusso-cli-{tag}")
+
+    def test_a_pre_release_sets_every_version_dist_announces(self) -> None:
+        # One crate left at the manifest's version would silently be left out of the announcement.
+        with (ROOT / "release-groups.toml").open("rb") as file:
+            programs = tomllib.load(file)["groups"]["cli"]["crates"]
+        steps = [each for job in workflows()["release.yml"]["jobs"].values() for each in job.get("steps", [])
+                 if each.get("name") == "Set the pre-release version"]
+        self.assertEqual(len(steps), 4)
+        for each in steps:
+            self.assertEqual(sorted(re.findall(r"set-version (\S+)", each["run"])), sorted(programs))
 
 
 class InstallsDist(Yaml):

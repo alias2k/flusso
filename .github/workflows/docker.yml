@@ -2,15 +2,16 @@ name: docker
 
 # The release images: on the CLI's release tag (`flusso-cli-vX.Y.Z`, pushed by
 # publish.yml after the cli group is on crates.io) build the `runtime` image as
-# `flusso` and the `dashboard` image as `flusso-dashboard`, and push both to
-# ghcr.io and Docker Hub under the same tags. The build is docker-image.yml,
+# `flusso`, the `dashboard` image as `flusso-dashboard` and the `design` image as
+# `flusso-design`, and push all three to ghcr.io and Docker Hub under the same tags. The build is docker-image.yml,
 # shared with the nightly and candidate images (prerelease.yml); this workflow
 # picks the tags.
 #
 # The dashboard (apps/dashboard) is in no release group: it is never published
 # to crates.io and has no tag of its own. It rides the cli train because it
 # drives the CLI's HTTP surfaces: `flusso-dashboard:X.Y.Z` is built from the
-# commit `flusso:X.Y.Z` is, and watches that flusso.
+# commit `flusso:X.Y.Z` is, and watches that flusso. The designer (apps/design) is
+# in the cli group: `flusso-design:X.Y.Z` holds the `flusso-design` of that version.
 #
 # Tags (docs/src/deploy/docker.md):
 #   X.Y.Z    always
@@ -94,5 +95,24 @@ jobs:
       labels: |
         org.opencontainers.image.title=flusso-dashboard
         org.opencontainers.image.description=A status page for several flusso instances, with reindex and reattach passed through to each one's private surface.
+      sha-tag: true
+    secrets: inherit
+
+  design:
+    name: flusso-design image
+    needs: prepare
+    uses: ./.github/workflows/docker-image.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      version: ${{ needs.prepare.outputs.version }}
+      tags: ${{ needs.prepare.outputs.tags }}
+      target: design
+      image: flusso-design
+      environment: ${{ vars.DOCKER_ENVIRONMENT || 'docker' }}
+      labels: |
+        org.opencontainers.image.title=flusso-design
+        org.opencontainers.image.description=A visual editor for flusso's config and schemas, over a mounted project folder.
       sha-tag: true
     secrets: inherit

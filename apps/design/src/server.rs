@@ -1,6 +1,7 @@
 //! The axum server: routes the JSON API and serves the embedded SPA.
 //!
-//! [`serve`] binds a local address and runs until the process is signalled. The
+//! [`serve`] binds an address and runs until the caller stops it. Who may ask is
+//! the `access` module's; `/healthz` alone is open to all. The
 //! API is rooted at `/api/*`; everything else falls through to the embedded
 //! frontend (the `assets` module). State is just the path to the `flusso.toml`
 //! being edited — the file is the source of truth, re-read per request, so the
@@ -14,10 +15,11 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::StatusCode;
+use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -25,6 +27,7 @@ use config::toml::ConfigToml;
 use kernel::AdapterDescription;
 use tokio::net::TcpListener;
 
+use crate::access::{self, Access, Login};
 use crate::api;
 use crate::assets;
 
@@ -36,6 +39,9 @@ pub struct DesignOptions {
     pub config_path: PathBuf,
     /// Local address to bind the UI + API to.
     pub address: SocketAddr,
+    /// The login every request must carry. An address that isn't loopback
+    /// needs one.
+    pub login: Option<Login>,
     /// Open the designer URL in the default browser once the listener is bound.
     pub open_browser: bool,
     /// What each registered adapter declares about its options. The designer
@@ -86,10 +92,16 @@ struct AppState {
 /// A save a killed designer left half done is settled first, before the
 /// project is read; what it did is logged and shown on every page load until
 /// the user dismisses it.
+///
+/// # Errors
+///
+/// Before it listens, when `options.address` isn't loopback and there is no
+/// `options.login`; when the address can't be listened on.
 pub async fn serve(
     options: DesignOptions,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
+    let access = Access::new(options.address, options.login)?;
     let config_path = options.config_path.clone();
     if let Err(e) = blocking(move || {
         api::prune_save_records();
@@ -104,9 +116,11 @@ pub async fn serve(
         adapters: Arc::new(options.adapters),
         validate: options.validate,
     };
-    let app = router(state);
+    let app = router(state, access);
 
-    let listener = TcpListener::bind(options.address).await?;
+    let listener = TcpListener::bind(options.address)
+        .await
+        .with_context(|| format!("listening on {}", options.address))?;
     let local = listener.local_addr()?;
     let url = format!("http://{local}");
     tracing::info!(%url, "flusso designer ready — open {url} in your browser");
@@ -126,7 +140,8 @@ pub async fn serve(
     Ok(())
 }
 
-fn router(state: AppState) -> Router {
+/// Every route behind `access`, but `/healthz`.
+fn router(state: AppState, access: Access) -> Router {
     Router::new()
         .route("/api/project", get(project))
         .route("/api/adapters", get(adapters))
@@ -144,6 +159,11 @@ fn router(state: AppState) -> Router {
         .route("/api/dirs", get(dirs))
         .with_state(state)
         .fallback(assets::serve)
+        .layer(middleware::from_fn_with_state(
+            Arc::new(access),
+            access::check,
+        ))
+        .route("/healthz", get(|| async { "ok" }))
 }
 
 /// Run `work`, which may wait for the project's lock, off the async workers.
@@ -302,15 +322,4 @@ impl IntoResponse for ApiError {
 }
 
 #[cfg(test)]
-mod tests {
-    #![allow(clippy::unwrap_used)]
-
-    use super::*;
-
-    /// Review of #296: a dismiss naming a field it does not take is refused.
-    #[test]
-    fn a_dismiss_with_an_unknown_field_is_refused() {
-        assert!(serde_json::from_str::<Dismissed>(r#"{"ids":["1-2"]}"#).is_ok());
-        assert!(serde_json::from_str::<Dismissed>(r#"{"ids":["1-2"],"extra":1}"#).is_err());
-    }
-}
+mod tests;

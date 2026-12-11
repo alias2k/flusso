@@ -53,18 +53,17 @@ on:
       - ".github/workflows/release.yml"
   push:
     tags:
-      # Hand-narrowed from dist's default '**[0-9]+.[0-9]+.[0-9]+*'. flusso-cli is
-      # the only dist-able package, but publish.yml pushes a per-crate tag for every
-      # crate of the group it releases (release-groups.toml); the broad glob fires
-      # this workflow on every library tag (building nothing, then failing the empty
-      # upload). Restricting to the stable cli tag fires dist exactly once, on the
+      # Hand-narrowed from dist's default '**[0-9]+.[0-9]+.[0-9]+*'. publish.yml
+      # pushes a per-crate tag for every crate of the group it releases
+      # (release-groups.toml); the broad glob fires this workflow on each, while one
+      # run builds both programs (flusso-cli and flusso-design). Restricting to the stable cli tag fires dist exactly once, on the
       # release the binaries belong to; a nightly or candidate calls this workflow
       # instead (below). Allowed by `allow-dirty = ["ci"]` in dist-workspace.toml
       # (dist skips its release.yml consistency check); re-apply these edits if you
       # ever `dist generate`.
       - 'flusso-cli-v[0-9]+.[0-9]+.[0-9]+'
-  # A nightly or a candidate (prerelease.yml). Every job sets flusso-cli's
-  # version to `version` before dist reads the workspace, so dist's tag, the
+  # A nightly or a candidate (prerelease.yml). Every job sets both
+  # programs' version to `version` before dist reads the workspace, so dist's tag, the
   # binary's `--version` and the installer's download URL agree; the binaries go
   # into the draft `upload-to`, which the caller publishes as `tag` once every
   # build passed. Everything that names the release reads `inputs.tag`: under a
@@ -76,7 +75,7 @@ on:
         required: true
         type: string
       version:
-        description: flusso-cli's version for this build (`0.20.0-nightly`, `0.19.1-rc`); empty keeps the manifest's.
+        description: The programs' version for this build (`0.20.0-nightly`, `0.19.1-rc`); empty keeps the manifest's.
         required: false
         type: string
         default: ""
@@ -102,7 +101,7 @@ jobs:
     outputs:
       val: ${{ steps.plan.outputs.manifest }}
       tag: ${{ inputs.tag || (!github.event.pull_request && github.ref_name) || '' }}
-      tag-flag: ${{ (inputs.tag && format('--tag={0}', inputs.tag)) || (!github.event.pull_request && format('--tag={0}', github.ref_name)) || '' }}
+      tag-flag: ${{ steps.dist-tag.outputs.tag && format('--tag={0}', steps.dist-tag.outputs.tag) || '' }}
       publishing: ${{ !github.event.pull_request }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -124,7 +123,9 @@ jobs:
         env:
           VERSION: ${{ inputs.version }}
           PYTHON: ${{ steps.python.outputs.python-path }}
-        run: '"$PYTHON" .github/scripts/release_groups.py set-version flusso-cli "$VERSION" --root .'
+        run: |
+          "$PYTHON" .github/scripts/release_groups.py set-version flusso-cli "$VERSION" --root .
+          "$PYTHON" .github/scripts/release_groups.py set-version flusso-design "$VERSION" --root .
       - name: Install dist
         # Hand-edited (issue #540): the download host answers a transient error now
         # and then, so the install is tried five times. Each attempt runs under
@@ -150,6 +151,15 @@ jobs:
         with:
           name: cargo-dist-cache
           path: ~/.cargo/bin/dist
+      # The release's tag names flusso-cli, and dist announces only the package a tag
+      # names. The bare version announces both programs, whose installers download
+      # from the release all the same (dist-workspace.toml's simple-download-url).
+      - name: The tag dist reads
+        id: dist-tag
+        if: ${{ !github.event.pull_request }}
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: echo "tag=${TAG#flusso-cli-}" >> "$GITHUB_OUTPUT"
       # sure would be cool if github gave us proper conditionals...
       # so here's a doubly-nested ternary-via-truthiness to try to provide the best possible
       # functionality based on whether this is a pull_request, and whether it's from a fork.
@@ -157,7 +167,7 @@ jobs:
       # but also really annoying to build CI around when it needs secrets to work right.)
       - id: plan
         run: |
-          dist ${{ (!github.event.pull_request && format('host --steps=create --tag={0}', inputs.tag || github.ref_name)) || 'plan' }} --output-format=json > plan-dist-manifest.json
+          dist ${{ (!github.event.pull_request && format('host --steps=create --tag={0}', steps.dist-tag.outputs.tag)) || 'plan' }} --output-format=json > plan-dist-manifest.json
           echo "dist ran successfully"
           cat plan-dist-manifest.json
           echo "manifest=$(jq -c "." plan-dist-manifest.json)" >> "$GITHUB_OUTPUT"
@@ -213,7 +223,9 @@ jobs:
         env:
           VERSION: ${{ inputs.version }}
           PYTHON: ${{ steps.python.outputs.python-path }}
-        run: '"$PYTHON" .github/scripts/release_groups.py set-version flusso-cli "$VERSION" --root .'
+        run: |
+          "$PYTHON" .github/scripts/release_groups.py set-version flusso-cli "$VERSION" --root .
+          "$PYTHON" .github/scripts/release_groups.py set-version flusso-design "$VERSION" --root .
       - name: Install Rust non-interactively if not already installed
         if: ${{ matrix.container }}
         run: |
@@ -313,7 +325,9 @@ jobs:
         env:
           VERSION: ${{ inputs.version }}
           PYTHON: ${{ steps.python.outputs.python-path }}
-        run: '"$PYTHON" .github/scripts/release_groups.py set-version flusso-cli "$VERSION" --root .'
+        run: |
+          "$PYTHON" .github/scripts/release_groups.py set-version flusso-cli "$VERSION" --root .
+          "$PYTHON" .github/scripts/release_groups.py set-version flusso-design "$VERSION" --root .
       - name: Install cached dist
         uses: actions/download-artifact@v8
         with:
@@ -377,7 +391,9 @@ jobs:
         env:
           VERSION: ${{ inputs.version }}
           PYTHON: ${{ steps.python.outputs.python-path }}
-        run: '"$PYTHON" .github/scripts/release_groups.py set-version flusso-cli "$VERSION" --root .'
+        run: |
+          "$PYTHON" .github/scripts/release_groups.py set-version flusso-cli "$VERSION" --root .
+          "$PYTHON" .github/scripts/release_groups.py set-version flusso-design "$VERSION" --root .
       - name: Install cached dist
         uses: actions/download-artifact@v8
         with:
@@ -467,8 +483,8 @@ jobs:
   # A release whose binaries did not upload must not end quietly cancelled or
   # skipped (issue #532: a runner GitHub no longer offers cancelled one leg, so
   # `host` was skipped and two releases shipped with no assets). This job fails
-  # the run unless `host` succeeded and the release holds an archive for every
-  # target dist planned (release_groups.py `binaries-check`).
+  # the run unless `host` succeeded and the release holds every archive
+  # dist planned (release_groups.py `binaries-check`).
   binaries-uploaded:
     name: binaries uploaded
     needs:
@@ -495,7 +511,7 @@ jobs:
         uses: actions/setup-python@v7
         with:
           python-version: "3.15"
-      - name: Check the release holds an archive per planned target
+      - name: Check the release holds every planned archive
         env:
           PYTHON: ${{ steps.python.outputs.python-path }}
         run: |

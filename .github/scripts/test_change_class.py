@@ -252,7 +252,7 @@ class Graph(unittest.TestCase):
 
     def test_a_sink_stdout_change_runs_no_opensearch_part_its_crates_have_no_test_in(self) -> None:
         plan = classify(m("libs/2-adapters/sink-stdout/src/lib.rs"))
-        self.assertEqual(plan.affected, {"flusso-sink-stdout", "flusso-cli"})
+        self.assertEqual(plan.affected, {"flusso-sink-stdout", "flusso-adapters", "flusso-cli", "flusso-design"})
         kept = {p["id"] for p in parts.matrix(parts.PARTS, parts.NEXTEST_TOML.read_text(), sorted(plan.affected),
                                                plan.test_filter)}
         self.assertNotIn("opensearch-2", kept)
@@ -504,14 +504,14 @@ class Cli(unittest.TestCase):
         out, summary = self.run_cli("--event", "pull_request", "--job", "test", changes=b"M\0libs/2-adapters/sink-stdout/src/lib.rs\0")
         self.assertEqual(
             out,
-            "packages=flusso-cli flusso-sink-stdout\n"
+            "packages=flusso-adapters flusso-cli flusso-design flusso-sink-stdout\n"
             "tests=(package(flusso-engine) & kind(lib) & test(the_live_stream_is_opened_only_through_rereads_open))\n"
-            "archive=-p flusso-cli -p flusso-engine -p flusso-sink-stdout\n"
+            "archive=-p flusso-adapters -p flusso-cli -p flusso-design -p flusso-engine -p flusso-sink-stdout\n"
             "crates=true\nlock_check=false\nrun=true\n",
         )
         self.assertIn("| `libs/2-adapters/sink-stdout/src/lib.rs` | in `flusso-sink-stdout`", summary)
         self.assertIn("| fuzz | skipped |", summary)
-        self.assertIn("| other-platforms | runs | affects `flusso-cli` |", summary)
+        self.assertIn("| other-platforms | runs | affects `flusso-cli`, `flusso-design` |", summary)
 
     def test_a_change_only_a_test_reads_builds_that_package_and_no_lint(self) -> None:
         out, _ = self.run_cli("--event", "pull_request", "--job", "test", changes=b"M\0plugin/x.md\0")

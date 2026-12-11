@@ -3,8 +3,8 @@ import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 
 // Build the SPA into the crate's `dist/`, which `rust-embed` embeds into the
-// `flusso` binary. During `npm run dev`, proxy the JSON API to a locally-running
-// `flusso design` server (default port 7700).
+// `flusso-design` binary. During `npm run dev`, proxy the JSON API to a
+// locally-running `flusso-design` (default port 7700).
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   resolve: {
@@ -28,7 +28,9 @@ export default defineConfig({
   },
   server: {
     proxy: {
-      "/api": "http://127.0.0.1:7700",
+      // The browser's own Host goes through: the designer refuses a request whose
+      // Origin names another host.
+      "/api": { target: "http://127.0.0.1:7700", changeOrigin: false },
     },
   },
 });

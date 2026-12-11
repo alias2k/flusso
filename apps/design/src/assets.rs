@@ -2,7 +2,7 @@
 //!
 //! The designer's frontend is built (`apps/design/frontend/` → `dist/`) and
 //! embedded into the binary at compile time via `rust-embed`, so a published
-//! `flusso` needs no external files to serve the UI. Unknown paths fall back to
+//! `flusso-design` needs no external files to serve the UI. Unknown paths fall back to
 //! `index.html` for client-side routing.
 
 use axum::http::{StatusCode, Uri, header};

@@ -29,10 +29,11 @@ use daemon::{Daemon, DaemonOptions};
 use tokio::sync::oneshot;
 
 use crate::DEFAULT_LOCK;
-use crate::adapters;
 use crate::backends::FlussoBackends;
+use crate::clusters;
 use crate::http::{self, BasicAuth, DEFAULT_ADMIN_PASSWORD, DEFAULT_ADMIN_USER};
 use crate::lock::{ConfigPlan, plan_config};
+use crate::overrides;
 use crate::shutdown::{self, Cause, Drained, Progress, Signals};
 use crate::telemetry::observer::OtelObserver;
 use crate::telemetry::script_log::ScriptFailureLog;
@@ -309,9 +310,9 @@ pub(crate) async fn execute(args: RunArgs) -> anyhow::Result<()> {
 
     // Adapter knobs given as flags/env are laid over the file's entries, then
     // every entry is validated against its adapter before anything connects.
-    adapters::apply_overrides(
+    overrides::apply_overrides(
         &mut config,
-        &adapters::Overrides {
+        &overrides::Overrides {
             slot: args.slot.clone(),
             publication: args.publication.clone(),
             manage_publication: args.manage_publication,
@@ -752,7 +753,7 @@ async fn bind_then_compare_clusters(
 ) -> anyhow::Result<(tokio::net::TcpListener, tokio::net::TcpListener)> {
     let public_listener = http::bind("public", public_addr, Some(public_addr)).await?;
     let private_listener = http::bind("private", private_addr, None).await?;
-    adapters::distinct_clusters_online(config).await?;
+    clusters::distinct_clusters_online(config).await?;
     Ok((public_listener, private_listener))
 }
 

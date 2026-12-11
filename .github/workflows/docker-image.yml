@@ -30,13 +30,13 @@ on:
         required: true
         type: string
       target:
-        description: The Dockerfile target to build (`runtime`, `dashboard`).
+        description: The Dockerfile target to build (`runtime`, `dashboard`, `design`).
         required: false
         type: string
         default: runtime
       image:
         description: >-
-          The image's name in both registries (`flusso`, `flusso-dashboard`),
+          The image's name in both registries (`flusso`, `flusso-dashboard`, `flusso-design`),
           under the alias2k namespace.
         required: false
         type: string
@@ -45,8 +45,8 @@ on:
         description: >-
           OCI labels laid over the ones metadata-action reads from the
           repository, one `key=value` per line. The flusso image passes none, so
-          it takes the repository's title and description; the dashboard image
-          passes its own.
+          it takes the repository's title and description; the others
+          pass their own.
         required: false
         type: string
         default: ''
@@ -63,7 +63,7 @@ env:
   IMAGE_NAME: ${{ github.repository_owner }}/${{ inputs.image }}
   # Docker Hub target — the alias2k org namespace (not the login username).
   DOCKERHUB_IMAGE: docker.io/alias2k/${{ inputs.image }}
-  # The gha cache scope and the digest artifacts, per target: the two images
+  # The gha cache scope and the digest artifacts, per target: the images
   # build in one run (docker.yml) and must not share either. `runtime` keeps
   # the scope it always had, so its cache survives.
   CACHE_SCOPE: ${{ inputs.target == 'runtime' && 'build' || inputs.target }}

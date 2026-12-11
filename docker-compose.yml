@@ -139,6 +139,31 @@ services:
     ports:
       - "8081:8080"
 
+  # The visual designer, built from the Dockerfile's `design` target and editing
+  # dev/ on the host, as the user who owns it. Behind a profile, so
+  # `docker compose up` doesn't build it:
+  #   docker compose --profile design up -d --build design
+  # then open http://localhost:7701 and log in as admin / flusso (`just design`
+  # keeps 7700). FLUSSO_UID and FLUSSO_GID name another owner than 1000:1000.
+  design:
+    profiles: [design]
+    build:
+      context: .
+      target: design
+    image: flusso-design:dev
+    container_name: flusso-design
+    user: "${FLUSSO_UID:-1000}:${FLUSSO_GID:-1000}"
+    environment:
+      FLUSSO_DESIGN_PASSWORD: ${FLUSSO_DESIGN_PASSWORD:-flusso}
+      SOURCE_POSTGRES_CONNECTION_URL: postgres://postgres:postgres@postgres:5432/flusso
+    volumes:
+      - ./dev:/config
+    ports:
+      - "127.0.0.1:7701:7700"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
 volumes:
   flusso-pgdata:
   flusso-osdata:

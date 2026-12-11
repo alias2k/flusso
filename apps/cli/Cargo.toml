@@ -17,20 +17,12 @@ path = "src/main.rs"
 [lints]
 workspace = true
 
-[features]
-# The visual schema designer (`flusso design`) is on by default, but optional so
-# a server-only build can drop it: `cargo build -p flusso-cli --no-default-features`
-# compiles no designer, no embedded SPA, no browser-open — which is what the
-# Docker runtime image does (it only ever runs `flusso run`).
-default = ["design"]
-design = ["dep:design"]
-
 [dependencies]
+adapters.workspace = true
 config.workspace = true
 kernel.workspace = true
 schemars.workspace = true
 daemon.workspace = true
-design = { workspace = true, optional = true }
 source.workspace = true
 source-postgres.workspace = true
 script.workspace = true

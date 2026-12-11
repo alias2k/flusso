@@ -21,8 +21,6 @@ use kernel::{AdapterDescription, Port};
 use schemars::JsonSchema;
 use serde_json::{Map, Value, json};
 
-use crate::adapters;
-
 #[derive(Debug, Args)]
 pub(crate) struct SchemaArgs {
     /// Which artifact to print: the `flusso.toml` schema, the `*.schema.yml`

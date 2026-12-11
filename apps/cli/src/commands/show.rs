@@ -21,7 +21,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use config::{Config, IndexMapping};
 
 use crate::commands::print;
-use crate::{DEFAULT_CONFIG, DEFAULT_LOCK, adapters};
+use crate::{DEFAULT_CONFIG, DEFAULT_LOCK};
 
 #[derive(Debug, Args)]
 pub(crate) struct ShowArgs {

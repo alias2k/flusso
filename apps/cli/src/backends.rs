@@ -3,7 +3,7 @@
 //! [`Config`].
 //!
 //! This is where each port entry's options become a running adapter. The
-//! adapter *kinds* are resolved in [`crate::adapters`]; this module builds the
+//! adapter *kinds* are resolved in [`adapters`]; this module builds the
 //! instances, resolving connection URLs and credentials in the running
 //! environment. The daemon and the engines never see an adapter's name.
 
@@ -30,9 +30,9 @@ use stream_channel::ChannelStream;
 
 use script::{ScriptedBuilder, Scripts};
 
-use crate::adapters::{self, IndexSinkConfig, SinkConfig};
 use crate::commands::print;
 use crate::telemetry::schema_errors::Reader;
+use adapters::{IndexSinkConfig, SinkConfig};
 
 /// The one [`Backends`] implementation: the composition root's choice of
 /// concrete adapters, looked up by each port entry's `type`.
@@ -1407,11 +1407,11 @@ mod tests {
         );
         let mut from_flag =
             Config::from(ConfigToml::try_parse("[source]\ntype = \"postgres\"\n").unwrap());
-        adapters::apply_overrides(
+        crate::overrides::apply_overrides(
             &mut from_flag,
-            &adapters::Overrides {
+            &crate::overrides::Overrides {
                 queue_capacity: Some(1),
-                ..adapters::Overrides::default()
+                ..crate::overrides::Overrides::default()
             },
         );
         let key = LaneKey::new(

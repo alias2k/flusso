@@ -43,7 +43,7 @@ validates); `libs/3-daemon` assembles the pipeline while naming no adapter; and 
 
 - **A source, stream, or sink adapter** → its crate under `libs/2-adapters/<port>-<technology>`
   with a `#[derive(AdapterConfig)]` config struct, plus one entry in the registry at
-  `apps/cli/src/adapters.rs` and the build arm in `apps/cli/src/backends.rs`. The engine, daemon,
+  `libs/3-adapters/src/lib.rs` and the build arm in `apps/cli/src/backends.rs`. The engine, daemon,
   and config crate stay untouched; the editor schema, the Reference table, and the designer form
   come from the derive (`just schema-gen` regenerates the committed copies). The source builder
   takes a `SourceSpec`, not the whole `Config`.
