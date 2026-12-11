@@ -145,6 +145,8 @@ A root and a fragment accept the same types at the same fields, with two excepti
 
 Date types sit behind the `chrono` feature; `String` reads the raw ISO-8601 text without it.
 
+A key inside a `json` or `map` value that starts with `$serde_json::private::`, the prefix `serde_json` keeps for itself, reads with the character `U+FDD0` in front. The index holds the key as stored, so a query names it without the mark. Writing the value you read back to Postgres stores the mark, so take it off first.
+
 ### String alternatives
 
 Wherever `String` is a value (`text`, `keyword`, `uuid`, an `enum`, `date`/`timestamp`, a map's values, an array's elements), `Box<str>` and `Cow<'_, str>` go too, and `Arc<str>` and `Rc<str>` with the `rc` feature (serde reads and writes those two only with its own `rc` feature, which it turns on; without it, the compile error is serde's own, about `Deserialize`). They are field types on a root and in a fragment, and query values: `User::email().eq(Box::<str>::from("a@b.c"))`. A `binary` or `geo` field, which takes `String` by its name, doesn't take them.
