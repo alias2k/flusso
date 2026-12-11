@@ -158,6 +158,8 @@ services:
       SOURCE_POSTGRES_CONNECTION_URL: postgres://postgres:postgres@postgres:5432/flusso
     volumes:
       - ./dev:/config
+      # What an interrupted save is recovered from.
+      - flusso-design-state:/state
     ports:
       - "127.0.0.1:7701:7700"
     depends_on:
@@ -168,3 +170,4 @@ volumes:
   flusso-pgdata:
   flusso-osdata:
   flusso-grafana:
+  flusso-design-state:

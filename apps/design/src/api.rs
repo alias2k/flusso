@@ -36,6 +36,7 @@ use crate::commit::{
     self, Changed, Direction, Disk, Expect, Fix, HandStep, Holds, LockError, Outcome, ProblemKind,
     ProjectLock, Remove, Report, Settled, State, Unusable, Write, commit, recover_telling, strays,
 };
+use crate::folder;
 use crate::fspath::{MAX_PATH, on_disk};
 use crate::keep::{self, ConfigIdentity, Notice, Saved, SchemaIdentity};
 use crate::preview::{self, Preview};
@@ -83,21 +84,37 @@ pub struct IndexFile {
     pub error: Option<String>,
 }
 
+/// The `flusso.toml` a project without one starts from.
+const EMPTY_PROJECT: &str = "[source]\ntype = \"postgres\"\n";
+
 /// Load the project rooted at `config_path`.
 ///
 /// Each file is read once: its digest is of the bytes its part of the model
-/// was parsed from.
+/// was parsed from. A `flusso.toml` that isn't there yet is an empty project,
+/// which the first save creates.
+///
+/// # Errors
+///
+/// When the config's folder or the file can't be read, or the file isn't a
+/// `flusso.toml`.
 pub fn load_project(config_path: &Path) -> Result<Project> {
-    let bytes =
-        std::fs::read(config_path).with_context(|| format!("reading {}", config_path.display()))?;
+    folder::check_readable(config_path)?;
+    let bytes = match std::fs::read(config_path) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).with_context(|| format!("reading {}", config_path.display())),
+    };
     let paths = Paths::new(config_path)?;
     let mut digests = Digests::new();
     digests.insert(
         paths.relative_path(&paths.config),
-        Some(Digest::of(&bytes).hex().to_owned()),
+        bytes.as_deref().map(|b| Digest::of(b).hex().to_owned()),
     );
-    let raw = String::from_utf8(bytes)
-        .with_context(|| format!("reading {}: not UTF-8", config_path.display()))?;
+    let raw = match bytes {
+        Some(bytes) => String::from_utf8(bytes)
+            .with_context(|| format!("reading {}: not UTF-8", config_path.display()))?,
+        None => EMPTY_PROJECT.to_owned(),
+    };
     let config = ConfigToml::try_parse(&raw)
         .with_context(|| format!("parsing {}", config_path.display()))?;
 
@@ -123,14 +140,15 @@ pub fn load_project(config_path: &Path) -> Result<Project> {
                     Err(_) => {}
                 }
             }
-            let raw = bytes.ok().and_then(|b| String::from_utf8(b).ok());
-            let (schema, error) = match raw.as_deref() {
-                Some(text) => match parse_schema_text(text) {
+            let raw = bytes.and_then(|b| String::from_utf8(b).map_err(std::io::Error::other));
+            let (schema, error) = match &raw {
+                Ok(text) => match parse_schema_text(text) {
                     Ok(s) => (Some(s), None),
                     Err(e) => (None, Some(format!("{e:#}"))),
                 },
-                None => (None, Some(format!("could not read {}", resolved.display()))),
+                Err(e) => (None, Some(paths.unreadable(schema_path, &resolved, e))),
             };
+            let raw = raw.ok();
             IndexFile {
                 name: entry.name.to_string(),
                 enabled: entry.enabled,
@@ -2215,6 +2233,43 @@ impl Paths {
         }
     }
 
+    /// Why the schema file `named` in the config, at `resolved`, can't be read.
+    fn unreadable(&self, named: &Path, resolved: &Path, error: &std::io::Error) -> String {
+        let outside = self
+            .at(named)
+            .is_ok_and(|path| !path.starts_with(&self.base));
+        if outside {
+            format!(
+                "could not read {}, which lies outside the config's folder {}: {error}",
+                resolved.display(),
+                self.base.display()
+            )
+        } else {
+            format!("could not read {}: {error}", resolved.display())
+        }
+    }
+
+    /// A failed save's `error`, saying which of `files` lie outside the
+    /// config's folder: the designer may not reach them.
+    fn unsaved<'a>(
+        &self,
+        error: anyhow::Error,
+        files: impl Iterator<Item = &'a PathBuf>,
+    ) -> anyhow::Error {
+        let outside: Vec<String> = files
+            .filter(|file| !file.starts_with(&self.base))
+            .map(|file| file.display().to_string())
+            .collect();
+        if outside.is_empty() {
+            return error;
+        }
+        anyhow::anyhow!(
+            "{error:#} (the save reaches outside the config's folder {}: {})",
+            self.base.display(),
+            outside.join(", ")
+        )
+    }
+
     /// A [`Stale`] refusal of `files` in this project.
     fn stale(&self, files: Vec<StaleFile>) -> Stale {
         Stale {
@@ -2748,21 +2803,11 @@ fn stale_config(paths: &Paths, request: &SaveRequest, stale: StaleFile) -> OpDif
 /// huge tree can't stall the request. Sorted; the config directory itself is ""
 /// (not listed — the picker offers root separately).
 pub fn list_dirs(config_path: &Path) -> Vec<String> {
-    let base = dirs_base(config_path);
+    let base = folder::of(config_path);
     let mut out = Vec::new();
     collect_dirs(base, base, 0, &mut out);
     out.sort();
     out
-}
-
-/// The directory to walk for the picker. A relative config path like
-/// `flusso.toml` has an *empty* parent (not `None`), and `read_dir("")` fails —
-/// treat that as the current directory.
-fn dirs_base(config_path: &Path) -> &Path {
-    match config_path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    }
 }
 
 fn collect_dirs(base: &Path, dir: &Path, depth: usize, out: &mut Vec<String>) {
@@ -2834,7 +2879,9 @@ fn save_with(config_path: &Path, request: &SaveRequest, disk: &mut Disk) -> Resu
     let lock = match ProjectLock::acquire(&paths.base, LOCK_WAIT) {
         Ok(lock) => lock,
         Err(LockError::Busy) => return Err(Interrupted(SaveRecovery::busy()).into()),
-        Err(e) => bail!(paths.relative_text(&e.to_string())),
+        Err(e) => bail!(
+            folder::unwritable(&paths.base).unwrap_or_else(|| paths.relative_text(&e.to_string()))
+        ),
     };
     let recovery = recover_locked(&paths, &lock, disk);
     if recovery.stops() {
@@ -2909,7 +2956,13 @@ fn save_with(config_path: &Path, request: &SaveRequest, disk: &mut Disk) -> Resu
                         .collect(),
                 )
                 .into(),
-            None => paths.relative(e),
+            None => {
+                let files = writes.iter().map(|w| &w.dest);
+                paths.unsaved(
+                    paths.relative(e),
+                    files.chain(removals.iter().map(|r| &r.path)),
+                )
+            }
         }
     })?;
     // A stopped disk stands for a killed process, which remembers nothing.

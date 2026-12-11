@@ -149,6 +149,131 @@ fn project_previews_saves_and_reopens() {
 
 /// A move into a fresh subfolder creates it; moving the file back out prunes
 /// the now-empty subfolder. The old path is never left orphaned.
+/// `--config`'s help: the file is created on the first save.
+#[test]
+fn a_folder_with_no_config_opens_empty_and_the_first_save_writes_it() {
+    let dir = own_fixture("no-config");
+    for file in files(&dir).keys() {
+        std::fs::remove_file(dir.join(file)).unwrap();
+    }
+    let config_path = dir.join("flusso.toml");
+
+    let project = api::open_project(&config_path).unwrap();
+    assert!(project.indexes.is_empty());
+    assert_eq!(
+        project.digests,
+        BTreeMap::from([("flusso.toml".to_owned(), None)])
+    );
+
+    let request = || SaveRequest {
+        config: ConfigToml::try_parse(include_str!("../../../dev/flusso.toml")).unwrap(),
+        ops: ["users", "products", "orders"]
+            .map(|index| {
+                op(
+                    OpKind::Upsert,
+                    index,
+                    &format!("{index}.schema.yml"),
+                    None,
+                    index,
+                )
+            })
+            .into(),
+        digests: project.digests.clone(),
+        skip: Vec::new(),
+        identity: None,
+    };
+    assert_eq!(api::diff_project(&config_path, request()).unwrap().len(), 4);
+    api::save_project(&config_path, request()).unwrap();
+
+    let saved = api::open_project(&config_path).unwrap();
+    assert_eq!(saved.indexes.len(), 3);
+    assert!(saved.indexes.iter().all(|index| index.error.is_none()));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_folder_that_is_not_there_is_not_an_empty_project() {
+    let gone = own_fixture("gone");
+    std::fs::remove_dir_all(&gone).unwrap();
+
+    let error = api::open_project(&gone.join("flusso.toml"))
+        .unwrap_err()
+        .to_string();
+
+    assert!(error.contains(&gone.display().to_string()), "{error}");
+    assert!(error.contains("folder"), "{error}");
+}
+
+/// What a container sees of a schema file it has no mount for.
+#[test]
+fn an_unreadable_schema_outside_the_folder_says_so() {
+    let dir = own_fixture("outside");
+    for (path, outside) in [
+        ("../not-mounted/users.schema.yml", true),
+        ("/not-mounted/users.schema.yml", true),
+        ("not-there.schema.yml", false),
+    ] {
+        let config = config_with(
+            &api::load_project(&dir.join("flusso.toml")).unwrap().config,
+            &[("users", path)],
+        );
+        let text = toml::to_string(&config).unwrap();
+        std::fs::write(dir.join("flusso.toml"), text).unwrap();
+
+        let project = api::load_project(&dir.join("flusso.toml")).unwrap();
+        let users = project.indexes.iter().find(|i| i.name == "users").unwrap();
+        let error = users.error.as_deref().unwrap();
+
+        assert!(error.contains(path.trim_start_matches("../")), "{error}");
+        assert_eq!(
+            error.contains("lies outside the config's folder"),
+            outside,
+            "{error}"
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_save_in_a_folder_this_user_may_not_write_names_the_user() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = own_fixture("read-only");
+    let allow = |mode| {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    allow(0o555);
+    if std::fs::write(dir.join("root"), "").is_ok() {
+        return;
+    }
+    let project = api::open_project(&dir.join("flusso.toml")).unwrap();
+
+    let error = api::save_project(
+        &dir.join("flusso.toml"),
+        SaveRequest {
+            config: project.config,
+            ops: vec![op(
+                OpKind::Upsert,
+                "users",
+                "users.schema.yml",
+                None,
+                "users: 1",
+            )],
+            digests: project.digests,
+            skip: Vec::new(),
+            identity: None,
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    allow(0o755);
+
+    assert!(error.contains(&dir.display().to_string()), "{error}");
+    assert!(error.contains("--user"), "{error}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn save_moves_and_prunes() {
     let dir = own_fixture("prune");

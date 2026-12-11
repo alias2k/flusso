@@ -8,7 +8,10 @@
 //! | --- | --- |
 //! | with no login set, a `Host` that isn't loopback (DNS rebinding) | `403` |
 //! | an `Origin` that isn't the designer's own page | `403` |
+//! | one for `/api/*` a browser sends for another website | `403` |
 //! | with a login set, anything but its user and password | `401` |
+//!
+//! And no other website may show the designer in a frame ([`forbid_framing`]).
 //!
 //! With no login the designer listens on loopback alone: [`Access::new`]
 //! refuses any other address.
@@ -28,6 +31,10 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+
+/// Whose page a browser sends a request for. Set by the browser alone, on
+/// every request, a `GET` included, which carries no `Origin`.
+const FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
 
 /// The user and password every request must carry (HTTP Basic).
 #[derive(Clone)]
@@ -102,8 +109,8 @@ impl Access {
         Ok(Self { login })
     }
 
-    /// Why a request with these `headers` isn't answered.
-    fn refusal(&self, headers: &HeaderMap) -> Option<Refusal> {
+    /// Why a request for `path` with these `headers` isn't answered.
+    fn refusal(&self, path: &str, headers: &HeaderMap) -> Option<Refusal> {
         let host = authority(headers, header::HOST);
         if self.login.is_none() && !host.as_ref().is_some_and(names_loopback) {
             return Some(Refusal::Host);
@@ -111,6 +118,9 @@ impl Access {
         if let Some(origin) = headers.get(header::ORIGIN)
             && !is_own_origin(origin, host.as_ref())
         {
+            return Some(Refusal::Origin);
+        }
+        if path.starts_with("/api/") && headers.get(FETCH_SITE).is_some_and(|s| s == "cross-site") {
             return Some(Refusal::Origin);
         }
         let login = self.login.as_ref()?;
@@ -127,10 +137,21 @@ pub(crate) async fn check(
     request: Request,
     next: Next,
 ) -> Response {
-    match access.refusal(request.headers()) {
+    match access.refusal(request.uri().path(), request.headers()) {
         Some(refusal) => refusal.into_response(),
         None => next.run(request).await,
     }
+}
+
+/// Keep every page from showing `response` in a frame.
+pub(crate) async fn forbid_framing(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("frame-ancestors 'none'"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    response
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

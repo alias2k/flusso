@@ -10,6 +10,7 @@ mod cli;
 pub mod api;
 pub mod codegen;
 mod commit;
+mod folder;
 mod fspath;
 pub mod keep;
 pub mod preview;

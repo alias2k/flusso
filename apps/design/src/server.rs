@@ -30,6 +30,7 @@ use tokio::net::TcpListener;
 use crate::access::{self, Access, Login};
 use crate::api;
 use crate::assets;
+use crate::folder;
 
 /// How to run the designer: which config to edit, where to listen, and what
 /// the composition root knows about the adapters.
@@ -96,12 +97,17 @@ struct AppState {
 /// # Errors
 ///
 /// Before it listens, when `options.address` isn't loopback and there is no
-/// `options.login`; when the address can't be listened on.
+/// `options.login`, or the folder of `options.config_path` can't be read;
+/// when the address can't be listened on.
 pub async fn serve(
     options: DesignOptions,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
     let access = Access::new(options.address, options.login)?;
+    folder::check_readable(&options.config_path)?;
+    if let Some(problem) = folder::unwritable(folder::of(&options.config_path)) {
+        tracing::warn!("{problem}");
+    }
     let config_path = options.config_path.clone();
     if let Err(e) = blocking(move || {
         api::prune_save_records();
@@ -122,7 +128,7 @@ pub async fn serve(
         .await
         .with_context(|| format!("listening on {}", options.address))?;
     let local = listener.local_addr()?;
-    let url = format!("http://{local}");
+    let url = url_of(local);
     tracing::info!(%url, "flusso designer ready — open {url} in your browser");
 
     // Best-effort: the socket is already bound (connections queue until `serve`
@@ -138,6 +144,16 @@ pub async fn serve(
         .with_graceful_shutdown(shutdown)
         .await?;
     Ok(())
+}
+
+/// Where a browser on this machine finds a designer listening on `local`: a
+/// wildcard address is none to open.
+fn url_of(local: SocketAddr) -> String {
+    if local.ip().to_canonical().is_unspecified() {
+        format!("http://localhost:{}", local.port())
+    } else {
+        format!("http://{local}")
+    }
 }
 
 /// Every route behind `access`, but `/healthz`.
@@ -164,6 +180,7 @@ fn router(state: AppState, access: Access) -> Router {
             access::check,
         ))
         .route("/healthz", get(|| async { "ok" }))
+        .layer(middleware::map_response(access::forbid_framing))
 }
 
 /// Run `work`, which may wait for the project's lock, off the async workers.

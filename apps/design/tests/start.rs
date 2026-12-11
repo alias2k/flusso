@@ -10,13 +10,17 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
+#[cfg(unix)]
+use std::process::{Child, ChildStderr};
 use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
 const PASSWORD: &str = "ünsaid:pässword";
 
 /// The binary, with only `variables` set.
 fn designer(variables: &[(&str, &str)]) -> Command {
     let scratch = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    std::fs::create_dir_all(scratch.join("start-project")).unwrap();
     let mut designer = Command::new(env!("CARGO_BIN_EXE_flusso-design"));
     designer
         .env_clear()
@@ -76,48 +80,134 @@ fn help_hides_the_password_the_environment_holds() {
     assert!(!shown(&output).contains(PASSWORD), "{}", shown(&output));
 }
 
+#[test]
+fn it_refuses_a_project_folder_that_is_not_there() {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("not-there");
+    let config = folder.join("flusso.toml");
+
+    let output = designer(&[("FLUSSO_CONFIG", config.to_str().unwrap())])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1), "{}", shown(&output));
+    assert!(
+        shown(&output).contains(folder.to_str().unwrap()),
+        "{}",
+        shown(&output)
+    );
+}
+
+/// A designer that is listening.
+#[cfg(unix)]
+struct Running {
+    process: Child,
+    log: BufReader<ChildStderr>,
+    logged: String,
+    address: String,
+}
+
+#[cfg(unix)]
+impl Running {
+    /// Started with `variables`, on a free port of 127.0.0.1.
+    fn start(variables: &[(&str, &str)]) -> Self {
+        let mut process = designer(variables)
+            .env("FLUSSO_DESIGN_ADDRESS", "127.0.0.1:0")
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut log = BufReader::new(process.stderr.take().unwrap());
+        let mut logged = String::new();
+        let address = loop {
+            let start = logged.len();
+            assert_ne!(log.read_line(&mut logged).unwrap(), 0, "{logged}");
+            if let Some((_, url)) = logged[start..].split_once("open http://") {
+                break url.split_whitespace().next().unwrap().to_owned();
+            }
+        };
+        Self {
+            process,
+            log,
+            logged,
+            address,
+        }
+    }
+
+    /// An idle connection the designer has accepted.
+    fn connect(&self) -> TcpStream {
+        let mut idle = TcpStream::connect(&self.address).unwrap();
+        write!(idle, "GET /healthz HTTP/1.1\r\nhost: localhost\r\n\r\n").unwrap();
+        let mut first = [0];
+        idle.read_exact(&mut first).unwrap();
+        idle
+    }
+
+    fn signal(&self, name: &str) {
+        let told = Command::new("kill")
+            .args([&format!("-{name}"), &self.process.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(told.success());
+    }
+
+    /// The exit code, with everything logged.
+    fn ended(mut self) -> (Option<i32>, String) {
+        self.log.read_to_string(&mut self.logged).unwrap();
+        (self.process.wait().unwrap().code(), self.logged)
+    }
+}
+
 /// Started, asked over a socket with no login, then stopped by `SIGTERM`
 /// with an idle connection still open.
 #[cfg(unix)]
 #[test]
 fn it_asks_for_the_password_never_logs_it_and_stops_on_sigterm() {
-    let mut running = designer(&[
-        ("FLUSSO_DESIGN_ADDRESS", "127.0.0.1:0"),
-        ("FLUSSO_DESIGN_PASSWORD", PASSWORD),
-        ("RUST_LOG", "trace"),
-    ])
-    .stderr(Stdio::piped())
-    .spawn()
-    .unwrap();
-    let mut log = BufReader::new(running.stderr.take().unwrap());
-    let mut logged = String::new();
-    let address = loop {
-        let start = logged.len();
-        assert_ne!(log.read_line(&mut logged).unwrap(), 0, "{logged}");
-        if let Some((_, url)) = logged[start..].split_once("open http://") {
-            break url.split_whitespace().next().unwrap().to_owned();
-        }
-    };
-
-    let idle = TcpStream::connect(&address).unwrap();
-    let mut asking = TcpStream::connect(&address).unwrap();
+    let running = Running::start(&[("FLUSSO_DESIGN_PASSWORD", PASSWORD), ("RUST_LOG", "trace")]);
+    let idle = running.connect();
+    let mut asking = TcpStream::connect(&running.address).unwrap();
     write!(
         asking,
-        "GET /api/adapters HTTP/1.1\r\nhost: {address}\r\nconnection: close\r\n\r\n"
+        "GET /api/adapters HTTP/1.1\r\nhost: {}\r\nconnection: close\r\n\r\n",
+        running.address
     )
     .unwrap();
     let mut answer = String::new();
     asking.read_to_string(&mut answer).unwrap();
     assert!(answer.starts_with("HTTP/1.1 401"), "{answer}");
 
-    let told = Command::new("kill")
-        .args(["-TERM", &running.id().to_string()])
-        .status()
-        .unwrap();
-    assert!(told.success());
-    log.read_to_string(&mut logged).unwrap();
-    let ended = running.wait().unwrap();
+    running.signal("TERM");
+    let (code, logged) = running.ended();
+
     drop(idle);
-    assert_eq!(ended.code(), Some(0), "{logged}");
+    assert_eq!(code, Some(0), "{logged}");
     assert!(!logged.contains(PASSWORD), "{logged}");
+}
+
+/// Every `kill` is its own sender, as a terminal and a task runner are.
+#[cfg(unix)]
+#[test]
+fn a_stop_delivered_twice_is_one_stop_and_a_third_forces() {
+    for (signals, code) in [
+        (&["INT", "TERM"][..], 0),
+        (&["HUP"], 0),
+        (&["INT", "INT", "TERM"], 143),
+    ] {
+        let running = Running::start(&[]);
+        // A request whose body is missing holds the stop open, so every signal
+        // lands in it. The designer gives up on it after five seconds.
+        let mut open = running.connect();
+        write!(
+            open,
+            "POST /api/parse HTTP/1.1\r\nhost: localhost\r\n\
+             content-type: application/json\r\ncontent-length: 9\r\n\r\n"
+        )
+        .unwrap();
+        for signal in signals {
+            running.signal(signal);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        let (ended, logged) = running.ended();
+
+        assert_eq!(ended, Some(code), "{signals:?}: {logged}");
+    }
 }

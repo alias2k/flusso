@@ -32,6 +32,8 @@ fn basic(credentials: &str) -> String {
 struct Answer {
     status: StatusCode,
     challenge: Option<String>,
+    /// Whether the answer forbids showing it in a frame.
+    unframed: bool,
     body: String,
 }
 
@@ -59,10 +61,14 @@ async fn ask(
         .headers()
         .get("www-authenticate")
         .map(|value| value.to_str().unwrap().to_owned());
+    let sends = |name: &str, value: &str| response.headers().get(name).is_some_and(|v| v == value);
+    let unframed = sends("x-frame-options", "DENY")
+        && sends("content-security-policy", "frame-ancestors 'none'");
     let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
     Answer {
         status,
         challenge,
+        unframed,
         body: String::from_utf8_lossy(&body).into_owned(),
     }
 }
@@ -269,6 +275,60 @@ async fn the_designers_own_page_is_answered() {
         .await;
 
         assert_eq!(answer.status, StatusCode::OK, "{origin}");
+    }
+}
+
+/// A `GET` another website's page sends carries no `Origin`.
+#[tokio::test]
+async fn an_api_call_for_another_website_is_refused() {
+    let sent = basic("admin:pw");
+    for login in [None, login("admin", "pw")] {
+        for (site, path, status) in [
+            (Some("cross-site"), "/api/adapters", StatusCode::FORBIDDEN),
+            (Some("cross-site"), "/api/project", StatusCode::FORBIDDEN),
+            (Some("cross-site"), "/", StatusCode::OK),
+            (Some("same-origin"), "/api/adapters", StatusCode::OK),
+            (Some("none"), "/api/adapters", StatusCode::OK),
+            (None, "/api/adapters", StatusCode::OK),
+        ] {
+            let mut headers = vec![("host", LOOPBACK), ("authorization", sent.as_str())];
+            headers.extend(site.map(|site| ("sec-fetch-site", site)));
+
+            let answer = ask((LOOPBACK, login.clone()), ("GET", path), &headers).await;
+
+            assert_eq!(answer.status, status, "{site:?} {path}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn no_other_page_may_show_the_designer_in_a_frame() {
+    for (host, path, status) in [
+        (LOOPBACK, "/", StatusCode::OK),
+        (LOOPBACK, "/api/adapters", StatusCode::OK),
+        ("evil.example", "/", StatusCode::FORBIDDEN),
+        (LOOPBACK, "/healthz", StatusCode::OK),
+    ] {
+        let answer = ask((LOOPBACK, None), ("GET", path), &[("host", host)]).await;
+        assert_eq!(answer.status, status);
+        assert!(answer.unframed, "{host}{path}");
+    }
+    let asked = ask((EVERYWHERE, login("admin", "pw")), ("GET", "/"), &[]).await;
+    assert_eq!(asked.status, StatusCode::UNAUTHORIZED);
+    assert!(asked.unframed);
+}
+
+#[test]
+fn the_url_to_open_is_one_a_browser_can() {
+    for (listening, url) in [
+        ("0.0.0.0:7700", "http://localhost:7700"),
+        ("[::]:7701", "http://localhost:7701"),
+        ("[::ffff:0.0.0.0]:7700", "http://localhost:7700"),
+        ("127.0.0.1:7700", "http://127.0.0.1:7700"),
+        ("[::1]:7700", "http://[::1]:7700"),
+        ("192.168.1.5:80", "http://192.168.1.5:80"),
+    ] {
+        assert_eq!(url_of(listening.parse().unwrap()), url);
     }
 }
 

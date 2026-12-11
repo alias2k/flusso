@@ -1356,6 +1356,8 @@ export default function App() {
       </>
     );
 
+  const unloaded = project.indexes.find((i) => i.name === active)?.error;
+
   return (
     <div className="flex h-screen flex-col">
       <header className="topbar flex items-center gap-3 border-b border-border bg-card px-4 py-2.5">
@@ -1763,6 +1765,10 @@ export default function App() {
               </aside>
             )}
           </DesignProvider>
+        ) : unloaded ? (
+          <main className="col-start-2 row-start-2 p-10">
+            <p className="banner warn">{t("code.unloaded", { err: unloaded })}</p>
+          </main>
         ) : null}
 
         {/* The preview drawer works in both Visual and Code mode (hence outside

@@ -115,6 +115,7 @@ export const it: Record<string, string> = {
   "code.autoFormat": "Formattazione automatica",
   "code.incomplete": "Completa o rimuovi prima questi elementi, la modalità Codice li perderebbe: {list}",
   "code.renderFailed": "La modalità Codice non può ancora mostrare questo indice: {err}",
+  "code.unloaded": "Il file di schema di questo indice non è stato caricato: {err}",
   "code.unparsed":
     "Lo schema non si carica, quindi le ultime modifiche non sono nel documento: {err}. Correggilo, oppure scartale.",
   "code.unparsedSave": "Lo schema non si carica, quindi non si salva nulla: {err}",
