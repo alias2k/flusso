@@ -15,6 +15,7 @@ Wrapped in the [`justfile`](../justfile) (`cargo install just --locked`). Each p
 | `just check` / `just check-offline` | validate config + schemas, with / without the database |
 | `just run` / `just run-live` | backfill + follow, serving `/status` and `/metrics` on `:9464` / skip the backfill |
 | `just design` / `just design-dev` | open the visual designer / with the Vite dev server for hot reload |
+| `docker compose --profile design up -d --build design` | the designer as a container, on these files, at `localhost:7701` (`admin` / `flusso`); set `FLUSSO_UID` and `FLUSSO_GID` when you aren't 1000:1000 |
 | `just demo` | everything in containers, flusso included; no host toolchain |
 | `just psql` | psql on the dev database |
 | `just api` / `just dev` | the example search API / engine + API together |

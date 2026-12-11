@@ -27,7 +27,7 @@ it. Changing the codebase requires a checkout; without one, there is nothing her
 ## Crate layering — the numeric prefix is the dependency layer
 
 ```
-0-kernel  →  1-{ports/*, config}  →  2-{adapters/*, engine}  →  3-daemon  →  apps, sdk
+0-kernel  →  1-{ports/*, config}  →  2-{adapters/*, engine}  →  3-{adapters, daemon}  →  apps, sdk
 ```
 
 A crate depends only on lower-numbered layers. Keep it acyclic. The five seams are named in the

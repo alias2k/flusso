@@ -1,6 +1,6 @@
 # Environment variables
 
-flusso reads the environment for three jobs: filling in config values, setting CLI flags, and configuring logging and telemetry. This page is the complete list. The dashboard's own variables (`FLUSSO_DASHBOARD_*`) are on [Dashboard](dashboard.md#flags-and-environment-variables).
+flusso reads the environment for three jobs: filling in config values, setting CLI flags, and configuring logging and telemetry. This page is the complete list. The dashboard's own variables (`FLUSSO_DASHBOARD_*`) are on [Dashboard](dashboard.md#flags-and-environment-variables), the designer's (`FLUSSO_DESIGN_*`) on [flusso-design](flusso-design.md#flags-and-environment-variables).
 
 ## Config values
 
@@ -40,7 +40,7 @@ Every flag but `check --fix` and `reattach`'s `--sink` and `--accept-gap` reads 
 
 | Variable | Flag | Commands |
 | --- | --- | --- |
-| `FLUSSO_CONFIG` | `--config` | `build`, `check`, `show`, `run`, `design`, `script run` (and the query derive at compile time, see below) |
+| `FLUSSO_CONFIG` | `--config` | `build`, `check`, `show`, `run`, `script run` (and `flusso-design`, and the query derive at compile time, see below) |
 | `FLUSSO_OUT` | `--out` | `build` |
 | `FLUSSO_LOCK` | `--lock` | `run`, `check`, `show` |
 | `FLUSSO_LOCKED` | `--locked` | `run` |
@@ -77,8 +77,6 @@ Every flag but `check --fix` and `reattach`'s `--sink` and `--accept-gap` reads 
 | `FLUSSO_OFFLINE` | `--offline` | `check` |
 | `FLUSSO_FORMAT` | `--format` | `check`, `show` |
 | `FLUSSO_COLOR` | `--color` | `check`, `show` |
-| `FLUSSO_DESIGN_ADDRESS` | `--address` | `design` |
-| `FLUSSO_DESIGN_NO_OPEN` | `--no-open` | `design` |
 | `FLUSSO_SCHEMA` | the positional schema kind | `schema` |
 | `FLUSSO_SCRIPT_INDEX` | `--index` | `script run` |
 | `FLUSSO_SCRIPT_ID` | `--id` | `script run` |

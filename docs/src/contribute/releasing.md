@@ -32,7 +32,7 @@ To try it first, tick `dry-run`: the same run with nothing merged, tagged or upl
 | Group | Crates | Tag |
 | --- | --- | --- |
 | libs | every `libs/*` crate | `libs-vX.Y.Z` |
-| cli | `flusso-cli`, `flusso-design` | `cli-vX.Y.Z` |
+| cli | `flusso-cli`, `flusso-design`: the two programs | `cli-vX.Y.Z` |
 | query | `flusso-query`, `flusso-query-derive` | `query-vX.Y.Z` |
 
 The groups are `release-groups.toml`. A group's crates share one version and publish together; the groups share `major.minor` and patch on their own. Each crate owns its `version`; there's no shared `[workspace.package] version`. The derive is exact-pinned by `flusso-query` (`=x.y.z`), serde-style.
@@ -55,7 +55,7 @@ A major release changes the `main` rule first; nothing moves a version to a new 
 
 Internal requirements in `[workspace.dependencies]` are **minor-precision** (`"0.19"`, never `"0.19.1"`). A patch therefore never touches the crates that depend on the patched one, so a libs patch releases libs alone. Never tighten those requirements to patch precision.
 
-The binaries build in-tree from the `flusso-cli-v*` tag, with path dependencies, so they carry the line's libs as they stand. A libs fix reaches the Docker image and the installers only through a cli release: land a `fix(cli): adopt <crate> <version> (<reason>)` commit appending a line to `apps/cli/ADOPTIONS.md`. The file ships in the cli crate, so the commit moves the cli group.
+The binaries build in-tree from the `flusso-cli-v*` tag, with path dependencies, so they carry the line's libs as they stand. A libs fix reaches the Docker images and the installers only through a cli release: land a `fix(cli): adopt <crate> <version> (<reason>)` commit appending a line to `apps/cli/ADOPTIONS.md`. The file ships in the cli crate, so the commit moves the cli group.
 
 ## A new minor
 
@@ -84,7 +84,7 @@ On every push to `release/X.Y`, `release-pr.yml` runs `.github/scripts/release-b
 
 - a file the crate's package holds (its directory, less nested crates, its `CHANGELOG.md` and what its manifest's `include`/`exclude` leaves out, as `cargo package --list` would). `tests/` and `benches/` ship in the package, so **a test-only cherry-pick publishes a patch** of its group; land test-only changes on a line only when the patch is worth it;
 - in the root `Cargo.toml`, a `[workspace.dependencies]` entry the crate inherits outside its dev-dependencies, or a `[workspace.package]` key it inherits; a `[profile.*]` change moves cli;
-- for cli only, what the binaries are built from: `rust-toolchain.toml`, `Dockerfile`, `.dockerignore`, `dist-workspace.toml`, `.cargo/`, and an external package in `Cargo.lock` that `flusso-cli` reaches through its normal or build dependencies. A dependency's security update on a line is therefore a cli patch, while a lock change only a test crate reaches (an unpublished crate's dev-dependency) moves nothing. A library's package carries a `Cargo.lock` too, but nothing that depends on it reads it: a user's own lock picks their dependencies' versions.
+- for cli only, what the binaries are built from: `rust-toolchain.toml`, `Dockerfile`, `.dockerignore`, `dist-workspace.toml`, `.cargo/`, and an external package in `Cargo.lock` that a shipped program (`flusso`, `flusso-design`, the dashboard) reaches through its normal or build dependencies. A dependency's security update on a line is therefore a cli patch, while a lock change only a test crate reaches (an unpublished crate's dev-dependency) moves nothing. A library's package carries a `Cargo.lock` too, but nothing that depends on it reads it: a user's own lock picks their dependencies' versions.
 
 The release workflows (`.github/workflows/*`) move nothing: they don't change what is built from a tag, and a fix to one reaches an existing release by running it by hand (below). Docs pages move nothing either: a docs-only fix on a line reaches the manual's root only when some group on that line releases (the root is rebuilt on each release tag).
 
@@ -140,7 +140,7 @@ In order, stopping at the first thing that isn't right (`release-line.yml`; the 
    - no group it depends on holds a change, at that commit, that no release of it holds (the bump pull request's rule, above) unless the same run releases it: a cli release over a libs fix not released would ship binaries crates.io's libs don't match.
 5. **The rehearsal**: `cargo publish --dry-run` over the crates left to publish, built from their packages as crates.io would get them, in a job that holds no secret. The summary then lists every crate and version about to be published.
 6. **The approval**, then, in the `release` environment: each crate looked up on crates.io right there (one already published from this commit is skipped, one from another commit stops the run, and any answer but "there" or "not there" stops it too), then one `cargo publish --no-verify` for every crate not on crates.io yet, a dependency before its dependents (`flusso-kernel-derive` before `flusso-kernel`, the libs before cli and query, `flusso-query-derive` before `flusso-query`), cargo waiting for each to reach the index before its dependents.
-7. **The tags**, as the release App: the group tags at the commit (each carries a trailer, `Released-by: release-line.yml`, so the `publish` run its push starts leaves it to the button), then each crate's `flusso-…-vX.Y.Z`, one push each, which start what a release starts: the Docker image and the binaries on `flusso-cli-v*`, the manual and the schemas on `flusso-{config,cli,query}-v*`. Each crate gets a GitHub release with its changelog section. Then the summary.
+7. **The tags**, as the release App: the group tags at the commit (each carries a trailer, `Released-by: release-line.yml`, so the `publish` run its push starts leaves it to the button), then each crate's `flusso-…-vX.Y.Z`, one push each, which start what a release starts: the Docker images and the binaries on `flusso-cli-v*`, the manual and the schemas on `flusso-{config,cli,query}-v*`. Each crate gets a GitHub release with its changelog section. Then the summary.
 
 The registry token is in one job and the App's key in the jobs that merge and tag, each token minted right before it's used; everything else reads with the workflow's own read-only token.
 
@@ -176,9 +176,9 @@ A dry run is the rehearsal every real press makes too, without the rest: it pack
 
 ## After a cli release
 
-The release tags step creates the GitHub release of `flusso-cli-vX.Y.Z` as a draft; `Release` attaches the binaries and installers and publishes it, marked latest only at the highest stable version. Its last job, **binaries uploaded**, fails unless the release holds an archive for every target dist planned (a build leg cancelled or failed, nothing attached), so a red run is the signal, and a release still in draft is the other.
+The release tags step creates the GitHub release of `flusso-cli-vX.Y.Z` as a draft; `Release` attaches the binaries and installers of both programs, `flusso` and `flusso-design`, and publishes it, marked latest only at the highest stable version. Its last job, **binaries uploaded**, fails unless the release holds every archive dist planned, one per program and target (a build leg cancelled or failed, nothing attached), so a red run is the signal, and a release still in draft is the other.
 
-The Docker image runs in the `docker` environment, which holds the Docker Hub secrets and asks for no approval: one approval (the publish) releases cli. To put the image behind the publish's reviewers too, set the repository variable `DOCKER_ENVIRONMENT` to `release`; each cli release then waits for two more approvals in the `docker` run (the platform builds, then the manifest merge). That needs the `release` environment's deployment policy to keep `flusso-cli-v*` (the Docker run starts on that tag), which the rollout removes (`RELEASING.md`): add it back first. Unset the variable to go back.
+The Docker images (`flusso`, `flusso-dashboard`, `flusso-design`) are pushed in the `docker` environment, which holds the Docker Hub secrets and asks for no approval: one approval (the publish) releases cli. To put the images behind the publish's reviewers too, set the repository variable `DOCKER_ENVIRONMENT` to `release`; each cli release then waits for more approvals in the `docker` run (the platform builds, then the manifest merge). That needs the `release` environment's deployment policy to keep `flusso-cli-v*` (the Docker run starts on that tag), which the rollout removes (`RELEASING.md`): add it back first. Unset the variable to go back.
 
 To attach binaries to a release that has none, run `Release` by hand on a branch whose code is that release's, naming the tag: `gh workflow run release.yml --ref <branch> -f tag=flusso-cli-vX.Y.Z`. Re-running the tag's own run uses the workflow file at the tag, with whatever broke it.
 
@@ -197,12 +197,12 @@ An older line's release never takes over from a newer one:
 
 A **nightly** is `main` as it stands, built once a day when `main` moved. A **candidate** is a line's next patch as it stands, built on every push to `release/X.Y`. Neither is a release: nothing goes to crates.io, and either may break.
 
-`prerelease.yml` builds them through the release workflows (`release.yml`, `docker-image.yml`), with the binary's version set to the pre-release's (`0.20.0-nightly`, `0.19.1-rc`), into a draft. Only when the binaries and the image both built does the draft replace the channel's earlier pre-release; a failed build leaves the previous one in place, and a failed nightly is built again the next night. A failed candidate is built again on the line's next push, or now: `gh workflow run prerelease.yml --ref release/X.Y` (`--ref main` for a nightly).
+`prerelease.yml` builds them through the release workflows (`release.yml`, `docker-image.yml`), with both programs' version set to the pre-release's (`0.20.0-nightly`, `0.19.1-rc`), into a draft. Only when the binaries and the image both built does the draft replace the channel's earlier pre-release; a failed build leaves the previous one in place (the dashboard's and the designer's images hold nothing back: one that fails only turns the run red), and a failed nightly is built again the next night. A failed candidate is built again on the line's next push, or now: `gh workflow run prerelease.yml --ref release/X.Y` (`--ref main` for a nightly).
 
 To use one:
 
-- **Docker**: `alias2k/flusso:nightly` or `alias2k/flusso:0.19-rc` ([Ship with Docker](../deploy/docker.md)).
-- **Binaries**: the pre-release `flusso-cli-v0.20.0-nightly` or `flusso-cli-v0.19.1-rc` on the releases page, with the same installer script a release has.
+- **Docker**: `alias2k/flusso:nightly` or `alias2k/flusso:0.19-rc`, and the same tags of `alias2k/flusso-design` ([Ship with Docker](../deploy/docker.md)).
+- **Binaries**: the pre-release `flusso-cli-v0.20.0-nightly` or `flusso-cli-v0.19.1-rc` on the releases page, with the same installer scripts a release has.
 - **Crates**, through git; cargo finds each crate by name in the workspace:
 
   ```toml

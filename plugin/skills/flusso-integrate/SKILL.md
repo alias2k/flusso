@@ -34,7 +34,8 @@ for the privilege floor and what to do when the role can't manage the publicatio
 4. flusso run                — backfill, then follow live
 ```
 
-> **Shortcut for steps 1-2:** once `[source]` is set, `flusso design --config flusso.toml` opens a
+> **Shortcut for steps 1-2:** once `[source]` is set, `flusso-design --config flusso.toml`
+> (a separate program: `cargo install flusso-design`, or the image `alias2k/flusso-design`) opens a
 > database-aware web UI that authors both files. Pick tables and columns from the live DB, preview
 > the document, save, then resume at step 3.
 

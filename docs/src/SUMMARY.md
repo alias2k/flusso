@@ -82,6 +82,7 @@
 - [flusso.lock](reference/lock.md)
 - [Helm chart values](reference/helm-values.md)
 - [Dashboard](reference/dashboard.md)
+- [flusso-design](reference/flusso-design.md)
 - [Schema top-level keys](reference/schema-top-level.md)
 - [Field types](reference/field-types.md)
 - [Objects and maps](reference/objects-and-maps.md)

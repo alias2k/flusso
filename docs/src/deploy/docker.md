@@ -69,7 +69,7 @@ flusso is going into a container. Two things get "compiled" and conflating them 
   `COPY . .` preserves the directory structure so relative paths resolve; the ignore file keeps the rest of the repo out of the context. BuildKit honors `<name>.dockerignore` beside its Dockerfile, so the allowlist affects nothing else. A `COPY *.schema.yml` can't do this: Docker's `COPY` has no `**` and flattens matches into one directory.
 
 - **Give a stop time to drain.** `docker stop` waits 10 s before `SIGKILL`, a stop may take 30: run `docker stop -t 35`, or set `stop_grace_period: 35s` under compose. See [Run under a task runner or supervisor](compile-and-run.md#run-under-a-task-runner-or-supervisor).
-- **The image itself** is `debian:trixie-slim` (Debian 13) plus `ca-certificates`, runs as uid 65532, exposes 9464, and is built with `--no-default-features`, so it has no `flusso design`.
+- **The image itself** is `debian:trixie-slim` (Debian 13) plus `ca-certificates`, runs as uid 65532 and exposes 9464.
 
 ## The dashboard image
 
@@ -95,6 +95,14 @@ docker run --rm -p 8080:8080 \
 - **Build it from the repository** with `docker build --target dashboard -t flusso-dashboard .`; the Node build of the page happens inside.
 
 What the image sets and runs as is in [Dashboard](../reference/dashboard.md#image).
+
+## The designer image
+
+The [visual designer](../author/design-visually.md) ships as `alias2k/flusso-design`, pushed with flusso's under the same tags. It's a tool for whoever edits the schemas, not a part of a deployment: it edits the config files in a folder you mount.
+
+- **Run it**: [Design a schema visually, with Docker](../author/design-visually.md#with-docker).
+- **What it sets and expects**: [flusso-design](../reference/flusso-design.md#image).
+- **Build it from the repository** with `docker build --target design -t flusso-design .`.
 
 ## Related
 

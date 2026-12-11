@@ -1,10 +1,11 @@
 # Upgrade to 0.20
 
-0.20 makes `/status` say what each sink found of each index, and updates every dependency. Each change below links to its section.
+0.20 makes `/status` say what each sink found of each index, gives the visual designer a program of its own, and updates every dependency. Each change below links to its section.
 
 **Check before upgrading**
 
 - **Index states in `/status` say what each sink found** (breaking for tooling that reads them): four new states, `unseeded`, `live_only`, `detached` and `disabled`; `pending` only while the sink hasn't said; and a sink's phase follows them in two more cases: [Index states say what each sink found](#index-states-say-what-each-sink-found).
+- **`flusso design` is now `flusso-design`** (breaking), a program you install on its own: [The designer is its own program](#the-designer-is-its-own-program).
 - **`PGHOSTADDR` naming another address than the connection URL's host is refused** (breaking for whoever sets it): `run` doesn't start and `check` fails: [PGHOSTADDR is refused](#pghostaddr-is-refused).
 - **Script time zones follow IANA 2026f**: Cuba's offset changes from 2026-11-01 on, and some Brazilian zones' in 1965 and 1966; values already indexed stay as they are: [Time zones follow IANA 2026f](#time-zones-follow-iana-2026f).
 - **The image is on Debian 13**, which matters to an image built on top of one: [The image is on Debian 13](#the-image-is-on-debian-13).
@@ -47,6 +48,28 @@ The same change is in 0.19 from 0.19.4 on; this section applies when you come fr
 - Don't wait for `seeded` on a `backfill = false` sink: wait for `live_only`.
 - Don't look for a disabled index under a sink.
 - Read a `pending` index together with its lane's `health` and `reason` ([lane health](../reference/http.md#lane-health)).
+
+## The designer is its own program
+
+**What changed.** The visual designer left the `flusso` binary. It's a program and a Docker image of its own, with the same flags and variables.
+
+| Before | 0.20 |
+| --- | --- |
+| `cargo install flusso-cli` | `cargo install flusso-design` for the designer, or [its installer or image](../author/design-visually.md#open-the-designer) |
+| `flusso design --config flusso.toml` | `flusso-design --config flusso.toml` |
+| `cargo install flusso-cli --no-default-features` | `cargo install flusso-cli`: there's no designer left to leave out |
+| `--features design` | gone: cargo refuses it |
+
+**Who is affected.** Whoever opens the designer, and every script, task runner or CI job that names `flusso design` or the `design` feature. `flusso design` fails with `unrecognized subcommand 'design'`. A deployment that only runs flusso isn't affected.
+
+**What to do.** Install `flusso-design` and rename the command. Then, if you:
+
+- **run it on `0.0.0.0` or another address that isn't loopback**: set `FLUSSO_DESIGN_PASSWORD`, or it doesn't start ([Login](../reference/flusso-design.md#login));
+- **reach it on loopback under another host name**, through a proxy say: set the password too. Without one it answers only to `localhost`;
+- **have a proxy in front**: make it pass the browser's `Host` on ([Over a network](../reference/flusso-design.md#over-a-network));
+- **start it in a folder that doesn't exist yet**: create the folder first. Only a missing `flusso.toml` still opens an empty project;
+- **collect its traces**: it no longer exports any;
+- **use the `flusso-design` crate**: `DesignOptions` has a new field, `login`.
 
 ## PGHOSTADDR is refused
 
@@ -126,5 +149,6 @@ Versions a crate built against flusso's has to accept:
 
 ## Related
 
+- [flusso-design](../reference/flusso-design.md)
 - [HTTP endpoints](../reference/http.md#get-status)
 - [Upgrade to 0.19](upgrade-to-0-19.md)

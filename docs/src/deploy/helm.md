@@ -72,6 +72,7 @@ Every value and its default is in [Helm chart values](../reference/helm-values.m
 - **The lock is ephemeral in `--config` mode.** `run` recompiles on every start and writes the lock to a writable `lock-state` emptyDir, so the ConfigMap stays the source of truth.
 - **Reach the private surface** with `kubectl port-forward` on `http.privatePort`; by default it isn't exposed in the cluster. Set `FLUSSO_ADMIN_PASSWORD` in the Secret. See [Secure the private surface](../operate/private-surface.md).
 - **Expose the private surface to the dashboard** with `http.privateInCluster` and `service.private.enabled`, which adds the Service `<fullname>-private`. The chart refuses it while the admin password may be the default ([the rule](../reference/helm-values.md#the-admin-password-rule)). The dashboard has a chart of its own: [Watch several instances on the dashboard](../operate/dashboard.md).
+- **There's no chart for the visual designer.** On Kubernetes the config is a ConfigMap, and a file saved in a pod never reaches it. [Open the designer](../author/design-visually.md) where the files are kept (your checkout), then deploy them.
 - **Flags via env.** Anything under `run.*` can equally be set through `env` as `FLUSSO_*`.
 
 ## Related
