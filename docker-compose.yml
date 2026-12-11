@@ -155,13 +155,15 @@ services:
     user: "${FLUSSO_UID:-1000}:${FLUSSO_GID:-1000}"
     environment:
       FLUSSO_DESIGN_PASSWORD: ${FLUSSO_DESIGN_PASSWORD:-flusso}
+      # The published port, so the address the designer logs is the one to open.
+      FLUSSO_DESIGN_ADDRESS: 0.0.0.0:7701
       SOURCE_POSTGRES_CONNECTION_URL: postgres://postgres:postgres@postgres:5432/flusso
     volumes:
       - ./dev:/config
       # What an interrupted save is recovered from.
       - flusso-design-state:/state
     ports:
-      - "127.0.0.1:7701:7700"
+      - "127.0.0.1:7701:7701"
     depends_on:
       postgres:
         condition: service_healthy
