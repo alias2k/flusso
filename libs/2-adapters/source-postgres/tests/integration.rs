@@ -2235,3 +2235,76 @@ fields:
         "only {both_scopes} changes had documents in both scopes"
     );
 }
+
+/// A row holding JSON nested past what flusso reads fails its own document,
+/// naming the field, and no other: in a single build and in a batch of either
+/// form, beside rows that build.
+// Regression: #600.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn a_row_holding_json_flusso_cannot_read_fails_its_own_document_alone() {
+    let container = test_postgres::image().start().await.unwrap();
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    for statement in [
+        "CREATE TABLE things (id int PRIMARY KEY, doc jsonb)",
+        "CREATE TABLE parts (id int PRIMARY KEY, thing_id int, payload jsonb)",
+        "INSERT INTO things SELECT g, '{\"a\": [1]}' FROM generate_series(1, 40) g",
+        "INSERT INTO parts SELECT g, g, '{}' FROM generate_series(1, 40) g",
+        "UPDATE things SET doc = (repeat('[', 200) || repeat(']', 200))::jsonb WHERE id = 2",
+        "INSERT INTO parts VALUES (102, 4, (repeat('[', 200) || repeat(']', 200))::jsonb)",
+    ] {
+        sqlx::query(statement).execute(&pool).await.unwrap();
+    }
+    let schema = schema_from(
+        "
+version: 1
+table: things
+primary_key: id
+fields:
+  - object: inner
+    fields:
+      - json: doc
+        required: false
+  - has_many: parts
+    table: parts
+    foreign_key: thing_id
+    primary_key: id
+    order_by: [{ column: id }]
+    fields:
+      - json: payload
+        required: false
+",
+    );
+    let spec = SourceSpec::new(BTreeMap::from([(index_name("things"), schema)]));
+    let builder = PgDocumentBuilder::connect(&url, Arc::new(spec))
+        .await
+        .unwrap();
+
+    for ids in [int_ids("things", 1..=40), bigint_ids("things", 1..=40)] {
+        let built = assert_both_builds_agree(&builder, &ids).await;
+        let failed: Vec<(&DocumentId, &str)> = built
+            .iter()
+            .filter_map(|document| match document {
+                Document::Failed { id, failure } => Some((id, failure.field.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            failed,
+            [(&ids[1], "inner.doc"), (&ids[3], "parts[1].payload")],
+            "{built:?}"
+        );
+        let upserts = built
+            .iter()
+            .filter(|document| matches!(document, Document::Upsert { .. }))
+            .count();
+        assert_eq!(upserts, 38, "{built:?}");
+    }
+
+    match builder.document_by_id(&index_name("things"), "2").await {
+        Ok(Some(Err(failure))) => assert_eq!(failure.field, "inner.doc"),
+        other => panic!("expected the build failure, got {other:?}"),
+    }
+}

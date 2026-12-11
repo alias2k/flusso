@@ -98,6 +98,7 @@ PARTS = (
             "flusso-daemon::fence",
             "flusso-query-e2e::read_time",
             "flusso-cli::time_columns",
+            "flusso-cli::unreadable_documents",
             "flusso-engine::lane_parking",
             "flusso-query-e2e::cursor_paging",
             "flusso-query-e2e::map_keys",
