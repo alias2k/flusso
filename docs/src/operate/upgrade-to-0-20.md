@@ -53,7 +53,7 @@ The same change is in 0.19 from 0.19.4 on; this section applies when you come fr
 
 **Who is affected.** Whoever runs flusso with `PGHOSTADDR` in its environment, for example one shared with `psql` or another libpq program.
 
-**What to do.** Unset it for flusso. To connect to that address, name it in `connection_url`.
+**What to do.** Unset it for flusso. To connect to that address, make it the host in `connection_url`.
 
 ```sh
 env -u PGHOSTADDR flusso run

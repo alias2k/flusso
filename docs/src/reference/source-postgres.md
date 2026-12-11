@@ -44,7 +44,7 @@ Whichever shape is written, the override variable `SOURCE_POSTGRES_CONNECTION_UR
 flusso refuses to connect while `PGHOSTADDR` is set to an IP address other than the URL's host: `run` doesn't start, and `check` fails (`check --offline`, which doesn't connect, still works).
 
 ```text
-PGHOSTADDR is set to 10.0.0.2: SQL queries would go there, while the replication stream goes to the connection URL's host, db.internal. Unset PGHOSTADDR, or name the address in the connection URL
+PGHOSTADDR is set to 10.0.0.2: SQL queries would go there, while the replication stream goes to the connection URL's host, db.internal. Unset PGHOSTADDR, or use the address as the connection URL's host
 ```
 
 - **Why.** The SQL connections follow the variable over the URL, and the replication stream doesn't read it. flusso could then follow the changes of one server and build documents from another.

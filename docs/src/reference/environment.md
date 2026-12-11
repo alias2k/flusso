@@ -32,7 +32,7 @@ Every secret-valued option also has an **override variable**, so one file runs u
 3. The literal in the file.
 4. Otherwise, an error for anything required.
 
-**`PGHOSTADDR` must be unset**, or hold the address the connection URL names. Otherwise flusso refuses to connect: see [PGHOSTADDR](source-postgres.md#pghostaddr).
+**`PGHOSTADDR` must be unset**, or be the connection URL's host. Otherwise flusso refuses to connect: see [PGHOSTADDR](source-postgres.md#pghostaddr).
 
 ## CLI flags
 

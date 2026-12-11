@@ -113,7 +113,7 @@ fn refuse_other_address(
     Err(SourceError::Setup(format!(
         "{HOST_ADDRESS_VAR} is set to {address}: SQL queries would go there, while the \
          replication stream goes to the connection URL's host, {host}. Unset \
-         {HOST_ADDRESS_VAR}, or name the address in the connection URL"
+         {HOST_ADDRESS_VAR}, or use the address as the connection URL's host"
     )))
 }
 
@@ -140,6 +140,11 @@ mod tests {
 
             assert!(
                 refusal.contains("PGHOSTADDR is set to 10.0.0.2"),
+                "{refusal}"
+            );
+            assert!(
+                refusal
+                    .ends_with("Unset PGHOSTADDR, or use the address as the connection URL's host"),
                 "{refusal}"
             );
         }
