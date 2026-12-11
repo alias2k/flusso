@@ -137,7 +137,8 @@ sqlx = { version = "0.9.*", default-features = false, features = [
 chrono = { version = "0.4.*", default-features = false, features = ["std", "serde"] }
 jiff = { version = "1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }
 uuid = { version = "1.*", features = ["serde"] }
-serde_json = { version = "1.*" }
+# 1.0.157 fixes RUSTSEC-2026-0650, a stack overflow on a document a user wrote.
+serde_json = { version = "1.0.157" }
 # Adapter option schemas (`#[derive(AdapterConfig)]` → editor schema, Reference
 # tables, designer forms). The kernel owns the `Secret` schema; adapters derive.
 # `preserve_order` keeps struct declaration order in the generated schemas, so
@@ -154,8 +155,10 @@ schemars = { version = "1.2.*", features = ["preserve_order"] }
 reqwest = { version = "0.13.*", default-features = false }
 # Tests only: installing a process-default crypto provider, as
 # pgwire-replication does, to pin that our clients work under it.
-rustls = { version = "0.23.*", default-features = false }
-webpki-root-certs = { version = "1.*" }
+# 0.23.46 fixes RUSTSEC-2026-0285 and RUSTSEC-2026-0349, in the TLS handshake.
+rustls = { version = "0.23.46", default-features = false }
+# 1.0.10 drops the roots RUSTSEC-2026-0383 distrusts.
+webpki-root-certs = { version = "1.0.10" }
 testcontainers-modules = { version = "0.15.*" }
 criterion = { version = "0.8.*", features = ["async_tokio"] }
 # Exhaustive interleavings of a lock-free handshake, under its memory model
