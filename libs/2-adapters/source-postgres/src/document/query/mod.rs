@@ -19,7 +19,7 @@
 //! - [`sql`] — the pure SQL-string fragments (quoting, value expressions,
 //!   `ORDER BY`/`LIMIT`/aggregate helpers).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use kernel::{ColumnName, DatabaseSchema, GenericValue, IndexSchema, TableName, Transform};
 use source::{Result, SourceError};
@@ -28,6 +28,8 @@ use sqlx::postgres::PgArguments;
 
 use builder::Builder;
 use sql::{qcol, qident, qtable};
+
+pub(super) use sql::UNDECODABLE;
 
 mod builder;
 mod sql;
@@ -178,12 +180,29 @@ pub(super) fn first_row(query: SqlString, tie_break: &TieBreak) -> SqlString {
     }
 }
 
-/// The columns a document reads whose base type is `bytea` or `bytea[]`, by
-/// `(table, column)`. The document query renders them as hex text itself, so
-/// what a document holds never depends on the session's `bytea_output`.
-pub(super) type ByteColumns = HashMap<(String, String), Bytes>;
+/// The columns whose type shapes how the document query reads their value, by
+/// `(table, column)`.
+#[derive(Debug, Clone, Default)]
+pub(super) struct ValueColumns {
+    /// The columns whose base type is `bytea` or `bytea[]`. The query renders
+    /// them as hex text itself, so what a document holds never depends on the
+    /// session's `bytea_output`.
+    pub(super) bytes: HashMap<(String, String), Bytes>,
+    /// Every column of an aggregate expression that reads an integer column.
+    /// Ordered, so a statement's text is the same every time.
+    pub(super) numbers: BTreeMap<(String, String), Number>,
+}
 
-/// Which `bytea` a [`ByteColumns`] column holds.
+/// A column of an aggregate expression computed in `numeric`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Number {
+    /// Whether Postgres computes over it in integers.
+    pub(super) integer: bool,
+    /// Its own type, which the query checks it still has.
+    pub(super) type_oid: u32,
+}
+
+/// Which `bytea` a [`ValueColumns`] column holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Bytes {
     Scalar,
@@ -486,23 +505,18 @@ pub(super) fn document_query(
     key: &[(ColumnName, GenericValue)],
     pks: &HashMap<String, ColumnName>,
     col_types: &HashMap<(String, String), String>,
-    bytes: &ByteColumns,
+    values: &ValueColumns,
 ) -> Result<(SqlString, Vec<GenericValue>)> {
     let mut builder = Builder {
         db: &schema.db_schema,
         pks,
         col_types,
-        bytes,
+        values,
         params: Vec::new(),
         seq: 0,
     };
 
-    let object = builder.object(
-        &schema.fields,
-        &schema.table,
-        ROOT,
-        schema.primary_key.as_ref(),
-    )?;
+    let object = builder.document(schema)?;
 
     let mut conditions = Vec::new();
     for (column, value) in key {
@@ -569,14 +583,14 @@ pub(super) fn documents_query(
     keys: &[GenericValue],
     pks: &HashMap<String, ColumnName>,
     col_types: &HashMap<(String, String), String>,
-    bytes: &ByteColumns,
+    values: &ValueColumns,
     shape: Shape<'_>,
 ) -> Result<(SqlString, Vec<GenericValue>)> {
     batched(
         schema,
         pk_column,
         keys,
-        (pks, col_types, bytes),
+        (pks, col_types, values),
         shape,
         None,
     )
@@ -593,25 +607,25 @@ pub(super) fn documents_by_key_query(
     keys: &[GenericValue],
     pks: &HashMap<String, ColumnName>,
     col_types: &HashMap<(String, String), String>,
-    bytes: &ByteColumns,
+    values: &ValueColumns,
     (shape, key_type, base_name): (Shape<'_>, &str, &str),
 ) -> Result<(SqlString, Vec<GenericValue>)> {
     batched(
         schema,
         pk_column,
         keys,
-        (pks, col_types, bytes),
+        (pks, col_types, values),
         shape,
         Some((key_type, base_name)),
     )
 }
 
 /// What the catalog says that a document query needs: relation keys, column
-/// types, and the columns read as bytes.
+/// types, and the columns whose type shapes how they are read.
 type Catalog<'a> = (
     &'a HashMap<String, ColumnName>,
     &'a HashMap<(String, String), String>,
-    &'a ByteColumns,
+    &'a ValueColumns,
 );
 
 /// [`documents_query`] (`by_key` `None`) or [`documents_by_key_query`].
@@ -619,7 +633,7 @@ fn batched(
     schema: &IndexSchema,
     pk_column: &ColumnName,
     keys: &[GenericValue],
-    (pks, col_types, bytes): Catalog<'_>,
+    (pks, col_types, values): Catalog<'_>,
     Shape { root_key, form }: Shape<'_>,
     by_key: Option<(&str, &str)>,
 ) -> Result<(SqlString, Vec<GenericValue>)> {
@@ -627,19 +641,14 @@ fn batched(
         db: &schema.db_schema,
         pks,
         col_types,
-        bytes,
+        values,
         params: Vec::new(),
         seq: 0,
     };
 
     // Build the object first: its filters push the leading `$n` params, exactly
     // as `document_query` does, so the key placeholders that follow come after.
-    let object = builder.object(
-        &schema.fields,
-        &schema.table,
-        ROOT,
-        schema.primary_key.as_ref(),
-    )?;
+    let object = builder.document(schema)?;
 
     let with_positions = by_key.is_none();
     let requested = match form {

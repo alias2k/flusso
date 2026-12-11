@@ -24,6 +24,8 @@ use sqlx::postgres::{PgRow, PgValueFormat};
 use sqlx::{Column as _, Row, TypeInfo, ValueRef as _};
 use uuid::Uuid;
 
+use super::query::UNDECODABLE;
+
 mod private_keys;
 
 /// The SQL that selects `expr`, a key of base type `base_name`
@@ -305,12 +307,13 @@ pub(crate) fn bench_reader(fields: Vec<Field>) -> impl Fn(&[u8]) -> Option<Gener
 
 /// The document a query row holds in its `document` column, read by
 /// [`coerce_document`]: the inner `Err` is a document that failed, the outer
-/// one a row that holds no document, which is the query's doing.
+/// one a row that holds no document, which is the query's doing. `None` is a
+/// JSON `null`: the query found that a column type it was written for changed.
 pub(crate) fn read_document(
     row: &PgRow,
     fields: &[Field],
     plan: &DocumentPlan,
-) -> source::Result<Result<GenericValue, BuildFailure>> {
+) -> source::Result<Option<Result<GenericValue, BuildFailure>>> {
     let raw = row.try_get_raw("document").map_err(super::query_err)?;
     let mut json = raw
         .as_bytes()
@@ -319,10 +322,13 @@ pub(crate) fn read_document(
     if raw.type_info().name() == "JSONB" && raw.format() == PgValueFormat::Binary {
         json = json.get(1..).unwrap_or_default();
     }
+    if json == b"null" {
+        return Ok(None);
+    }
     match coerce_document(json, fields, plan) {
-        Ok(body) => Ok(Ok(body)),
-        Err(DocumentError::Failed(failure)) => Ok(Err(failure)),
-        Err(DocumentError::Malformed(malformed)) => malformed.failure().map(Err),
+        Ok(body) => Ok(Some(Ok(body))),
+        Err(DocumentError::Failed(failure)) => Ok(Some(Err(failure))),
+        Err(DocumentError::Malformed(malformed)) => malformed.failure().map(|f| Some(Err(f))),
     }
 }
 
@@ -944,6 +950,9 @@ fn coerce_array(
     };
     if column.ty != FlussoType::Json {
         let kinds = items.iter().map(|item| match item {
+            serde_json::Value::Object(object) if object.contains_key(UNDECODABLE) => {
+                Some(UNDECODABLE)
+            }
             serde_json::Value::Object(_) => Some("an object"),
             serde_json::Value::Array(_) => Some("an array"),
             _ => None,
@@ -977,6 +986,7 @@ fn raw_array(
         _ => (vec![raw], true),
     };
     let structured = |item: &&str| match item.as_bytes().first() {
+        Some(b'{') if item.contains(UNDECODABLE) => Some(UNDECODABLE),
         Some(b'{') => Some("an object"),
         Some(b'[') => Some("an array"),
         _ => None,
@@ -1034,6 +1044,12 @@ fn structured_element(
     } else {
         format!(" at [{index}]")
     };
+    if what == UNDECODABLE {
+        return Some(at.failure(format!(
+            "the column holds a string{position} its `transforms` can't take: Postgres can't \
+             hold `\\u0000` or half of a surrogate pair as text"
+        )));
+    }
     Some(at.failure(format!(
         "the column holds {what}{position}, but an `array: true` field of `{}` takes \
          scalar elements",

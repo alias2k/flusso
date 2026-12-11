@@ -410,7 +410,7 @@ proptest! {
     #[test]
     fn document_query_is_structurally_valid(schema in index_schema()) {
         let key = [(ColumnName::try_new("id").unwrap(), GenericValue::Int(1))];
-        let result = document_query(&schema, &key, &pk_map(), &col_type_map(), &ByteColumns::new());
+        let result = document_query(&schema, &key, &pk_map(), &col_type_map(), &ValueColumns::default());
         prop_assert!(result.is_ok(), "builder errored: {:?}", result.err());
         let (sql, params) = result.unwrap();
         assert_valid(sql.as_str(), params.len())?;
@@ -430,7 +430,7 @@ proptest! {
     ) {
         let pk = ColumnName::try_new("id").unwrap();
         let shape = Shape { root_key: &RootKey::Unique, form };
-        let result = documents_query(&schema, &pk, &keys, &pk_map(), &col_type_map(), &ByteColumns::new(), shape);
+        let result = documents_query(&schema, &pk, &keys, &pk_map(), &col_type_map(), &ValueColumns::default(), shape);
         prop_assert!(result.is_ok(), "builder errored: {:?}", result.err());
         let (sql, params) = result.unwrap();
         assert_valid(sql.as_str(), params.len())?;

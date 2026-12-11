@@ -842,7 +842,7 @@ async fn no_filter_operand_cast_carries_a_type_modifier() {
         &[(column("id"), GenericValue::Int(1))],
         &pks,
         &types,
-        &query::ByteColumns::new(),
+        &query::ValueColumns::default(),
     )
     .unwrap();
     let sql = sql.as_str();

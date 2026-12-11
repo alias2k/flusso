@@ -252,13 +252,13 @@ impl ColumnMeta {
 }
 
 /// What a batched build reads from the catalog: relation keys, column types,
-/// the columns read as bytes, whether the root key is unique, and the root
+/// the columns whose type shapes how they are read, whether the root key is unique, and the root
 /// key column itself.
 #[derive(Debug)]
 struct BatchCatalog {
     pks: HashMap<String, ColumnName>,
     col_types: HashMap<(String, String), String>,
-    bytes: query::ByteColumns,
+    values: query::ValueColumns,
     root_key: query::RootKey,
     key: Arc<ColumnMeta>,
     partitioned: bool,
@@ -283,9 +283,12 @@ struct Chunk<'a> {
     keys: &'a [(&'a kernel::GenericValue, &'a DocumentId)],
 }
 
-/// How a chunk showed the cached key type stale.
+/// How a build showed a cached column type stale.
 #[derive(Debug, Clone, Copy)]
 enum Stale {
+    /// A column whose type shaped the query has another one
+    /// ([`query::ValueColumns::numbers`]).
+    NumberType,
     /// A row equals no requested key once read back.
     RowUnclaimed,
     /// Postgres refused the prepared statement: its result type changed
@@ -296,6 +299,7 @@ enum Stale {
 impl Stale {
     fn reason(self) -> &'static str {
         match self {
+            Self::NumberType => "a column of an aggregate expression changed type",
             Self::RowUnclaimed => "a row equals no requested key once read back",
             Self::ResultType => "the prepared statement's result type changed",
         }
@@ -621,6 +625,48 @@ impl PgDocumentBuilder {
         Ok(built(self.build(&id).await?))
     }
 
+    /// Build one document. The inner `Err` is a cached column type that proved
+    /// stale.
+    async fn build_one(
+        &self,
+        id: &DocumentId,
+        schema: &IndexSchema,
+    ) -> Result<std::result::Result<Document, Stale>> {
+        let pks = self.relation_pks(schema).await?;
+        let mut col_types = self.filter_column_types(schema).await?;
+        let key_columns: Vec<&ColumnName> = id.key.0.iter().map(|(column, _)| column).collect();
+        self.add_key_column_types(schema, &key_columns, &mut col_types)
+            .await?;
+        let values = self.value_columns(schema, &pks).await?;
+        let (mut sql, params) =
+            query::document_query(schema, &id.key.0, &pks, &col_types, &values)?;
+        if let query::RootKey::Shared(tie_break) = self.root_key(schema, &key_columns).await? {
+            sql = query::first_row(sql, &tie_break);
+        }
+
+        let mut statement = sqlx::query(sql);
+        for param in &params {
+            statement = query::bind_param(statement, param)?;
+        }
+        let row = statement
+            .fetch_optional(self.pool.get())
+            .await
+            .map_err(|error| self.failed_query(&id.index, schema, error))?;
+
+        let id = id.clone();
+        // No row means the root is absent or soft-deleted (both folded into the
+        // query's WHERE) → the document should not exist.
+        let Some(row) = row else {
+            return Ok(Ok(Document::Delete { id }));
+        };
+        let outcome = value::read_document(&row, &schema.fields, self.plan(&id.index)?)?;
+        Ok(match outcome {
+            None => Err(Stale::NumberType),
+            Some(Ok(body)) => Ok(Document::Upsert { id, body }),
+            Some(Err(failure)) => Ok(Document::Failed { id, failure }),
+        })
+    }
+
     /// What a batched build of `schema` needs from the catalog, read once per
     /// [`build_many`](DocumentBuilder::build_many) call (cached).
     async fn batch_catalog(
@@ -632,7 +678,7 @@ impl PgDocumentBuilder {
         let mut col_types = self.filter_column_types(schema).await?;
         self.add_key_column_types(schema, &[pk_column], &mut col_types)
             .await?;
-        let bytes = self.byte_columns(schema, &pks).await?;
+        let values = self.value_columns(schema, &pks).await?;
         let root_key = self.root_key(schema, &[pk_column]).await?;
         let key = self
             .column_meta(&schema.db_schema, &schema.table, pk_column)
@@ -641,7 +687,7 @@ impl PgDocumentBuilder {
         Ok(BatchCatalog {
             pks,
             col_types,
-            bytes,
+            values,
             root_key,
             key,
             partitioned,
@@ -649,8 +695,8 @@ impl PgDocumentBuilder {
     }
 
     /// Build one chunk of a batch onto `out`. `by_key`: pair rows by their
-    /// key's value ([`query::documents_by_key_query`]). `Some` when the cached
-    /// key type proved stale, with `out` maybe partly written, so the caller
+    /// key's value ([`query::documents_by_key_query`]). `Some` when a cached
+    /// column type proved stale, with `out` maybe partly written, so the caller
     /// can undo it and rerun the chunk by position.
     async fn build_chunk(
         &self,
@@ -669,7 +715,7 @@ impl PgDocumentBuilder {
         let BatchCatalog {
             pks,
             col_types,
-            bytes,
+            values,
             root_key,
             key,
             partitioned,
@@ -685,11 +731,11 @@ impl PgDocumentBuilder {
                 &keys,
                 pks,
                 col_types,
-                bytes,
+                values,
                 (shape, &key.key_type, &key.base_name),
             )?
         } else {
-            query::documents_query(schema, pk_column, &keys, pks, col_types, bytes, shape)?
+            query::documents_query(schema, pk_column, &keys, pks, col_types, values, shape)?
         };
 
         let mut statement = sqlx::query(sql);
@@ -706,10 +752,10 @@ impl PgDocumentBuilder {
         if by_key {
             let mut found = matching::ByKey::with_capacity(rows.len());
             for row in &rows {
-                found.insert(
-                    value::decode_key(row, query::DOC_KEY),
-                    Ok(value::read_document(row, &schema.fields, plan)?),
-                );
+                let Some(outcome) = value::read_document(row, &schema.fields, plan)? else {
+                    return Ok(Some(Stale::NumberType));
+                };
+                found.insert(value::decode_key(row, query::DOC_KEY), Ok(outcome));
             }
             return Ok((!matching::match_by_key(found, chunk, out)).then_some(Stale::RowUnclaimed));
         }
@@ -721,7 +767,10 @@ impl PgDocumentBuilder {
             let Some(position) = position else {
                 continue;
             };
-            found.push((position, value::read_document(row, &schema.fields, plan)?));
+            let Some(outcome) = value::read_document(row, &schema.fields, plan)? else {
+                return Ok(Some(Stale::NumberType));
+            };
+            found.push((position, outcome));
         }
         matching::match_rows(found, chunk, out);
         Ok(None)
@@ -1064,17 +1113,18 @@ impl PgDocumentBuilder {
         }
     }
 
-    /// The columns `schema`'s documents read as values whose base type is
-    /// `bytea` or `bytea[]`, which the document query renders itself. Each
-    /// type comes from the cached catalog lookup validation already made.
-    async fn byte_columns(
+    /// The columns `schema`'s documents read whose type shapes the query: those
+    /// whose base type is `bytea` or `bytea[]`, and those of an aggregate
+    /// expression over an integer. Each type comes from the cached catalog
+    /// lookup validation already made.
+    async fn value_columns(
         &self,
         schema: &IndexSchema,
         pks: &HashMap<String, ColumnName>,
-    ) -> Result<query::ByteColumns> {
+    ) -> Result<query::ValueColumns> {
         let mut columns = Vec::new();
         fields::collect_value_columns(&schema.fields, &schema.table, pks, &mut columns);
-        let mut bytes = query::ByteColumns::new();
+        let mut values = query::ValueColumns::default();
         for (table, column) in columns {
             let meta = self.column_meta(&schema.db_schema, &table, &column).await?;
             let kind = if meta.base_name == "bytea" {
@@ -1084,9 +1134,28 @@ impl PgDocumentBuilder {
             } else {
                 continue;
             };
-            bytes.insert((table.to_string(), column.to_string()), kind);
+            values
+                .bytes
+                .insert((table.to_string(), column.to_string()), kind);
         }
-        Ok(bytes)
+
+        let mut expressions = Vec::new();
+        fields::collect_expressions(&schema.fields, &mut expressions);
+        for (table, expression) in expressions {
+            let mut numbers = Vec::new();
+            for column in expression.columns() {
+                let meta = self.column_meta(&schema.db_schema, table, column).await?;
+                let number = query::Number {
+                    integer: matches!(meta.base_name.as_str(), "int2" | "int4" | "int8"),
+                    type_oid: meta.type_oid,
+                };
+                numbers.push(((table.to_string(), column.to_string()), number));
+            }
+            if numbers.iter().any(|(_, number)| number.integer) {
+                values.numbers.extend(numbers);
+            }
+        }
+        Ok(values)
     }
 
     /// Set in `types` the [`key_type`](Self::key_type) of each root-table key
@@ -1394,6 +1463,10 @@ const DATATYPE_MISMATCH: &str = "42804";
 const UNDEFINED_COLUMN: &str = "42703";
 /// SQLSTATE `42P01`: no such table.
 const UNDEFINED_TABLE: &str = "42P01";
+/// SQLSTATE `P0001`: a function's `RAISE EXCEPTION`.
+const RAISE_EXCEPTION: &str = "P0001";
+/// SQLSTATE `23514`: a value breaks its domain's check.
+const CHECK_VIOLATION: &str = "23514";
 /// SQLSTATE `42501`: the role lacks a privilege.
 const INSUFFICIENT_PRIVILEGE: &str = "42501";
 /// `feature_not_supported`, which a cached plan whose result type changed
@@ -1525,43 +1598,17 @@ impl DocumentBuilder for PgDocumentBuilder {
             .schema(&id.index)
             .ok_or_else(|| SourceError::Query(format!("unknown index `{}`", id.index)))?;
 
-        let pks = self.relation_pks(schema).await?;
-        let mut col_types = self.filter_column_types(schema).await?;
-        let key_columns: Vec<&ColumnName> = id.key.0.iter().map(|(column, _)| column).collect();
-        self.add_key_column_types(schema, &key_columns, &mut col_types)
-            .await?;
-        let bytes = self.byte_columns(schema, &pks).await?;
-        let (mut sql, params) = query::document_query(schema, &id.key.0, &pks, &col_types, &bytes)?;
-        if let query::RootKey::Shared(tie_break) = self.root_key(schema, &key_columns).await? {
-            sql = query::first_row(sql, &tie_break);
+        if let Ok(document) = self.build_one(id, schema).await? {
+            return Ok(document);
         }
-
-        let mut statement = sqlx::query(sql);
-        for param in &params {
-            statement = query::bind_param(statement, param)?;
-        }
-        let row = statement
-            .fetch_optional(self.pool.get())
-            .await
-            .map_err(|error| self.failed_query(&id.index, schema, error))?;
-
-        // No row means the root is absent or soft-deleted (both folded into the
-        // query's WHERE) → the document should not exist.
-        match row {
-            None => Ok(Document::Delete { id: id.clone() }),
-            Some(row) => Ok(
-                match value::read_document(&row, &schema.fields, self.plan(&id.index)?)? {
-                    Ok(body) => Document::Upsert {
-                        id: id.clone(),
-                        body,
-                    },
-                    Err(failure) => Document::Failed {
-                        id: id.clone(),
-                        failure,
-                    },
-                },
-            ),
-        }
+        self.forget_tables_of(schema);
+        self.build_one(id, schema).await?.map_err(|stale| {
+            SourceError::Query(format!(
+                "index `{}`: a document failed again after its column types were read afresh: {}",
+                id.index,
+                stale.reason()
+            ))
+        })
     }
 
     #[tracing::instrument(name = "pg.build_many", level = "debug", skip_all, fields(ids = ids.len()))]
@@ -1612,7 +1659,7 @@ impl DocumentBuilder for PgDocumentBuilder {
                 else {
                     continue;
                 };
-                // The cached key type is stale (the change stream's
+                // A cached column type is stale (the change stream's
                 // `Relation` message is still to come). Read the types afresh
                 // and let Postgres pair the chunk by position, once.
                 tracing::debug!(
@@ -1707,24 +1754,45 @@ pub(super) fn query_err(error: sqlx::Error) -> SourceError {
     SourceError::Query(error.to_string())
 }
 
-/// A query `index` runs failed. One Postgres raises when the database no
-/// longer has what the schema reads (a column, a table, an `=` between a link
-/// and its key) names the index and points at `flusso check`: no retry fixes
-/// it, a schema or database change does.
+/// A query `index` runs failed. Two kinds of failure name the index and what
+/// to do, since no retry fixes them:
+///
+/// - The database no longer has what the schema reads (a column, a table, an
+///   `=` between a link and its key): `flusso check` names the field.
+/// - Postgres refused a value it read. The error doesn't say whose: Postgres
+///   may run a raw filter or a view on rows no document reads, so no document
+///   is blamed and `on_error` isn't asked.
 pub(super) fn query_failed(index: &IndexName, error: sqlx::Error) -> SourceError {
-    let mismatch = error.as_database_error().is_some_and(|error| {
-        matches!(
-            error.code().as_deref(),
-            Some(UNDEFINED_FUNCTION | DATATYPE_MISMATCH | UNDEFINED_COLUMN | UNDEFINED_TABLE)
-        )
-    });
-    if mismatch {
-        return SourceError::Query(format!(
-            "{error}: the database no longer matches index `{index}`; `flusso check` names \
-             the field"
-        ));
+    let code = error
+        .as_database_error()
+        .and_then(|error| error.code())
+        .unwrap_or_default();
+    match code.as_ref() {
+        UNDEFINED_FUNCTION | DATATYPE_MISMATCH | UNDEFINED_COLUMN | UNDEFINED_TABLE => {
+            SourceError::Query(format!(
+                "{error}: the database no longer matches index `{index}`; `flusso check` names \
+                 the field"
+            ))
+        }
+        code if refuses_a_value(code) => SourceError::Query(format!(
+            "{error}: Postgres refused a value while reading index `{index}`. The index waits \
+             and tries again whatever its `on_error` says, since Postgres doesn't say which \
+             document it is. Usual causes: a raw filter, a view or a function that fails on \
+             some row"
+        )),
+        _ => query_err(error),
     }
-    query_err(error)
+}
+
+/// Whether the SQLSTATE `code` is Postgres refusing a value: a data exception
+/// (class 22), a value past one of its limits (class 54), an error a function
+/// raises, or a domain's check.
+///
+/// <https://www.postgresql.org/docs/current/errcodes-appendix.html>
+fn refuses_a_value(code: &str) -> bool {
+    code.starts_with("22")
+        || code.starts_with("54")
+        || matches!(code, RAISE_EXCEPTION | CHECK_VIOLATION)
 }
 
 /// Primary-key column names of a table, in index order. `$1` binds the

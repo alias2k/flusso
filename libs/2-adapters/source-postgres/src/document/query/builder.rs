@@ -18,14 +18,19 @@ use kernel::{
 use source::{Result, SourceError};
 
 use super::sql::{
-    agg_function, column_value, element_transformed, geo_value, hex_array, hex_text, ids_agg,
-    json_agg_subquery, json_key, limit_clause, literal_or_null, order_clause, qcol, qident, qtable,
+    agg_function, arithmetic, column_value, element_transformed, exact_arithmetic, geo_value,
+    hex_array, hex_text, ids_agg, json_agg_subquery, json_key, limit_clause, literal_or_null,
+    order_clause, qcol, qident, qtable,
 };
-use super::{ByteColumns, Bytes, ROOT};
+use super::{Bytes, ROOT, ValueColumns};
 
 /// Most `(key, value)` field pairs one `json_build_object` can hold: Postgres
 /// caps a function call at 100 arguments and each pair spends two.
 const MAX_PAIRS_PER_OBJECT: usize = 50;
+
+/// Most columns a row can have, so most fields `row_to_json` can write: a
+/// select list takes 1664, and a table 1600.
+const MAX_COLUMNS_PER_ROW: usize = 1600;
 
 /// Accumulates parameters and unique aliases while building a document query.
 pub(super) struct Builder<'a> {
@@ -34,7 +39,7 @@ pub(super) struct Builder<'a> {
     /// `(table, column)` → the unsized type a filter operand or key is cast
     /// to.
     pub(super) col_types: &'a HashMap<(String, String), String>,
-    pub(super) bytes: &'a ByteColumns,
+    pub(super) values: &'a ValueColumns,
     pub(super) params: Vec<GenericValue>,
     pub(super) seq: usize,
 }
@@ -66,9 +71,10 @@ impl Builder<'_> {
     ///
     /// Postgres caps a function call at 100 arguments, and each field spends two
     /// (its key and value), so a single `json_build_object` holds at most 50
-    /// fields. Past that the object is built in chunks and stitched together with
-    /// the jsonb `||` operator — `json` has no concatenation, so the chunks use
-    /// `jsonb_build_object`; the consumer decodes `json`/`jsonb` identically.
+    /// fields. Past that the object is a one-row subquery's row, which
+    /// `row_to_json` writes the same way. Past what a row holds it is built in
+    /// chunks stitched together with `jsonb`'s `||` (`json` has none), which
+    /// alone fails the query over a `json` value `jsonb` can't hold.
     pub(super) fn object(
         &mut self,
         fields: &[Field],
@@ -76,19 +82,71 @@ impl Builder<'_> {
         parent_alias: &str,
         parent_pk: Option<&ColumnName>,
     ) -> Result<String> {
-        let mut pairs = Vec::with_capacity(fields.len());
+        let mut values = Vec::with_capacity(fields.len());
         for field in fields {
             let value = self.field_value(field, table, parent_alias, parent_pk)?;
-            pairs.push(format!("{}, {value}", json_key(field.field.as_ref())));
+            values.push((field.field.as_ref(), value));
         }
-        if pairs.len() <= MAX_PAIRS_PER_OBJECT {
-            return Ok(format!("json_build_object({})", pairs.join(", ")));
+        let pairs = |values: &[(&str, String)]| {
+            let pairs: Vec<String> = values
+                .iter()
+                .map(|(name, value)| format!("{}, {value}", json_key(name)))
+                .collect();
+            pairs.join(", ")
+        };
+        if values.len() <= MAX_PAIRS_PER_OBJECT {
+            return Ok(format!("json_build_object({})", pairs(&values)));
         }
-        let chunks: Vec<String> = pairs
+        if values.len() <= MAX_COLUMNS_PER_ROW {
+            let columns: Vec<String> = values
+                .iter()
+                .map(|(name, value)| format!("{value} AS {}", qident(name)))
+                .collect();
+            return Ok(format!(
+                "(SELECT row_to_json(flusso_row) FROM (SELECT {}) AS flusso_row)",
+                columns.join(", ")
+            ));
+        }
+        let chunks: Vec<String> = values
             .chunks(MAX_PAIRS_PER_OBJECT)
-            .map(|chunk| format!("jsonb_build_object({})", chunk.join(", ")))
+            .map(|chunk| format!("jsonb_build_object({})", pairs(chunk)))
             .collect();
-        Ok(format!("({})", chunks.join(" || ")))
+        Ok(format!("({})::json", chunks.join(" || ")))
+    }
+
+    /// The root row's `document`: its object, unless a column whose type
+    /// shaped the query ([`ValueColumns::numbers`]) has another type by now.
+    /// Then it is a JSON `null`, which no object is, so the caller reads the
+    /// types again. Never an SQL `NULL`, which the batched query drops as a
+    /// key with no row.
+    pub(super) fn document(&mut self, schema: &IndexSchema) -> Result<String> {
+        let object = self.object(
+            &schema.fields,
+            &schema.table,
+            ROOT,
+            schema.primary_key.as_ref(),
+        )?;
+        if self.values.numbers.is_empty() {
+            return Ok(object);
+        }
+        let current: Vec<String> = self
+            .values
+            .numbers
+            .iter()
+            .map(|((table, column), number)| {
+                format!(
+                    "pg_typeof((NULL::{}.{}).{})::oid = {}",
+                    qident(self.db.as_ref()),
+                    qident(table),
+                    qident(column),
+                    number.type_oid
+                )
+            })
+            .collect();
+        Ok(format!(
+            "CASE WHEN (SELECT {}) THEN {object} ELSE 'null'::json END",
+            current.join(" AND ")
+        ))
     }
 
     fn field_value(
@@ -286,7 +344,9 @@ impl Builder<'_> {
                 _ => key,
             }));
         }
-        let function = agg_function(&aggregate.op, alias);
+        let function = agg_function(&aggregate.op, |input| {
+            self.aggregate_input(input, table, alias)
+        });
         Ok(match &aggregate.op {
             AggregateOp::Min(Expression::Column(column))
             | AggregateOp::Max(Expression::Column(column))
@@ -296,6 +356,23 @@ impl Builder<'_> {
             }
             _ => function,
         })
+    }
+
+    /// What an aggregate over `table` folds. An expression over an integer
+    /// column is computed in `numeric`, so it can't overflow.
+    fn aggregate_input(&self, input: &Expression, table: &TableName, alias: &str) -> String {
+        let is_integer = |column: &ColumnName| {
+            self.values
+                .numbers
+                .get(&(table.to_string(), column.to_string()))
+                .is_some_and(|number| number.integer)
+        };
+        let exact = input.as_column().is_none() && input.columns().into_iter().any(is_integer);
+        if exact {
+            exact_arithmetic(input, alias, &is_integer)
+        } else {
+            arithmetic(input, alias)
+        }
     }
 
     /// A column's value. A `bytea` (or `bytea[]`) one is rendered as the hex
@@ -337,7 +414,8 @@ impl Builder<'_> {
     }
 
     fn bytes_of(&self, table: &TableName, column: &ColumnName) -> Option<Bytes> {
-        self.bytes
+        self.values
+            .bytes
             .get(&(table.to_string(), column.to_string()))
             .copied()
     }
