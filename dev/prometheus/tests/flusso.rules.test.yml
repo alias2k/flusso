@@ -1,6 +1,6 @@
 # promtool unit tests for flusso's alerts (see docs/src/contribute/testing.md):
 #   docker run --rm --entrypoint promtool -v "$PWD/dev/prometheus:/p:ro" \
-#     prom/prometheus:v3.5.0 test rules /p/tests/flusso.rules.test.yml
+#     prom/prometheus:v3.16.0 test rules /p/tests/flusso.rules.test.yml
 rule_files:
   - ../rules/flusso.rules.yml
 

@@ -117,7 +117,7 @@ jobs:
         id: python
         uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: "3.15"
       - name: Set the pre-release version
         if: ${{ inputs.version }}
         shell: bash
@@ -206,7 +206,7 @@ jobs:
         id: python
         uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: "3.15"
       - name: Set the pre-release version
         if: ${{ inputs.version }}
         shell: bash
@@ -306,7 +306,7 @@ jobs:
         id: python
         uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: "3.15"
       - name: Set the pre-release version
         if: ${{ inputs.version }}
         shell: bash
@@ -370,7 +370,7 @@ jobs:
         id: python
         uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: "3.15"
       - name: Set the pre-release version
         if: ${{ inputs.version }}
         shell: bash
@@ -494,7 +494,7 @@ jobs:
         id: python
         uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: "3.15"
       - name: Check the release holds an archive per planned target
         env:
           PYTHON: ${{ steps.python.outputs.python-path }}
