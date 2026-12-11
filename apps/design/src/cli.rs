@@ -1,4 +1,4 @@
-//! The `flusso-design` binary: flags, logging, signals, and the adapters the
+//! The `flusso-design` binary: flags, logging, the stop, and the adapters the
 //! designer knows.
 //!
 //! # Not here
@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use clap::Parser;
+use stop_signals::Signals;
 use tracing_subscriber::EnvFilter;
 
 use crate::access::Login;
@@ -127,9 +128,10 @@ fn log_to_stderr() {
 }
 
 /// Serve until the first stop signal, then for at most [`CLOSE_WITHIN`] while
-/// the open connections finish. A second signal exits at once.
+/// the open connections finish. A repeat that forces ([`stop_signals::forced`])
+/// exits at once.
 async fn run(args: Args) -> anyhow::Result<()> {
-    let mut signals = Signals::catch()?;
+    let mut signals = Signals::install()?;
     let login = args.login()?;
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let serve = server::serve(
@@ -146,13 +148,21 @@ async fn run(args: Args) -> anyhow::Result<()> {
         },
     );
     tokio::pin!(serve);
-    tokio::select! {
+    let sender = tokio::select! {
         served = &mut serve => return served,
-        signal = signals.next() => {
-            tracing::info!(signal = signal.name, "flusso designer shutting down");
+        (signal, sender) = signals.next() => {
+            tracing::info!(signal = signal.name(), "flusso designer shutting down");
+            sender
         }
-    }
+    };
     let _ = stop.send(());
+    let began = tokio::time::Instant::now();
+    let forced = stop_signals::forced(&mut signals, (began, sender), |signal| {
+        tracing::info!(
+            signal = signal.name(),
+            "already shutting down; send the signal twice quickly to exit now"
+        );
+    });
     tokio::select! {
         biased;
         served = &mut serve => served,
@@ -160,69 +170,10 @@ async fn run(args: Args) -> anyhow::Result<()> {
             tracing::warn!("an open connection did not close in time; leaving it");
             Ok(())
         }
-        signal = signals.next() => {
-            tracing::warn!(signal = signal.name, "stopped twice: exiting at once");
-            std::process::exit(signal.exit_code);
+        signal = forced => {
+            tracing::warn!(signal = signal.name(), "forced: exiting at once");
+            std::process::exit(signal.exit_code());
         }
-    }
-}
-
-/// A signal the designer stops on.
-struct StopSignal {
-    name: &'static str,
-    /// The shell's code for a process this signal ended (`128 + n`).
-    exit_code: i32,
-}
-
-const INTERRUPT: StopSignal = StopSignal {
-    name: "SIGINT",
-    exit_code: 130,
-};
-
-#[cfg(unix)]
-const TERMINATE: StopSignal = StopSignal {
-    name: "SIGTERM",
-    exit_code: 143,
-};
-
-/// The process's stop signals, caught from [`catch`](Signals::catch) on.
-struct Signals {
-    #[cfg(unix)]
-    interrupt: tokio::signal::unix::Signal,
-    #[cfg(unix)]
-    terminate: tokio::signal::unix::Signal,
-}
-
-#[cfg(unix)]
-impl Signals {
-    fn catch() -> anyhow::Result<Self> {
-        use tokio::signal::unix::{SignalKind, signal};
-        Ok(Self {
-            interrupt: signal(SignalKind::interrupt()).context("catching SIGINT")?,
-            terminate: signal(SignalKind::terminate()).context("catching SIGTERM")?,
-        })
-    }
-
-    async fn next(&mut self) -> StopSignal {
-        tokio::select! {
-            _ = self.interrupt.recv() => INTERRUPT,
-            _ = self.terminate.recv() => TERMINATE,
-        }
-    }
-}
-
-#[cfg(not(unix))]
-impl Signals {
-    fn catch() -> anyhow::Result<Self> {
-        Ok(Self {})
-    }
-
-    async fn next(&mut self) -> StopSignal {
-        if let Err(error) = tokio::signal::ctrl_c().await {
-            tracing::warn!(%error, "can't listen for Ctrl-C");
-            std::future::pending::<()>().await;
-        }
-        INTERRUPT
     }
 }
 

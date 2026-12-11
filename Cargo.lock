@@ -1327,6 +1327,7 @@ dependencies = [
  "flusso-sink-stdout",
  "flusso-source",
  "flusso-source-postgres",
+ "flusso-stop-signals",
  "flusso-stream",
  "flusso-stream-channel",
  "flusso-test-postgres",
@@ -1340,7 +1341,6 @@ dependencies = [
  "schemars 1.2.3",
  "serde",
  "serde_json",
- "signal-hook",
  "sqlx",
  "testcontainers-modules",
  "tokio",
@@ -1436,6 +1436,7 @@ dependencies = [
  "flusso-sink",
  "flusso-source",
  "flusso-source-postgres",
+ "flusso-stop-signals",
  "libc",
  "mime_guess",
  "open",
@@ -1725,6 +1726,16 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "flusso-stop-signals"
+version = "0.20.0"
+dependencies = [
+ "anyhow",
+ "signal-hook",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

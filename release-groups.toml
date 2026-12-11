@@ -21,6 +21,7 @@
 crates = [
     "flusso-kernel",
     "flusso-kernel-derive",
+    "flusso-stop-signals",
     "flusso-source",
     "flusso-stream",
     "flusso-sink",

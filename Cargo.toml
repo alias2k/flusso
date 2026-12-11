@@ -2,6 +2,7 @@
 members = [
   "libs/0-kernel",
   "libs/0-kernel/derive",
+  "libs/0-stop-signals",
   "libs/1-ports/source",
   "libs/1-ports/stream",
   "libs/1-ports/sink",
@@ -211,6 +212,7 @@ sink-stdout = { path = "libs/2-adapters/sink-stdout", version = "0.20", package 
 
 engine = { path = "libs/2-engine", version = "0.20", package = "flusso-engine" }
 script = { path = "libs/2-script", version = "0.20", package = "flusso-script" }
+stop-signals = { path = "libs/0-stop-signals", version = "0.20", package = "flusso-stop-signals" }
 adapters = { path = "libs/3-adapters", version = "0.20", package = "flusso-adapters" }
 daemon = { path = "libs/3-daemon", version = "0.20", package = "flusso-daemon" }
 # Unpublished test tooling: path-only (no `version`), so it may only be a

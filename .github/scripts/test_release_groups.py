@@ -184,7 +184,7 @@ class Schemas(unittest.TestCase):
 
 class PublishOrder(unittest.TestCase):
     def test_every_crate_comes_after_what_it_depends_on(self) -> None:
-        names = ["flusso-kernel", "flusso-kernel-derive", "flusso-source", "flusso-stream", "flusso-sink",
+        names = ["flusso-kernel", "flusso-kernel-derive", "flusso-stop-signals", "flusso-source", "flusso-stream", "flusso-sink",
                  "flusso-config", "flusso-source-postgres", "flusso-stream-channel", "flusso-sink-opensearch",
                  "flusso-sink-stdout", "flusso-engine", "flusso-script", "flusso-adapters", "flusso-daemon"]
 

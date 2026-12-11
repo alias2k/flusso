@@ -34,7 +34,7 @@ use crate::clusters;
 use crate::http::{self, BasicAuth, DEFAULT_ADMIN_PASSWORD, DEFAULT_ADMIN_USER};
 use crate::lock::{ConfigPlan, plan_config};
 use crate::overrides;
-use crate::shutdown::{self, Cause, Drained, Progress, Signals};
+use crate::shutdown::{self, Cause, Drained, Progress};
 use crate::telemetry::observer::OtelObserver;
 use crate::telemetry::script_log::ScriptFailureLog;
 use crate::telemetry::{self, metrics};
@@ -407,7 +407,7 @@ pub(crate) async fn execute(args: RunArgs) -> anyhow::Result<()> {
         private_rx,
     ));
 
-    let mut signals = Signals::install()?;
+    let mut signals = stop_signals::Signals::install()?;
     let (stop, stop_rx) = oneshot::channel::<()>();
     let run = running.run(async {
         let _ = stop_rx.await;
@@ -493,7 +493,7 @@ pub(crate) async fn execute(args: RunArgs) -> anyhow::Result<()> {
         result
     };
     let mut shown = shutdown::Throttle::default();
-    let interrupt = shutdown::forced(&mut signals, (began, first_sender), |signal| {
+    let interrupt = stop_signals::forced(&mut signals, (began, first_sender), |signal| {
         if !shown.allow(tokio::time::Instant::now()) {
             return;
         }

@@ -19,6 +19,7 @@ workspace = true
 
 [dependencies]
 adapters.workspace = true
+stop-signals.workspace = true
 config.workspace = true
 kernel.workspace = true
 schemars.workspace = true
@@ -40,7 +41,7 @@ clap.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
 # Telemetry export + the operational HTTP surface are the binary's concern (the
 # daemon library just records to the global meter and exposes its Status).
 opentelemetry = { workspace = true, features = ["metrics"] }
@@ -58,10 +59,6 @@ base64.workspace = true
 # flusso's private control surface.
 reqwest = { workspace = true, features = ["json", "rustls", "query"] }
 webpki-root-certs.workspace = true
-
-[target.'cfg(unix)'.dependencies]
-# Who sent a stop signal: the same sender twice quickly forces the exit.
-signal-hook.workspace = true
 
 [dev-dependencies]
 # The live matrix behind the duplicate-name warning (`tests/duplicate_names.rs`):
