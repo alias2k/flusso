@@ -17,7 +17,7 @@ Every Monday, at most five open PRs per ecosystem, each titled `chore(deps): …
 | --- | --- | --- |
 | cargo (root workspace) | `cargo-compatible`: every semver-compatible update, touching only `Cargo.lock` | each breaking update, rewriting its requirement in `Cargo.toml` (`"0.12.*"` becomes `"0.13.*"`) |
 | cargo | `opentelemetry`: the `opentelemetry*` crates and `tracing-opentelemetry`, any update type, so they move in lockstep | — |
-| npm (`/`, the root workspace: the designer frontend and `packages/ui`) | `npm-compatible`: minor and patch | each major |
+| npm (`/`, the root workspace: the designer and dashboard frontends and `packages/ui`) | `npm-compatible`: minor and patch | each major |
 | GitHub Actions | `github-actions`: everything | — |
 
 Cargo's own rules decide "compatible": a 0.x minor (`0.8` to `0.9`) is breaking and gets its own PR, like a major.
@@ -25,9 +25,26 @@ Cargo's own rules decide "compatible": a 0.x minor (`0.8` to `0.9`) is breaking 
 Left out on purpose:
 
 - **flusso's own crates** — they're path dependencies, and their minor-precision requirements keep the release groups decoupled (see [Releasing](releasing.md#why-the-groups-stay-decoupled)). Dependabot skips path dependencies; an `ignore` on `flusso-*` keeps it that way.
-- **`rust-toolchain.toml`** — pinned because the trybuild UI tests compare exact compiler diagnostics. Bump it by hand and re-bless.
 - **ESLint 10** (`eslint`, `@eslint/js`) — `eslint-plugin-react` and `eslint-plugin-jsx-a11y` don't support it yet. Drop the `ignore` once they do.
+- **TypeScript 6.1 and newer** — `typescript-eslint` supports up to 6.0. Drop the `ignore` once it supports more.
 - **The fuzz crate** — its own workspace with no committed lock, so every fuzz run already resolves the newest compatible versions.
+
+## What to bump by hand
+
+The bot doesn't look at these:
+
+| What | Where | With it |
+| --- | --- | --- |
+| Rust toolchain | `rust-toolchain.toml` | `RUST_CHANNEL` in `publish-groups.yml` (a test keeps the two equal), and the trybuild `.stderr` files, which compare exact compiler diagnostics: re-bless with `TRYBUILD=overwrite cargo test -p flusso-query-derive` |
+| Fuzz nightly | `ci.yml`, the `fuzz` job | the date stands twice: the installed toolchain and the `cargo +nightly-…` call |
+| Docker base images | `Dockerfile` | keep the builder and the runtime stages on one Debian release: a binary built on a newer one can fail to start on an older one |
+| Node | `ci.yml` (two jobs) | the Node stage of the `Dockerfile` |
+| cargo-dist | `dist-workspace.toml` | the installer URL in `release.yml` |
+| Python of the release jobs | `release.yml` | every job states it |
+| Helm and Prometheus | `.github/scripts/check-alerts.sh` | — |
+| mdBook | `ci.yml` and `pages.yml` | — |
+
+The release binaries' runner images (`dist-workspace.toml`, and cargo-dist's own for Linux) are a compatibility choice, not a version to keep new: the one a binary is built on decides the oldest system it runs on.
 
 ## Before merging a bump
 

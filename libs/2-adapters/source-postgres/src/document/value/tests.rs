@@ -975,3 +975,155 @@ fn an_untyped_whole_number_double_reads_as_an_integer() {
     assert_eq!(map["raw"], GenericValue::BigInt(-585_575_545_876_075));
     assert_same_double(indexed(&map["raw"]), value, "raw");
 }
+
+/// `serde_json`'s private `RawValue` key, as a key of the user's own JSON.
+const RAW_VALUE_KEY: &str = "$serde_json::private::RawValue";
+
+/// Asserts that every kind of field reading `raw` untyped writes it to the sink as it is.
+fn assert_indexed_as_written(raw: &str) {
+    let written = |fields: &[Field], doc: &str| {
+        let built = build(doc, fields).unwrap();
+        serde_json::to_string(&sink::Json(&built)).unwrap()
+    };
+    let keyed = FlussoType::Map {
+        values: Box::new(FlussoType::Keyword),
+    };
+    let ids = AggregateOp::Ids {
+        element_type: FlussoType::Keyword,
+    };
+
+    let single = format!(r#"{{"raw":{raw}}}"#);
+    for field in [
+        column_field("raw", FlussoType::Json),
+        column_field("raw", FlussoType::Keyword),
+        column_field("raw", keyed),
+        aggregate_field(
+            "raw",
+            AggregateOp::Min(ColumnName::try_new("v").unwrap().into()),
+            None,
+        ),
+        aggregate_field("raw", ids.clone(), None),
+    ] {
+        assert_eq!(written(&[field], &single), single);
+    }
+
+    let list = format!(r#"{{"raw":[{raw}]}}"#);
+    for field in [
+        array_field("raw", FlussoType::Json, None),
+        aggregate_field("raw", ids, None),
+    ] {
+        assert_eq!(written(&[field], &list), list);
+    }
+
+    for ty in [FlussoType::Decimal, FlussoType::Float] {
+        let number = || ColumnName::try_new("v").unwrap().into();
+        let values_of_ty = FlussoType::Map {
+            values: Box::new(ty.clone()),
+        };
+        for field in [
+            column_field("raw", ty.clone()),
+            column_field("raw", values_of_ty),
+            array_field("raw", ty.clone(), None),
+            aggregate_field("raw", AggregateOp::Sum(number()), Some(ty.clone())),
+            aggregate_field("raw", AggregateOp::Min(number()), Some(ty.clone())),
+            aggregate_field("raw", AggregateOp::Max(number()), Some(ty.clone())),
+            aggregate_field(
+                "raw",
+                AggregateOp::Ids {
+                    element_type: ty.clone(),
+                },
+                None,
+            ),
+        ] {
+            for doc in [&single, &list] {
+                assert_read_as_an_ordinary_key(doc, std::slice::from_ref(&field));
+            }
+        }
+    }
+}
+
+/// Asserts that `doc` reads as it does with an ordinary key in place of
+/// `serde_json`'s private one, whether it is indexed or fails.
+fn assert_read_as_an_ordinary_key(doc: &str, fields: &[Field]) {
+    let ordinary_key = RAW_VALUE_KEY.replace('_', "X");
+    let ordinary = outcome(&doc.replace(RAW_VALUE_KEY, &ordinary_key), fields);
+
+    assert_eq!(
+        outcome(doc, fields),
+        ordinary.replace(&ordinary_key, RAW_VALUE_KEY),
+        "{doc} as {fields:?}"
+    );
+}
+
+/// What the sink is written for `doc`, or why it isn't.
+fn outcome(doc: &str, fields: &[Field]) -> String {
+    match coerce_document(doc.as_bytes(), fields, &DocumentPlan::new(fields)) {
+        Ok(body) => serde_json::to_string(&sink::Json(&body)).unwrap(),
+        Err(DocumentError::Failed(failure)) => format!("{failure:?}"),
+        Err(DocumentError::Malformed(_)) => "malformed".to_owned(),
+    }
+}
+
+// Regression: #594.
+#[test]
+fn a_decimal_beside_serde_jsons_private_key_keeps_every_digit() {
+    let digits = "12345678901234567890123456789012345678901234567890.10";
+    let doc = format!(r#"{{"raw":{{"a":{{"{RAW_VALUE_KEY}":1}},"b":{digits}}},"n":{digits}}}"#);
+    let map = FlussoType::Map {
+        values: Box::new(FlussoType::Decimal),
+    };
+
+    let written = outcome(
+        &doc,
+        &[
+            column_field("raw", map),
+            column_field("n", FlussoType::Decimal),
+        ],
+    );
+
+    assert_eq!(
+        written,
+        format!(r#"{{"n":{digits},"raw":{{"a":{{"{RAW_VALUE_KEY}":1}},"b":{digits}}}}}"#)
+    );
+}
+
+// Regression: #594.
+#[test]
+fn json_holding_serde_jsons_private_key_is_indexed_as_written() {
+    for value in [r#"" 1""#, r#""[1,2]""#, r#""x""#, "1", "null", r#"{"a":1}"#] {
+        assert_indexed_as_written(&format!(r#"{{"{RAW_VALUE_KEY}":{value}}}"#));
+        assert_indexed_as_written(&format!(r#"{{"{RAW_VALUE_KEY}":{value},"a":2}}"#));
+        assert_indexed_as_written(&format!(r#"{{"a":{{"{RAW_VALUE_KEY}":{value}}}}}"#));
+    }
+}
+
+/// JSON that nests `layers` × 120 arrays while its text stays 120 deep: each
+/// layer holds the next as a string under `serde_json`'s private `RawValue`
+/// key. A `json` column keeps it as written.
+fn raw_value_bomb(layers: usize) -> String {
+    (0..layers).fold("1".to_owned(), |nested, _| {
+        let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+            .replace('\\', "\\u005c")
+            .replace('"', "\\u0022");
+        format!(r#"{{"{RAW_VALUE_KEY}":"{text}"}}"#)
+    })
+}
+
+// Regression: #594 (RUSTSEC-2026-0650).
+#[test]
+fn json_nested_in_text_under_serde_jsons_private_key_is_read_once() {
+    let doc = format!(r#"{{"raw":{}}}"#, raw_value_bomb(400));
+    let outermost: BTreeMap<String, BTreeMap<String, String>> = serde_json::from_str(&doc).unwrap();
+
+    for ty in [FlussoType::Json, FlussoType::Keyword] {
+        let built = body_text(&doc, &[column_field("raw", ty)]);
+
+        let GenericValue::Map(raw) = &built["raw"] else {
+            panic!("expected an object");
+        };
+        assert_eq!(
+            raw[RAW_VALUE_KEY],
+            GenericValue::String(outermost["raw"][RAW_VALUE_KEY].clone())
+        );
+    }
+}

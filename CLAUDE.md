@@ -686,7 +686,7 @@ It also defines a `demo` target that extends that `flusso` stage with the repo's
 demo compose builds. A **`dashboard` target** is the dashboard image (`alias2k/flusso-dashboard`):
 a Node stage runs `npm ci` over the root workspace and builds `apps/dashboard/frontend`, a Rust
 stage builds `-p flusso-dashboard` on the same cooked dependency layer (`cooked`), and a distroless
-`cc-debian12:nonroot` runtime holds the binary plus `/app/dist`, its config mounted at
+`cc-debian13:nonroot` runtime holds the binary plus `/app/dist`, its config mounted at
 `/config/dashboard.toml`, or none and one instance from variables (issue #592) (`FLUSSO_DASHBOARD_LISTEN=0.0.0.0:8080`/`_ASSETS=/app/dist` set in the image,
 so a file's `listen`/`assets` are overridden). `docker.yml` pushes it beside `flusso` on the same
 `flusso-cli-v*` tags (docker-image.yml's `target`/`image` inputs; the digest artifacts and gha cache
@@ -3480,8 +3480,10 @@ compares `(type OID, typmod)` with the `Relation` message's, so a resize (`varch
 (issue #335): sqlx caches one statement per text on each pooled connection, with the parameter types of
 its first use, and Postgres refuses one whose result type changed. So a bound key is spelled
 `$n::<bound>::<key type>` (`sql::key_cast`, as `root_keys_query` does), and a selected key's typed
-column is cast to the key type (`value::key_select`); no statement cache is cleared and nothing is
-retried. **A key or filter operand is never cast to a size**: the key type is `ColumnMeta.key_type`
+column is cast to the key type (`value::key_select`). sqlx (0.9.1 on) itself prepares a refused
+statement again and runs it once more, decoding with the new types; that doesn't help behind PgBouncer
+in transaction mode, which keeps the old plan under the statement's text, so the texts still matter and
+the `0A000` branches (`document/mod.rs`, `document/keys.rs`) are still reached there. **A key or filter operand is never cast to a size**: the key type is `ColumnMeta.key_type`
 (`PgDocumentBuilder::key_type`), the base type's schema-qualified `typname` with no modifier
 (`pg_catalog.bpchar`/`pg_catalog."bit"`, never `character`/`bit`, which mean `char(1)`/`bit(1)`),
 because an explicit cast to `varchar(5)`/`numeric(10,2)`/`bit(5)`/`time(0)`/`interval year`/a domain
@@ -3526,10 +3528,11 @@ runs the inner level alone, selecting `value::key_select` (`query::documents_by_
 query, no join, which costs a light document about a quarter of its build) and pairs in
 `match_by_key`, which reports a row no requested key equals: the cached key type is stale (its
 `Relation` message is still to come), so `build_many` forgets the index's types and reruns that chunk
-by position, as it does when Postgres refuses the prepared by-key statement because its result type
-changed (`0A000`, `text` → `name` changes the selected key's collation; `Stale::ResultType`), logging
+by position, as it does when sqlx's own second try of the by-key statement is refused too, its result type
+having changed (`0A000`, `text` → `name` changes the selected key's collation; `Stale::ResultType`), logging
 the rerun at `debug` (`integration`'s `a_batch_by_key_with_a_stale_type_cache_still_finds_its_rows`,
-`a_batch_survives_its_key_column_changing_from_text_to_name`); everything else, a key read before a type change included, pairs by position. Where the declared key isn't the root's whole catalog primary key
+`a_batch_survives_its_key_column_changing_from_text_to_name`,
+`a_batch_survives_its_key_column_changing_behind_a_transaction_pooler`); everything else, a key read before a type change included, pairs by position. Where the declared key isn't the root's whole catalog primary key
 (`query::RootKey::Shared`: keyless, composite, a partitioned root keyed with its partition column, a
 view) a key several rows share builds the row its `query::TieBreak` orders first, in both builds
 (`DISTINCT ON` / `first_row`): the table's primary-key columns when it has one, else the text of the
@@ -3598,7 +3601,10 @@ through `f64`; a declared `float` reads its raw text too (`single`), untyped num
 `kernel::untyped_number` (issue #366), every other value reads as `main` did, `NaN`/`Infinity` stay strings, and reading goes on past a failure so a malformed document
 is `Malformed` wherever it is and the failure reported is the first in declaration order; a raw value
 read again may open no more levels than the document had left (`Untyped.remaining`), and skipped
-values are checked (`Skip`). Guard: `value/differential.rs`, 7605 cases (every field kind but
+values are checked (`Skip`). **A document that fails to read is read once more with
+`serde_json`'s own key disguised** (`value/private_keys.rs`, issue #594): `&RawValue` refuses an
+object whose first key starts with `$serde_json::private::RawValue`, which a user's `json` may hold
+(guard: the proptest `serde_jsons_private_key_reads_as_any_other_key`, over every field kind). Guard: `value/differential.rs`, 7605 cases (every field kind but
 `decimal`, aggregates, joins nested in joins, groups, namesakes, wide documents, depths at every level,
 the spaced layout `jsonb` writes, fields built from schema YAML) whose sink bytes were recorded from
 `main`'s reader and render into `differential.expected` (re-bless with `FLUSSO_BLESS=1` only for a
@@ -4260,6 +4266,12 @@ Two CI guards in the `designer-frontend` job enforce this and will fail the buil
   fails the start). The sink's bulk retry skips a refused certificate (`transport::is_certificate_error`,
   typed: the `rustls::Error` inside nested `io::Error`s, opened with `get_ref`). The
   OTLP exporter builds its own client and reads the OS store.
+- **Every SQL pool on the source is a `SqlPool`** (`source-postgres`'s `src/sql_pool.rs`): sqlx keeps
+  the first TLS setup it reads for a pool's life, so `SqlPool::get`, which every query goes through,
+  makes a new connection read the certificate files again (guard: the `tls` e2e's
+  `a_rotated_certificate_is_read_by_the_next_connection`); and it refuses to open while `PGHOSTADDR`
+  names another address than the URL's host, which sqlx would prefer and the replication stream
+  doesn't read (guard: the CLI's `host_address` binary).
 - **The whole workspace publishes to crates.io** (so `cargo install flusso-cli` works), under a
   `flusso-*` package namespace. Every crate is published **except** `dev/search-api`
   (`flusso-dev-search-api`), `dev/query-e2e` (`flusso-query-e2e`), `dev/query-manual`
@@ -4357,7 +4369,7 @@ Two CI guards in the `designer-frontend` job enforce this and will fail the buil
   `ubuntu-22.04`, Python 3.10; the scripts need 3.11 and say so at start), which
   `test_workflow_python.py` checks step by step for every workflow (a setup-python after the step,
   an inline import, a local composite action); its `binaries uploaded` job fails a run whose release
-  lacks an archive for a target dist planned (`release_groups.py binaries-check`) (issue #532: dist 0.32's `macos-14` default was retired, the leg
+  lacks an archive for a target dist planned (`release_groups.py binaries-check`) (issue #532: dist's `macos-14` default was retired, the leg
   cancelled, `host` skipped, no assets since 0.15.1; `dist-workspace.toml`'s
   `[dist.github-custom-runners]` sets `macos-15`/`macos-15-intel`), and its `workflow_dispatch` (`tag`)
   attaches binaries to an existing release. A libs fix reaches the docker/dist binaries only via a

@@ -61,7 +61,7 @@ fn builder_with(extra: Vec<Field>) -> PgDocumentBuilder {
     let pool = sqlx::postgres::PgPoolOptions::new()
         .connect_lazy("postgres://unused@localhost/unused")
         .unwrap();
-    let builder = PgDocumentBuilder::new(pool, Arc::new(spec));
+    let builder = PgDocumentBuilder::new(pool.into(), Arc::new(spec));
     seed_integer_columns(
         &builder,
         &[
@@ -816,7 +816,7 @@ async fn no_filter_operand_cast_carries_a_type_modifier() {
     let pool = sqlx::postgres::PgPoolOptions::new()
         .connect_lazy("postgres://unused@localhost/unused")
         .unwrap();
-    let builder = PgDocumentBuilder::new(pool, Arc::new(spec));
+    let builder = PgDocumentBuilder::new(pool.into(), Arc::new(spec));
     for table in ["users", "pets", "teams", "user_tags", "toys"] {
         cache_type(&builder, table, "status", "character varying(5)", 1043);
         cache_type(&builder, table, "amount", "numeric(10,2)", 1700);

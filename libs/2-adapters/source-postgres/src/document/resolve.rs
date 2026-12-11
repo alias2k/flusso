@@ -353,7 +353,7 @@ impl PgDocumentBuilder {
             query = query::bind_param(query, param)?;
         }
         let rows = query
-            .fetch_all(&self.pool)
+            .fetch_all(self.pool.get())
             .await
             .map_err(|error| LookupError::Query(Box::new(error)))?;
 

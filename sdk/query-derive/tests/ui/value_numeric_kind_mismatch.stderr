@@ -8,21 +8,27 @@ error[E0277]: `{float}` is not a valid value for a `flusso_query::kind::Long` fi
    |
    = help: the trait `FlussoValue<flusso_query::kind::Long>` is not implemented for `{float}`
    = note: use a built-in leaf type, or a type with `#[derive(FlussoValue)]` of the matching kind
-   = help: the following other types implement trait `FlussoValue<K>`:
-             `f32` implements `FlussoValue<flusso_query::kind::Double>`
-             `f32` implements `FlussoValue<flusso_query::kind::Float>`
-             `f64` implements `FlussoValue<flusso_query::kind::Double>`
-             `i16` implements `FlussoValue<flusso_query::kind::Decimal>`
-             `i16` implements `FlussoValue<flusso_query::kind::Double>`
-             `i16` implements `FlussoValue<flusso_query::kind::Float>`
-             `i16` implements `FlussoValue<flusso_query::kind::Integer>`
-             `i16` implements `FlussoValue<flusso_query::kind::Long>`
-           and $N others
+help: the following other types implement trait `FlussoValue<K>`
+  --> $WORKSPACE/sdk/query/src/handles/mod.rs
+   |
+   |     ($kind:path: $($ty:ty),+ $(,)?) => { $(impl FlussoValue<$kind> for $ty {})+ };
+   |                                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |                                            |
+   |                                            `i16`
+   |                                            `i32`
+   |                                            `i64`
+   |                                            `i8`
+...
+   | number_values!(kind::Long: i8, i16, i32, i64);
+   | --------------------------------------------- in this macro invocation
 note: required by a bound in `flusso_query::Number::<K, S>::eq`
   --> $WORKSPACE/sdk/query/src/handles/scalar.rs
    |
+   | impl<K, S> Number<K, S> {
+...
    |     pub fn eq(&self, value: impl FlussoValue<K>) -> EqQuery<S> {
    |                                  ^^^^^^^^^^^^^^ required by this bound in `Number::<K, S>::eq`
+   = note: this error originates in the macro `number_values` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 error[E0277]: `&str` is not a valid value for a `flusso_query::kind::Long` field
   --> tests/ui/value_numeric_kind_mismatch.rs:17:36
@@ -34,19 +40,21 @@ error[E0277]: `&str` is not a valid value for a `flusso_query::kind::Long` field
    |
    = help: the trait `FlussoValue<flusso_query::kind::Long>` is not implemented for `&str`
    = note: use a built-in leaf type, or a type with `#[derive(FlussoValue)]` of the matching kind
-help: the following other types implement trait `FlussoValue<K>`
+help: `&str` implements trait `FlussoValue<K>`
   --> $WORKSPACE/sdk/query/src/handles/mod.rs
    |
    | impl FlussoValue<kind::Keyword> for &str {}
-   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `&str` implements `FlussoValue<flusso_query::kind::Keyword>`
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `FlussoValue<flusso_query::kind::Keyword>`
 ...
    | impl FlussoValue<kind::Text> for &str {}
-   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `&str` implements `FlussoValue<flusso_query::kind::Text>`
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `FlussoValue<flusso_query::kind::Text>`
 ...
    | impl FlussoValue<kind::Date> for &str {}
-   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `&str` implements `FlussoValue<flusso_query::kind::Date>`
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `FlussoValue<flusso_query::kind::Date>`
 note: required by a bound in `flusso_query::Number::<K, S>::eq`
   --> $WORKSPACE/sdk/query/src/handles/scalar.rs
    |
+   | impl<K, S> Number<K, S> {
+...
    |     pub fn eq(&self, value: impl FlussoValue<K>) -> EqQuery<S> {
    |                                  ^^^^^^^^^^^^^^ required by this bound in `Number::<K, S>::eq`

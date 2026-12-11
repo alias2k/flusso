@@ -72,6 +72,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
+use crate::sql_pool::SqlPool;
 use async_trait::async_trait;
 use kernel::{
     ColumnName, DatabaseSchema, Filter, IndexMapping, IndexName, IndexSchema, SoftDelete,
@@ -79,7 +80,7 @@ use kernel::{
 };
 use source::document::{BuildFailure, Document, DocumentBuilder, DocumentId, ResolveScope};
 use source::{Catalog, ColumnInfo, Result, RowDiff, RowImage, RowKey, SourceError, SourceSpec};
-use sqlx::{PgPool, Row};
+use sqlx::Row;
 
 use reads::ReadColumns;
 
@@ -303,6 +304,12 @@ impl Stale {
 
 /// Whether Postgres refused a prepared statement because its result type
 /// changed under it (`0A000`, "cached plan must not change result type").
+///
+/// sqlx prepares such a statement again and runs it once more, decoding its
+/// rows with the new types, so this is a second refusal: PgBouncer in
+/// transaction mode keeps the old plan under the statement's text, and the
+/// type may have changed again in between. Only another text gets past the
+/// first.
 fn changed_result_type(error: &sqlx::Error) -> bool {
     error.as_database_error().is_some_and(|error| {
         error.code().as_deref() == Some(FEATURE_NOT_SUPPORTED)
@@ -334,7 +341,7 @@ type ComparisonCache = HashMap<(String, String), std::result::Result<bool, Strin
 /// cache are shared.
 #[derive(Debug, Clone)]
 pub struct PgDocumentBuilder {
-    pool: PgPool,
+    pool: SqlPool,
     spec: Arc<SourceSpec>,
     /// The columns each index reads, per part, derived from `spec` once.
     reads: Arc<ReadColumns>,
@@ -392,13 +399,13 @@ pub(crate) fn offline_builder(spec: Arc<SourceSpec>) -> PgDocumentBuilder {
         .host("127.0.0.1")
         .port(1);
     let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy_with(options);
-    PgDocumentBuilder::new(pool, spec)
+    PgDocumentBuilder::new(pool.into(), spec)
 }
 
 impl PgDocumentBuilder {
     /// Over a pool whose connections read `bytea` as hex text, as
     /// [`connect`](Self::connect)'s do.
-    pub(crate) fn new(pool: PgPool, spec: Arc<SourceSpec>) -> Self {
+    pub(crate) fn new(pool: SqlPool, spec: Arc<SourceSpec>) -> Self {
         Self {
             pool,
             reads: Arc::new(ReadColumns::new(&spec)),
@@ -536,18 +543,15 @@ impl PgDocumentBuilder {
     async fn open_pool(
         connection_url: &str,
         options: sqlx::postgres::PgPoolOptions,
-    ) -> Result<PgPool> {
-        options
-            .after_connect(|connection, _| {
-                Box::pin(async move {
-                    sqlx::Executor::execute(&mut *connection, "SET bytea_output = 'hex'").await?;
-                    without_jit(connection).await;
-                    Ok(())
-                })
+    ) -> Result<SqlPool> {
+        let options = options.after_connect(|connection, _| {
+            Box::pin(async move {
+                sqlx::Executor::execute(&mut *connection, "SET bytea_output = 'hex'").await?;
+                without_jit(connection).await;
+                Ok(())
             })
-            .connect(connection_url)
-            .await
-            .map_err(|e| SourceError::Connection(e.to_string()))
+        });
+        SqlPool::connect(connection_url, options).await
     }
 
     /// Build the document of the root row whose primary key reads as `id` (typed
@@ -600,7 +604,7 @@ impl PgDocumentBuilder {
             table = schema.table,
         );
         let row = sqlx::query(sqlx::AssertSqlSafe(sql))
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.pool.get())
             .await
             .map_err(query_err)?;
         let Some(row) = row else {
@@ -692,7 +696,7 @@ impl PgDocumentBuilder {
         for param in &params {
             statement = query::bind_param(statement, param)?;
         }
-        let rows = match statement.fetch_all(&self.pool).await {
+        let rows = match statement.fetch_all(self.pool.get()).await {
             Ok(rows) => rows,
             Err(error) if changed_result_type(&error) => return Ok(Some(Stale::ResultType)),
             Err(error) => return Err(self.failed_query(index_name, schema, error)),
@@ -909,7 +913,7 @@ impl PgDocumentBuilder {
             sqlx::query(sql)
                 .bind(format!("{schema}.{table}"))
                 .bind(column.as_ref().to_owned())
-                .fetch_optional(&self.pool)
+                .fetch_optional(self.pool.get())
         };
         let row = match fetch(if probe {
             COLUMN_META_SQL
@@ -966,7 +970,7 @@ impl PgDocumentBuilder {
     async fn table_exists(&self, schema: &DatabaseSchema, table: &TableName) -> Result<bool> {
         sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
             .bind(format!("{schema}.{table}"))
-            .fetch_one(&self.pool)
+            .fetch_one(self.pool.get())
             .await
             .map_err(query_err)
     }
@@ -1279,7 +1283,7 @@ impl Catalog for PgDocumentBuilder {
         let kind: Option<String> =
             sqlx::query_scalar("SELECT relkind::text FROM pg_class WHERE oid = to_regclass($1)")
                 .bind(format!("{schema}.{table}"))
-                .fetch_optional(&self.pool)
+                .fetch_optional(self.pool.get())
                 .await
                 .map_err(query_err)?;
         Ok(!matches!(kind.as_deref(), Some("v" | "m" | "f")))
@@ -1362,7 +1366,7 @@ impl PgDocumentBuilder {
     /// [`SourceError::Unchecked`] with Postgres's message, which validation
     /// reports as a skipped check.
     async fn probe(&self, probe: query::SqlString) -> Result<bool> {
-        match sqlx::raw_sql(probe).execute(&self.pool).await {
+        match sqlx::raw_sql(probe).execute(self.pool.get()).await {
             Ok(_) => Ok(true),
             Err(sqlx::Error::Database(error))
                 if matches!(
@@ -1537,7 +1541,7 @@ impl DocumentBuilder for PgDocumentBuilder {
             statement = query::bind_param(statement, param)?;
         }
         let row = statement
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.pool.get())
             .await
             .map_err(|error| self.failed_query(&id.index, schema, error))?;
 
@@ -1734,12 +1738,12 @@ pub(crate) const PRIMARY_KEY_SQL: &str = "SELECT a.attname AS name \
 /// names (e.g. `"public"."users"` or `public.users`). Callers apply their own
 /// policy for an invalid name, a missing key, or a composite key.
 pub(crate) async fn primary_key_column_names(
-    pool: &PgPool,
+    pool: &SqlPool,
     qualified: String,
 ) -> Result<Vec<String>> {
     let rows = sqlx::query(PRIMARY_KEY_SQL)
         .bind(qualified)
-        .fetch_all(pool)
+        .fetch_all(pool.get())
         .await
         .map_err(query_err)?;
     let mut names = Vec::with_capacity(rows.len());
@@ -1751,10 +1755,10 @@ pub(crate) async fn primary_key_column_names(
 
 /// Whether `qualified` (`schema.table`, in the form each caller already holds:
 /// the stream quotes it, the builder does not) names a partitioned table.
-pub(crate) async fn is_partitioned(pool: &PgPool, qualified: &str) -> Result<bool> {
+pub(crate) async fn is_partitioned(pool: &SqlPool, qualified: &str) -> Result<bool> {
     sqlx::query_scalar("SELECT relkind = 'p' FROM pg_class WHERE oid = $1::regclass")
         .bind(qualified)
-        .fetch_one(pool)
+        .fetch_one(pool.get())
         .await
         .map_err(query_err)
 }

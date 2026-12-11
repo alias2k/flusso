@@ -41,6 +41,6 @@ webpki-root-certs.workspace = true
 brotli-decompressor = "6.4"
 flate2 = "1.1"
 # An `https://` stub flusso signed by a private CA, for `ca_file`.
-rustls = { workspace = true, features = ["ring", "std"] }
+rustls = { workspace = true, features = ["aws_lc_rs", "std"] }
 tokio = { workspace = true, features = ["time", "io-util"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }

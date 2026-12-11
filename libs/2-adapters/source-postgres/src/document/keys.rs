@@ -99,7 +99,7 @@ impl PgDocumentBuilder {
                 operators: &operators,
             };
             let row = sqlx::query(query::last_key_query(schema, walk))
-                .fetch_optional(&self.pool)
+                .fetch_optional(self.pool.get())
                 .await;
             Ok::<_, SourceError>(row.map(|row| {
                 row.map(|row| {
@@ -183,7 +183,7 @@ impl PgDocumentBuilder {
             statement = query::bind_param(statement, after)?;
         }
         statement = query::bind_param(statement, through)?;
-        let rows = match statement.fetch_all(&self.pool).await {
+        let rows = match statement.fetch_all(self.pool.get()).await {
             Ok(rows) => rows,
             Err(error) => return Ok(Err(error)),
         };
@@ -278,7 +278,7 @@ impl PgDocumentBuilder {
         let text = query::compare_keys_query(walk, order.collation.as_deref(), a, b)?;
         let statement = query::bind_param(query::bind_param(sqlx::query(text), a)?, b)?;
         let row = statement
-            .fetch_one(&self.pool)
+            .fetch_one(self.pool.get())
             .await
             .map_err(|error| self.failed_walk(index, schema, error))?;
         let before: Option<bool> = row.try_get("before").map_err(super::query_err)?;
@@ -308,7 +308,7 @@ impl PgDocumentBuilder {
         let row = sqlx::query(WALK_ORDER_SQL)
             .bind(table)
             .bind(key.as_ref().to_owned())
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.pool.get())
             .await
             .map_err(super::query_err)?;
         let Some(row) = row else {
@@ -367,7 +367,7 @@ impl PgDocumentBuilder {
             sqlx::query(sql)
                 .bind(table.clone())
                 .bind(key.as_ref().to_owned())
-                .fetch_optional(&self.pool)
+                .fetch_optional(self.pool.get())
         };
         let row = match fetch(WALK_OPERATORS_SQL).await {
             Err(error) if refused_for_privilege(&error) => fetch(WALK_OPERATORS_SQL_UNPROBED).await,

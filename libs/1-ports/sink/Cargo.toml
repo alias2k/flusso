@@ -6,7 +6,6 @@ license.workspace = true
 repository.workspace = true
 description = "Sink trait, JSON rendering, and fan-out for flusso."
 authors.workspace = true
-homepage.workspace = true
 keywords.workspace = true
 categories = ["database"]
 readme.workspace = true

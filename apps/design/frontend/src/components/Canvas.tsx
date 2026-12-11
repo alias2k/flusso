@@ -165,6 +165,7 @@ export function Canvas() {
       }}
       minZoom={0.2}
       nodesDraggable={!locked}
+      elevateEdgesOnSelect={false}
     >
       <Background />
       <NodeControls

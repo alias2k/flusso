@@ -34,7 +34,7 @@ async fn https_stub() -> String {
     let certs = vec![CertificateDer::from_pem_file(fixture("server.crt")).expect("the cert")];
     let key = PrivateKeyDer::from_pem_file(fixture("server.key")).expect("the key");
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .expect("TLS versions")

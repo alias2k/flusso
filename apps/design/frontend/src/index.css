@@ -525,6 +525,9 @@
    the light/dark toggle for free. (Zoom/fit/lock are our own shadcn buttons in
    `FlowControls`, not RF's `<Controls>`.) */
   .react-flow {
+    /* React Flow takes its own colours from `color-scheme`, which it sets from `data-theme`:
+     held at one value, the palette alone follows the theme. */
+    color-scheme: light;
     --xy-minimap-background-color: var(--panel);
     --xy-background-pattern-color: var(--border);
     --xy-edge-label-color: var(--text);

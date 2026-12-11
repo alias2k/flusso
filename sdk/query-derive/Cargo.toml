@@ -6,7 +6,6 @@ license.workspace = true
 repository.workspace = true
 description = "Derive macro generating a typed, compile-time-validated query surface for flusso indexes."
 authors.workspace = true
-homepage.workspace = true
 keywords.workspace = true
 categories = ["database"]
 readme.workspace = true
@@ -18,7 +17,7 @@ proc-macro = true
 workspace = true
 
 [dependencies]
-syn = { version = "2", features = ["full", "extra-traits"] }
+syn = { version = "3", features = ["full", "extra-traits"] }
 quote = "1"
 proc-macro2 = "1"
 config = { workspace = true }

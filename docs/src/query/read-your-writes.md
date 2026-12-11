@@ -32,6 +32,8 @@ flusso-query = { version = "…", features = ["derive", "diesel-async"] }   # or
 | diesel-async | `diesel-async` | `position::diesel_async::current(&mut conn).await?` |
 | anything else | none | run `position::MARKER_FLUSH_SQL` on Postgres 17+, else `position::MARKER_SQL`; read one `text` column |
 
+The `diesel-async` feature builds on diesel-async 0.10, which takes diesel 2.4; `diesel` alone takes 2.3 or newer.
+
 Two rules, both easy to break without an error:
 
 - **After the commit, outside the transaction.** Inside it, the position lies before the commit and the fence can pass too early.

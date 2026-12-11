@@ -25,10 +25,11 @@
 
 use std::collections::BTreeSet;
 
+use crate::sql_pool::SqlPool;
 use source::{CoverageReport, QualifiedTable, Result, SourceError};
 
 use super::quote_ident;
-use sqlx::{AssertSqlSafe, PgPool, Row};
+use sqlx::{AssertSqlSafe, Row};
 
 fn query_err(e: sqlx::Error) -> SourceError {
     SourceError::Query(e.to_string())
@@ -129,7 +130,7 @@ fn table_sql(schemas: bool) -> String {
 /// (partitioned, under a publication that streams their partitions' names),
 /// whether the current role could fix both, and the SQL that would.
 pub(crate) async fn inspect_publication(
-    pool: &PgPool,
+    pool: &SqlPool,
     name: &str,
     required: &BTreeSet<QualifiedTable>,
 ) -> Result<CoverageReport> {
@@ -140,7 +141,7 @@ pub(crate) async fn inspect_publication(
          FROM pg_publication p WHERE p.pubname = $1",
     )
     .bind(name)
-    .fetch_optional(pool)
+    .fetch_optional(pool.get())
     .await
     .map_err(query_err)?;
     let (exists, owns_pub, via_root) = match publication {
@@ -154,7 +155,7 @@ pub(crate) async fn inspect_publication(
     };
 
     let version: i32 = sqlx::query_scalar("SELECT current_setting('server_version_num')::int")
-        .fetch_one(pool)
+        .fetch_one(pool.get())
         .await
         .map_err(query_err)?;
     let table_sql = table_sql(version >= 150_000);
@@ -172,7 +173,7 @@ pub(crate) async fn inspect_publication(
             .bind(table.schema.as_ref())
             .bind(table.table.as_ref())
             .bind(name)
-            .fetch_optional(pool)
+            .fetch_optional(pool.get())
             .await
             .map_err(query_err)?;
         let Some(row) = row else {
@@ -212,14 +213,14 @@ pub(crate) async fn inspect_publication(
     let is_super: bool = sqlx::query_scalar(
         "SELECT COALESCE(rolsuper, false) FROM pg_roles WHERE rolname = current_user",
     )
-    .fetch_optional(pool)
+    .fetch_optional(pool.get())
     .await
     .map_err(query_err)?
     .unwrap_or(false);
     let can_create_db: bool = sqlx::query_scalar(
         "SELECT has_database_privilege(current_user, current_database(), 'CREATE')",
     )
-    .fetch_one(pool)
+    .fetch_one(pool.get())
     .await
     .map_err(query_err)?;
 
@@ -264,7 +265,7 @@ pub(crate) async fn inspect_publication(
 /// do. The caller is responsible for having checked privilege (a denied grant
 /// surfaces here as a [`SourceError::Setup`]).
 pub(crate) async fn apply_publication(
-    pool: &PgPool,
+    pool: &SqlPool,
     name: &str,
     missing: &[QualifiedTable],
     reroute: bool,
@@ -275,7 +276,7 @@ pub(crate) async fn apply_publication(
     let exists: bool =
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_publication WHERE pubname = $1)")
             .bind(name)
-            .fetch_one(pool)
+            .fetch_one(pool.get())
             .await
             .map_err(query_err)?;
     let setup = |e: sqlx::Error| {
@@ -284,7 +285,7 @@ pub(crate) async fn apply_publication(
             if exists { "alter" } else { "create" },
         ))
     };
-    let mut tx = pool.begin().await.map_err(setup)?;
+    let mut tx = pool.get().begin().await.map_err(setup)?;
     // The SQL is assembled from `nutype`-validated, double-quoted identifiers
     // (no user free-text reaches it), so it is safe to run as a dynamic string.
     for statement in publication_sql(exists, name, missing, reroute) {

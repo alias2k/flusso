@@ -46,10 +46,8 @@ updates:
       # the release process owns (release-groups.toml, three release groups). Dependabot
       # already skips path and renamed dependencies; this keeps it that way.
       - dependency-name: flusso-*
-    # reqwest stays on 0.12 for now (root Cargo.toml); issue #218 moves it to 0.13,
-    # so a 0.13 PR is left proposable rather than ignored.
 
-  # The npm workspace at the root: one lockfile for the designer frontend and the
+  # The npm workspace at the root: one lockfile for the two frontends and the
   # shared UI package (packages/ui).
   - package-ecosystem: npm
     directory: /
@@ -75,6 +73,10 @@ updates:
       - dependency-name: "@eslint/js"
         update-types:
           - version-update:semver-major
+      # typescript-eslint supports TypeScript up to 6.0.
+      - dependency-name: typescript
+        versions:
+          - ">=6.1.0"
 
   - package-ecosystem: github-actions
     directory: /

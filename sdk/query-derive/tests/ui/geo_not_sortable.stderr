@@ -18,5 +18,7 @@ error[E0277]: the trait bound `Geo: Sortable` is not satisfied
 note: required by a bound in `SortBuilder::by`
   --> $WORKSPACE/sdk/query/src/handles/sort.rs
    |
+   | impl SortBuilder {
+...
    |     pub fn by<H: Sortable>(mut self, handle: H, dir: impl Into<MaybeOrderBy>) -> Self {
    |                  ^^^^^^^^ required by this bound in `SortBuilder::by`

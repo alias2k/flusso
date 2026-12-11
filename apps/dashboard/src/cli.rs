@@ -97,7 +97,6 @@ enum RunError {
 
 /// Runs the binary with the process's arguments until a stop signal, and
 /// says how it ended.
-#[must_use]
 pub fn main() -> ExitCode {
     let args = Args::read();
     tracing_subscriber::fmt()

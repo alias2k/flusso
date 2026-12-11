@@ -277,7 +277,7 @@ jobs:
       - name: Restore the boundary test's results
         if: matrix.part.id == 'boundary'
         id: boundary-cache
-        uses: actions/cache/restore@v5
+        uses: actions/cache/restore@v6
         with:
           path: target/tests/flusso-boundary/cache
           key: ${{ env.BOUNDARY_CACHE }}-${{ hashFiles('sdk/query-derive/src/**', 'sdk/query-derive/Cargo.toml', 'sdk/query-derive/tests/fixtures/**', 'sdk/query-derive/tests/boundary.rs', 'sdk/query/src/**', 'sdk/query/Cargo.toml', 'libs/0-kernel/src/**', 'libs/0-kernel/Cargo.toml', 'libs/0-kernel/derive/src/**', 'libs/0-kernel/derive/Cargo.toml', 'libs/1-config/src/**', 'libs/1-config/Cargo.toml', 'Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
@@ -314,7 +314,7 @@ jobs:
 
       - name: Save the boundary test's results
         if: matrix.part.id == 'boundary' && github.ref == 'refs/heads/main' && steps.boundary-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v5
+        uses: actions/cache/save@v6
         with:
           path: target/tests/flusso-boundary/cache
           key: ${{ steps.boundary-cache.outputs.cache-primary-key }}
@@ -507,7 +507,7 @@ jobs:
         if: steps.change.outputs.run != 'false'
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: nightly-2026-07-22
+          toolchain: nightly-2026-12-09
 
       - name: Install cargo-fuzz
         if: steps.change.outputs.run != 'false'
@@ -536,7 +536,7 @@ jobs:
       - name: Fuzz pgoutput decoder (60s)
         if: steps.change.outputs.run != 'false'
         working-directory: libs/2-adapters/source-postgres
-        run: cargo +nightly-2026-07-22 fuzz run pgoutput_decode --target x86_64-unknown-linux-gnu -- -max_total_time=60
+        run: cargo +nightly-2026-12-09 fuzz run pgoutput_decode --target x86_64-unknown-linux-gnu -- -max_total_time=60
 
       - name: Upload crash artifacts
         if: failure()
@@ -609,7 +609,7 @@ jobs:
         if: steps.change.outputs.run != 'false'
         uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 26
           cache: npm
           cache-dependency-path: package-lock.json
 
@@ -686,7 +686,7 @@ jobs:
         if: steps.change.outputs.run != 'false'
         uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 26
           cache: npm
           cache-dependency-path: package-lock.json
 

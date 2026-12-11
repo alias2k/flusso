@@ -32,6 +32,8 @@ Every secret-valued option also has an **override variable**, so one file runs u
 3. The literal in the file.
 4. Otherwise, an error for anything required.
 
+**`PGHOSTADDR` must be unset**, or be the connection URL's host. Otherwise flusso refuses to connect: see [PGHOSTADDR](source-postgres.md#pghostaddr).
+
 ## CLI flags
 
 Every flag but `check --fix` and `reattach`'s `--sink` and `--accept-gap` reads a `FLUSSO_*` variable. **The flag wins** when both are set. `flusso <cmd> --help` shows each flag's variable.

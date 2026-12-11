@@ -236,7 +236,29 @@ fn page(folder: &Path) -> Router {
         .nest_service("/assets", hashed)
         .fallback_service(ServeDir::new(folder).fallback(ServeFile::new(folder.join("index.html"))))
         .layer(map_response(revalidated))
+        .layer(map_response(keep_status))
         .layer(CompressionLayer::new())
+        .layer(map_response(restore_status))
+}
+
+/// The status the files answered with, before compression.
+#[derive(Clone, Copy, Debug)]
+struct FileStatus(StatusCode);
+
+async fn keep_status(mut response: Response) -> Response {
+    let status = FileStatus(response.status());
+    response.extensions_mut().insert(status);
+    response
+}
+
+/// A browser that refuses every encoding, the plain one included, gets the
+/// file as it is: `CompressionLayer` sends it unchanged but as a `406`, which
+/// would be cached for good and hide a missing file's `404`.
+async fn restore_status(mut response: Response) -> Response {
+    if let Some(FileStatus(status)) = response.extensions_mut().remove() {
+        *response.status_mut() = status;
+    }
+    response
 }
 
 /// A hashed file never changes under its name. Only a file found is marked:

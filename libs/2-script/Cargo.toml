@@ -6,7 +6,6 @@ license.workspace = true
 repository.workspace = true
 description = "Script fields for flusso: typed computed fields, written in Rhai, run over each built document."
 authors.workspace = true
-homepage.workspace = true
 keywords.workspace = true
 categories = ["database"]
 readme.workspace = true

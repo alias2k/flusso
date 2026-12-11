@@ -6,7 +6,6 @@ license.workspace = true
 repository.workspace = true
 description = "Queue abstraction for the flusso change-processing pipeline."
 authors.workspace = true
-homepage.workspace = true
 keywords.workspace = true
 categories = ["database"]
 readme.workspace = true

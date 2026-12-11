@@ -2722,7 +2722,7 @@ pub fn review_project(config_path: &Path, request: SaveRequest) -> Result<Review
 fn stale_config(paths: &Paths, request: &SaveRequest, stale: StaleFile) -> OpDiff {
     let current = std::fs::read_to_string(&paths.config).unwrap_or_default();
     let next = keep::config_toml(
-        Some(current.as_str()).filter(|_| paths.config.is_file()),
+        paths.config.is_file().then_some(current.as_str()),
         &request.config,
         request.identity.as_ref(),
     )

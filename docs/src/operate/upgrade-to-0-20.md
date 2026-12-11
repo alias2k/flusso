@@ -1,10 +1,21 @@
 # Upgrade to 0.20
 
-0.20 makes `/status` say of each index what its sink found of it. Each change below links to its section.
+0.20 makes `/status` say what each sink found of each index, and updates every dependency. Each change below links to its section.
 
 **Check before upgrading**
 
 - **Index states in `/status` say what each sink found** (breaking for tooling that reads them): four new states, `unseeded`, `live_only`, `detached` and `disabled`; `pending` only while the sink hasn't said; and a sink's phase follows them in two more cases: [Index states say what each sink found](#index-states-say-what-each-sink-found).
+- **`PGHOSTADDR` naming another address than the connection URL's host is refused** (breaking for whoever sets it): `run` doesn't start and `check` fails: [PGHOSTADDR is refused](#pghostaddr-is-refused).
+- **Script time zones follow IANA 2026f**: Cuba's offset changes from 2026-11-01 on, and some Brazilian zones' in 1965 and 1966; values already indexed stay as they are: [Time zones follow IANA 2026f](#time-zones-follow-iana-2026f).
+- **The image is on Debian 13**, which matters to an image built on top of one: [The image is on Debian 13](#the-image-is-on-debian-13).
+
+**Running flusso**
+
+- **A `json` value holding the key `$serde_json::private::RawValue` is indexed as written**; some used to crash flusso or stall their index: [A JSON key that crashed flusso](#a-json-key-that-crashed-flusso).
+
+**Code that embeds the crates**
+
+- **`flusso-query`'s `diesel-async` feature needs diesel-async 0.10** and diesel 2.4 (breaking), `flusso-script`'s `Zone::Named` holds jiff 1's `TimeZone` (breaking), and the crates need newer `serde_json`, `rustls` and `webpki-root-certs`: [Dependencies of the crates](#dependencies-of-the-crates).
 
 ## Index states say what each sink found
 
@@ -35,6 +46,67 @@ The same change is in 0.19 from 0.19.4 on; this section applies when you come fr
 - Don't wait for `seeded` on a `backfill = false` sink: wait for `live_only`.
 - Don't look for a disabled index under a sink.
 - Read a `pending` index together with its lane's `health` and `reason` ([lane health](../reference/http.md#lane-health)).
+
+## PGHOSTADDR is refused
+
+**What changed.** With the environment variable `PGHOSTADDR` set to an IP address that isn't the connection URL's host, `flusso run` doesn't start and `flusso check` fails, naming the variable. Earlier releases ignored it. The library flusso queries Postgres with now follows it over the URL, while the replication stream doesn't read it, so flusso could have read two different servers. The exact rule: [PGHOSTADDR](../reference/source-postgres.md#pghostaddr).
+
+**Who is affected.** Whoever runs flusso with `PGHOSTADDR` in its environment, for example one shared with `psql` or another libpq program.
+
+**What to do.** Unset it for flusso. To connect to that address, make it the host in `connection_url`.
+
+```sh
+env -u PGHOSTADDR flusso run
+```
+
+## Time zones follow IANA 2026f
+
+**What changed.** The [zone database](../author/scripts/dates.md#the-rules) built into flusso moves from IANA release 2026e to 2026f. `in_zone` and `at_zone` in a [script field](../reference/scripts.md) give other results in 23 zones:
+
+| Zones | When | Before | 0.20 |
+| --- | --- | --- | --- |
+| Cuba (`America/Havana`, `Cuba`) | from 2026-11-01 to 2027-03-14 | `-05` | `-04` |
+| Brazil's | the night of 1965-03-31 | daylight time ends at 00:00 | it ends at 24:00 |
+| Brazil's | the night of 1966-03-01 | daylight time ends at 00:00 | it ends at 01:00 |
+
+**Who is affected.** Indexes with a script that converts to or from one of these zones, on values in those periods.
+
+**What to do.** Nothing for new values. One already indexed keeps the old result until its row changes; to correct them all, [reindex](reindex.md).
+
+## The image is on Debian 13
+
+**What changed.** `alias2k/flusso` is built on Debian 13 (trixie) instead of 12 (bookworm).
+
+**Who is affected.** An image built `FROM alias2k/flusso` that installs packages or copies in a program. One that only adds a lock or a config isn't.
+
+**What to do.** Rebuild it, with package names and package sources that exist in Debian 13.
+
+## A JSON key that crashed flusso
+
+**What was wrong.** flusso read an object whose first key is `$serde_json::private::RawValue` as something its JSON library had written, in any column whose value it reads as JSON:
+
+| Under that key | Earlier releases | 0.20 |
+| --- | --- | --- |
+| text holding JSON, `"[1,2]"` | indexed as `[1,2]` | indexed as written |
+| other text, a number, or a second key beside it | the document couldn't be built, so its index stalled | indexed as written |
+| text holding JSON with that key again, about 400 times over | flusso crashed | indexed as written |
+
+**What to do.** Nothing: a stalled index goes on after the upgrade. A document indexed wrong is corrected when its row changes, or by a [reindex](reindex.md).
+
+## Dependencies of the crates
+
+Versions a crate built against flusso's has to accept:
+
+| Package | Earlier releases | 0.20 | Where it shows |
+| --- | --- | --- | --- |
+| `diesel-async` (breaking) | 0.9 | 0.10 | `flusso-query`'s `diesel-async` feature: [`position::diesel_async::current`](../query/read-your-writes.md#reading-the-position) takes its connection |
+| `diesel` with `diesel-async` | 2.3 | 2.4 | the version diesel-async 0.10 takes |
+| `jiff` (breaking) | 0.2 | 1.1 | `flusso-script`'s public `Zone::Named` |
+| `serde_json` | 1 | 1.0.157 | every crate that reads JSON; it fixes RUSTSEC-2026-0650 |
+| `rustls` | 0.23 | 0.23.46 | TLS connections; it fixes RUSTSEC-2026-0285 and RUSTSEC-2026-0349 |
+| `webpki-root-certs` | 1 | 1.0.10 | the bundled root certificates, without those RUSTSEC-2026-0383 distrusts |
+
+**What to do.** Move your own `diesel`, `diesel-async` and `jiff` to these versions with flusso's crates. For the other three, `cargo update -p <package>` is enough when a lock holds an older one.
 
 ## Related
 

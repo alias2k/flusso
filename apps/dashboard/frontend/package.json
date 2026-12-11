@@ -13,18 +13,18 @@
   },
   "dependencies": {
     "@flusso/ui": "*",
-    "lucide-react": "^1.70.0",
+    "lucide-react": "^1.89.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "uplot": "1.6.32"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.5",
-    "@types/react": "^19.3.0",
+    "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.2.1",
     "tailwindcss": "^4.3.1",
     "typescript": "^6.0.3",
-    "vite": "^8.3.6"
+    "vite": "^8.4.2"
   }
 }

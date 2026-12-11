@@ -6,7 +6,6 @@ license.workspace = true
 repository.workspace = true
 description = "Derive macro for flusso adapter configuration: #[derive(AdapterConfig)] declares an adapter's options, schema, and examples once."
 authors.workspace = true
-homepage.workspace = true
 keywords.workspace = true
 categories = ["development-tools::procedural-macro-helpers"]
 readme = "README.md"
@@ -19,7 +18,7 @@ proc-macro = true
 workspace = true
 
 [dependencies]
-syn = { version = "2", features = ["full", "extra-traits"] }
+syn = { version = "3", features = ["full", "extra-traits"] }
 quote = "1"
 proc-macro2 = "1"
 

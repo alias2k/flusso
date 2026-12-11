@@ -8,25 +8,29 @@ error[E0277]: `{float}` is not a valid value for a `flusso_query::kind::Integer`
    |
    = help: the trait `FlussoValue<flusso_query::kind::Integer>` is not implemented for `{float}`
    = note: use a built-in leaf type, or a type with `#[derive(FlussoValue)]` of the matching kind
-   = help: the following other types implement trait `FlussoValue<K>`:
-             `f32` implements `FlussoValue<flusso_query::kind::Double>`
-             `f32` implements `FlussoValue<flusso_query::kind::Float>`
-             `f64` implements `FlussoValue<flusso_query::kind::Double>`
-             `i16` implements `FlussoValue<flusso_query::kind::Decimal>`
-             `i16` implements `FlussoValue<flusso_query::kind::Double>`
-             `i16` implements `FlussoValue<flusso_query::kind::Float>`
-             `i16` implements `FlussoValue<flusso_query::kind::Integer>`
-             `i16` implements `FlussoValue<flusso_query::kind::Long>`
-           and $N others
+help: the following other types implement trait `FlussoValue<K>`
+  --> $WORKSPACE/sdk/query/src/handles/mod.rs
+   |
+   |     ($kind:path: $($ty:ty),+ $(,)?) => { $(impl FlussoValue<$kind> for $ty {})+ };
+   |                                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |                                            |
+   |                                            `i16`
+   |                                            `i32`
+   |                                            `i8`
+...
+   | number_values!(kind::Integer: i8, i16, i32);
+   | ------------------------------------------- in this macro invocation
 note: required by a bound in `RuleNumber::<K, P>::lt`
   --> $WORKSPACE/sdk/query/src/rules/handles.rs
    |
    |         pub fn lt(&self, value: impl FlussoValue<$kind>) -> Condition {
    |                                      ^^^^^^^^^^^^^^^^^^ required by this bound in `RuleNumber::<K, P>::lt`
 ...
+   | impl<K: RuleNumberKind, P: Presence> RuleNumber<K, P> {
+...
    |     ordered!(K);
    |     ----------- in this macro invocation
-   = note: this error originates in the macro `ordered` (in Nightly builds, run with -Z macro-backtrace for more info)
+   = note: this error originates in the macro `number_values` which comes from the expansion of the macro `ordered` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 error[E0277]: `{integer}` is not a valid value for a `flusso_query::kind::Date` field
   --> tests/ui/rule_value_of_another_kind.rs:15:30
@@ -53,6 +57,8 @@ note: required by a bound in `RuleDate::<P>::lt`
    |
    |         pub fn lt(&self, value: impl FlussoValue<$kind>) -> Condition {
    |                                      ^^^^^^^^^^^^^^^^^^ required by this bound in `RuleDate::<P>::lt`
+...
+   | impl<P: Presence> RuleDate<P> {
 ...
    |     ordered!(kind::Date);
    |     -------------------- in this macro invocation
@@ -84,6 +90,7 @@ note: required by a bound in `RuleKeyword::<P>::eq`
    |         pub fn eq(&self, value: impl FlussoValue<$kind>) -> Condition {
    |                                      ^^^^^^^^^^^^^^^^^^ required by this bound in `RuleKeyword::<P>::eq`
 ...
+   | impl<P: Presence> RuleKeyword<P> {
    |     exact!(kind::Keyword);
    |     --------------------- in this macro invocation
    = note: this error originates in the macro `exact` (in Nightly builds, run with -Z macro-backtrace for more info)
@@ -98,23 +105,24 @@ error[E0277]: `&str` is not a valid value for a `flusso_query::kind::Bool` field
    |
    = help: the trait `FlussoValue<flusso_query::kind::Bool>` is not implemented for `&str`
    = note: use a built-in leaf type, or a type with `#[derive(FlussoValue)]` of the matching kind
-help: the following other types implement trait `FlussoValue<K>`
+help: `&str` implements trait `FlussoValue<K>`
   --> $WORKSPACE/sdk/query/src/handles/mod.rs
    |
    | impl FlussoValue<kind::Keyword> for &str {}
-   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `&str` implements `FlussoValue<flusso_query::kind::Keyword>`
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `FlussoValue<flusso_query::kind::Keyword>`
 ...
    | impl FlussoValue<kind::Text> for &str {}
-   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `&str` implements `FlussoValue<flusso_query::kind::Text>`
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `FlussoValue<flusso_query::kind::Text>`
 ...
    | impl FlussoValue<kind::Date> for &str {}
-   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `&str` implements `FlussoValue<flusso_query::kind::Date>`
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `FlussoValue<flusso_query::kind::Date>`
 note: required by a bound in `RuleBool::<P>::eq`
   --> $WORKSPACE/sdk/query/src/rules/handles.rs
    |
    |         pub fn eq(&self, value: impl FlussoValue<$kind>) -> Condition {
    |                                      ^^^^^^^^^^^^^^^^^^ required by this bound in `RuleBool::<P>::eq`
 ...
+   | impl<P: Presence> RuleBool<P> {
    |     exact!(kind::Bool);
    |     ------------------ in this macro invocation
    = note: this error originates in the macro `exact` (in Nightly builds, run with -Z macro-backtrace for more info)

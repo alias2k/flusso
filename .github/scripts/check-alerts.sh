@@ -6,8 +6,8 @@
 # The two rule copies are kept equal by test_alert_rule_copies.py.
 set -euo pipefail
 
-PROMETHEUS=prom/prometheus:v3.5.0
-HELM=alpine/helm:3.16.4
+PROMETHEUS=prom/prometheus:v3.16.0
+HELM=alpine/helm:4.3.3
 P="$PWD/dev/prometheus"
 CHART="$PWD/deploy/helm/flusso"
 DASHBOARD_CHART="$PWD/deploy/helm/flusso-dashboard"

@@ -21,11 +21,11 @@ help: the trait `FlussoValueMeta` is not implemented for `Translation`
              f64
            and $N others
 
-error[E0599]: no associated item named `__flusso_check` found for struct `Translation` in the current scope
+error[E0599]: no associated function or constant named `__flusso_check` found for struct `Translation` in the current scope
   --> tests/ui/fragment_map_hand_impl.rs:23:11
    |
 11 | struct Translation {
-   | ------------------ associated item `__flusso_check` not found for this struct
+   | ------------------ associated function or constant `__flusso_check` not found for this struct
 ...
 23 |     name: Translation,
-   |           ^^^^^^^^^^^ associated item not found in `Translation`
+   |           ^^^^^^^^^^^ associated function or constant not found in `Translation`

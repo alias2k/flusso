@@ -241,7 +241,7 @@ impl Sink for Probe {
                 .is_some_and(|rng| rng.lock().unwrap().below(8) == 0)
             && self
                 .random_failures
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
                     left.checked_sub(1)
                 })
                 .is_ok());

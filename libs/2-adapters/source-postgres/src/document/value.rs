@@ -12,7 +12,7 @@ use std::str::FromStr;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use kernel::{
     Aggregate, AggregateOp, BigDecimal, Column, Field, FieldSource, FlussoType, GenericValue,
-    Relation,
+    PlainJson, Relation,
 };
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -24,6 +24,8 @@ use sqlx::postgres::{PgRow, PgValueFormat};
 use sqlx::{Column as _, Row, TypeInfo, ValueRef as _};
 use uuid::Uuid;
 
+mod private_keys;
+
 /// The SQL that selects `expr`, a key of base type `base_name`
 /// (`pg_type.typname`), as [`decode_key`] reads it under `alias`: its
 /// [`key_text`](crate::text_value::key_text), beside the value itself, which
@@ -34,9 +36,10 @@ use uuid::Uuid;
 /// (`PgDocumentBuilder::key_type`), so the statement's result types follow
 /// from its text alone. Postgres refuses to run a prepared statement whose
 /// result type changed under it ("cached plan must not change result type"),
-/// and sqlx keeps one per text on each pooled connection: without the cast, a
-/// key column that changed type (`int` → `bigint`) would fail every lookup
-/// on every connection that ran it before, with the same text after.
+/// and PgBouncer in transaction mode keeps one per text for every client, past
+/// sqlx's own second try: without the cast, a key column that changed type
+/// (`int` → `bigint`) would fail every lookup through it, with the same text
+/// after.
 pub(crate) fn key_select(expr: &str, alias: &str, key_type: &str, base_name: &str) -> String {
     format!(
         "{} AS \"{alias}\", {expr}::{key_type} AS \"{alias}{TYPED}\"",
@@ -211,8 +214,26 @@ impl DocumentPlan {
 /// An array column element that is not a scalar fails the document
 /// ([`coerce_array`]), since its field cannot hold it; a document that doesn't
 /// parse, or nests deeper than `serde_json`'s 128 levels, is `Malformed`, and
-/// that wins over a failure, as when the whole document was parsed first.
+/// that wins over a failure, as when the whole document was parsed first. A
+/// document `serde_json` refuses only for a key it sets apart for itself is
+/// read as any other ([`private_keys`]).
 pub(crate) fn coerce_document(
+    json: &[u8],
+    fields: &[Field],
+    plan: &DocumentPlan,
+) -> Result<GenericValue, DocumentError> {
+    let read = coerce_text(json, fields, plan);
+    if !matches!(read, Err(DocumentError::Malformed(_))) {
+        return read;
+    }
+    match private_keys::disguise(json) {
+        Some(disguised) => coerce_text(&disguised, fields, plan).map(private_keys::reveal),
+        None => read,
+    }
+}
+
+/// [`coerce_document`], on text holding no key `serde_json` sets apart.
+fn coerce_text(
     json: &[u8],
     fields: &[Field],
     plan: &DocumentPlan,
@@ -513,7 +534,7 @@ impl<'de> DeserializeSeed<'de> for FieldSeed<'_> {
                 Ok(failed_as_null(read, &at, failures))
             }
             FieldSource::Column(column) if column.array => {
-                let json = serde_json::Value::deserialize(deserializer)?;
+                let PlainJson(json) = PlainJson::deserialize(deserializer)?;
                 Ok(failed_as_null(
                     coerce_array(json, column, &at),
                     &at,
@@ -625,10 +646,7 @@ fn scalar<'de, D: Deserializer<'de>>(
         FlussoType::Map { values } if **values == FlussoType::Decimal => {
             deserializer.deserialize_any(DecimalMap { at: *at })
         }
-        _ => Ok(coerce_scalar(
-            serde_json::Value::deserialize(deserializer)?,
-            ty,
-        )),
+        _ => Ok(coerce_scalar(PlainJson::deserialize(deserializer)?.0, ty)),
     }
 }
 
@@ -661,17 +679,15 @@ fn aggregated<'de, D: Deserializer<'de>>(
             let raw = <&RawValue>::deserialize(deserializer)?;
             raw_ids(raw.get(), at, element).map_err(D::Error::custom)
         }
-        AggregateOp::Ids { element_type } => {
-            Ok(match serde_json::Value::deserialize(deserializer)? {
-                serde_json::Value::Array(items) => GenericValue::Array(
-                    items
-                        .into_iter()
-                        .map(|item| coerce_scalar(item, element_type))
-                        .collect(),
-                ),
-                other => json_to_generic(other),
-            })
-        }
+        AggregateOp::Ids { element_type } => Ok(match PlainJson::deserialize(deserializer)?.0 {
+            serde_json::Value::Array(items) => GenericValue::Array(
+                items
+                    .into_iter()
+                    .map(|item| coerce_scalar(item, element_type))
+                    .collect(),
+            ),
+            other => json_to_generic(other),
+        }),
     }
 }
 
