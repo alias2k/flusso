@@ -17,7 +17,7 @@ All three of `name`, `schema`, and `enabled` are required.
 `on_error` decides what one bad **document** does. It covers two failures:
 
 - **An item-level rejection.** The destination took the write but refused one document: a mapping conflict, a value it can't index, an [id OpenSearch refuses](sink-opensearch.md#document-ids).
-- **A document that fails to build.** A [script failed on it](scripts.md#failures), or an [`array: true`](field-types.md#array) column met an object element.
+- **A document that fails to build.** One of its fields can't be built from its row: see [Documents that fail to build](#documents-that-fail-to-build).
 
 | Value | What happens to the document | What happens to its index |
 | --- | --- | --- |
@@ -25,6 +25,19 @@ All three of `name`, `schema`, and `enabled` are required.
 | `"skip"` | A rejected document is **quarantined**: logged, counted in `flusso.documents.quarantined`, shown in `/status` as `documents_quarantined`. A document that fails to build keeps its previous indexed version (none on a first backfill). It doesn't land until its source row changes again. | Keeps going: the rest of the batch is applied and acknowledged, and the slot moves past the bad document. |
 
 The top-level `on_error` is the default for every index; an `[[index]]` entry's `on_error` overrides it. In a write holding several indexes, each is decided by its own policy: a `stop` rejection parks only its own lane, the others land, and a `skip` index's rejections are quarantined. The policy is operational, not part of the document shape, so changing it never triggers a reindex. The runbook is [Handle rejected documents](../operate/rejected-documents.md).
+
+### Documents that fail to build
+
+A document fails to build when one of its fields:
+
+- **has a [script that fails](scripts.md#failures)** on it;
+- **is an [`array: true`](field-types.md#array) column** holding an object or an array as an element;
+- **holds JSON flusso can't read**, most often in a `json` or `map` field:
+  - **Nested too deep.** flusso reads at most 127 levels of objects and arrays in a whole document. The document itself is the first, so a `json` field at the root can hold 126.
+  - **A number past a `double`'s range** (about ±1.8 × 10^308), unless the field is a `decimal`.
+  - **Half of a surrogate pair**, like `"\ud800"`, which Postgres's `json` type accepts.
+
+The failure names the index, the document's id and the field.
 
 ### A refused lane's fresh build
 
@@ -43,11 +56,12 @@ A lane waiting for its fresh build shows `refused`, with `next_probe` at the end
 
 ### What never reaches on_error
 
-Failures that aren't the document's fault are handled the same way under either policy, and nothing is quarantined:
+Every other failure is handled the same way under either policy, and no document is left out:
 
 | Failure | Example | What happens |
 | --- | --- | --- |
 | The index refuses writes for now | a [write block](sink-opensearch.md#write-blocks), a closed index, a role without write permission on that index | The lane parks as `blocked` and is probed with the same backoff; it resumes once the refusal is lifted. |
+| Postgres refuses to build a document | an integer overflow in an [aggregate](aggregates.md) | The change is retried after a wait, and fails again until the row or the schema is fixed. With two or more indexes only its index waits ([A failing index](config-toml.md#a-failing-index)). |
 | The index's target is gone | its generation [deleted while flusso runs](sink-opensearch.md#seeding) | That index alone is staged again and backfilled; the other indexes keep being written. |
 | The destination is busy | HTTP 429 or 503, including the flood-stage disk block | [Resent](sink-opensearch.md#retries); a write that runs out of retries fails like the row below. |
 | The destination fails the whole write | unreachable, credentials refused, the whole request refused | The sink's run stops and restarts with backoff; the batch is redelivered. Every index on that sink waits. |

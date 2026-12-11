@@ -24,9 +24,9 @@ pub enum EngineError {
     #[error(transparent)]
     Stream(#[from] stream::QueueError),
 
-    /// A document could not be built (a script failed on it, or an `array:
-    /// true` column held an object) and the failure
-    /// policy for its index is [`Stop`](crate::FailurePolicy::Stop).
+    /// A document could not be built (a script failed on it, its row holds
+    /// JSON that can't be read, or an `array: true` column held an object)
+    /// and the failure policy for its index is [`Stop`](crate::FailurePolicy::Stop).
     #[error(
         "document `{id}` in index `{index}` could not be built: {failure}\n\
          stopping; the change is retried after a restart. \
