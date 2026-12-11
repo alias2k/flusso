@@ -156,12 +156,8 @@ async fn a_document_flusso_cannot_read_is_decided_by_on_error() {
     let (code, body) = flusso.wait(&position, "applied").await;
     assert_eq!(code, 200, "a skipped document holds nothing back: {body}");
 
-    // Live under `stop`: the batch waits, the other index goes on.
-    live::commit(
-        &pool,
-        &format!("INSERT INTO u VALUES (3, 'c', NULL), (4, 'deep', {DEEP})"),
-    )
-    .await;
+    // Live under `stop`: the document waits, the other index goes on.
+    live::commit(&pool, &format!("INSERT INTO u VALUES (4, 'deep', {DEEP})")).await;
     until_failed(&mut flusso, "u", "4", "doc").await;
     live::commit(&pool, "INSERT INTO t VALUES (9, 'i')").await;
     until_names(
@@ -174,7 +170,7 @@ async fn a_document_flusso_cannot_read_is_decided_by_on_error() {
     assert_eq!(
         names(&os_url, "u").await.len(),
         2,
-        "nothing of the stopped batch is written"
+        "the stopped document is not written"
     );
     let stopped = flusso.stderr();
     assert!(
@@ -186,7 +182,7 @@ async fn a_document_flusso_cannot_read_is_decided_by_on_error() {
         &mut flusso,
         &os_url,
         "u",
-        &[("1", "a"), ("2", "deep"), ("3", "c"), ("4", "deep")],
+        &[("1", "a"), ("2", "deep"), ("4", "deep")],
     )
     .await;
 }

@@ -155,7 +155,7 @@ impl Malformed {
         let error = error.to_string();
         let hint = if error.starts_with("recursion limit exceeded") {
             format!(
-                "; flusso reads at most {} levels of nesting",
+                "; flusso reads a whole document of at most {} levels of nesting",
                 DEPTH_LIMIT - 1
             )
         } else {
@@ -1104,7 +1104,10 @@ fn single(raw: &str, at: &At<'_>) -> Result<GenericValue, String> {
         Some(b'-' | b'0'..=b'9') => {
             let wide: f64 = raw.parse().map_err(|error| format!("{error}"))?;
             if wide.is_infinite() {
-                return Err(format!("number out of range: {raw}"));
+                return Err(format!(
+                    "number out of range: {} characters long",
+                    raw.len()
+                ));
             }
             #[allow(clippy::cast_possible_truncation)]
             if (10..=17).contains(&significant_digits(raw)) {
