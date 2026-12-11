@@ -1571,9 +1571,9 @@ pub struct StatusSnapshot {
     pub errors: u64,
     /// The most recent engine error.
     pub last_error: Option<String>,
-    /// Per index, the documents that failed to build (a script failed, or an
-    /// `array: true` column held an object), under either policy. Only indexes
-    /// with a failure appear.
+    /// Per index, the documents that failed to build (a script failed, a row holds
+    /// JSON that can't be read, or an `array: true` column held an object),
+    /// under either policy. Only indexes with a failure appear.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub script_failures: BTreeMap<String, ScriptFailures>,
     /// What holds the replication slot back the most: the lane with the

@@ -442,7 +442,7 @@ fn build(doc: &str, fields: &[Field]) -> Result<GenericValue, BuildFailure> {
     match coerce_document(doc.as_bytes(), fields, &DocumentPlan::new(fields)) {
         Ok(body) => Ok(body),
         Err(DocumentError::Failed(failure)) => Err(failure),
-        Err(DocumentError::Malformed(error)) => panic!("malformed {doc}: {error}"),
+        Err(DocumentError::Malformed(error)) => panic!("malformed {doc}: {error:?}"),
     }
 }
 
@@ -713,6 +713,97 @@ fn a_decimal_nested_past_the_depth_limit_fails_the_read() {
             "{key} at {} levels fails the read",
             fits + 1
         );
+    }
+}
+
+/// A document whose JSON can't be read names the deepest field the read got
+/// to.
+// Regression: #600.
+#[test]
+fn an_unreadable_document_names_the_deepest_field_the_read_got_to() {
+    let in_source = |name: &str, source: FieldSource| Field {
+        source,
+        ..column_field(name, FlussoType::Json)
+    };
+    let inner = in_source(
+        "inner",
+        FieldSource::Group(vec![
+            column_field("doc", FlussoType::Json),
+            column_field("price", FlussoType::Decimal),
+        ]),
+    );
+    let lines = in_source(
+        "lines",
+        FieldSource::Relation(Relation::Join(kernel::Join {
+            table: kernel::TableName::try_new("lines").unwrap(),
+            kind: kernel::JoinKind::HasMany {
+                foreign_key: ColumnName::try_new("order_id").unwrap(),
+            },
+            primary_key: ColumnName::try_new("id").unwrap(),
+            nullable: false,
+            filters: None,
+            order_by: None,
+            limit: None,
+            fields: vec![inner],
+            indexed: true,
+            on: Vec::new(),
+        })),
+    );
+    let fields = [column_field("name", FlussoType::Keyword), lines];
+    let plan = DocumentPlan::new(&fields);
+    let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+
+    for (doc, expected) in [
+        (
+            format!(r#"{{"lines": [{{}}, {{"inner": {{"doc": {deep}}}}}]}}"#),
+            "lines[1].inner.doc",
+        ),
+        (
+            format!(r#"{{"lines": [{{"inner": {{"price": {deep}}}}}]}}"#),
+            "lines[0].inner.price",
+        ),
+        (
+            r#"{"lines": [{"inner": {"doc": 1} x}]}"#.to_owned(),
+            "lines",
+        ),
+        (r#"{"name": "\ud800"}"#.to_owned(), "name"),
+    ] {
+        match coerce_document(doc.as_bytes(), &fields, &plan) {
+            Err(DocumentError::Malformed(malformed)) => {
+                let failure = malformed.failure().unwrap();
+                assert_eq!(failure.field, expected, "{failure}");
+                assert_eq!(
+                    failure.message.contains("127 levels of nesting"),
+                    doc.contains(&deep),
+                    "{failure}"
+                );
+            }
+            other => panic!("{doc}: {other:?}"),
+        }
+    }
+}
+
+/// JSON broken outside every field's value is no document's failure: the query
+/// did not return what it was written to.
+#[test]
+fn json_broken_outside_every_field_is_a_query_error() {
+    let fields = [column_field("name", FlussoType::Keyword)];
+    let plan = DocumentPlan::new(&fields);
+    for doc in [
+        "",
+        "x",
+        "\0\0\0\u{1}",
+        r#"{"na"#,
+        r#"{"name": "a""#,
+        r#"{"name": "a"} x"#,
+    ] {
+        match coerce_document(doc.as_bytes(), &fields, &plan) {
+            Err(DocumentError::Malformed(malformed)) => assert!(
+                matches!(malformed.failure(), Err(SourceError::Query(_))),
+                "{doc}"
+            ),
+            other => panic!("{doc}: {other:?}"),
+        }
     }
 }
 

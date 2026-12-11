@@ -2759,7 +2759,13 @@ is the one concrete piece.
   before anything in the batch is published (the change is retried after the restart), `Skip` reports
   `Observer::on_document_failed` and publishes nothing for that id, so every sink keeps its indexed
   version and the position still advances. Guards: `skip_policy_leaves_a_failed_document_out_and_keeps_going`,
-  `stop_policy_fails_the_ingest_engine_on_a_failed_document`.
+  `stop_policy_fails_the_ingest_engine_on_a_failed_document`. **JSON flusso can't read is
+  one too (issue #600)**: past 127 levels, a lone surrogate, a number past `f64`
+  (`value.rs`'s `Malformed`, named by the deepest field the read got to). JSON broken outside every
+  field's value is the query's doing and stays a query error, as does everything Postgres refuses.
+  Guards: `integration`'s `a_row_holding_json_flusso_cannot_read_fails_its_own_document_alone`,
+  `value::tests`' `an_unreadable_document_names_the_deepest_field_the_read_got_to` and
+  `json_broken_outside_every_field_is_a_query_error`, `flusso-cli`'s `unreadable_documents` e2e.
 - **A staging reports what it found of every index, and `Status` shows only that (issue #574).**
   `Observer::on_sink_started(sink, &SinkStaging)` carries one `engine::IndexStaging` per index of the
   sink (`libs/2-engine/src/staging.rs`: `Seeded`, `Backfilling` (asked now or still outstanding),
@@ -3593,7 +3599,7 @@ pass (a schema-guided `DeserializeSeed`: `Level`/`FieldSeed`/`Joined`, no interm
 through a per-index `DocumentPlan` the builder builds once (the first field declared under each name:
 a key resolves in one lookup in any order, and a namesake reads through its first declaration even
 when `jsonb` sorted the keys of a >50-field document), and is **fallible**
-(`DocumentError::Failed(BuildFailure)`, with the field path; `Malformed` is a query error). **Only a
+(`DocumentError::Failed(BuildFailure)`, with the field path; `Malformed` inside a field's value fails the document too, #600). **Only a
 declared `decimal` reads differently from a `serde_json::Value` walk** (issue #327): a column, array
 element, `sum`/`min`/`max`, `ids` key or `map` value of `decimal` reads its raw number text
 (`&RawValue`) into `GenericValue::BigDecimal` (the exact text, appended last to the enum), never

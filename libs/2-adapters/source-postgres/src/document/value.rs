@@ -130,7 +130,43 @@ pub(crate) enum DocumentError {
     /// A value its field can't hold: the document fails, for `on_error`.
     Failed(BuildFailure),
     /// The query's JSON did not parse.
-    Malformed(serde_json::Error),
+    Malformed(Malformed),
+}
+
+/// Where and why a document's JSON did not parse.
+#[derive(Debug)]
+pub(crate) struct Malformed {
+    /// The deepest field whose value the read ended in; `None` when it ended
+    /// outside every field's value.
+    field: Option<String>,
+    error: serde_json::Error,
+}
+
+impl Malformed {
+    /// The failure of the document whose field holds what can't be read. JSON
+    /// broken outside every field's value is no row's doing, but the query's.
+    fn failure(self) -> source::Result<BuildFailure> {
+        let Self { field, error } = self;
+        let Some(field) = field else {
+            return Err(SourceError::Query(format!(
+                "the document query returned malformed JSON: {error}"
+            )));
+        };
+        let error = error.to_string();
+        let hint = if error.starts_with("recursion limit exceeded") {
+            format!(
+                "; flusso reads at most {} levels of nesting",
+                DEPTH_LIMIT - 1
+            )
+        } else {
+            String::new()
+        };
+        Ok(BuildFailure {
+            field,
+            message: format!("the field's JSON could not be read: {error}{hint}"),
+            position: None,
+        })
+    }
 }
 
 /// How the document of one index is read, built once per builder: at each
@@ -249,7 +285,10 @@ fn coerce_text(
     .deserialize(&mut deserializer)
     .and_then(|body| deserializer.end().map(|()| body));
     match read {
-        Err(error) => Err(DocumentError::Malformed(error)),
+        Err(error) => Err(DocumentError::Malformed(Malformed {
+            field: failures.unread.into_inner(),
+            error,
+        })),
         Ok(body) => match failures.first() {
             Some(failure) => Err(DocumentError::Failed(failure)),
             None => Ok(body),
@@ -266,7 +305,7 @@ pub(crate) fn bench_reader(fields: Vec<Field>) -> impl Fn(&[u8]) -> Option<Gener
 
 /// The document a query row holds in its `document` column, read by
 /// [`coerce_document`]: the inner `Err` is a document that failed, the outer
-/// one a row that holds no readable document.
+/// one a row that holds no document, which is the query's doing.
 pub(crate) fn read_document(
     row: &PgRow,
     fields: &[Field],
@@ -283,9 +322,7 @@ pub(crate) fn read_document(
     match coerce_document(json, fields, plan) {
         Ok(body) => Ok(Ok(body)),
         Err(DocumentError::Failed(failure)) => Ok(Err(failure)),
-        Err(DocumentError::Malformed(error)) => Err(SourceError::Query(format!(
-            "the document query returned malformed JSON: {error}"
-        ))),
+        Err(DocumentError::Malformed(malformed)) => malformed.failure().map(Err),
     }
 }
 
@@ -354,27 +391,37 @@ impl At<'_> {
 /// The failures met while reading, each with where it sits. Reading goes on
 /// past one, so a malformed document is reported as malformed wherever it is.
 #[derive(Default)]
-struct Failures(RefCell<Vec<(Vec<usize>, BuildFailure)>>);
+struct Failures {
+    met: RefCell<Vec<(Vec<usize>, BuildFailure)>>,
+    /// The deepest field the read of a malformed document ended in.
+    unread: RefCell<Option<String>>,
+}
 
 impl Failures {
     fn record(&self, at: &At<'_>, failure: BuildFailure) {
-        self.0.borrow_mut().push((at.order(), failure));
+        self.met.borrow_mut().push((at.order(), failure));
     }
 
     /// Forget what was met under `at`: a repeated key replaces its value.
     fn forget_under(&self, at: &At<'_>) {
         let prefix = at.order();
-        self.0
+        self.met
             .borrow_mut()
             .retain(|(order, _)| !order.starts_with(&prefix));
     }
 
     fn first(self) -> Option<BuildFailure> {
-        self.0
+        self.met
             .into_inner()
             .into_iter()
             .min_by(|(a, _), (b, _)| a.cmp(b))
             .map(|(_, failure)| failure)
+    }
+
+    /// The read ended at `at`. The innermost place says so first, and stands.
+    #[cold]
+    fn ended_at(&self, at: &At<'_>) {
+        self.unread.borrow_mut().get_or_insert_with(|| at.render());
     }
 }
 
@@ -462,12 +509,14 @@ impl<'de> Visitor<'de> for Level<'_> {
             if out.contains_key(name) {
                 self.failures.forget_under(&at);
             }
-            let value = map.next_value_seed(FieldSeed {
-                source: &field.source,
-                plan: self.plan.child(index),
-                at,
-                failures: self.failures,
-            })?;
+            let value = map
+                .next_value_seed(FieldSeed {
+                    source: &field.source,
+                    plan: self.plan.child(index),
+                    at,
+                    failures: self.failures,
+                })
+                .inspect_err(|_| self.failures.ended_at(&at))?;
             out.insert(name.to_owned(), value);
         }
         Ok(GenericValue::Map(out))

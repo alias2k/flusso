@@ -7,8 +7,8 @@ pub use kernel::DocumentId;
 
 /// The result of assembling a document: a body to upsert into the index, a
 /// tombstone when the root row is gone (or soft-deleted), or a document that
-/// could not be finished (a script failed on it, or an `array: true` column
-/// held an object).
+/// could not be finished (a script failed on it, its row holds JSON that can't
+/// be read, or an `array: true` column held an object).
 #[derive(Debug, Clone)]
 pub enum Document {
     /// Upsert the assembled body under [`id`](Self::Upsert::id).
