@@ -46,9 +46,6 @@ updates:
       # the release process owns (release-groups.toml, three release groups). Dependabot
       # already skips path and renamed dependencies; this keeps it that way.
       - dependency-name: flusso-*
-      # A jiff release can carry new time-zone data, which changes what scripts
-      # compute (root Cargo.toml), so it moves by hand.
-      - dependency-name: jiff*
 
   # The npm workspace at the root: one lockfile for the two frontends and the
   # shared UI package (packages/ui).

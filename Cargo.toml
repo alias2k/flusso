@@ -135,10 +135,7 @@ sqlx = { version = "0.9.*", default-features = false, features = [
   "json",
 ] }
 chrono = { version = "0.4.*", default-features = false, features = ["std", "serde"] }
-# `Cargo.lock` holds jiff at 0.2.43 and jiff-tzdb at 0.1.9, the last with the IANA
-# database 2026e: 0.2.44 bundles 2026f, which moves Cuba's offsets from 2026-11-01 and
-# Brazil's in 1965 and 1966, so `in_zone` gives other values.
-jiff = { version = "0.2.43", default-features = false, features = ["std", "tzdb-bundle-always"] }
+jiff = { version = "1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }
 uuid = { version = "1.*", features = ["serde"] }
 serde_json = { version = "1.*" }
 # Adapter option schemas (`#[derive(AdapterConfig)]` → editor schema, Reference
