@@ -23,8 +23,9 @@ use source::document::{Document, DocumentBuilder, DocumentId};
 use source::{RowImage, RowKey, SourceSpec};
 use source_postgres::PgDocumentBuilder;
 use sqlx::postgres::PgPoolOptions;
-use testcontainers_modules::testcontainers::ImageExt;
+use testcontainers_modules::testcontainers::core::IntoContainerPort;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
+use testcontainers_modules::testcontainers::{GenericImage, ImageExt};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires docker"]
@@ -1723,15 +1724,52 @@ async fn a_small_batch_reuses_its_plan() {
 /// A batch over a key column changed from `text` to `name`, the cache still
 /// stale, succeeds on its first try (issue #335). The statement prepared under
 /// `text` now compares under `name`'s collation, and Postgres refuses to run
-/// a cached plan whose result type changed; the batch forgets its types and
-/// runs again once, as it does for a row the stale type can't read back.
+/// a cached plan whose result type changed; sqlx prepares it again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires docker"]
 async fn a_batch_survives_its_key_column_changing_from_text_to_name() {
     let container = test_postgres::image().start().await.unwrap();
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    batch_survives_its_key_changing_from_text_to_name(&url, &url).await;
+}
+
+/// PgBouncer in transaction mode answers a statement prepared again under a
+/// text it knows with the plan it kept, so sqlx's second try is refused too:
+/// the batch forgets its types and runs again as another statement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn a_batch_survives_its_key_column_changing_behind_a_transaction_pooler() {
+    let container = test_postgres::image().start().await.unwrap();
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let address = container.get_bridge_ip_address().await.unwrap();
+    let pooler = GenericImage::new("edoburu/pgbouncer", "v1.26.1-p0")
+        .with_exposed_port(5432.tcp())
+        .with_env_var("DB_HOST", address.to_string())
+        .with_env_var("DB_PORT", "5432")
+        .with_env_var("DB_USER", "postgres")
+        .with_env_var("DB_PASSWORD", "postgres")
+        .with_env_var("AUTH_TYPE", "scram-sha-256")
+        .with_env_var("POOL_MODE", "transaction")
+        .start()
+        .await
+        .unwrap();
+    let port = pooler.get_host_port_ipv4(5432.tcp()).await.unwrap();
+    let pooled = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while PgPoolOptions::new().connect(&pooled).await.is_err() {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("PgBouncer accepts a connection");
+    batch_survives_its_key_changing_from_text_to_name(&url, &pooled).await;
+}
+
+/// The table's key changes over `url`, the builder reads over `builder_url`.
+async fn batch_survives_its_key_changing_from_text_to_name(url: &str, builder_url: &str) {
+    let pool = PgPoolOptions::new().connect(url).await.unwrap();
     for statement in [
         "CREATE TABLE named (id text PRIMARY KEY, label text)",
         "INSERT INTO named VALUES ('a', 'first'), ('b', 'second')",
@@ -1744,7 +1782,7 @@ async fn a_batch_survives_its_key_column_changing_from_text_to_name() {
             "version: 1\ntable: named\nprimary_key: id\nfields:\n  - keyword: label\n    required: false\n",
         ),
     )]));
-    let builder = PgDocumentBuilder::connect(&url, Arc::new(spec))
+    let builder = PgDocumentBuilder::connect(builder_url, Arc::new(spec))
         .await
         .unwrap();
     let ids = |keys: &[&str]| -> Vec<DocumentId> {

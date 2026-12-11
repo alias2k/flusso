@@ -34,9 +34,10 @@ use uuid::Uuid;
 /// (`PgDocumentBuilder::key_type`), so the statement's result types follow
 /// from its text alone. Postgres refuses to run a prepared statement whose
 /// result type changed under it ("cached plan must not change result type"),
-/// and sqlx keeps one per text on each pooled connection: without the cast, a
-/// key column that changed type (`int` → `bigint`) would fail every lookup
-/// on every connection that ran it before, with the same text after.
+/// and PgBouncer in transaction mode keeps one per text for every client, past
+/// sqlx's own second try: without the cast, a key column that changed type
+/// (`int` → `bigint`) would fail every lookup through it, with the same text
+/// after.
 pub(crate) fn key_select(expr: &str, alias: &str, key_type: &str, base_name: &str) -> String {
     format!(
         "{} AS \"{alias}\", {expr}::{key_type} AS \"{alias}{TYPED}\"",

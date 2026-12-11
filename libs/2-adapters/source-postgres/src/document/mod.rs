@@ -304,6 +304,12 @@ impl Stale {
 
 /// Whether Postgres refused a prepared statement because its result type
 /// changed under it (`0A000`, "cached plan must not change result type").
+///
+/// sqlx prepares such a statement again and runs it once more, decoding its
+/// rows with the new types, so this is a second refusal: PgBouncer in
+/// transaction mode keeps the old plan under the statement's text, and the
+/// type may have changed again in between. Only another text gets past the
+/// first.
 fn changed_result_type(error: &sqlx::Error) -> bool {
     error.as_database_error().is_some_and(|error| {
         error.code().as_deref() == Some(FEATURE_NOT_SUPPORTED)

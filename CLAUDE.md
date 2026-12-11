@@ -3480,8 +3480,10 @@ compares `(type OID, typmod)` with the `Relation` message's, so a resize (`varch
 (issue #335): sqlx caches one statement per text on each pooled connection, with the parameter types of
 its first use, and Postgres refuses one whose result type changed. So a bound key is spelled
 `$n::<bound>::<key type>` (`sql::key_cast`, as `root_keys_query` does), and a selected key's typed
-column is cast to the key type (`value::key_select`); no statement cache is cleared and nothing is
-retried. **A key or filter operand is never cast to a size**: the key type is `ColumnMeta.key_type`
+column is cast to the key type (`value::key_select`). sqlx (0.9.1 on) itself prepares a refused
+statement again and runs it once more, decoding with the new types; that doesn't help behind PgBouncer
+in transaction mode, which keeps the old plan under the statement's text, so the texts still matter and
+the `0A000` branches (`document/mod.rs`, `document/keys.rs`) are still reached there. **A key or filter operand is never cast to a size**: the key type is `ColumnMeta.key_type`
 (`PgDocumentBuilder::key_type`), the base type's schema-qualified `typname` with no modifier
 (`pg_catalog.bpchar`/`pg_catalog."bit"`, never `character`/`bit`, which mean `char(1)`/`bit(1)`),
 because an explicit cast to `varchar(5)`/`numeric(10,2)`/`bit(5)`/`time(0)`/`interval year`/a domain
@@ -3526,10 +3528,11 @@ runs the inner level alone, selecting `value::key_select` (`query::documents_by_
 query, no join, which costs a light document about a quarter of its build) and pairs in
 `match_by_key`, which reports a row no requested key equals: the cached key type is stale (its
 `Relation` message is still to come), so `build_many` forgets the index's types and reruns that chunk
-by position, as it does when Postgres refuses the prepared by-key statement because its result type
-changed (`0A000`, `text` → `name` changes the selected key's collation; `Stale::ResultType`), logging
+by position, as it does when sqlx's own second try of the by-key statement is refused too, its result type
+having changed (`0A000`, `text` → `name` changes the selected key's collation; `Stale::ResultType`), logging
 the rerun at `debug` (`integration`'s `a_batch_by_key_with_a_stale_type_cache_still_finds_its_rows`,
-`a_batch_survives_its_key_column_changing_from_text_to_name`); everything else, a key read before a type change included, pairs by position. Where the declared key isn't the root's whole catalog primary key
+`a_batch_survives_its_key_column_changing_from_text_to_name`,
+`a_batch_survives_its_key_column_changing_behind_a_transaction_pooler`); everything else, a key read before a type change included, pairs by position. Where the declared key isn't the root's whole catalog primary key
 (`query::RootKey::Shared`: keyless, composite, a partitioned root keyed with its partition column, a
 view) a key several rows share builds the row its `query::TieBreak` orders first, in both builds
 (`DISTINCT ON` / `first_row`): the table's primary-key columns when it has one, else the text of the
