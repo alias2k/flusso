@@ -1,6 +1,7 @@
 import { Check, Copy, RefreshCw, TextSelect } from "lucide-react";
 import { Fragment, useRef, useState } from "react";
 import { useT } from "../i18n";
+import { copyText } from "@flusso/ui/clipboard";
 import { jsonLine, yamlLine } from "./highlight";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@flusso/ui/components/tooltip";
 
@@ -35,16 +36,11 @@ export function CodeBlock({
     sel.removeAllRanges();
     sel.addRange(range);
   };
-  const copy = () =>
-    navigator.clipboard?.writeText(text).then(
-      () => {
-        setCopied(true);
-        setTimeout(() => setCopied(false), 1500);
-      },
-      () => {
-        /* ignore clipboard rejection */
-      },
-    );
+  const copy = async () => {
+    if (!(await copyText(text))) return;
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1500);
+  };
   return (
     <div className="relative">
       <div className="absolute top-2 right-2 z-10 flex items-center gap-1.5">

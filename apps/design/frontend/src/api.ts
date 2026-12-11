@@ -659,6 +659,11 @@ export interface SampleResponse {
 /// try it again instead of waiting on it for good. Below `PENDING_LIMIT_MS`.
 const VALUE_TIMEOUT_MS = 3000;
 
+/// Ask the server for `path`. The whole URL is given because the page's own may
+/// hold a login (`http://user:password@host/`), and `fetch` refuses a path
+/// resolved against such a URL.
+const request = (path: string, init?: RequestInit) => fetch(new URL(path, location.origin), init);
+
 async function json<T>(res: Response): Promise<T> {
   if (!res.ok) {
     const body = await res.text();
@@ -783,7 +788,7 @@ let digests: Digests = {};
 
 export const api = {
   project: () =>
-    fetch("/api/project")
+    request("/api/project")
       .then((r) => json<Project>(r))
       .then((p) => {
         digests = p.digests;
@@ -791,40 +796,40 @@ export const api = {
       }),
   /// The user dismissed the notice of these settled saves: the server stops telling them.
   dismissRecovery: (ids: string[]) =>
-    fetch("/api/recovery/dismiss", {
+    request("/api/recovery/dismiss", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ ids }),
     }).then((r) => (r.ok ? undefined : json<undefined>(r))),
   /// The registered adapters and their option schemas.
-  adapters: () => fetch("/api/adapters").then((r) => json<AdapterDescription[]>(r)),
+  adapters: () => request("/api/adapters").then((r) => json<AdapterDescription[]>(r)),
   /// Parse a raw schema buffer into the validated model (Code mode's live sync).
   parse: (yaml: string) =>
-    fetch("/api/parse", {
+    request("/api/parse", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ yaml }),
     }).then((r) => json<ParseResponse>(r)),
   /// Check an aggregate input (a column or an arithmetic expression).
   expression: (input: string) =>
-    fetch("/api/expression", {
+    request("/api/expression", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ input }),
     }).then((r) => json<ExpressionCheck>(r)),
   /// Read a typed JSON value (a constant, a default, an option) as its saved file will.
   value: (text: string, slot: ValueSlot) =>
-    fetch("/api/value", {
+    request("/api/value", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ text, slot }),
       signal: AbortSignal.timeout(VALUE_TIMEOUT_MS),
     }).then((r) => json<ValueCheck>(r)),
-  catalog: () => fetch("/api/catalog").then((r) => json<CatalogResponse>(r)),
+  catalog: () => request("/api/catalog").then((r) => json<CatalogResponse>(r)),
   /// Relative subdirectories under the config dir, for the schema-folder picker.
-  dirs: () => fetch("/api/dirs").then((r) => json<string[]>(r)),
+  dirs: () => request("/api/dirs").then((r) => json<string[]>(r)),
   testConnection: (config: ConfigToml) =>
-    fetch("/api/test-connection", {
+    request("/api/test-connection", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(stripIds(config)),
@@ -836,13 +841,13 @@ export const api = {
     schema: IndexSchema,
     file: { path?: string; base?: string; identity?: SchemaIdentity } = {},
   ) =>
-    fetch("/api/preview", {
+    request("/api/preview", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ index, schema: stripUids(schema), ...file }),
     }).then((r) => json<PreviewResponse>(r)),
   validate: (config: ConfigToml, indexes: { name: string; schema: IndexSchema }[]) =>
-    fetch("/api/validate", {
+    request("/api/validate", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
@@ -851,14 +856,14 @@ export const api = {
       }),
     }).then((r) => json<ValidateResponse>(r)),
   sample: (config: ConfigToml, name: string, schema: IndexSchema, id?: string) =>
-    fetch("/api/sample", {
+    request("/api/sample", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ config: stripIds(config), name, schema: stripUids(schema), id }),
     }).then((r) => json<SampleResponse>(r)),
   /// `overwrite` as for `save`: the review is computed with those files taken as they are on disk.
   diff: (config: ConfigToml, ops: FileOp[], identity?: ConfigIdentity, overwrite: Digests = {}) =>
-    fetch("/api/diff", {
+    request("/api/diff", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
@@ -871,7 +876,7 @@ export const api = {
   /// `overwrite` gives, for the files the user chose to overwrite anyway, the
   /// digest they have on disk now (from the review), in place of the page's.
   save: (config: ConfigToml, ops: FileOp[], skip: string[] = [], identity?: ConfigIdentity, overwrite: Digests = {}) =>
-    fetch("/api/save", {
+    request("/api/save", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({

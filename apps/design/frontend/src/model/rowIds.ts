@@ -12,6 +12,8 @@
 // rows.key(id); // "boost2"
 // ```
 
+import { randomId } from "@flusso/ui/id";
+
 export class RowIds {
   private readonly ids = new Map<string, string>();
 
@@ -19,7 +21,7 @@ export class RowIds {
   id(key: string): string {
     let id = this.ids.get(key);
     if (id === undefined) {
-      id = crypto.randomUUID();
+      id = randomId();
       this.ids.set(key, id);
     }
     return id;

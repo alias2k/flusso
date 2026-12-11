@@ -5,6 +5,7 @@ import { useT } from "../i18n";
 import { LABEL } from "../styles";
 import { Button } from "@flusso/ui/components/button";
 import { cn } from "@flusso/ui/cn";
+import { randomId } from "@flusso/ui/id";
 import { useAdapters } from "../model/adapters";
 import { defaultSchemaPath, indexName } from "../model/indexRows";
 import { identifierProblem } from "../model/names";
@@ -503,7 +504,7 @@ export function ConfigPanel({
             onChange({
               ...config,
               sinks: { ...sinks, [name]: first ? { type: first.kind, ...first.example } : {} },
-              sinkIds: { ...config.sinkIds, [name]: crypto.randomUUID() },
+              sinkIds: { ...config.sinkIds, [name]: randomId() },
             });
           }}
         />

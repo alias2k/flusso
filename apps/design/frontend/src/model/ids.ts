@@ -16,10 +16,9 @@
 // - `fieldIds` lists them beside the names, for a save to tell which field of
 //   the file each field is (a rename or a move keeps the field's comments).
 
+import { randomId } from "@flusso/ui/id";
 import type { Field, FieldId, IndexSchema } from "../api";
 import { childFields, withChildFields } from "./containers";
-
-const newUid = () => crypto.randomUUID();
 
 const isContainer = (field: Field) => childFields(field) !== null;
 
@@ -39,7 +38,7 @@ export function stampIds(schema: IndexSchema): IndexSchema {
   };
   const stampField = (field: Field): Field => {
     let out = field;
-    if (!field.uid || seen.has(field.uid)) out = { ...field, uid: newUid() };
+    if (!field.uid || seen.has(field.uid)) out = { ...field, uid: randomId() };
     seen.add(out.uid!);
     const children = childFields(out);
     if (children === null) return out;

@@ -1,6 +1,7 @@
 // The edited document and everything scoped to it. Only `doc` and the Code-mode
 // `texts` are under undo/redo.
 
+import { randomId } from "@flusso/ui/id";
 import { create, useStore } from "zustand";
 import { temporal } from "zundo";
 import type {
@@ -43,10 +44,6 @@ export const emptySchema = (table: string, pk?: string): IndexSchema => ({
 });
 
 const HISTORY_LIMIT = 200;
-
-// A session-local, stable id for an index entry — correlates it across renames
-// and path changes when building the save op set. Never written to disk.
-const newId = () => crypto.randomUUID();
 
 const collapseKey = (index: string) => `flusso-design.collapsed.${index}`;
 
@@ -223,8 +220,8 @@ export const useDesignStore = create<DesignState>()(
         // across later renames / path moves.
         const config = {
           ...project.config,
-          index: (project.config.index ?? []).map((e) => ({ ...e, id: newId() })),
-          sinkIds: Object.fromEntries(Object.keys(project.config.sinks ?? {}).map((name) => [name, newId()])),
+          index: (project.config.index ?? []).map((e) => ({ ...e, id: randomId() })),
+          sinkIds: Object.fromEntries(Object.keys(project.config.sinks ?? {}).map((name) => [name, randomId()])),
         };
         const doc: Doc = { config, schemas: stampAll(schemas) };
         const saved = JSON.stringify(doc);
@@ -277,7 +274,7 @@ export const useDesignStore = create<DesignState>()(
       setConfig: (next) => {
         const { doc, active } = get();
         if (!doc) return;
-        const newIdx = (next.index ?? []).map((entry) => (entry.id ? entry : { ...entry, id: newId() }));
+        const newIdx = (next.index ?? []).map((entry) => (entry.id ? entry : { ...entry, id: randomId() }));
         const paired = pairRows(doc.config.index, newIdx);
 
         // A renamed index whose file still has its old name's default path
@@ -313,7 +310,7 @@ export const useDesignStore = create<DesignState>()(
           doc: {
             config: {
               ...doc.config,
-              index: [...(doc.config.index ?? []), { name, schema, enabled: true, id: newId() }],
+              index: [...(doc.config.index ?? []), { name, schema, enabled: true, id: randomId() }],
             },
             schemas: { ...doc.schemas, [name]: emptySchema(table, pk) },
           },
@@ -338,7 +335,7 @@ export const useDesignStore = create<DesignState>()(
               ...doc.config,
               index: [
                 ...entries.slice(0, i + 1),
-                { name, schema: defaultSchemaPath(name), enabled: src.enabled, id: newId() },
+                { name, schema: defaultSchemaPath(name), enabled: src.enabled, id: randomId() },
                 ...entries.slice(i + 1),
               ],
             },
