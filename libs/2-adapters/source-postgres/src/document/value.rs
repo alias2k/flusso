@@ -24,6 +24,8 @@ use sqlx::postgres::{PgRow, PgValueFormat};
 use sqlx::{Column as _, Row, TypeInfo, ValueRef as _};
 use uuid::Uuid;
 
+mod private_keys;
+
 /// The SQL that selects `expr`, a key of base type `base_name`
 /// (`pg_type.typname`), as [`decode_key`] reads it under `alias`: its
 /// [`key_text`](crate::text_value::key_text), beside the value itself, which
@@ -212,8 +214,26 @@ impl DocumentPlan {
 /// An array column element that is not a scalar fails the document
 /// ([`coerce_array`]), since its field cannot hold it; a document that doesn't
 /// parse, or nests deeper than `serde_json`'s 128 levels, is `Malformed`, and
-/// that wins over a failure, as when the whole document was parsed first.
+/// that wins over a failure, as when the whole document was parsed first. A
+/// document `serde_json` refuses only for a key it sets apart for itself is
+/// read as any other ([`private_keys`]).
 pub(crate) fn coerce_document(
+    json: &[u8],
+    fields: &[Field],
+    plan: &DocumentPlan,
+) -> Result<GenericValue, DocumentError> {
+    let read = coerce_text(json, fields, plan);
+    if !matches!(read, Err(DocumentError::Malformed(_))) {
+        return read;
+    }
+    match private_keys::disguise(json) {
+        Some(disguised) => coerce_text(&disguised, fields, plan).map(private_keys::reveal),
+        None => read,
+    }
+}
+
+/// [`coerce_document`], on text holding no key `serde_json` sets apart.
+fn coerce_text(
     json: &[u8],
     fields: &[Field],
     plan: &DocumentPlan,

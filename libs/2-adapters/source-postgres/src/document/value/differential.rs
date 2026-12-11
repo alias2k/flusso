@@ -30,7 +30,7 @@ use kernel::{
 use super::{DocumentError, DocumentPlan, coerce_document};
 
 /// What the sink receives for `case`, as one line.
-fn render(case: &Case) -> String {
+pub(super) fn render(case: &Case) -> String {
     let plan = DocumentPlan::new(&case.fields);
     match coerce_document(case.doc.as_bytes(), &case.fields, &plan) {
         Ok(body) => format!("OK {}", serde_json::to_string(&sink::Json(&body)).unwrap()),
@@ -87,15 +87,15 @@ fn every_field_but_a_declared_decimal_reaches_the_sink_as_before() {
 }
 
 /// One schema level and one document, as the query returns it.
-struct Case {
-    name: String,
-    fields: Vec<Field>,
-    doc: String,
+pub(super) struct Case {
+    pub(super) name: String,
+    pub(super) fields: Vec<Field>,
+    pub(super) doc: String,
 }
 
 /// JSON values as Postgres writes them into a document: `numeric` and float
 /// output, text, `bytea` hex, dates, `json`/`jsonb` content, nulls.
-const VALUES: &[&str] = &[
+pub(super) const VALUES: &[&str] = &[
     "0",
     "5",
     "-7",
@@ -152,15 +152,15 @@ const VALUES: &[&str] = &[
     r#"{"x":{"y":[1.25]}}"#,
 ];
 
-fn name(n: &str) -> FieldName {
+pub(super) fn name(n: &str) -> FieldName {
     FieldName::try_new(n).unwrap()
 }
 
-fn col(n: &str) -> ColumnName {
+pub(super) fn col(n: &str) -> ColumnName {
     ColumnName::try_new(n).unwrap()
 }
 
-fn column(n: &str, ty: FlussoType, array: bool) -> Field {
+pub(super) fn column(n: &str, ty: FlussoType, array: bool) -> Field {
     Field {
         field: name(n),
         options: BTreeMap::new(),
@@ -179,7 +179,7 @@ fn column(n: &str, ty: FlussoType, array: bool) -> Field {
     }
 }
 
-fn aggregate(n: &str, op: AggregateOp, value_type: Option<FlussoType>) -> Field {
+pub(super) fn aggregate(n: &str, op: AggregateOp, value_type: Option<FlussoType>) -> Field {
     Field {
         field: name(n),
         options: BTreeMap::new(),
@@ -197,7 +197,7 @@ fn aggregate(n: &str, op: AggregateOp, value_type: Option<FlussoType>) -> Field 
     }
 }
 
-fn join(n: &str, kind: JoinKind, fields: Vec<Field>, indexed: bool) -> Field {
+pub(super) fn join(n: &str, kind: JoinKind, fields: Vec<Field>, indexed: bool) -> Field {
     Field {
         field: name(n),
         options: BTreeMap::new(),
@@ -217,20 +217,20 @@ fn join(n: &str, kind: JoinKind, fields: Vec<Field>, indexed: bool) -> Field {
     }
 }
 
-fn has_many() -> JoinKind {
+pub(super) fn has_many() -> JoinKind {
     JoinKind::HasMany {
         foreign_key: col("owner_id"),
     }
 }
 
-fn belongs_to() -> JoinKind {
+pub(super) fn belongs_to() -> JoinKind {
     JoinKind::BelongsTo {
         column: col("item_id"),
     }
 }
 
 /// Every scalar type but `decimal`, with a name for the case.
-fn scalar_types() -> Vec<(&'static str, FlussoType)> {
+pub(super) fn scalar_types() -> Vec<(&'static str, FlussoType)> {
     let map = |values: FlussoType| FlussoType::Map {
         values: Box::new(values),
     };

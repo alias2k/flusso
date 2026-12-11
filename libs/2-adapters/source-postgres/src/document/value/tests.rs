@@ -1014,6 +1014,77 @@ fn assert_indexed_as_written(raw: &str) {
     ] {
         assert_eq!(written(&[field], &list), list);
     }
+
+    for ty in [FlussoType::Decimal, FlussoType::Float] {
+        let number = || ColumnName::try_new("v").unwrap().into();
+        let values_of_ty = FlussoType::Map {
+            values: Box::new(ty.clone()),
+        };
+        for field in [
+            column_field("raw", ty.clone()),
+            column_field("raw", values_of_ty),
+            array_field("raw", ty.clone(), None),
+            aggregate_field("raw", AggregateOp::Sum(number()), Some(ty.clone())),
+            aggregate_field("raw", AggregateOp::Min(number()), Some(ty.clone())),
+            aggregate_field("raw", AggregateOp::Max(number()), Some(ty.clone())),
+            aggregate_field(
+                "raw",
+                AggregateOp::Ids {
+                    element_type: ty.clone(),
+                },
+                None,
+            ),
+        ] {
+            for doc in [&single, &list] {
+                assert_read_as_an_ordinary_key(doc, std::slice::from_ref(&field));
+            }
+        }
+    }
+}
+
+/// Asserts that `doc` reads as it does with an ordinary key in place of
+/// `serde_json`'s private one, whether it is indexed or fails.
+fn assert_read_as_an_ordinary_key(doc: &str, fields: &[Field]) {
+    let ordinary_key = RAW_VALUE_KEY.replace('_', "X");
+    let ordinary = outcome(&doc.replace(RAW_VALUE_KEY, &ordinary_key), fields);
+
+    assert_eq!(
+        outcome(doc, fields),
+        ordinary.replace(&ordinary_key, RAW_VALUE_KEY),
+        "{doc} as {fields:?}"
+    );
+}
+
+/// What the sink is written for `doc`, or why it isn't.
+fn outcome(doc: &str, fields: &[Field]) -> String {
+    match coerce_document(doc.as_bytes(), fields, &DocumentPlan::new(fields)) {
+        Ok(body) => serde_json::to_string(&sink::Json(&body)).unwrap(),
+        Err(DocumentError::Failed(failure)) => format!("{failure:?}"),
+        Err(DocumentError::Malformed(_)) => "malformed".to_owned(),
+    }
+}
+
+// Regression: #594.
+#[test]
+fn a_decimal_beside_serde_jsons_private_key_keeps_every_digit() {
+    let digits = "12345678901234567890123456789012345678901234567890.10";
+    let doc = format!(r#"{{"raw":{{"a":{{"{RAW_VALUE_KEY}":1}},"b":{digits}}},"n":{digits}}}"#);
+    let map = FlussoType::Map {
+        values: Box::new(FlussoType::Decimal),
+    };
+
+    let written = outcome(
+        &doc,
+        &[
+            column_field("raw", map),
+            column_field("n", FlussoType::Decimal),
+        ],
+    );
+
+    assert_eq!(
+        written,
+        format!(r#"{{"n":{digits},"raw":{{"a":{{"{RAW_VALUE_KEY}":1}},"b":{digits}}}}}"#)
+    );
 }
 
 // Regression: #594.

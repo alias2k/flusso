@@ -3601,7 +3601,10 @@ through `f64`; a declared `float` reads its raw text too (`single`), untyped num
 `kernel::untyped_number` (issue #366), every other value reads as `main` did, `NaN`/`Infinity` stay strings, and reading goes on past a failure so a malformed document
 is `Malformed` wherever it is and the failure reported is the first in declaration order; a raw value
 read again may open no more levels than the document had left (`Untyped.remaining`), and skipped
-values are checked (`Skip`). Guard: `value/differential.rs`, 7605 cases (every field kind but
+values are checked (`Skip`). **A document that fails to read is read once more with
+`serde_json`'s own key disguised** (`value/private_keys.rs`, issue #594): `&RawValue` refuses an
+object whose first key starts with `$serde_json::private::RawValue`, which a user's `json` may hold
+(guard: the proptest `serde_jsons_private_key_reads_as_any_other_key`, over every field kind). Guard: `value/differential.rs`, 7605 cases (every field kind but
 `decimal`, aggregates, joins nested in joins, groups, namesakes, wide documents, depths at every level,
 the spaced layout `jsonb` writes, fields built from schema YAML) whose sink bytes were recorded from
 `main`'s reader and render into `differential.expected` (re-bless with `FLUSSO_BLESS=1` only for a
