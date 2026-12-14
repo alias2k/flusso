@@ -48,6 +48,7 @@
 - [Upgrade to 0.18](operate/upgrade-to-0-18.md)
 - [Upgrade to 0.19](operate/upgrade-to-0-19.md)
 - [Upgrade to 0.20](operate/upgrade-to-0-20.md)
+- [Upgrade to 0.21](operate/upgrade-to-0-21.md)
 
 # Query
 

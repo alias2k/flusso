@@ -49,7 +49,7 @@ Every value the two charts accept, with its default: `deploy/helm/flusso/` runs 
 | `serviceAccount.create`, `name`, `annotations` | `true`, `""`, `{}` | |
 | `livenessProbe` | `GET /healthz` on `http`, 5 s delay, 10 s period | |
 | `readinessProbe` | `GET /readyz` on `http`, 5 s delay, 10 s period, `failureThreshold: 30` | The threshold rides out a long backfill. |
-| `prometheusRule.enabled` | `false` | Create a Prometheus Operator `PrometheusRule` with `FlussoLaneStalled`, `FlussoLaneParked`, `FlussoIndexBacklog` and `FlussoVisibilityWait`. Requires the operator's CRDs. |
+| `prometheusRule.enabled` | `false` | Create a Prometheus Operator `PrometheusRule` with `FlussoLaneStalled`, `FlussoLaneParked`, `FlussoIndexBacklog`, `FlussoVisibilityWait` and `FlussoSlowQuery`. Requires the operator's CRDs. |
 | `prometheusRule.namespace` | `""` | Defaults to the release namespace. |
 | `prometheusRule.labels` | `{}` | Extra labels, to match your Prometheus `ruleSelector`. |
 | `prometheusRule.laneStallSeconds` | `600` | `FlussoLaneStalled` fires past this stall age… |

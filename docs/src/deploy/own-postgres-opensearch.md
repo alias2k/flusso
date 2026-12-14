@@ -8,7 +8,7 @@ You've run the [Quickstart](../start/quickstart.md) against the dev stack and no
 
 ## Steps
 
-1. **Turn on logical replication.** Postgres 14 or newer, with `wal_level = logical`. This needs a restart. Leave room in `max_wal_senders` and `max_replication_slots` for flusso plus any other consumer.
+1. **Turn on logical replication.** Postgres 14 or newer, with `wal_level = logical`. This needs a restart. Leave room in `max_wal_senders` and `max_replication_slots` for flusso plus any other consumer, and in `max_connections` for [its SQL connections](../reference/source-postgres.md#connections-flusso-holds).
 
    ```sql
    SHOW wal_level;                 -- logical

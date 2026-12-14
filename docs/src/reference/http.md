@@ -21,7 +21,7 @@ Bind addresses: `--public-address` / `--private-address`, then `FLUSSO_PUBLIC_AD
 
 `200` when the phase is `backfilling` or `live` and so is every sink's; `503` otherwise: while `starting`, while a sink is `failed` and waits to restart, from `stopping` on. A stopping or stopped pipeline is deliberately not ready.
 
-A [parked lane](#lane-health) leaves `/readyz` at `200`: the other indexes are written and served, and a restart would not unpark it. Watch the lane instead: its `health` in `/status`, the `flusso_lane_parked` series, and the `FlussoLaneParked` alert ([A lane is stalled](../operate/stalled-lane.md)). So does a `detached` lane, or one with a [gap](#a-wait-inside-a-gap): `/status` shows them (`detached`, `gaps`) and [`/wait`](#get-waitpositionposition) refuses what they can't vouch for.
+A [parked lane](#lane-health) leaves `/readyz` at `200`: the other indexes are written and served, and a restart would not unpark it. Watch the lane instead: its `health` in `/status`, the `flusso_lane_parked` series, and the `FlussoLaneParked` alert ([A lane is stalled](../operate/stalled-lane.md)). So does a `detached` lane, or one with a [gap](#a-wait-inside-a-gap): `/status` shows them (`detached`, `gaps`) and [`/wait`](#get-waitpositionposition) refuses what they can't vouch for. A [slow source query](#get-status) (`slow_query`) leaves it at `200` as well, while a [silent source](source-postgres.md#silent-connections-and-slow-queries) turns it `503`: the phase is `starting` until the stream is open again.
 
 ## GET /status
 
@@ -40,6 +40,7 @@ The live status document as JSON: the deployment, then one block per sink.
 | `slot_lag_bytes` | int or null | Null until the first lag sample. |
 | `pinned_by` | object or null | What holds the replication slot back the most: whatever holds the oldest change not yet written. Two forms. **A lane**, `{ "index", "sink" }`: that index's oldest change on that sink. **An index's backlog**, `{ "index", "sink": null }`: documents of that index waiting to be built or being built, not yet handed to any sink. The backlog form shows up for a moment during live builds; one that stays means builds aren't keeping up ([A lane is stalled](../operate/stalled-lane.md#when-an-indexs-backlog-holds-the-slot)). On a tie the lane is named. Null while nothing is outstanding. |
 | `visibility_wait_seconds` | number or null | How long the source has held a committed transaction that isn't visible yet; every later change waits behind it. Timed from when that transaction was first found invisible, so an ingest engine restart doesn't reset it. Null while nothing waits, and once the source server is refused. See [Behind a synchronous standby](source-postgres.md#behind-a-synchronous-standby). |
+| `slow_query` | object or null | The source query that has been running longest, once past 30 s: `seconds`, how long it has run, and `reading`, what it reads in words (``building documents of index `orders` ``). Postgres answers other queries meanwhile, and this one is left running. Null while every query answers in time. See [A source query is slow](../operate/watch-it-run.md#a-source-query-is-slow). |
 | `applied_position` | string or null | The source position every sink has applied: a fetch by id sees every commit at or before it. The slowest sink's. Null until the source follows live changes. |
 | `searchable_position` | string or null | The source position every sink can search. The slowest sink's. |
 | `detached` | list, absent | Every [detached](#lane-health) lane, as `{"index", "sink"}`: reads of that index on that sink are frozen. Absent while none is. See [Bring back a detached index](../operate/detached-index.md). |
@@ -97,6 +98,7 @@ A source position is in the source's own text form: for Postgres, a WAL LSN such
   "documents_built": 2103,
   "slot_lag_bytes": 3211264,
   "visibility_wait_seconds": null,
+  "slow_query": null,
   "applied_position": "0/16B3748",
   "searchable_position": "0/16B3748",
   "errors": 0,

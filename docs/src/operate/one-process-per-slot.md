@@ -42,6 +42,8 @@ Error: sink `primary`, index `users`: another flusso process changed the index's
    WHERE s.slot_name = 'flusso';
    ```
 
+   A process that is gone without closing its connection (its host died, the network dropped it) can still show here: Postgres ends its session and frees the slot within [30 s](../reference/source-postgres.md#silent-connections-and-slow-queries).
+
 2. **Stop it**, or give it its own `--slot` (and, for a separate deployment, its own [`prefix`](../reference/config-toml.md#prefix)).
 3. **Start flusso again.** Its start reads the records and decides from them.
 
