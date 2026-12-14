@@ -14,7 +14,7 @@ use kernel::{
     TableName,
 };
 use sink::{Sink, SinkError, SinkOptions, WriteReport};
-use source::cdc::{ChangeEvent, LiveChange};
+use source::cdc::{ChangeEvent, LiveChange, SlowQuery};
 use source::document::{Document, DocumentBuilder, DocumentId};
 use source::{RowImage, RowKey};
 use stream_channel::ChannelStream;
@@ -304,6 +304,53 @@ fn status_reports_how_long_the_source_holds_a_change_it_cannot_read_back() {
     assert_eq!(json["visibility_wait_seconds"], 7.5);
     let json = serde_json::to_value(status(None)).unwrap();
     assert!(json["visibility_wait_seconds"].is_null());
+}
+
+#[test]
+fn status_reports_the_sources_slow_query() {
+    #[derive(Debug)]
+    struct Querying(Option<SlowQuery>);
+
+    #[async_trait]
+    impl ChangeCapture for Querying {
+        async fn continuity(&self) -> source::Result<Continuity> {
+            Ok(Continuity::Resumed)
+        }
+
+        async fn prepare(&self) -> source::Result<()> {
+            Ok(())
+        }
+
+        async fn live(&self) -> source::Result<BoxStream<'static, source::Result<LiveChange>>> {
+            Ok(Box::pin(stream::empty()))
+        }
+
+        fn confirm(&self, _: source::cdc::Landed) {}
+
+        fn slow_query(&self) -> Option<SlowQuery> {
+            self.0.clone()
+        }
+    }
+    let slow_query = |slow: Option<SlowQuery>| {
+        let status = Status::new([users()], [primary()], Instant::now())
+            .with_source(Arc::new(Querying(slow)))
+            .snapshot();
+        serde_json::to_value(status).unwrap()["slow_query"].clone()
+    };
+
+    let slow = slow_query(Some(SlowQuery {
+        running: Duration::from_millis(42_500),
+        reading: "building documents of index `users`".to_owned(),
+    }));
+
+    assert_eq!(
+        slow,
+        serde_json::json!({
+            "seconds": 42.5,
+            "reading": "building documents of index `users`",
+        })
+    );
+    assert!(slow_query(None).is_null());
 }
 
 /// A parked, blocked or restaging lane shows on `/status` under its sink's

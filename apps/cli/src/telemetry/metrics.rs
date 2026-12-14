@@ -505,6 +505,28 @@ pub(crate) fn register_visibility_wait_gauge(status: Arc<Status>) -> ObservableG
         .build()
 }
 
+/// Register `flusso.source.slow_query` as an observable gauge that reads the
+/// daemon's [`Status`] at collection time: seconds the slowest source query
+/// has been running, `0` while every query answers in good time.
+pub(crate) fn register_slow_query_gauge(status: Arc<Status>) -> ObservableGauge<f64> {
+    global::meter("flusso")
+        .f64_observable_gauge("flusso.source.slow_query")
+        .with_unit("s")
+        .with_description(
+            "Seconds the slowest source query has been running, once past 30 s (the source \
+             answers other queries; this one is left running); 0 while none is slow",
+        )
+        .with_callback(move |observer| {
+            observer.observe(
+                status
+                    .slow_query()
+                    .map_or(0.0, |slow| slow.running.as_secs_f64()),
+                &[],
+            );
+        })
+        .build()
+}
+
 /// The memory budget's holding, read at collection: `flusso.memory.built`
 /// (bytes, by `work`) and `flusso.memory.refused` (batches that waited for
 /// the budget, by `work`).

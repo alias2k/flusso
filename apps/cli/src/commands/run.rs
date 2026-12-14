@@ -373,6 +373,7 @@ pub(crate) async fn execute(args: RunArgs) -> anyhow::Result<()> {
     let _in_flight_gauge = metrics::register_in_flight_gauge(Arc::clone(&status));
     let _changes_committed = metrics::register_changes_committed_counter(Arc::clone(&status));
     let _visibility_wait_gauge = metrics::register_visibility_wait_gauge(Arc::clone(&status));
+    let _slow_query_gauge = metrics::register_slow_query_gauge(Arc::clone(&status));
     let _lane_outstanding_gauge = metrics::register_lane_outstanding_gauge(Arc::clone(&status));
     let _lane_parked_gauge = metrics::register_lane_parked_gauge(Arc::clone(&status));
     let _stall_gauges = metrics::register_stall_gauges(Arc::clone(&status));
