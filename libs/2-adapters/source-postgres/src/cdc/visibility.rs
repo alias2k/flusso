@@ -34,6 +34,7 @@
 use std::future::Future;
 use std::time::Duration;
 
+use crate::source_health::Reading;
 use crate::sql_pool::SqlPool;
 use source::{Result, SourceError};
 
@@ -255,8 +256,11 @@ pub(crate) struct PgVisibility {
 
 impl Visibility for PgVisibility {
     async fn snapshot(&self) -> Result<Snapshot> {
-        let text: String = sqlx::query_scalar("SELECT pg_current_snapshot()::text")
-            .fetch_one(self.pool.get())
+        let text: String = self
+            .pool
+            .run(Reading::Other("reading a snapshot"), |pool| {
+                sqlx::query_scalar("SELECT pg_current_snapshot()::text").fetch_one(pool)
+            })
             .await
             .map_err(|e| SourceError::Query(format!("reading a snapshot: {e}")))?;
         Snapshot::parse(&text)
@@ -264,15 +268,19 @@ impl Visibility for PgVisibility {
 
     async fn stall(&self, xid: u32) -> Result<Stall> {
         let query = |e: sqlx::Error| SourceError::Query(format!("inspecting a held commit: {e}"));
-        let (names, sync_state): (String, Option<String>) = sqlx::query_as(
-            "SELECT current_setting('synchronous_standby_names'), \
+        let (names, sync_state): (String, Option<String>) = self
+            .pool
+            .run(Reading::Other("inspecting a held commit"), |pool| {
+                sqlx::query_as(
+                    "SELECT current_setting('synchronous_standby_names'), \
              (SELECT r.sync_state FROM pg_replication_slots s \
               JOIN pg_stat_replication r ON r.pid = s.active_pid WHERE s.slot_name = $1)",
-        )
-        .bind(&self.slot)
-        .fetch_one(self.pool.get())
-        .await
-        .map_err(query)?;
+                )
+                .bind(&self.slot)
+                .fetch_one(pool)
+            })
+            .await
+            .map_err(query)?;
         // The setting decides it for any role. The walsender's row is a
         // cross-check: without `pg_read_all_stats` its `sync_state` is NULL.
         let refusal = refuse_standby(&names, &self.application_name).or_else(|| {
@@ -286,14 +294,18 @@ impl Visibility for PgVisibility {
                 ))
             })
         });
-        let rows: Vec<WaitingSession> = sqlx::query_as(
-            "SELECT pid, usename::text, application_name, backend_xid::text, \
+        let rows: Vec<WaitingSession> = self
+            .pool
+            .run(Reading::Other("inspecting a held commit"), |pool| {
+                sqlx::query_as(
+                    "SELECT pid, usename::text, application_name, backend_xid::text, \
                  extract(epoch FROM clock_timestamp() - state_change)::float8 \
                  FROM pg_stat_activity WHERE wait_event = 'SyncRep' ORDER BY pid",
-        )
-        .fetch_all(self.pool.get())
-        .await
-        .map_err(query)?;
+                )
+                .fetch_all(pool)
+            })
+            .await
+            .map_err(query)?;
         let held = xid.to_string();
         let waiting = rows
             .into_iter()

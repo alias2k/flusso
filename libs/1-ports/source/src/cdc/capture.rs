@@ -23,6 +23,16 @@ pub type LiveChange = (Position, ChangeEvent);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SourcePosition(pub u64);
 
+/// A query the source is taking long to answer ([`ChangeCapture::slow_query`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlowQuery {
+    /// How long it has been running.
+    pub running: Duration,
+    /// What it reads, in words for a person (``building documents of index
+    /// `orders` ``).
+    pub reading: String,
+}
+
 /// How far every lane that needs a change has landed it, in positions: what
 /// the engine hands [`ChangeCapture::confirm`] and [`ChangeCapture::reached`].
 ///
@@ -218,6 +228,15 @@ pub trait ChangeCapture: std::fmt::Debug + Send + Sync {
     /// be read back yet (see [`live`](Self::live)); `None` while nothing waits.
     /// Cheap and non-blocking: sampled out of band, like [`lag`](Self::lag).
     fn readable_wait(&self) -> Option<Duration> {
+        None
+    }
+
+    /// The query of this source that has been running longest, once that is too
+    /// long to be healthy; `None` while every query answers in good time. The
+    /// source itself still answers: a source gone silent ends the live stream
+    /// with an error instead. Cheap and non-blocking: sampled out of band, like
+    /// [`lag`](Self::lag).
+    fn slow_query(&self) -> Option<SlowQuery> {
         None
     }
 

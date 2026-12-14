@@ -45,6 +45,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use crate::source_health::Reading;
 use crate::sql_pool::SqlPool;
 use futures::stream::{self, BoxStream};
 use kernel::{ColumnName, TableName};
@@ -798,8 +799,10 @@ async fn retype_domains(catalog: &SqlPool, columns: &mut [pgoutput::Column]) -> 
     if unknown.is_empty() {
         return Ok(());
     }
-    let bases: Vec<(i64, i64)> = sqlx::query_as(
-        "WITH RECURSIVE base(oid, ty) AS ( \
+    let bases: Vec<(i64, i64)> = catalog
+        .run(Reading::CATALOG, |pool| {
+            sqlx::query_as(
+                "WITH RECURSIVE base(oid, ty) AS ( \
            SELECT oid, oid FROM pg_type WHERE oid = ANY($1::oid[]) \
            UNION ALL \
            SELECT base.oid, t.typbasetype FROM base JOIN pg_type t ON t.oid = base.ty \
@@ -807,11 +810,12 @@ async fn retype_domains(catalog: &SqlPool, columns: &mut [pgoutput::Column]) -> 
          ) \
          SELECT base.oid::int8, base.ty::int8 FROM base JOIN pg_type t ON t.oid = base.ty \
          WHERE t.typtype <> 'd'",
-    )
-    .bind(unknown)
-    .fetch_all(catalog.get())
-    .await
-    .map_err(|e| SourceError::Query(e.to_string()))?;
+            )
+            .bind(unknown)
+            .fetch_all(pool)
+        })
+        .await
+        .map_err(|e| SourceError::Query(e.to_string()))?;
     for column in columns {
         if let Some((_, base)) = bases
             .iter()
