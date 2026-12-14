@@ -6,6 +6,7 @@ One place names the Postgres image every flusso test and bench starts (issue #34
 - **Tested**: `TESTED_TAGS`, the majors CI runs; which ones and why: [Testing → Other majors](https://alias2k.github.io/flusso/main/contribute/testing.html#other-majors). `cargo run -q -p flusso-test-postgres -- matrix` prints the tags other than the default as a JSON array, one `postgres-matrix` leg each.
 - **Override**: `FLUSSO_TEST_PG_TAG` names another tag of the official image (`14-alpine`, `18-alpine`) for the whole run, with no code change. Unset or empty means the default.
 - **Exceptions**: a test that needs one version whatever the run's tag names it with a `Pinned` variant, which carries the reason. `pinned()` prints one line to stderr naming the image it starts instead of the run's, and why.
+- **A real standby**: `test_postgres::standby` runs a streaming standby beside a test's primary, in the same container; a test can stop, resume and promote it. Its module doc has the example.
 - **The container type**: `test_postgres::Container`. Only this crate imports `testcontainers_modules::postgres`.
 
 ```rust

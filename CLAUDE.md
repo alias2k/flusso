@@ -416,7 +416,9 @@ Postgres wrote: a mapped number field is an item-level rejection `on_error` deci
   `test_postgres::image()` for the run's image, `test_postgres::pinned(Pinned::…)` for a test that
   needs one version (it prints why), `test_postgres::Container` as the type. The version, the
   `FLUSSO_TEST_PG_TAG` override and the exceptions are owned by `docs/src/contribute/testing.md`
-  ("Which Postgres"); `review-ab.sh` reads its default `--pg` from the crate's `DEFAULT_TAG`.
+  ("Which Postgres"). `test_postgres::standby` runs a real streaming standby in the primary's container
+  (`publish` on the request, then `Standby::start`; `stop`/`resume`/`promote`, never an immediate
+  stop: the primary reaps the standby's postmaster and would restart). `review-ab.sh` reads its default `--pg` from the crate's `DEFAULT_TAG`.
   `testcontainers-modules`' own `Postgres::default()` is `11-alpine`. Guard:
   `.github/scripts/check-postgres-image.py` (via `test_check_postgres_image.py`, CI's `scripts` job)
   rejects any import of `testcontainers_modules::postgres` outside that crate (nested, glob, renamed),
@@ -1599,7 +1601,11 @@ is the one concrete piece.
   `a_stall_refusal_clears_the_clock`; `capture::tests`' `a_standby_is_refused`,
   `a_refusal_clears_the_hold_clock`; `visibility::tests`'
   `the_refusal_names_a_remedy_that_works_for_its_form`; `flusso-cli`'s `source_server` e2e (`check`
-  and `run` refuse `ANY 1 (*)` alike). The e2e helper `SyncRep::configure` waits until a probe
+  and `run` refuse `ANY 1 (*)` alike, and a real standby until it is promoted). Against a real
+  streaming standby (`test_postgres::standby`, issue #370), `visibility`'s
+  `a_commit_waiting_for_a_lost_standby_is_indexed_once_it_is_back`,
+  `a_commit_waiting_to_be_replayed_is_indexed_once_the_standby_replays_it` (`remote_apply`) and
+  `a_replication_session_on_a_standby_is_refused` (SQL on the primary, the stream on the standby). The e2e helper `SyncRep::configure` waits until a probe
   commit is seen in `SyncRep` (`standbys_in_force`): whether a commit waits is a flag the
   checkpointer sets on reload, after sessions see the setting, and an unforced probe table
   creation hung on a session the reload signal hadn't reached.

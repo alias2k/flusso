@@ -102,6 +102,12 @@ Two tests need one version whatever the run's tag, and name it with a `test_post
 
 `testcontainers-modules`' `Postgres::default()` alone starts `postgres:11-alpine`, a version flusso doesn't support. `.github/scripts/check-postgres-image.py`, run by CI's `scripts` job through its unit test, fails on any import of `testcontainers_modules::postgres` outside `dev/test-postgres` (nested, glob and renamed imports included; callers name the container type `test_postgres::Container`), on `Postgres::default`, on `with_tag`/`with_name`, and on a `GenericImage` whose arguments mention `postgres` or whose image name isn't a literal. `review-ab.sh` reads its default `--pg` from the same crate's `DEFAULT_TAG`.
 
+### A real standby
+
+`test_postgres::standby` runs a streaming standby beside a test's primary: a second server in the same container, copied with `pg_basebackup` and following over a physical slot. A test can stop it, start it again and promote it. Use it where the behavior depends on a server in recovery or on a standby's own answer; commits that only have to stay held are cheaper to make with a standby name nobody answers to (`SyncRep` in the engine's test helpers).
+
+### The suites
+
 | Crate | Binary | Needs | Proves |
 | --- | --- | --- | --- |
 | `source-postgres` | `integration` | Postgres | capture end to end: slot, stream, decode, backfill |
@@ -116,6 +122,7 @@ Two tests need one version whatever the run's tag, and name it with a `test_post
 | `source-postgres` | `detach_spikes` | Postgres | ADR 0012 stage 10's spike S4: the deployment's role, with no grant beyond `REPLICATION`, reads `max_slot_wal_keep_size` and its slot's `safe_wal_size` |
 | `engine` | `wal` | Postgres | which op the engine emits per change, against a recording sink, including none for an update of columns no document reads |
 | `engine` | `wal_release` | Postgres | the slot releases WAL that produces no document, confirms within 5 s of the last flush, and a stalled sink pins it while a `backfill = false` sink does not |
+| `engine` | `visibility` | Postgres | a change is indexed only once its transaction is visible, against an emulated standby and a real one that goes away or is slow to replay; a synchronous-standby setting and a replication session on a standby are refused |
 | `engine` | `backfill` | Postgres | a backfill of indexes that read each other's root tables runs no reverse lookup and writes every document once, equal to its `build` |
 | `engine` | `bytea_output` | Postgres + PgBouncer | a `bytea` reads as the same text in backfill and live changes whatever the server's `bytea_output`, through a transaction-mode pooler |
 | `engine` | `pipeline` | both | the full source-to-OpenSearch path, read back over HTTP: live ops across key types, soft-delete, backfill, the seed-marker contradictions, reverse resolution of deleted and re-parented children |
@@ -127,6 +134,7 @@ Two tests need one version whatever the run's tag, and name it with a `test_post
 | `daemon` | `fence` | both | the real daemon: one unpolled read after a fence sees the commit (applied and searchable), across unwatched WAL, split transactions, concurrent writers and a stalled sibling sink |
 | `flusso-cli` | `duplicate_names` | both | the live matrix behind the `duplicate_field_name` warning: every pair of field kinds sharing a name, built and written for real |
 | `flusso-cli` | `shutdown` | both | the real binary drains on `SIGTERM` under steady writes (everything read is indexed and confirmed, a restart rewrites nothing: it runs one index, and with several a restart can write again the own documents of the last changes read), gives up at the deadline naming the sink when OpenSearch is paused, and naming the lane when an index is write-blocked (both converge after a restart), answers a fence across a restart, treats a repeat signal within 1 s as the same stop, leaves a half-open request after its bound, stops on `SIGHUP` and with `--exit-with-parent`; a second start names the flusso holding the address and the slot |
+| `flusso-cli` | `source_server` | Postgres | `check` and `run` refuse a standby (until it is promoted) and a server that would make flusso a synchronous standby |
 | `flusso-cli` | `strict_start` | Postgres | `run --strict` refuses an error `check` fails on, from a config and from a `--locked` lock; a plain start goes on, logs it at `error` and sets `flusso.index.schema_errors` |
 | `flusso-cli` | `time_columns` | both | a `time`/`timetz` column under a `timestamp` or `date` field: which cases index and which `validate_indexes` reports |
 | `flusso-cli` | `detach_rebuild` | both | stage 10's live checklist, the real binary: a detached index rebuilt to its seed (`/wait` vouches up to the freeze meanwhile), and a rebuild killed mid-walk resumed from its checkpoint |

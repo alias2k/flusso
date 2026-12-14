@@ -3,6 +3,8 @@
 use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::{ContainerAsync, ContainerRequest, ImageExt};
 
+pub mod standby;
+
 /// A started Postgres container; the type callers name, since only this crate
 /// may import `testcontainers_modules::postgres`.
 pub type Container = ContainerAsync<Postgres>;

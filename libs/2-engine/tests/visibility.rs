@@ -19,6 +19,10 @@
 //!   holds back nothing.
 //! - flusso refuses to run as a synchronous standby of the server it reads,
 //!   whose commits would wait on flusso while flusso waits on them.
+//! - The same against a real streaming standby ([`Standby`]) instead of the
+//!   emulation: one that goes away and comes back, and one that has a commit
+//!   but has not replayed it (`remote_apply`). And a replication session that
+//!   reaches a standby while the SQL goes to the primary is refused.
 //! - Spike S5 of ADR 0012 stage 10: with every lane detached the engine hands
 //!   the source `Landed::Free`; the slot then follows the horizon, where
 //!   `Idle` after a change stays put, and never passes a held commit.
@@ -50,6 +54,7 @@ use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 use stream::Stream;
 use stream_channel::ChannelStream;
+use test_postgres::standby::{self, Standby};
 
 mod common;
 use common::{SyncRep, column, column_field, field, index_name, replication, sent_to, table};
@@ -435,6 +440,103 @@ async fn flusso_named_a_synchronous_standby_while_running_stops() {
         .unwrap();
 }
 
+/// A real standby that goes away holds the next commit, flusso with it, and
+/// coming back releases both: no session is cancelled, the standby's own answer
+/// is what makes the commit visible.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires docker"]
+async fn a_commit_waiting_for_a_lost_standby_is_indexed_once_it_is_back() {
+    let mut scene = Scene::new(&[], "").await;
+    scene.start().await;
+    let sync = SyncRep::naming(&scene.pool, standby::NAME).await;
+    let standby = scene.standby().await;
+    sync.commit("UPDATE parents SET name = 'p2 acknowledged' WHERE id = 2")
+        .await;
+    scene.lands(&[(2, parent("p2 acknowledged", &[], 0))]).await;
+
+    standby.stop(&scene.container).await.unwrap();
+    scene.forget_ops();
+    let held = sync
+        .hold("UPDATE parents SET name = 'p1 unacknowledged' WHERE id = 1")
+        .await;
+    sent_to(&scene.pool, "flusso").await;
+    scene.quiet(HELD, "while the standby is gone").await;
+
+    standby.resume(&scene.container).await.unwrap();
+    held.returns().await;
+    scene
+        .lands(&[(1, parent("p1 unacknowledged", &["k1"], 1))])
+        .await;
+}
+
+/// Under `remote_apply` a commit waits until the standby has replayed it, so a
+/// standby that has the WAL and is slow to apply it holds the commit too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires docker"]
+async fn a_commit_waiting_to_be_replayed_is_indexed_once_the_standby_replays_it() {
+    let mut scene = Scene::new(&[], "").await;
+    scene.start().await;
+    let sync = SyncRep::naming(&scene.pool, standby::NAME)
+        .await
+        .until_replayed();
+    let standby = scene.standby().await;
+    let replica = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url_at(standby.port()))
+        .await
+        .unwrap();
+    sync.commit("UPDATE parents SET name = 'p2 replayed' WHERE id = 2")
+        .await;
+    scene.lands(&[(2, parent("p2 replayed", &[], 0))]).await;
+
+    sqlx::query("SELECT pg_wal_replay_pause()")
+        .execute(&replica)
+        .await
+        .unwrap();
+    scene.forget_ops();
+    let held = sync
+        .hold("UPDATE parents SET name = 'p1 unreplayed' WHERE id = 1")
+        .await;
+    sent_to(&scene.pool, standby::NAME).await;
+    sent_to(&scene.pool, "flusso").await;
+    scene
+        .quiet(HELD, "while the standby has not replayed the commit")
+        .await;
+
+    sqlx::query("SELECT pg_wal_replay_resume()")
+        .execute(&replica)
+        .await
+        .unwrap();
+    held.returns().await;
+    scene
+        .lands(&[(1, parent("p1 unreplayed", &["k1"], 1))])
+        .await;
+}
+
+/// The SQL reaches the primary and the replication session a standby, as
+/// behind a proxy that routes connections: the session judges its own server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires docker"]
+async fn a_replication_session_on_a_standby_is_refused() {
+    let scene = Scene::new(&[], "").await;
+    let standby = scene.standby().await;
+    let split = WalChangeCapture::new(replication(standby.port()), scene.url.clone());
+    split
+        .check_server()
+        .await
+        .expect("the SQL connection reaches the primary");
+    let error = split
+        .live()
+        .await
+        .err()
+        .expect("a stream from a standby is refused")
+        .to_string();
+    assert!(
+        error.contains("the source is a standby (pg_is_in_recovery() is true)"),
+        "{error}"
+    );
+}
+
 /// Spike S5 (ADR 0012 stage 10): what the source confirms when no lane needs
 /// anything. Driven at the capture alone, with no engine: the test hands the
 /// capture what a progress with every lane detached would.
@@ -584,13 +686,15 @@ async fn spike_s5_free_follows_the_horizon_and_never_passes_a_held_commit() {
 /// One Postgres, its `flusso` slot and publication, and the engines over a
 /// [`DocumentSink`], started and stopped as a test needs.
 struct Scene {
-    _container: test_postgres::Container,
+    container: test_postgres::Container,
     port: u16,
     url: String,
     pool: PgPool,
     sink: Arc<DocumentSink>,
     capture: Option<Arc<WalChangeCapture>>,
     engine: Option<tokio::task::JoinHandle<engine::Result<()>>>,
+    /// The id of the next marker row [`lands`](Self::lands) commits.
+    marker: i32,
 }
 
 impl Scene {
@@ -626,14 +730,20 @@ impl Scene {
             .await
             .unwrap();
         Self {
-            _container: container,
+            container,
             port,
             url,
             pool,
             sink: Arc::new(DocumentSink::default()),
             capture: None,
             engine: None,
+            marker: 9001,
         }
+    }
+
+    /// Start a real standby following this Postgres.
+    async fn standby(&self) -> Standby {
+        Standby::start(&self.container).await.unwrap()
     }
 
     /// Start the engines, as the CLI builds the capture: it knows which
@@ -859,16 +969,23 @@ impl Scene {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        self.exec("INSERT INTO parents VALUES (900, 'marker')")
+        let marker = self.marker;
+        self.marker += 1;
+        self.exec(&format!("INSERT INTO parents VALUES ({marker}, 'marker')"))
             .await;
         let deadline = Instant::now() + Duration::from_secs(10);
-        while self.parent(900).is_none() {
+        while self.parent(marker).is_none() {
             self.assert_running().await;
             assert!(Instant::now() < deadline, "the marker was never indexed");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(self.parents(expected), wanted, "after a later commit");
     }
+}
+
+/// The connection URL of the server on `port`.
+fn url_at(port: u16) -> String {
+    format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres")
 }
 
 /// One deployment the way the daemon runs it: stage the sink engine, then run
