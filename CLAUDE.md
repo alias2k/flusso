@@ -1395,8 +1395,9 @@ is the one concrete piece.
   plus 30,002 registry locks and 40,000 mark stores.
   The Postgres capture confirms within ~1 s of the last flush (issue #205): `Positions::confirm` wakes
   the stream loop (`confirmed_moved`), which hands `confirmed_lsn()` to the replication client at once
-  instead of at the next replication event, and `WalChangeCapture::new` sets the client's status and
-  idle wake-up intervals to 1 s (`STATUS_INTERVAL`, fixed, no option). `pgwire-replication` 0.5 sends
+  instead of at the next replication event, and `WalChangeCapture::new` sets the client's status
+  interval to 1 s (`STATUS_INTERVAL`, fixed, no option) and its idle wake-up to never (`IDLE_REPORT`:
+  an unmoved position is not reported, see the silent-source invariant). `pgwire-replication` 0.5 sends
   a raised LSN within its status interval on its own (issue #215), but only once `update_applied_lsn`
   is called, which only the stream loop can do (`recv` takes `&mut`), so the wake-up stays. Idle WAL
   is released by the tick's confirmation (keepalives move the horizon only; `read_through` confirms
@@ -1598,6 +1599,33 @@ is the one concrete piece.
   commit is seen in `SyncRep` (`standbys_in_force`): whether a commit waits is a flag the
   checkpointer sets on reload, after sessions see the setting, and an unforced probe table
   creation hung on a session the reload signal hadn't reached.
+- **A silent source is an error, a slow query is a report (issue #376).** A connection dropped
+  without a FIN reports nothing, so every wait on the source is judged. (1) **The stream**
+  (`cdc/attentive.rs`'s `Attentive`, around the client): the session sets `wal_sender_timeout`
+  to `SILENT_AFTER` (30 s; `ping_setting`, before `START_REPLICATION`), so the server pings at half of
+  it and frees a vanished client's slot at all of it; `recv` fails once nothing arrived for
+  `SILENT_AFTER` since the last event or the last report that moved the position (`LastReport`, the
+  client's feedback observer: **each report puts the server's ping off**, which is why an idle client
+  must not report; a 1 s idle report made a healthy idle stream receive nothing, ever). Events queued
+  while nobody polled count as heard when taken. Opening the stream is bounded too (`OPEN_WITHIN`).
+  (2) **SQL** (`source_health.rs`'s `SourceHealth`, the builder's, handed to the capture by
+  `with_source_health`): the capture's `continuity`/`prepare`/`live` start one `Heartbeat`, `SELECT 1`
+  every 10 s on its own connection; unanswered for 10 s, a fresh connection decides within 10 more:
+  it opens and its query hangs too = the server or a pooler is busy, nothing is cut; anything else =
+  silent, and every query running at that moment fails (`attend`) and is retried as a failed query.
+  Every query goes through `SqlPool::run(Reading, …)`, the only way to the pool. (3) **Pools**
+  (`sql_pool.rs`'s `tested`): sqlx's own tests of a pooled connection have no time limit and hold its
+  place, so `before_acquire`/`after_release` ping within 3 s; a connection tested under a second ago
+  is lent untested, which keeps the round trips per query as they were. A query past `SLOW_QUERY`
+  (30 s) is **never cut**: a warning (repeated each minute), `ChangeCapture::slow_query` →
+  `Status::slow_query` → `/status` `slow_query`, the `flusso.source.slow_query` gauge, the
+  `FlussoSlowQuery` alert, the dashboard's amber problem; `/readyz` stays 200. Left open: one SQL
+  connection dying alone mid-query reads as slow (issue #609). Guards: `flusso-cli`'s `silent_source`
+  e2e (a proxy that goes silent without closing, `common::live`'s `PgProxy::silence`),
+  `attentive::tests`, `source_health::tests` (`a_beat_on_an_open_connection_tells_silent_from_busy`,
+  `a_silence_fails_the_queries_running_and_no_later_one`,
+  `a_query_is_reported_as_slow_past_its_limit_and_still_answers`), the daemon's
+  `status_reports_the_sources_slow_query`.
 - **Built once; grant order is delivery order.** A batch buffers `(Position, ChangeEvent)`s,
   resolves each to `DocumentId`s, dedups, then `build_many` assembles each touched document
   **once** for all sinks. A backfill (a *snapshot*) goes through the same build but is **never
@@ -4195,6 +4223,7 @@ Two CI guards in the `designer-frontend` job enforce this and will fail the buil
 | Per-index ingest state an operator reads (slice 7: exemption, holds, walk, working) | engine `libs/2-engine/src/index_states.rs` (`IndexStates`); daemon `status.rs` (`ingest.indexes.<name>`, `index_ingest`), `stall.rs` (`backlog`); CLI `http/mod.rs` (`/indexes/{name}/status`), `telemetry/metrics.rs` (`register_index_gauges`), `telemetry/observer.rs` (`flusso.reader.waits`); alert `FlussoIndexBacklog` in `dev/prometheus/rules/` and `deploy/helm/flusso/templates/prometheusrule.yaml` |
 | Script fields (Rhai): compile, run, strip input-only fields, the `DocumentBuilder` decorator, the sandbox, value conversion, typed dates | `libs/2-script/src/` — `scripts.rs` (`Scripts`: plan + apply), `builder.rs` (`ScriptedBuilder`), `sandbox.rs`, `value.rs`, `dates.rs` + `dates/library.rs` (the date types + their Rhai registration), `view.rs` (a `map` of dates typed for scripts), `input.rs` (JSON typed by the schema); `benches/scripted.rs`; CLI `commands/script.rs` (`flusso script run`), `telemetry/script_log.rs` |
 | Daemon (domain): supervisor, `DaemonControl`, per-sink `Status`, `StatusObserver`, lag poll, the fence | `libs/3-daemon/src/` — `lib.rs` (`Daemon`/`RunningDaemon`/`DaemonOptions`), `supervise.rs` (stage → spawn → restart with backoff; `DaemonControl::reindex`, `detached` for a transport's tests), `backends.rs` (`Backends` trait + `SourceParts`/`SinkParts` seam), `observer.rs`, `status.rs` (incl. `ingest.indexes.<name>`, slice 7), `lag.rs`, `stall.rs` (stall age, WAL behind, `pinned_by`, an index's backlog age), `fence.rs` (`Fence`/`FenceRequest`/`FenceOutcome`/`FenceObserver`) |
+| Silent connections and slow source queries (issue #376) | `libs/2-adapters/source-postgres/src/source_health.rs` (`SourceHealth`: heartbeat, running queries), `sql_pool.rs` (`SqlPool::run`, bounded connection tests), `cdc/attentive.rs` (silence on the stream), `cdc/capture.rs` (`open_client`); `libs/3-daemon/src/status.rs` (`slow_query`); CLI `telemetry/metrics.rs` (`register_slow_query_gauge`); e2e `apps/cli/tests/silent_source.rs` |
 | Read-after-visible (issue #343): holding a change until its transaction is visible, the stall warning, the synchronous-standby refusal | `libs/2-adapters/source-postgres/src/cdc/stream.rs` (the hold in `pending`, the snapshot read on its own task), `cdc/visibility.rs` (`Snapshot`, `widen`, `poll_delay`, `refuse_standby`, `standby_listing`, `PgVisibility`), `cdc/capture.rs` (`check_server`, `with_read_ahead`, `readable_wait`); `libs/3-daemon/src/status.rs` (`with_source`); CLI `telemetry/metrics.rs` (`register_visibility_wait_gauge`); e2e `libs/2-engine/tests/visibility.rs`; scenario `dev/bench/src/standby.rs` (`sync-standby`) |
 | Read-your-writes (fences), end to end | source: `libs/1-ports/source/src/cdc/capture.rs` (`SourcePosition`, `reached`, `on_advance`), `libs/2-adapters/source-postgres/src/cdc/ack.rs` (`Positions`: stamps + horizon, no map) and `stream.rs` (who moves the horizon); sink: `libs/1-ports/sink/src/sink.rs` (`Visibility`), `libs/2-adapters/sink-opensearch/src/sink_impl.rs` (`settle_visibility`); engine: `libs/2-engine/src/progress.rs` (`Progress`: what each lane landed), `sink_engine/writes.rs` (`write_returned` reports to it), `sink_engine/fences.rs` (the searchable queue); daemon: `libs/3-daemon/src/fence.rs`; CLI: `apps/cli/src/http/mod.rs` (`wait`); client: `sdk/query/src/fence.rs`, `position.rs`; e2e: `libs/3-daemon/tests/fence.rs` |
 | Adapter registry (the one place that names adapters): `type` → config struct, `validate`, descriptions | `libs/3-adapters/src/lib.rs` (`flusso-adapters`); the CLI's flag overrides: `apps/cli/src/overrides.rs`; two sinks on one cluster: `apps/cli/src/clusters.rs` |
@@ -4307,7 +4336,7 @@ Two CI guards in the `designer-frontend` job enforce this and will fail the buil
   typed: the `rustls::Error` inside nested `io::Error`s, opened with `get_ref`). The
   OTLP exporter builds its own client and reads the OS store.
 - **Every SQL pool on the source is a `SqlPool`** (`source-postgres`'s `src/sql_pool.rs`): sqlx keeps
-  the first TLS setup it reads for a pool's life, so `SqlPool::get`, which every query goes through,
+  the first TLS setup it reads for a pool's life, so `SqlPool::run`, which every query goes through,
   makes a new connection read the certificate files again (guard: the `tls` e2e's
   `a_rotated_certificate_is_read_by_the_next_connection`); and it refuses to open while `PGHOSTADDR`
   names another address than the URL's host, which sqlx would prefer and the replication stream
