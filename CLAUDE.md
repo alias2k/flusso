@@ -1573,9 +1573,11 @@ is the one concrete piece.
   (`backends::source_server_problem`, printed under *Source server*, `server` in JSON).
   `ChangeCapture::readable_wait` → `Status::with_source` → `/status` `visibility_wait_seconds` and
   the `flusso.replication.visibility_wait` gauge (read live; dev dashboard panel and
-  `FlussoVisibilityWait` alert). The `HoldClock` records the xid it times and outlives a stream:
-  a reopened stream holding the same xid goes on from its first hold (the warning too), cleared
-  once that xid is emitted and on a refusal. One held
+  `FlussoVisibilityWait` alert). The `HoldClock` (`cdc/hold_clock.rs`) times every transaction from when a
+  snapshot first found it invisible, the ones behind the front too, and outlives a stream, so a
+  reopened stream and the next front go on from there; an emitted xid leaves it, a refusal clears it.
+  The warning keeps one pace for all of them: 5 s into a hold, then once a minute across restarts and
+  fronts, afresh once nothing is held. One held
   transaction stalls the whole stream; no opt-out. Guards: `engine`'s `visibility` e2e (every
   scenario holds commits on a standby that never answers: nothing written during an 8 s hold, the
   document within 1 s of the release; root/child/re-parent/delete/count, a later commit released
@@ -1592,6 +1594,8 @@ is the one concrete piece.
   `a_snapshot_read_failing_for_a_moment_is_retried`,
   `a_stall_inspection_that_never_answers_leaves_the_hold_running`,
   `a_reopened_stream_times_the_same_transaction_from_its_first_hold`,
+  `the_next_held_transaction_is_timed_from_when_it_was_first_found_invisible`,
+  `the_warning_keeps_its_minute_across_reopened_streams`,
   `a_stall_refusal_clears_the_clock`; `capture::tests`' `a_standby_is_refused`,
   `a_refusal_clears_the_hold_clock`; `visibility::tests`'
   `the_refusal_names_a_remedy_that_works_for_its_form`; `flusso-cli`'s `source_server` e2e (`check`

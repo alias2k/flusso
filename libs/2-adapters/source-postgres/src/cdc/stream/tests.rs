@@ -5,6 +5,7 @@ use source::cdc::Landed;
 use std::collections::HashSet;
 
 use super::*;
+use crate::cdc::hold_clock::STALL_WARNING;
 
 fn state() -> (DecodeState, Arc<Positions>) {
     let ack = Arc::new(Positions::new(0, 0, Default::default()));
@@ -712,7 +713,7 @@ async fn a_confirmation_reaches_the_client_without_a_replication_event() {
             pre_image_links: Default::default(),
             read_tables: None,
             read_ahead: 16,
-            hold_clock: Arc::default(),
+            hold_clock: HoldClock::default(),
         },
         Arc::clone(&ack),
         None,
@@ -788,7 +789,7 @@ async fn a_close_hands_over_the_confirmed_position_then_ends_the_stream_without_
             pre_image_links: Default::default(),
             read_tables: None,
             read_ahead: 16,
-            hold_clock: Arc::default(),
+            hold_clock: HoldClock::default(),
         },
         Arc::clone(&ack),
         None,
@@ -834,7 +835,7 @@ async fn a_close_with_nothing_confirmed_since_the_start_waits_for_no_report() {
             pre_image_links: Default::default(),
             read_tables: None,
             read_ahead: 16,
-            hold_clock: Arc::default(),
+            hold_clock: HoldClock::default(),
         },
         Arc::clone(&ack),
         None,
@@ -877,7 +878,7 @@ async fn a_close_whose_final_position_never_reaches_the_server_ends_the_stream_w
             pre_image_links: Default::default(),
             read_tables: None,
             read_ahead: 16,
-            hold_clock: Arc::default(),
+            hold_clock: HoldClock::default(),
         },
         Arc::clone(&ack),
         None,
@@ -1267,7 +1268,13 @@ async fn a_confirmation_is_handed_over_during_a_hold() {
     let earlier = ack.emit(50, true);
     transaction(&mut decode, 7, 100);
     let (client, _, applied) = script(Vec::new());
-    let mut stream = holding_stream(decode, client, Snapshots::default(), 16, Arc::default());
+    let mut stream = holding_stream(
+        decode,
+        client,
+        Snapshots::default(),
+        16,
+        HoldClock::default(),
+    );
     let reader = tokio::spawn(async move { stream.next().await.is_some() });
 
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1308,7 +1315,7 @@ async fn a_hold_reads_ahead_to_its_bound_polls_on_schedule_and_reports_a_stall()
     let (client, queue, _) = script(events);
     let snapshots = Snapshots::default();
     let clock = HoldClock::default();
-    let mut stream = holding_stream(decode, client, snapshots.clone(), 4, Arc::clone(&clock));
+    let mut stream = holding_stream(decode, client, snapshots.clone(), 4, clock.clone());
     let reader = tokio::spawn(async move { stream.next().await.map(|item| item.is_ok()) });
 
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1318,7 +1325,9 @@ async fn a_hold_reads_ahead_to_its_bound_polls_on_schedule_and_reports_a_stall()
         "{polls} checks in the first second"
     );
     assert!(
-        held_for(&clock).is_some_and(|held| held >= Duration::from_millis(990)),
+        clock
+            .waited()
+            .is_some_and(|held| held >= Duration::from_millis(990)),
         "the hold is recorded"
     );
     assert!(
@@ -1338,7 +1347,7 @@ async fn a_hold_reads_ahead_to_its_bound_polls_on_schedule_and_reports_a_stall()
     snapshots.see(&[7]);
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(reader.await.unwrap(), Some(true), "emitted once visible");
-    assert_eq!(held_for(&clock), None);
+    assert_eq!(clock.waited(), None);
 }
 
 /// The read-ahead bound stops reading while the front transaction is held.
@@ -1350,7 +1359,13 @@ async fn a_hold_reads_no_further_than_its_bound() {
     transaction(&mut decode, 7, 100);
     transaction(&mut decode, 8, 200);
     let (client, queue, _) = script(vec![keepalive(300), keepalive(400)]);
-    let mut stream = holding_stream(decode, client, Snapshots::default(), 2, Arc::default());
+    let mut stream = holding_stream(
+        decode,
+        client,
+        Snapshots::default(),
+        2,
+        HoldClock::default(),
+    );
     let reader = tokio::spawn(async move { stream.next().await.is_some() });
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(
@@ -1374,7 +1389,7 @@ async fn a_hold_on_a_server_waiting_for_flusso_stops_the_stream() {
     snapshots
         .refuse
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    let mut stream = holding_stream(decode, client, snapshots, 16, Arc::default());
+    let mut stream = holding_stream(decode, client, snapshots, 16, HoldClock::default());
     let item = tokio::time::timeout(Duration::from_secs(10), stream.next())
         .await
         .expect("the stream stops within the stall check")
@@ -1495,7 +1510,7 @@ async fn a_commit_arriving_as_the_snapshot_task_stops_is_still_checked() {
         refresh: Arc::default(),
         refresher: None,
         hold: None,
-        hold_clock: Arc::default(),
+        hold_clock: HoldClock::default(),
         closed: false,
     });
     let mut seed = 0x2545_f491_u32;
@@ -1531,7 +1546,7 @@ async fn a_snapshot_read_that_never_answers_ends_the_stream() {
     snapshots
         .hang
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    let mut stream = holding_stream(decode, client, snapshots, 16, Arc::default());
+    let mut stream = holding_stream(decode, client, snapshots, 16, HoldClock::default());
     let early =
         tokio::time::timeout(READ_FAILURES_FOR - Duration::from_secs(1), stream.next()).await;
     assert!(early.is_err(), "retried, not ended, within the budget");
@@ -1556,7 +1571,7 @@ async fn a_snapshot_read_failing_for_a_moment_is_retried() {
     snapshots
         .failing
         .store(3, std::sync::atomic::Ordering::SeqCst);
-    let mut stream = holding_stream(decode, client, snapshots.clone(), 16, Arc::default());
+    let mut stream = holding_stream(decode, client, snapshots.clone(), 16, HoldClock::default());
     let item = tokio::time::timeout(Duration::from_secs(10), stream.next())
         .await
         .expect("emitted after the retries")
@@ -1583,7 +1598,7 @@ async fn a_stall_inspection_that_never_answers_leaves_the_hold_running() {
     snapshots
         .hang_stall
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    let mut stream = holding_stream(decode, client, snapshots.clone(), 16, Arc::default());
+    let mut stream = holding_stream(decode, client, snapshots.clone(), 16, HoldClock::default());
     let reader = tokio::spawn(async move { stream.next().await.map(|item| item.is_ok()) });
     tokio::time::sleep(STALL_WARNING + READ_TIMEOUT + Duration::from_secs(1)).await;
     assert!(snapshots.stalls.load(std::sync::atomic::Ordering::SeqCst) >= 1);
@@ -1607,23 +1622,29 @@ async fn a_reopened_stream_times_the_same_transaction_from_its_first_hold() {
     let (mut decode, _ack) = holding_state();
     transaction(&mut decode, 7, 100);
     let (client, _, _) = script(Vec::new());
-    let mut first = holding_stream(decode, client, snapshots.clone(), 16, Arc::clone(&clock));
+    let mut first = holding_stream(decode, client, snapshots.clone(), 16, clock.clone());
     let reader = tokio::spawn(async move { first.next().await.is_some() });
     tokio::time::sleep(Duration::from_secs(3)).await;
     reader.abort();
     let _ = reader.await;
-    assert!(held_for(&clock).is_some_and(|held| held >= Duration::from_secs(3)));
+    assert!(
+        clock
+            .waited()
+            .is_some_and(|held| held >= Duration::from_secs(3))
+    );
 
     let (mut decode, _ack) = holding_state();
     transaction(&mut decode, 7, 100);
     let (client, _, _) = script(Vec::new());
-    let mut second = holding_stream(decode, client, snapshots.clone(), 16, Arc::clone(&clock));
+    let mut second = holding_stream(decode, client, snapshots.clone(), 16, clock.clone());
     let reader = tokio::spawn(async move { second.next().await.map(|item| item.is_ok()) });
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(
-        held_for(&clock).is_some_and(|held| held >= Duration::from_millis(3500)),
+        clock
+            .waited()
+            .is_some_and(|held| held >= Duration::from_millis(3500)),
         "carried over: {:?}",
-        held_for(&clock)
+        clock.waited()
     );
     assert_eq!(snapshots.stalls.load(Ordering::SeqCst), 0);
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -1635,7 +1656,98 @@ async fn a_reopened_stream_times_the_same_transaction_from_its_first_hold() {
     snapshots.see(&[7]);
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(reader.await.unwrap(), Some(true));
-    assert_eq!(held_for(&clock), None, "cleared once emitted");
+    assert_eq!(clock.waited(), None, "cleared once emitted");
+}
+
+/// Holds `xids` in a fresh stream for `lasting`, then drops the stream as an
+/// engine restart does.
+async fn hold_then_restart(
+    xids: &[u32],
+    snapshots: &Snapshots,
+    clock: &HoldClock,
+    lasting: Duration,
+) {
+    let (mut stream, _) = stream_holding(xids, snapshots, clock);
+    let emitted = tokio::time::timeout(lasting, futures::StreamExt::next(&mut stream)).await;
+    assert!(emitted.is_err(), "still held");
+}
+
+fn stream_holding(
+    xids: &[u32],
+    snapshots: &Snapshots,
+    clock: &HoldClock,
+) -> (BoxStream<'static, Result<LiveChange>>, Arc<Positions>) {
+    let (mut decode, ack) = holding_state();
+    for xid in xids {
+        transaction(&mut decode, *xid, u64::from(*xid) * 100);
+    }
+    let (client, _, _) = script(Vec::new());
+    let stream = holding_stream(decode, client, snapshots.clone(), 16, clock.clone());
+    (stream, ack)
+}
+
+// Regression: #370.
+#[tokio::test(start_paused = true)]
+async fn the_warning_keeps_its_minute_across_reopened_streams() {
+    use std::sync::atomic::Ordering;
+
+    let clock = HoldClock::default();
+    let snapshots = Snapshots::default();
+
+    for _ in 0..6 {
+        hold_then_restart(&[7], &snapshots, &clock, Duration::from_secs(10)).await;
+    }
+    assert_eq!(snapshots.stalls.load(Ordering::SeqCst), 1, "at 5 s");
+
+    hold_then_restart(&[7], &snapshots, &clock, Duration::from_secs(10)).await;
+    assert_eq!(snapshots.stalls.load(Ordering::SeqCst), 2, "at 65 s");
+}
+
+// Regression: #370.
+#[tokio::test(start_paused = true)]
+async fn the_next_held_transaction_is_timed_from_when_it_was_first_found_invisible() {
+    use futures::StreamExt;
+    use std::sync::atomic::Ordering;
+
+    let clock = HoldClock::default();
+    let snapshots = Snapshots::default();
+    let (mut stream, _ack) = stream_holding(&[7, 8], &snapshots, &clock);
+    let reader = tokio::spawn(async move {
+        stream.next().await;
+        stream.next().await;
+    });
+    tokio::time::sleep(Duration::from_secs(10)).await;
+
+    snapshots.see(&[7]);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let held = clock.waited().unwrap();
+    assert!(held >= Duration::from_millis(10_900), "{held:?}");
+    assert_eq!(
+        snapshots.stalls.load(Ordering::SeqCst),
+        1,
+        "the next one joins the stall already warned about"
+    );
+    snapshots.see(&[8]);
+    reader.await.unwrap();
+    assert_eq!(clock.waited(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stall_after_every_hold_ended_is_warned_about_on_its_own() {
+    use futures::StreamExt;
+    use std::sync::atomic::Ordering;
+
+    let clock = HoldClock::default();
+    let snapshots = Snapshots::default();
+    hold_then_restart(&[7], &snapshots, &clock, Duration::from_secs(6)).await;
+    snapshots.see(&[7]);
+    let (mut released, _) = stream_holding(&[7], &snapshots, &clock);
+    released.next().await.unwrap().unwrap();
+
+    hold_then_restart(&[8], &snapshots, &clock, Duration::from_secs(6)).await;
+
+    assert_eq!(snapshots.stalls.load(Ordering::SeqCst), 2);
 }
 
 /// Item 7: a stall refusal clears the clock, so the status stops reporting a
@@ -1652,11 +1764,11 @@ async fn a_stall_refusal_clears_the_clock() {
         .refuse
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let clock = HoldClock::default();
-    let mut stream = holding_stream(decode, client, snapshots, 16, Arc::clone(&clock));
+    let mut stream = holding_stream(decode, client, snapshots, 16, clock.clone());
     let item = tokio::time::timeout(Duration::from_secs(10), stream.next())
         .await
         .unwrap()
         .unwrap();
     assert!(item.is_err());
-    assert_eq!(held_for(&clock), None);
+    assert_eq!(clock.waited(), None);
 }
