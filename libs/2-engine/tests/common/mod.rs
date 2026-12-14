@@ -73,8 +73,8 @@ pub(crate) async fn start_postgres_with(extra: &[&str]) -> (test_postgres::Conta
         "max_replication_slots=10",
     ];
     command.extend_from_slice(extra);
-    let container = test_postgres::image()
-        .with_cmd(command)
+    // The standby's port is published whether or not the test starts one.
+    let container = test_postgres::standby::publish(test_postgres::image().with_cmd(command))
         .start()
         .await
         .unwrap();
@@ -157,25 +157,62 @@ pub(crate) fn index_name(name: &str) -> IndexName {
 /// then stays in that window until [`Held::release`] cancels its wait.
 /// Every other session commits locally and is never held.
 ///
+/// [`naming`](Self::naming) names a real standby instead: its commits wait only
+/// while that standby does not answer, and [`Held::returns`] once it does.
+///
 /// It changes server settings with `ALTER SYSTEM`. Each test starts its own
 /// container, so they never reach another test.
 pub(crate) struct SyncRep {
     pool: sqlx::PgPool,
+    standby: String,
+    /// The `synchronous_commit` a commit this holds is made with.
+    level: &'static str,
 }
 
 impl SyncRep {
     /// Name the standby that never answers.
     pub(crate) async fn configure(pool: &sqlx::PgPool) -> Self {
+        Self::naming(pool, "nobody").await
+    }
+
+    /// Name `standby`, which must not be answering yet: commits are known to
+    /// wait for it only once one was seen waiting.
+    pub(crate) async fn naming(pool: &sqlx::PgPool, standby: &str) -> Self {
         configure(
             pool,
             &[
                 "ALTER SYSTEM SET synchronous_commit = 'local'",
-                "ALTER SYSTEM SET synchronous_standby_names = 'nobody'",
+                &format!("ALTER SYSTEM SET synchronous_standby_names = '{standby}'"),
             ],
         )
         .await;
         standbys_in_force(pool).await;
-        Self { pool: pool.clone() }
+        Self {
+            pool: pool.clone(),
+            standby: standby.to_owned(),
+            level: "on",
+        }
+    }
+
+    /// Commit with `synchronous_commit = remote_apply`: a commit waits until
+    /// the standby has replayed it, not only written it.
+    pub(crate) fn until_replayed(self) -> Self {
+        Self {
+            level: "remote_apply",
+            ..self
+        }
+    }
+
+    /// Run `sql` as one transaction that waits on the standby, and return once
+    /// its commit does.
+    pub(crate) async fn commit(&self, sql: &str) {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "BEGIN; SET LOCAL synchronous_commit = {}; {sql}; COMMIT;",
+            self.level
+        )))
+        .execute(&self.pool)
+        .await
+        .unwrap();
     }
 
     /// Run `sql` as one transaction and return once its commit is flushed and
@@ -197,13 +234,16 @@ impl SyncRep {
                 .fetch_one(&mut connection)
                 .await
                 .unwrap();
-            names == "nobody"
+            names == self.standby
         })
         .await;
-        sqlx::raw_sql("SET synchronous_commit = on")
-            .execute(&mut connection)
-            .await
-            .unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "SET synchronous_commit = {}",
+            self.level
+        )))
+        .execute(&mut connection)
+        .await
+        .unwrap();
         let commit = tokio::spawn(async move {
             sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
                 .execute(&mut connection)
@@ -246,9 +286,15 @@ impl Held {
             .await
             .unwrap();
         assert!(cancelled, "the held session {} is gone", self.pid);
+        self.returns().await;
+    }
+
+    /// Wait for the commit to return: its standby answered, or its wait was
+    /// cancelled.
+    pub(crate) async fn returns(self) {
         tokio::time::timeout(std::time::Duration::from_secs(10), self.commit)
             .await
-            .expect("the held commit returns once its wait is cancelled")
+            .expect("the held commit returns once nothing holds it")
             .unwrap();
     }
 }
