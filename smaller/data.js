@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797246132088,
+  "lastUpdate": 1797255077305,
   "repoUrl": "https://github.com/alias2k/flusso",
   "entries": {
     "flusso (smaller is better)": [
@@ -56757,6 +56757,372 @@ window.BENCHMARK_DATA = {
             "value": 335.00000000000085,
             "unit": "ms",
             "extra": "{\"images\": {\"opensearch\": \"opensearchproject/opensearch:2\", \"postgres\": \"postgres:16-alpine\"}, \"runner\": {\"calibration\": {\"cpu_sha256_ms\": 46.805, \"disk_write_ms\": 334.46, \"memory_copy_ms\": 190.025}, \"cores\": 4, \"cpu\": \"AMD EPYC 9V74 80-Core Processor\"}, \"scale\": {\"burst\": 10000, \"items_per_order\": 3, \"name\": \"ci\", \"orders\": 25000, \"orders_per_user\": 0, \"probe_rate_per_s\": 20, \"probes\": 200, \"products\": 1000, \"reviews_per_product\": 2, \"rss_cap_mib\": 2048, \"tags\": 0, \"tags_per_user\": 0, \"users\": 5000, \"wall_cap_secs\": 900, \"writers\": 8}}"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "89390131+JakubWasilczyk-Alias2k@users.noreply.github.com",
+            "name": "Jakub Wasilczyk",
+            "username": "JakubWasilczyk-Alias2k"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8a815b59c4f591470c95c380c45420571729d356",
+          "message": "Merge pull request #612 from alias2k/test/real-standby-370\n\ntest: a real streaming standby for the refusals and holds (#370)",
+          "timestamp": "2026-12-14T14:11:22+01:00",
+          "tree_id": "b56ffbc1b96f8cced2e9a3c6ada239a1ecff4370",
+          "url": "https://github.com/alias2k/flusso/commit/8a815b59c4f591470c95c380c45420571729d356"
+        },
+        "date": 1797255076312,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "inprocess/decode/fixture",
+            "value": 2505392.138888889,
+            "unit": "ns",
+            "extra": "{\"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}}"
+          },
+          {
+            "name": "inprocess/documents/double_array",
+            "value": 72555.33839689722,
+            "unit": "ns",
+            "extra": "{\"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}}"
+          },
+          {
+            "name": "inprocess/documents/doubles",
+            "value": 18756.057036807917,
+            "unit": "ns",
+            "extra": "{\"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}}"
+          },
+          {
+            "name": "inprocess/documents/keywords",
+            "value": 22591.519034507946,
+            "unit": "ns",
+            "extra": "{\"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}}"
+          },
+          {
+            "name": "inprocess/documents/untyped",
+            "value": 43731.84015151515,
+            "unit": "ns",
+            "extra": "{\"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}}"
+          },
+          {
+            "name": "inprocess/live_drain_held/sinks1/1",
+            "value": 140436926.19444445,
+            "unit": "ns",
+            "extra": "{\"images\": {\"engine\": \"spawned\"}, \"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}}"
+          },
+          {
+            "name": "inprocess/live_drain_held/sinks1/256",
+            "value": 61471225.21666667,
+            "unit": "ns",
+            "extra": "{\"images\": {\"engine\": \"spawned\"}, \"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}}"
+          },
+          {
+            "name": "inprocess/live_drain_held/sinks1/64",
+            "value": 134514974,
+            "unit": "ns",
+            "extra": "{\"images\": {\"engine\": \"spawned\"}, \"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}}"
+          },
+          {
+            "name": "inprocess/live_drain_held/sinks2/1",
+            "value": 190582620.3333333,
+            "unit": "ns",
+            "extra": "{\"images\": {\"engine\": \"spawned\"}, \"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}}"
+          },
+          {
+            "name": "inprocess/live_drain_held/sinks2/256",
+            "value": 136049397.44444445,
+            "unit": "ns",
+            "extra": "{\"images\": {\"engine\": \"spawned\"}, \"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}}"
+          },
+          {
+            "name": "inprocess/live_drain_held/sinks2/64",
+            "value": 134185367.14285715,
+            "unit": "ns",
+            "extra": "{\"images\": {\"engine\": \"spawned\"}, \"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}}"
+          },
+          {
+            "name": "inprocess/render/delete",
+            "value": 139221.3851840364,
+            "unit": "ns",
+            "extra": "{\"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}}"
+          },
+          {
+            "name": "inprocess/render/mid",
+            "value": 3921334.730769231,
+            "unit": "ns",
+            "extra": "{\"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}}"
+          },
+          {
+            "name": "inprocess/render/wide",
+            "value": 40333117.75,
+            "unit": "ns",
+            "extra": "{\"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}}"
+          },
+          {
+            "name": "inprocess/resolve_no_io/root_table",
+            "value": 248.29525551177028,
+            "unit": "ns",
+            "extra": "{\"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}}"
+          },
+          {
+            "name": "inprocess/resolve_no_io/unread_update",
+            "value": 824.7952580972965,
+            "unit": "ns",
+            "extra": "{\"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}}"
+          },
+          {
+            "name": "inprocess/resolve_no_io/unrelated_table",
+            "value": 234.02048155161577,
+            "unit": "ns",
+            "extra": "{\"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}}"
+          },
+          {
+            "name": "inprocess/resolve_no_io/walked_from_the_key",
+            "value": 685.5129182107626,
+            "unit": "ns",
+            "extra": "{\"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}}"
+          },
+          {
+            "name": "inprocess/scripted/dates_unused",
+            "value": 5052481.444444444,
+            "unit": "ns",
+            "extra": "{\"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}}"
+          },
+          {
+            "name": "inprocess/scripted/dates_used",
+            "value": 3431869.8571428573,
+            "unit": "ns",
+            "extra": "{\"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}}"
+          },
+          {
+            "name": "inprocess/scripted/flat",
+            "value": 4259501.454545455,
+            "unit": "ns",
+            "extra": "{\"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}}"
+          },
+          {
+            "name": "inprocess/scripted/nested",
+            "value": 16913510.666666668,
+            "unit": "ns",
+            "extra": "{\"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}}"
+          },
+          {
+            "name": "inprocess/snapshot/rows",
+            "value": 60273682.20833333,
+            "unit": "ns",
+            "extra": "{\"images\": {\"engine\": \"spawned\"}, \"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}}"
+          },
+          {
+            "name": "components/baseline/os_flush_1",
+            "value": 5952044.875,
+            "unit": "ns",
+            "extra": "{\"images\": {\"postgres\": \"postgres:16-alpine\"}, \"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}}"
+          },
+          {
+            "name": "components/baseline/pg_select_1",
+            "value": 175408.29027113237,
+            "unit": "ns",
+            "extra": "{\"images\": {\"postgres\": \"postgres:16-alpine\"}, \"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}}"
+          },
+          {
+            "name": "components/baseline/resolve_unrelated",
+            "value": 310.33218620016123,
+            "unit": "ns",
+            "extra": "{\"images\": {\"postgres\": \"postgres:16-alpine\"}, \"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}}"
+          },
+          {
+            "name": "components/baseline/select_1",
+            "value": 244946.10964218457,
+            "unit": "ns",
+            "extra": "{\"images\": {\"postgres\": \"postgres:16-alpine\"}, \"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}}"
+          },
+          {
+            "name": "components/batch_size/100",
+            "value": 879365131,
+            "unit": "ns",
+            "extra": "{\"images\": {\"postgres\": \"postgres:16-alpine\"}, \"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}}"
+          },
+          {
+            "name": "components/batch_size/1000",
+            "value": 245884873,
+            "unit": "ns",
+            "extra": "{\"images\": {\"postgres\": \"postgres:16-alpine\"}, \"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}}"
+          },
+          {
+            "name": "components/batch_size/500",
+            "value": 312039527,
+            "unit": "ns",
+            "extra": "{\"images\": {\"postgres\": \"postgres:16-alpine\"}, \"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}}"
+          },
+          {
+            "name": "components/batch_size/5000",
+            "value": 158060929.625,
+            "unit": "ns",
+            "extra": "{\"images\": {\"postgres\": \"postgres:16-alpine\"}, \"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}}"
+          },
+          {
+            "name": "components/build/0",
+            "value": 209148.3459694989,
+            "unit": "ns",
+            "extra": "{\"images\": {\"postgres\": \"postgres:16-alpine\"}, \"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}}"
+          },
+          {
+            "name": "components/build/1",
+            "value": 203272.41285714286,
+            "unit": "ns",
+            "extra": "{\"images\": {\"postgres\": \"postgres:16-alpine\"}, \"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}}"
+          },
+          {
+            "name": "components/build/10",
+            "value": 232225.73901098903,
+            "unit": "ns",
+            "extra": "{\"images\": {\"postgres\": \"postgres:16-alpine\"}, \"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}}"
+          },
+          {
+            "name": "components/build/100",
+            "value": 485246.2475198413,
+            "unit": "ns",
+            "extra": "{\"images\": {\"postgres\": \"postgres:16-alpine\"}, \"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}}"
+          },
+          {
+            "name": "components/bulk_index/1",
+            "value": 7052273.913970588,
+            "unit": "ns",
+            "extra": "{\"images\": {\"postgres\": \"postgres:16-alpine\"}, \"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}}"
+          },
+          {
+            "name": "components/bulk_index/100",
+            "value": 11893992.513888888,
+            "unit": "ns",
+            "extra": "{\"images\": {\"postgres\": \"postgres:16-alpine\"}, \"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}}"
+          },
+          {
+            "name": "components/bulk_index/1000",
+            "value": 38982890.95,
+            "unit": "ns",
+            "extra": "{\"images\": {\"postgres\": \"postgres:16-alpine\"}, \"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}}"
+          },
+          {
+            "name": "components/bulk_index/5000",
+            "value": 208124532.5,
+            "unit": "ns",
+            "extra": "{\"images\": {\"postgres\": \"postgres:16-alpine\"}, \"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}}"
+          },
+          {
+            "name": "components/change/item_update",
+            "value": 10822568.692307692,
+            "unit": "ns",
+            "extra": "{\"images\": {\"postgres\": \"postgres:16-alpine\"}, \"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}}"
+          },
+          {
+            "name": "components/change_burst/1",
+            "value": 409886078.71428573,
+            "unit": "ns",
+            "extra": "{\"images\": {\"postgres\": \"postgres:16-alpine\"}, \"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}}"
+          },
+          {
+            "name": "components/change_burst/16",
+            "value": 176735346.33035713,
+            "unit": "ns",
+            "extra": "{\"images\": {\"postgres\": \"postgres:16-alpine\"}, \"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}}"
+          },
+          {
+            "name": "components/change_burst/256",
+            "value": 130953759.83809525,
+            "unit": "ns",
+            "extra": "{\"images\": {\"postgres\": \"postgres:16-alpine\"}, \"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}}"
+          },
+          {
+            "name": "components/resolve/related_table",
+            "value": 139724.8395003903,
+            "unit": "ns",
+            "extra": "{\"images\": {\"postgres\": \"postgres:16-alpine\"}, \"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}}"
+          },
+          {
+            "name": "components/resolve/root_table",
+            "value": 337.40124785822377,
+            "unit": "ns",
+            "extra": "{\"images\": {\"postgres\": \"postgres:16-alpine\"}, \"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}}"
+          },
+          {
+            "name": "complex/ci/visible_latency_p50_ms",
+            "value": 5.864738,
+            "unit": "ms",
+            "extra": "{\"images\": {\"opensearch\": \"opensearchproject/opensearch:2\", \"postgres\": \"postgres:16-alpine\", \"probe\": \"midpoint-5ms\"}, \"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}, \"scale\": {\"burst\": 4000, \"items_per_order\": 4, \"name\": \"ci\", \"orders\": 0, \"orders_per_user\": 5, \"probe_rate_per_s\": 20, \"probes\": 150, \"products\": 0, \"reviews_per_product\": 0, \"rss_cap_mib\": 2048, \"tags\": 8, \"tags_per_user\": 4, \"users\": 2000, \"wall_cap_secs\": 900, \"writers\": 8}}"
+          },
+          {
+            "name": "complex/ci/visible_latency_p99_ms",
+            "value": 83.78242399999999,
+            "unit": "ms",
+            "extra": "{\"images\": {\"opensearch\": \"opensearchproject/opensearch:2\", \"postgres\": \"postgres:16-alpine\", \"probe\": \"midpoint-5ms\"}, \"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}, \"scale\": {\"burst\": 4000, \"items_per_order\": 4, \"name\": \"ci\", \"orders\": 0, \"orders_per_user\": 5, \"probe_rate_per_s\": 20, \"probes\": 150, \"products\": 0, \"reviews_per_product\": 0, \"rss_cap_mib\": 2048, \"tags\": 8, \"tags_per_user\": 4, \"users\": 2000, \"wall_cap_secs\": 900, \"writers\": 8}}"
+          },
+          {
+            "name": "complex/ci/peak_rss_mib",
+            "value": 81.50390625,
+            "unit": "MiB",
+            "extra": "{\"images\": {\"opensearch\": \"opensearchproject/opensearch:2\", \"postgres\": \"postgres:16-alpine\"}, \"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}, \"scale\": {\"burst\": 4000, \"items_per_order\": 4, \"name\": \"ci\", \"orders\": 0, \"orders_per_user\": 5, \"probe_rate_per_s\": 20, \"probes\": 150, \"products\": 0, \"reviews_per_product\": 0, \"rss_cap_mib\": 2048, \"tags\": 8, \"tags_per_user\": 4, \"users\": 2000, \"wall_cap_secs\": 900, \"writers\": 8}}"
+          },
+          {
+            "name": "complex/ci/cpu_seconds",
+            "value": 2,
+            "unit": "s",
+            "extra": "{\"images\": {\"opensearch\": \"opensearchproject/opensearch:2\", \"postgres\": \"postgres:16-alpine\"}, \"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}, \"scale\": {\"burst\": 4000, \"items_per_order\": 4, \"name\": \"ci\", \"orders\": 0, \"orders_per_user\": 5, \"probe_rate_per_s\": 20, \"probes\": 150, \"products\": 0, \"reviews_per_product\": 0, \"rss_cap_mib\": 2048, \"tags\": 8, \"tags_per_user\": 4, \"users\": 2000, \"wall_cap_secs\": 900, \"writers\": 8}}"
+          },
+          {
+            "name": "complex/ci/flush_p50_ms",
+            "value": 13.301886792452832,
+            "unit": "ms",
+            "extra": "{\"images\": {\"opensearch\": \"opensearchproject/opensearch:2\", \"postgres\": \"postgres:16-alpine\"}, \"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}, \"scale\": {\"burst\": 4000, \"items_per_order\": 4, \"name\": \"ci\", \"orders\": 0, \"orders_per_user\": 5, \"probe_rate_per_s\": 20, \"probes\": 150, \"products\": 0, \"reviews_per_product\": 0, \"rss_cap_mib\": 2048, \"tags\": 8, \"tags_per_user\": 4, \"users\": 2000, \"wall_cap_secs\": 900, \"writers\": 8}}"
+          },
+          {
+            "name": "complex/ci/flush_p99_ms",
+            "value": 258.74999999999915,
+            "unit": "ms",
+            "extra": "{\"images\": {\"opensearch\": \"opensearchproject/opensearch:2\", \"postgres\": \"postgres:16-alpine\"}, \"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}, \"scale\": {\"burst\": 4000, \"items_per_order\": 4, \"name\": \"ci\", \"orders\": 0, \"orders_per_user\": 5, \"probe_rate_per_s\": 20, \"probes\": 150, \"products\": 0, \"reviews_per_product\": 0, \"rss_cap_mib\": 2048, \"tags\": 8, \"tags_per_user\": 4, \"users\": 2000, \"wall_cap_secs\": 900, \"writers\": 8}}"
+          },
+          {
+            "name": "reference/ci/visible_latency_p50_ms",
+            "value": 13.218936000000001,
+            "unit": "ms",
+            "extra": "{\"images\": {\"opensearch\": \"opensearchproject/opensearch:2\", \"postgres\": \"postgres:16-alpine\", \"probe\": \"midpoint-5ms\"}, \"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}, \"scale\": {\"burst\": 10000, \"items_per_order\": 3, \"name\": \"ci\", \"orders\": 25000, \"orders_per_user\": 0, \"probe_rate_per_s\": 20, \"probes\": 200, \"products\": 1000, \"reviews_per_product\": 2, \"rss_cap_mib\": 2048, \"tags\": 0, \"tags_per_user\": 0, \"users\": 5000, \"wall_cap_secs\": 900, \"writers\": 8}}"
+          },
+          {
+            "name": "reference/ci/visible_latency_p99_ms",
+            "value": 246.468619,
+            "unit": "ms",
+            "extra": "{\"images\": {\"opensearch\": \"opensearchproject/opensearch:2\", \"postgres\": \"postgres:16-alpine\", \"probe\": \"midpoint-5ms\"}, \"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}, \"scale\": {\"burst\": 10000, \"items_per_order\": 3, \"name\": \"ci\", \"orders\": 25000, \"orders_per_user\": 0, \"probe_rate_per_s\": 20, \"probes\": 200, \"products\": 1000, \"reviews_per_product\": 2, \"rss_cap_mib\": 2048, \"tags\": 0, \"tags_per_user\": 0, \"users\": 5000, \"wall_cap_secs\": 900, \"writers\": 8}}"
+          },
+          {
+            "name": "reference/ci/peak_rss_mib",
+            "value": 229.64453125,
+            "unit": "MiB",
+            "extra": "{\"images\": {\"opensearch\": \"opensearchproject/opensearch:2\", \"postgres\": \"postgres:16-alpine\"}, \"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}, \"scale\": {\"burst\": 10000, \"items_per_order\": 3, \"name\": \"ci\", \"orders\": 25000, \"orders_per_user\": 0, \"probe_rate_per_s\": 20, \"probes\": 200, \"products\": 1000, \"reviews_per_product\": 2, \"rss_cap_mib\": 2048, \"tags\": 0, \"tags_per_user\": 0, \"users\": 5000, \"wall_cap_secs\": 900, \"writers\": 8}}"
+          },
+          {
+            "name": "reference/ci/cpu_seconds",
+            "value": 5,
+            "unit": "s",
+            "extra": "{\"images\": {\"opensearch\": \"opensearchproject/opensearch:2\", \"postgres\": \"postgres:16-alpine\"}, \"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}, \"scale\": {\"burst\": 10000, \"items_per_order\": 3, \"name\": \"ci\", \"orders\": 25000, \"orders_per_user\": 0, \"probe_rate_per_s\": 20, \"probes\": 200, \"products\": 1000, \"reviews_per_product\": 2, \"rss_cap_mib\": 2048, \"tags\": 0, \"tags_per_user\": 0, \"users\": 5000, \"wall_cap_secs\": 900, \"writers\": 8}}"
+          },
+          {
+            "name": "reference/ci/flush_p50_ms",
+            "value": 23.330985915492956,
+            "unit": "ms",
+            "extra": "{\"images\": {\"opensearch\": \"opensearchproject/opensearch:2\", \"postgres\": \"postgres:16-alpine\"}, \"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}, \"scale\": {\"burst\": 10000, \"items_per_order\": 3, \"name\": \"ci\", \"orders\": 25000, \"orders_per_user\": 0, \"probe_rate_per_s\": 20, \"probes\": 200, \"products\": 1000, \"reviews_per_product\": 2, \"rss_cap_mib\": 2048, \"tags\": 0, \"tags_per_user\": 0, \"users\": 5000, \"wall_cap_secs\": 900, \"writers\": 8}}"
+          },
+          {
+            "name": "reference/ci/flush_p99_ms",
+            "value": 413.6764705882352,
+            "unit": "ms",
+            "extra": "{\"images\": {\"opensearch\": \"opensearchproject/opensearch:2\", \"postgres\": \"postgres:16-alpine\"}, \"runner\": {\"calibration\": {\"cpu_sha256_ms\": 41.388, \"disk_write_ms\": 302.272, \"memory_copy_ms\": 216.207}, \"cores\": 4, \"cpu\": \"Intel(R) Xeon(R) 6973P-C\"}, \"scale\": {\"burst\": 10000, \"items_per_order\": 3, \"name\": \"ci\", \"orders\": 25000, \"orders_per_user\": 0, \"probe_rate_per_s\": 20, \"probes\": 200, \"products\": 1000, \"reviews_per_product\": 2, \"rss_cap_mib\": 2048, \"tags\": 0, \"tags_per_user\": 0, \"users\": 5000, \"wall_cap_secs\": 900, \"writers\": 8}}"
           }
         ]
       }
