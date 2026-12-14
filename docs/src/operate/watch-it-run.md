@@ -45,18 +45,18 @@ flusso is running and you want to know whether it's keeping up, what it's done, 
 
 ## A source query is slow
 
-`FlussoSlowQuery` fires about a minute and a half into a query flusso runs on Postgres: `slow_query` shows it from 30 s on, and the alert waits another minute. Postgres answers other queries, so the connection is fine: this one query is slow. flusso doesn't cut it, and `/readyz` stays `200`. The log repeats `a source query is slow: …` every minute until it ends.
+A query flusso runs on Postgres has passed 30 s: `slow_query` shows it from then on. `FlussoSlowQuery` fires when one runs for about a minute and a half, or when shorter ones keep coming for three minutes. flusso doesn't cut a slow query, and `/readyz` stays `200`. The log repeats `a source query is slow: …` every minute until it ends.
 
-**What waits for it** is in `reading`:
+**What waits for it** is in `purpose`:
 
 ```sh
 curl -s localhost:9464/status | jq .slow_query
 ```
 
-| `reading` | What waits | Where to look first |
+| `purpose` | What waits | Where to look first |
 | --- | --- | --- |
 | ``building documents of index `orders` `` | The documents of that build, and one of the `builds` slots. | An index on the `foreign_key` column of each table the schema joins or aggregates. |
-| ``finding the documents a change reaches in table `orders` `` | New changes of every index: lookups run one at a time. | An index, in that table, on the column the schema links by: a `belongs_to`'s `column`, a junction's keys. |
+| ``looking in table `orders` for the documents a change reaches`` | New changes of every index: lookups run one at a time. | An index, in that table, on the column the schema links by: a `belongs_to`'s `column`, a junction's keys. |
 | ``reading the root keys of index `orders` `` | The index's backfill, and the other backfills' next pages. | A lock on the root table. |
 | anything else (`reading the catalog`, …) | The start, or a check flusso makes. | A lock. |
 
@@ -101,13 +101,13 @@ When step 1 shows no query as old as `slow_query.seconds`, the connection under 
 
 ## Postgres goes silent
 
-When every connection stops answering without closing, flusso notices within 30 s ([how](../reference/source-postgres.md#silent-connections-and-slow-queries)) and reconnects on its own:
+When every connection stops answering without closing, flusso notices within 45 s ([how](../reference/source-postgres.md#silent-connections-and-slow-queries)) and reconnects on its own:
 
 - **Meanwhile** `phase` is `starting`, `/readyz` is `503`, `errors` grows, and `last_error` says `… went silent …` or `… stayed silent …`.
 - **After it**, flusso follows the source again at its next try, at most one [`[backoff]` `max_ms`](../reference/config-toml.md#backoff) after Postgres answers. A try can first find the slot still held by the old connection, which Postgres frees within 30 s.
 - **What to do:** nothing for a single time. If it keeps coming back, look at what sits between flusso and Postgres: a NAT or firewall that drops connections, a proxy that failed over.
 
-A warning that `the source accepts connections and answers no query` is something else: Postgres, or the pooler in front of it, is out of capacity. Check the pooler's pool size against [the connections flusso holds](../reference/source-postgres.md#connections-flusso-holds).
+A warning that `the source is reachable and answers no query` is something else: Postgres, or the pooler in front of it, is out of capacity. Check the pooler's pool size against [the connections flusso holds](../reference/source-postgres.md#connections-flusso-holds).
 
 ## Options and variations
 

@@ -1396,8 +1396,8 @@ is the one concrete piece.
   The Postgres capture confirms within ~1 s of the last flush (issue #205): `Positions::confirm` wakes
   the stream loop (`confirmed_moved`), which hands `confirmed_lsn()` to the replication client at once
   instead of at the next replication event, and `WalChangeCapture::new` sets the client's status
-  interval to 1 s (`STATUS_INTERVAL`, fixed, no option) and its idle wake-up to never (`IDLE_REPORT`:
-  an unmoved position is not reported, see the silent-source invariant). `pgwire-replication` 0.5 sends
+  interval to 1 s (`STATUS_INTERVAL`, fixed, no option) and its idle wake-up to 20 s (`IDLE_REPORT`,
+  see the silent-source invariant). `pgwire-replication` 0.5 sends
   a raised LSN within its status interval on its own (issue #215), but only once `update_applied_lsn`
   is called, which only the stream loop can do (`recv` takes `&mut`), so the wake-up stays. Idle WAL
   is released by the tick's confirmation (keepalives move the horizon only; `read_through` confirms
@@ -1602,28 +1602,37 @@ is the one concrete piece.
 - **A silent source is an error, a slow query is a report (issue #376).** A connection dropped
   without a FIN reports nothing, so every wait on the source is judged. (1) **The stream**
   (`cdc/attentive.rs`'s `Attentive`, around the client): the session sets `wal_sender_timeout`
-  to `SILENT_AFTER` (30 s; `ping_setting`, before `START_REPLICATION`), so the server pings at half of
-  it and frees a vanished client's slot at all of it; `recv` fails once nothing arrived for
-  `SILENT_AFTER` since the last event or the last report that moved the position (`LastReport`, the
-  client's feedback observer: **each report puts the server's ping off**, which is why an idle client
-  must not report; a 1 s idle report made a healthy idle stream receive nothing, ever). Events queued
-  while nobody polled count as heard when taken. Opening the stream is bounded too (`OPEN_WITHIN`).
+  to `SILENT_AFTER` (30 s; `ping_setting`, before `START_REPLICATION`), so the server pings an idle
+  client at half of it and ends a vanished client's walsender at all of it. **Silence alone is not
+  death**: a walsender decoding a rewriting DDL's transaction (Postgres 14 and 15 send nothing
+  meanwhile) or sending one huge value is silent for minutes, and a stream ended then decodes the
+  same transaction again, for good. So after `SILENT_AFTER` the server is asked over SQL whether
+  *this* walsender (slot + pid) still serves, every 5 s; `recv` fails once it is gone or the question
+  goes unanswered (`answer_soon`). Both halves need `IDLE_REPORT` (20 s): above half the timeout,
+  because a report puts the server's ping off (a 1 s one made a healthy idle stream receive nothing,
+  ever); below all of it, because a walsender at work hears from flusso only through these reports.
+  The question in flight is kept on `Attentive`, since a hold drops `recv` many times a second.
+  Opening the stream is bounded too (`OPEN_WITHIN`).
   (2) **SQL** (`source_health.rs`'s `SourceHealth`, the builder's, handed to the capture by
-  `with_source_health`): the capture's `continuity`/`prepare`/`live` start one `Heartbeat`, `SELECT 1`
-  every 10 s on its own connection; unanswered for 10 s, a fresh connection decides within 10 more:
-  it opens and its query hangs too = the server or a pooler is busy, nothing is cut; anything else =
-  silent, and every query running at that moment fails (`attend`) and is retried as a failed query.
-  Every query goes through `SqlPool::run(Reading, …)`, the only way to the pool. (3) **Pools**
+  `with_source_health`): opening any `SqlPool` starts its one `Heartbeat`, `SELECT 1` every 10 s on
+  its own connection; unanswered for 10 s, a fresh connection decides within 10 more: its query hangs
+  too, or the server turns it away out loud (too many connections) = busy, nothing is cut and the
+  same connection is judged again by the next beat; anything else = silent, and every query running
+  at that moment fails (`attend`) and is retried as a failed query.
+  Every query goes through `SqlPool::run(Purpose, …)`, the only way to the pool. (3) **Pools**
   (`sql_pool.rs`'s `tested`): sqlx's own tests of a pooled connection have no time limit and hold its
   place, so `before_acquire`/`after_release` ping within 3 s; a connection tested under a second ago
   is lent untested, which keeps the round trips per query as they were. A query past `SLOW_QUERY`
-  (30 s) is **never cut**: a warning (repeated each minute), `ChangeCapture::slow_query` →
-  `Status::slow_query` → `/status` `slow_query`, the `flusso.source.slow_query` gauge, the
-  `FlussoSlowQuery` alert, the dashboard's amber problem; `/readyz` stays 200. Left open: one SQL
-  connection dying alone mid-query reads as slow (issue #609). Guards: `flusso-cli`'s `silent_source`
-  e2e (a proxy that goes silent without closing, `common::live`'s `PgProxy::silence`),
-  `attentive::tests`, `source_health::tests` (`a_beat_on_an_open_connection_tells_silent_from_busy`,
+  (30 s) is **never cut** for being slow: a warning (repeated each minute), `ChangeCapture::slow_query`
+  → `Status::slow_query` → `/status` `slow_query`, the `flusso.source.slow_query` gauge, the
+  `FlussoSlowQuery` alert (over a 2 m window: the gauge is 0 for a query's first 30 s), the
+  dashboard's amber problem; `/readyz` stays 200. Left open: one SQL connection dying alone mid-query
+  reads as slow (issue #609). Guards: `flusso-cli`'s `silent_source` e2e (a proxy that goes silent
+  without closing, `common::live`'s `PgProxy::silence`; `a_walsender_busy_past_the_silence_keeps_its_stream`
+  freezes the walsender), `attentive::tests`, `source_health::tests`
+  (`a_beat_on_an_open_connection_tells_silent_from_busy`,
   `a_silence_fails_the_queries_running_and_no_later_one`,
+  `a_silence_behind_a_busy_moment_is_found_by_the_next_beat`,
   `a_query_is_reported_as_slow_past_its_limit_and_still_answers`), the daemon's
   `status_reports_the_sources_slow_query`.
 - **Built once; grant order is delivery order.** A batch buffers `(Position, ChangeEvent)`s,

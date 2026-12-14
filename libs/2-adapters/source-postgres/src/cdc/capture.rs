@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use crate::source_health::{Reading, SourceHealth};
+use crate::source_health::{Purpose, SourceHealth};
 use crate::sql_pool::SqlPool;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
@@ -19,7 +19,7 @@ use sqlx::Row;
 use tokio::sync::OnceCell;
 
 use super::ack::{Listeners, Positions};
-use super::attentive::{Attentive, LastReport, ping_setting};
+use super::attentive::{Attentive, SILENT_AFTER, SlotWalsender, ping_setting};
 use super::visibility::{PgVisibility, refuse_standby};
 use super::{publication, replica_identity, stream};
 use crate::ColumnTypes;
@@ -29,15 +29,16 @@ use crate::ColumnTypes;
 /// releases WAL within about this long after the last sink flush.
 const STATUS_INTERVAL: Duration = Duration::from_secs(1);
 
-/// How long the client lets an idle connection rest before it reports an
-/// unmoved position. Longer than any connection lives: every report puts off
-/// the server's own ping, which is how a live connection shows it is alive
-/// (`attentive::SILENT_AFTER`).
-const IDLE_REPORT: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+/// How long the client hears nothing before it reports an unmoved position.
+/// Above half of `attentive::SILENT_AFTER`, because a report puts off the
+/// server's ping, which an idle connection lives on. Below all of it, because
+/// a server that decodes or sends one change for longer than that hears from
+/// flusso only through these reports, and would end the connection.
+const IDLE_REPORT: Duration = Duration::from_secs(20);
 
-/// How long opening the stream may take, from connecting to streaming: the
-/// longest silence an open stream is allowed, too.
-const OPEN_WITHIN: Duration = Duration::from_secs(30);
+/// How long opening the stream may take, from connecting to streaming: as long
+/// as an open stream may be silent.
+const OPEN_WITHIN: Duration = SILENT_AFTER;
 
 /// The replication connection's `application_name`, shown in
 /// `pg_stat_replication` and `pg_stat_activity`, unless the caller set one.
@@ -46,6 +47,8 @@ const APPLICATION_NAME: &str = "flusso";
 /// How many changes the stream reads ahead while a transaction is held, unless
 /// the caller set it: sixteen of the engine's default batches.
 const READ_AHEAD: usize = 256 * 16;
+
+const READING_THE_SLOT: Purpose = Purpose::Other("reading the replication slot");
 
 /// Postgres change capture over logical replication (pgoutput).
 ///
@@ -241,7 +244,7 @@ impl WalChangeCapture {
         let (in_recovery, names): (bool, String) = self
             .admin_pool()
             .await?
-            .run(Reading::Other("checking the source server"), |pool| {
+            .run(Purpose::Other("checking the source server"), |pool| {
                 sqlx::query_as(
                     "SELECT pg_is_in_recovery(), current_setting('synchronous_standby_names')",
                 )
@@ -277,10 +280,11 @@ impl WalChangeCapture {
 
     /// [`check_server`](Self::check_server) on the replication session itself,
     /// before it starts: the stream must read the same primary the checks do.
-    async fn check_replication_session(&self, client: &mut ReplicationClient) -> Result<()> {
+    async fn check_replication_session(&self, client: &mut ReplicationClient) -> Result<i32> {
         let rows = client
             .simple_query(
-                "SELECT pg_is_in_recovery()::text, current_setting('synchronous_standby_names')",
+                "SELECT pg_is_in_recovery()::text, current_setting('synchronous_standby_names'), \
+                 pg_backend_pid()::text",
             )
             .await
             .map_err(|e| {
@@ -293,18 +297,16 @@ impl WalChangeCapture {
                 .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
         };
         let in_recovery = text(0).as_deref() == Some("true");
-        self.judge_server(in_recovery, &text(1).unwrap_or_default())
+        self.judge_server(in_recovery, &text(1).unwrap_or_default())?;
+        text(2)
+            .and_then(|pid| pid.parse().ok())
+            .ok_or_else(|| SourceError::Connection("the replication session has no pid".to_owned()))
     }
 
     /// A replication session that streams: connected, set up, checked and
     /// started.
-    async fn open_client(&self) -> Result<Attentive<ReplicationClient>> {
-        let reports = LastReport::default();
-        let config = self
-            .config
-            .clone()
-            .with_feedback_observer(reports.observer());
-        let mut client = ReplicationClient::connect_gated(config)
+    async fn open_client(&self) -> Result<Attentive<ReplicationClient, SlotWalsender>> {
+        let mut client = ReplicationClient::connect_gated(self.config.clone())
             .await
             .map_err(|e| SourceError::Connection(e.to_string()))?;
         for setting in crate::text_value::REPLICATION_SETTINGS {
@@ -322,12 +324,16 @@ impl WalChangeCapture {
                  connection that died without closing: {e}"
             ))
         })?;
-        self.check_replication_session(&mut client).await?;
+        let walsender = SlotWalsender {
+            pool: self.admin_pool().await?.clone(),
+            slot: self.config.slot.clone(),
+            pid: self.check_replication_session(&mut client).await?,
+        };
         client
             .start()
             .await
             .map_err(|e| SourceError::Connection(e.to_string()))?;
-        Ok(Attentive::new(client, reports))
+        Ok(Attentive::new(client, walsender))
     }
 
     fn application_name(&self) -> &str {
@@ -432,7 +438,7 @@ impl WalChangeCapture {
     async fn slot_continuity(&self) -> Result<Continuity> {
         let pool = self.admin_pool().await?;
         let row = pool
-            .run(Reading::Other("reading the replication slot"), |pool| {
+            .run(READING_THE_SLOT, |pool| {
                 sqlx::query("SELECT plugin FROM pg_replication_slots WHERE slot_name = $1")
                     .bind(&self.config.slot)
                     .fetch_optional(pool)
@@ -461,7 +467,7 @@ impl WalChangeCapture {
     async fn ensure_slot_free(&self) -> Result<()> {
         let pool = self.admin_pool().await?;
         let row = pool
-            .run(Reading::Other("reading the replication slot"), |pool| {
+            .run(READING_THE_SLOT, |pool| {
                 sqlx::query(
                     "SELECT s.active_pid, a.application_name, host(a.client_addr) AS client_addr, \
                     a.client_port, \
@@ -501,7 +507,7 @@ impl WalChangeCapture {
         let confirmed = async {
             let pool = self.admin_pool().await?;
             let row = pool
-                .run(Reading::Other("reading the replication slot"), |pool| {
+                .run(READING_THE_SLOT, |pool| {
                     sqlx::query(
                         "SELECT confirmed_flush_lsn::text AS lsn FROM pg_replication_slots \
                  WHERE slot_name = $1",
@@ -545,7 +551,7 @@ impl WalChangeCapture {
             return Ok(());
         }
         let pool = self.admin_pool().await?;
-        pool.run(Reading::Other("creating the replication slot"), |pool| {
+        pool.run(Purpose::Other("creating the replication slot"), |pool| {
             sqlx::query("SELECT pg_create_logical_replication_slot($1, 'pgoutput')")
                 .bind(&self.config.slot)
                 .execute(pool)
@@ -566,13 +572,11 @@ impl WalChangeCapture {
 impl ChangeCapture for WalChangeCapture {
     #[tracing::instrument(name = "wal.continuity", skip_all, err)]
     async fn continuity(&self) -> Result<Continuity> {
-        self.health.watch(&self.connection_url)?;
         self.slot_continuity().await
     }
 
     #[tracing::instrument(name = "wal.prepare", skip_all, err)]
     async fn prepare(&self) -> Result<()> {
-        self.health.watch(&self.connection_url)?;
         self.check_server().await?;
         // Before the slot: a change logged after the slot exists but before the
         // ALTERs would decode with the old identity, or against the old
@@ -591,7 +595,6 @@ impl ChangeCapture for WalChangeCapture {
     #[tracing::instrument(name = "wal.live", skip_all, err)]
     async fn live(&self) -> Result<BoxStream<'static, Result<LiveChange>>> {
         self.streams_opened.fetch_add(1, Ordering::SeqCst);
-        self.health.watch(&self.connection_url)?;
         if !self.coverage_ensured.swap(false, Ordering::SeqCst) {
             self.ensure_coverage(&self.required_tables, self.manage_publication)
                 .await?;
@@ -716,13 +719,13 @@ impl ChangeCapture for WalChangeCapture {
         // decodes as an integer. A slot whose consumer is fully caught up reads
         // zero; a never-connected slot has no row, hence `Option`.
         let row = pool
-            .run(Reading::Other("measuring the replication lag"), |pool| {
+            .run(Purpose::Other("measuring the replication lag"), |pool| {
                 sqlx::query(
-            "SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)::bigint AS lag \
-             FROM pg_replication_slots WHERE slot_name = $1",
-        )
-        .bind(&self.config.slot)
-        .fetch_optional(pool)
+                    "SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)::bigint \
+                     AS lag FROM pg_replication_slots WHERE slot_name = $1",
+                )
+                .bind(&self.config.slot)
+                .fetch_optional(pool)
             })
             .await
             .map_err(|e| SourceError::Query(e.to_string()))?;

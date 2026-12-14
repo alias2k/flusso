@@ -30,13 +30,14 @@ TLS.
 > 💡 **Did you know** — flusso only reads the WAL; it never polls your tables, so
 > follow-mode load on Postgres stays flat regardless of table size.
 
-> ⚠️ **Connections that die silently** — a connection a router dropped never
-> errors on its own. [`WalChangeCapture`] listens for the server's pings on the
-> replication stream and runs a heartbeat (`SELECT 1` on a connection of its own)
-> for the SQL pools; hand it the builder's [`SourceHealth`]
-> ([`PgDocumentBuilder::health`], [`WalChangeCapture::with_source_health`]) so
-> both pools' queries fail, and are retried, when the source goes silent. A query
-> that is only slow is never cut: `ChangeCapture::slow_query` reports it.
+> ⚠️ **Warning** — a connection a router dropped never errors on its own.
+> [`WalChangeCapture`] listens for the server's pings on the replication stream,
+> and a heartbeat (`SELECT 1` on a connection of its own) judges the SQL pools:
+> when the source goes silent, every query running fails and is retried. Hand the
+> capture the builder's [`SourceHealth`] ([`PgDocumentBuilder::health`],
+> [`WalChangeCapture::with_source_health`]) so one heartbeat judges the pools of
+> both. A query that is only slow is never cut: `ChangeCapture::slow_query`
+> reports it.
 
 ## The traits
 

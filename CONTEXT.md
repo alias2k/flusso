@@ -127,11 +127,11 @@ The live stream having no change ready right now. A change arriving on a quiet s
 _Avoid_: idle, empty, drained (that is the lanes)
 
 **Silent source**:
-A source whose connections stopped answering without closing, as when a router drops them or the server freezes. Nothing reports it, so flusso notices by asking and by listening for the source's own pings. It ends the live stream, which is opened again.
+A source whose connections stopped answering without closing, as when a router drops them or the server freezes. Nothing reports it, so flusso notices by asking and by listening for the source's own pings, and opens the connections again.
 _Avoid_: dead connection, disconnected (that one says so), hung, idle
 
 **Slow query**:
-A source query running far longer than any should, while the source answers others. It is reported, never cut short; a query on a silent source is cut and run again.
+A source query running far longer than any should. It is reported, never cut short; a query on a silent source is cut and run again.
 _Avoid_: stuck query, timeout
 
 **Source position**:

@@ -45,7 +45,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use crate::source_health::Reading;
+use crate::source_health::Purpose;
 use crate::sql_pool::SqlPool;
 use futures::stream::{self, BoxStream};
 use kernel::{ColumnName, TableName};
@@ -800,7 +800,7 @@ async fn retype_domains(catalog: &SqlPool, columns: &mut [pgoutput::Column]) -> 
         return Ok(());
     }
     let bases: Vec<(i64, i64)> = catalog
-        .run(Reading::CATALOG, |pool| {
+        .run(Purpose::CATALOG, |pool| {
             sqlx::query_as(
                 "WITH RECURSIVE base(oid, ty) AS ( \
            SELECT oid, oid FROM pg_type WHERE oid = ANY($1::oid[]) \

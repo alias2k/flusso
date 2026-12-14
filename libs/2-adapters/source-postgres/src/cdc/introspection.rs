@@ -13,7 +13,7 @@
 //! reference — `information_schema.constraint_column_usage` does not guarantee
 //! that pairing.
 
-use crate::source_health::Reading;
+use crate::source_health::Purpose;
 use crate::sql_pool::SqlPool;
 use async_trait::async_trait;
 use kernel::common::ColumnName;
@@ -53,7 +53,7 @@ async fn introspect_catalog(pool: &SqlPool) -> Result<RelationalCatalog> {
     let mut tables: BTreeMap<TableKey, TableShape> = BTreeMap::new();
 
     for row in pool
-        .run(Reading::CATALOG, |pool| {
+        .run(Purpose::CATALOG, |pool| {
             sqlx::query(COLUMNS_SQL).fetch_all(pool)
         })
         .await
@@ -76,7 +76,7 @@ async fn introspect_catalog(pool: &SqlPool) -> Result<RelationalCatalog> {
     }
 
     for row in pool
-        .run(Reading::CATALOG, |pool| {
+        .run(Purpose::CATALOG, |pool| {
             sqlx::query(PRIMARY_KEY_SQL).fetch_all(pool)
         })
         .await
@@ -100,7 +100,7 @@ async fn introspect_catalog(pool: &SqlPool) -> Result<RelationalCatalog> {
     // and the composite columns accumulate in `WITH ORDINALITY` order.
     let mut foreign_keys: BTreeMap<(TableKey, String), FkRows> = BTreeMap::new();
     for row in pool
-        .run(Reading::CATALOG, |pool| {
+        .run(Purpose::CATALOG, |pool| {
             sqlx::query(FOREIGN_KEY_SQL).fetch_all(pool)
         })
         .await

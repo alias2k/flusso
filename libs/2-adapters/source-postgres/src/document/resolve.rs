@@ -33,7 +33,7 @@ use kernel::{
 use source::document::DocumentId;
 use source::{Result, RowImage, RowKey, SourceError};
 
-use crate::source_health::Reading;
+use crate::source_health::Purpose;
 
 use super::fields::Step;
 use super::reads::PathReads;
@@ -357,7 +357,7 @@ impl PgDocumentBuilder {
         }
         let rows = self
             .pool
-            .run(Reading::Reached(table.clone()), |pool| {
+            .run(Purpose::Reached(table.clone()), |pool| {
                 query.fetch_all(pool)
             })
             .await

@@ -1,10 +1,12 @@
 use std::collections::VecDeque;
 use std::future::pending;
 
+use sqlx::error::{DatabaseError, ErrorKind};
+
 use super::*;
 
-fn documents() -> Reading {
-    Reading::Documents(IndexName::try_new("orders").unwrap())
+fn documents() -> Purpose {
+    Purpose::Documents(IndexName::try_new("orders").unwrap())
 }
 
 #[tokio::test(start_paused = true)]
@@ -29,7 +31,7 @@ async fn a_query_is_reported_as_slow_past_its_limit_and_still_answers() {
         during,
         Some(SlowQuery {
             running: SLOW_QUERY + Duration::from_secs(1),
-            reading: "building documents of index `orders`".to_owned(),
+            purpose: "building documents of index `orders`".to_owned(),
         })
     );
     assert_eq!(health.slow_query(), None, "it ended");
@@ -38,7 +40,7 @@ async fn a_query_is_reported_as_slow_past_its_limit_and_still_answers() {
 #[tokio::test(start_paused = true)]
 async fn the_slow_query_is_the_one_running_longest() {
     let health = SourceHealth::default();
-    let keys = health.attend(Reading::CATALOG, pending::<sqlx::Result<()>>());
+    let keys = health.attend(Purpose::CATALOG, pending::<sqlx::Result<()>>());
     let later = health.attend(documents(), pending::<sqlx::Result<()>>());
     let watched = async {
         sleep(Duration::from_secs(60)).await;
@@ -50,7 +52,7 @@ async fn the_slow_query_is_the_one_running_longest() {
         _ = async { tokio::join!(keys, async { sleep(Duration::from_secs(5)).await; later.await }) } => unreachable!(),
     };
 
-    assert_eq!(slow.reading, "reading the catalog");
+    assert_eq!(slow.purpose, "reading the catalog");
     assert_eq!(slow.running, Duration::from_secs(60));
 }
 
@@ -85,13 +87,65 @@ async fn a_silence_fails_the_queries_running_and_no_later_one() {
     later.unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_small_question_waits_longer_only_while_the_server_is_busy() {
+    let started = Instant::now();
+    let health = SourceHealth::default();
+    health.0.busy.store(true, Ordering::Relaxed);
+    let recovers = async {
+        sleep(Duration::from_secs(25)).await;
+        health.0.busy.store(false, Ordering::Relaxed);
+    };
+
+    let (answer, ()) = tokio::join!(health.answer_soon(pending::<sqlx::Result<()>>()), recovers);
+
+    answer.unwrap_err();
+    assert_eq!(started.elapsed(), ANSWER_WITHIN * 3);
+}
+
 /// What a connection does with each question, or with being opened.
 #[derive(Debug, Clone, Copy)]
 enum Does {
     Answer,
     AnswerAfter(Duration),
+    /// The server says no.
+    TurnAway,
+    /// The connection fails.
     Refuse,
     Nothing,
+}
+
+#[derive(Debug)]
+struct TooManyConnections;
+
+impl fmt::Display for TooManyConnections {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for TooManyConnections {}
+
+impl DatabaseError for TooManyConnections {
+    fn message(&self) -> &str {
+        "sorry, too many clients already"
+    }
+
+    fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+        self
+    }
+
+    fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+        self
+    }
+
+    fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+        self
+    }
+
+    fn kind(&self) -> ErrorKind {
+        ErrorKind::Other
+    }
 }
 
 impl Does {
@@ -102,6 +156,7 @@ impl Does {
                 sleep(delay).await;
                 Ok(())
             }
+            Self::TurnAway => Err(sqlx::Error::Database(Box::new(TooManyConnections))),
             Self::Refuse => Err(sqlx::Error::PoolClosed),
             Self::Nothing => pending().await,
         }
@@ -158,7 +213,13 @@ async fn a_beat_on_an_open_connection_tells_silent_from_busy() {
             Does::Nothing,
             (Does::Answer, Does::Nothing),
             Pulse::Busy,
-            false,
+            true,
+        ),
+        (
+            Does::Nothing,
+            (Does::TurnAway, Does::Nothing),
+            Pulse::Busy,
+            true,
         ),
     ] {
         let mut heartbeat = heartbeat(Some(open), &[fresh]);
@@ -169,9 +230,24 @@ async fn a_beat_on_an_open_connection_tells_silent_from_busy() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_silence_behind_a_busy_moment_is_found_by_the_next_beat() {
+    let mut heartbeat = heartbeat(
+        Some(Does::Nothing),
+        &[
+            (Does::TurnAway, Does::Nothing),
+            (Does::Answer, Does::Answer),
+        ],
+    );
+
+    assert_eq!(heartbeat.beat().await, Pulse::Busy);
+    assert_eq!(heartbeat.beat().await, Pulse::Silent);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_beat_with_no_connection_opens_one() {
     for (fresh, pulse, keeps) in [
         ((Does::Answer, Does::Answer), Pulse::Heard, true),
+        ((Does::TurnAway, Does::Answer), Pulse::Heard, false),
         ((Does::Refuse, Does::Answer), Pulse::Heard, false),
         ((Does::Nothing, Does::Answer), Pulse::Silent, false),
         ((Does::Answer, Does::Nothing), Pulse::Busy, false),
@@ -201,7 +277,10 @@ async fn silent_connections_are_noticed_within_thirty_seconds() {
         heartbeat.connection = Some(Does::Nothing);
         sleep(BEAT_EVERY).await;
         heartbeat
-            .run(move || found.send(Instant::now()).unwrap())
+            .run(move |pulse| {
+                assert_eq!(pulse, Pulse::Silent);
+                found.send(Instant::now()).unwrap();
+            })
             .await;
     };
 

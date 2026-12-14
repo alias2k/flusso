@@ -6,9 +6,10 @@
 //   is `failed`; an index's ingest is `down`; `errors` grew within the window;
 //   `documents_quarantined` > 0; a lane is `refused`, `blocked` or detached.
 // - amber: the phase is `starting`, `backfilling` or `stopping`; `visibility_wait_seconds` or
-//   `slow_query` is set; the slot lag keeps growing (`lagGrows`); a script failure exists; an index's backfill is
-//   retrying; a lane is `restaging`, attaching or rebuilding; the deployment's or a sink's phase,
-//   or a lane's health, is a word this dashboard doesn't know (a newer flusso's): never read as fine.
+//   `slow_query` is set; the slot lag keeps growing (`lagGrows`); a script failure exists; an
+//   index's backfill is retrying; a lane is `restaging`, attaching or rebuilding; the deployment's
+//   or a sink's phase, or a lane's health, is a word this dashboard doesn't know (a newer
+//   flusso's): never read as fine.
 // - green: no problem. `unknown` only until the first poll answers or fails.
 //
 // Each problem carries a catalog key and its values (`summary`), so the UI translates it; values
@@ -86,7 +87,7 @@ export type Detail =
   | { kind: "laneAttaching"; index: string; sink: string }
   | { kind: "laneRebuilding"; index: string; sink: string }
   | { kind: "visibilityWait"; seconds: number }
-  | { kind: "slowQuery"; seconds: number; reading: string }
+  | { kind: "slowQuery"; seconds: number; purpose: string }
   | { kind: "lagGrowing" }
   | { kind: "script"; index: string; failures: ScriptFailure };
 
@@ -224,15 +225,15 @@ function amberProblems(status: Status, series: readonly Sample[]): Problem[] {
     out.push({ level: "amber", key: "health.visibilityWait", vars: { seconds }, kind: "visibilityWait", seconds });
   }
   if (status.slow_query) {
-    const { reading } = status.slow_query;
+    const { purpose } = status.slow_query;
     const seconds = Math.round(status.slow_query.seconds);
     out.push({
       level: "amber",
       key: "health.slowQuery",
-      vars: { seconds, reading },
+      vars: { seconds, purpose },
       kind: "slowQuery",
       seconds,
-      reading,
+      purpose,
     });
   }
   if (lagGrows(series)) out.push({ level: "amber", key: "health.lagGrowing", kind: "lagGrowing" });

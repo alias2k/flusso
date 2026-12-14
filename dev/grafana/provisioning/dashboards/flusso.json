@@ -606,7 +606,7 @@
     {
       "id": 23,
       "type": "timeseries",
-      "title": "Slow source query (s; the source answers other queries, this one is left running)",
+      "title": "Slow source query (s; left running, 0 while none is slow)",
       "gridPos": {
         "h": 6,
         "w": 24,

@@ -1,8 +1,9 @@
 //! `flusso run` when its Postgres connections go silent: packets dropped,
 //! nothing closed, no reset. A laptop wakes, a NAT forgets its flows, a
-//! failed-over proxy keeps the old sockets (issue #376). Each test silences
-//! the connections in a proxy and requires flusso to notice, say so, and
-//! index what was committed meanwhile.
+//! failed-over proxy keeps the old sockets (issue #376). A proxy silences the
+//! connections; flusso must notice, say so, and index what was committed
+//! meanwhile, and must mistake neither an idle source, a busy walsender nor a
+//! slow query for a silent one.
 //!
 //! Requires Docker. Ignored by default; run with:
 //!
@@ -115,6 +116,18 @@ impl Deployment {
         }
     }
 
+    async fn signal_walsender(&self, signal: &str) {
+        let pid: i32 = sqlx::query_scalar("SELECT active_pid FROM pg_replication_slots")
+            .fetch_one(&self.pool)
+            .await
+            .unwrap();
+        let kill = format!("COPY (SELECT 1) TO PROGRAM 'kill -{signal} {pid}'");
+        sqlx::query(sqlx::AssertSqlSafe(kill))
+            .execute(&self.pool)
+            .await
+            .unwrap();
+    }
+
     /// What `/readyz` answers.
     async fn ready(&self) -> u16 {
         reqwest::get(format!("http://{}/readyz", self.flusso.public))
@@ -221,6 +234,26 @@ async fn an_idle_deployment_stays_live() {
     assert_eq!(log.matches("opened replication stream").count(), 1, "{log}");
 }
 
+/// A walsender that decodes a large transaction it streams little of says
+/// nothing for minutes. Frozen here, it keeps its stream: one that gave up on
+/// it would decode the same transaction again, for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires docker"]
+async fn a_walsender_busy_past_the_silence_keeps_its_stream() {
+    let deployment = Deployment::start("busy").await;
+
+    deployment.signal_walsender("STOP").await;
+    deployment.rename(2, "after").await;
+    tokio::time::sleep(Duration::from_secs(70)).await;
+    deployment.signal_walsender("CONT").await;
+
+    deployment.until_indexed(2, "after", NOTICED).await;
+    let status = live::status(deployment.flusso.public).await.unwrap();
+    assert_eq!(status["errors"], 0, "{status:#}");
+    let log = deployment.flusso.stderr();
+    assert_eq!(log.matches("opened replication stream").count(), 1, "{log}");
+}
+
 /// A query Postgres takes long to answer is neither cut short nor kept
 /// quiet: `/status` and the log report it while it runs, and no longer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -239,7 +272,7 @@ async fn a_slow_query_is_reported_and_left_running() {
     let slow = &status["slow_query"];
     assert!(slow["seconds"].as_f64().unwrap() >= 30.0, "{slow}");
     assert!(
-        slow["reading"].as_str().unwrap().contains("`t`"),
+        slow["purpose"].as_str().unwrap().contains("`t`"),
         "names the index: {slow}"
     );
     let log = deployment.flusso.stderr();

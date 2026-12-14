@@ -1311,7 +1311,7 @@ impl Status {
             visibility_wait_seconds: self.visibility_wait().map(|waited| waited.as_secs_f64()),
             slow_query: self.slow_query().map(|slow| SlowQueryState {
                 seconds: slow.running.as_secs_f64(),
-                reading: slow.reading,
+                purpose: slow.purpose,
             }),
             applied_position: positions.applied,
             searchable_position: positions.searchable,
@@ -1546,8 +1546,8 @@ pub struct IndexRestarts {
 pub struct SlowQueryState {
     /// How long it has been running.
     pub seconds: f64,
-    /// What it reads, naming the index or table.
-    pub reading: String,
+    /// What it is for, in words: naming the index or table where there is one.
+    pub purpose: String,
 }
 
 /// The `/status` document.
@@ -1575,9 +1575,9 @@ pub struct StatusSnapshot {
     /// (a transaction not visible: a synchronous standby that does not
     /// answer); every later change waits behind it. `None` while nothing waits.
     pub visibility_wait_seconds: Option<f64>,
-    /// The source query running longest, once it has run for half a minute;
-    /// `None` while every query answers in good time. flusso is slow, not
-    /// broken: the source answers other queries, and this one is left running.
+    /// The source query running longest, once that is too long to be
+    /// healthy; `None` while every query answers in good time. It is left
+    /// running.
     pub slow_query: Option<SlowQueryState>,
     /// The source position every sink has applied, in the source's own text
     /// form: a fetch by id sees every commit at or before it. `None` until the

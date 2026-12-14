@@ -9,17 +9,17 @@
 //!   When that goes unanswered and a fresh connection shows that the fault is
 //!   not the server's load, every query running at that moment fails, and the
 //!   engine retries it as it retries any other failed query.
-//! - **Slow**: a query that runs past [`SLOW_QUERY`] while the heartbeat
-//!   answers is reported, and left running.
+//! - **Slow**: a query that runs past [`SLOW_QUERY`] on connections not found
+//!   silent is reported, and left running.
 //!
-//! The replication stream is not judged here: it listens for the server's own
-//! pings (`cdc::stream`).
+//! The replication stream is not judged here: `cdc::attentive` listens for the
+//! server's own pings.
 
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -49,9 +49,9 @@ const ANSWER_WITHIN: Duration = Duration::from_secs(10);
 /// How long a fresh connection then has to show where the fault is.
 const FRESH_WITHIN: Duration = Duration::from_secs(10);
 
-/// What a query reads, for the report that it is slow.
+/// What a query is for, for the report that it is slow.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Reading {
+pub(crate) enum Purpose {
     /// The documents of an index.
     Documents(IndexName),
     /// The root keys a backfill of an index walks.
@@ -62,12 +62,12 @@ pub(crate) enum Reading {
     Other(&'static str),
 }
 
-impl Reading {
+impl Purpose {
     /// The source's catalog: types, keys, operators.
     pub(crate) const CATALOG: Self = Self::Other("reading the catalog");
 }
 
-impl fmt::Display for Reading {
+impl fmt::Display for Purpose {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Documents(index) => write!(f, "building documents of index `{index}`"),
@@ -75,7 +75,7 @@ impl fmt::Display for Reading {
             Self::Reached(table) => {
                 write!(
                     f,
-                    "finding the documents a change reaches in table `{table}`"
+                    "looking in table `{table}` for the documents a change reaches"
                 )
             }
             Self::Other(words) => f.write_str(words),
@@ -88,7 +88,8 @@ impl fmt::Display for Reading {
 ///
 /// [`PgDocumentBuilder::health`](crate::PgDocumentBuilder::health) hands it to
 /// [`WalChangeCapture::with_source_health`](crate::WalChangeCapture::with_source_health),
-/// which starts the heartbeat and reports the slow query of both.
+/// so one heartbeat judges the pools of both, and the capture reports the slow
+/// query of either.
 #[derive(Debug, Clone, Default)]
 pub struct SourceHealth(Arc<Shared>);
 
@@ -97,6 +98,8 @@ struct Shared {
     /// How many times the connections were found silent. A query fails once
     /// it moves past what it was when the query began.
     silences: watch::Sender<u64>,
+    /// Whether the last beat found the server out of capacity.
+    busy: AtomicBool,
     running: Mutex<HashMap<u64, Running>>,
     next_query: AtomicU64,
     heartbeat: Mutex<Option<HeartbeatTask>>,
@@ -106,6 +109,7 @@ impl Default for Shared {
     fn default() -> Self {
         Self {
             silences: watch::Sender::new(0),
+            busy: AtomicBool::new(false),
             running: Mutex::default(),
             next_query: AtomicU64::new(0),
             heartbeat: Mutex::default(),
@@ -117,7 +121,7 @@ impl Default for Shared {
 #[derive(Debug)]
 struct Running {
     since: Instant,
-    reading: Reading,
+    purpose: Purpose,
 }
 
 /// The heartbeat's task, aborted with the last [`SourceHealth`], which the
@@ -137,11 +141,11 @@ impl SourceHealth {
     /// finish.
     pub(crate) async fn attend<T>(
         &self,
-        reading: Reading,
+        purpose: Purpose,
         query: impl Future<Output = sqlx::Result<T>>,
     ) -> sqlx::Result<T> {
         let mut silences = self.0.silences.subscribe();
-        let running = self.enter(reading);
+        let running = self.enter(purpose);
         let mut report_at = running.since + SLOW_QUERY;
         tokio::pin!(query);
         loop {
@@ -152,13 +156,34 @@ impl SourceHealth {
                 _ = silences.changed() => return Err(went_silent()),
                 () = sleep_until(report_at) => {
                     tracing::warn!(
-                        reading = %running.reading,
+                        purpose = %running.purpose,
                         running_seconds = running.since.elapsed().as_secs(),
-                        "a source query is slow: Postgres answers other queries, so this one is \
-                         left running. Look for a missing index or a lock it waits on",
+                        "a source query is slow. It is left running: look for a missing index, a \
+                         lock it waits on, or a server or pooler with no capacity left",
                     );
                     report_at = Instant::now() + SLOW_QUERY_REPEAT;
                 }
+            }
+        }
+    }
+
+    /// The answer of `query`, or an error once it has waited [`ANSWER_WITHIN`]
+    /// while the server has capacity to answer. For a question so small that
+    /// nothing else explains the wait.
+    pub(crate) async fn answer_soon<T>(
+        &self,
+        query: impl Future<Output = sqlx::Result<T>>,
+    ) -> sqlx::Result<T> {
+        tokio::pin!(query);
+        loop {
+            if let Ok(answer) = timeout(ANSWER_WITHIN, &mut query).await {
+                return answer;
+            }
+            if !self.0.busy.load(Ordering::Relaxed) {
+                return Err(sqlx::Error::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("no answer within {ANSWER_WITHIN:?}"),
+                )));
             }
         }
     }
@@ -171,7 +196,7 @@ impl SourceHealth {
             .filter(|query| query.since.elapsed() >= SLOW_QUERY)
             .map(|query| SlowQuery {
                 running: query.since.elapsed(),
-                reading: query.reading.to_string(),
+                purpose: query.purpose.to_string(),
             })
     }
 
@@ -188,35 +213,38 @@ impl SourceHealth {
         // Parsed here, so a URL sqlx refuses fails the caller, not the task.
         crate::sql_pool::connect_options(connection_url)?;
         let shared = Arc::downgrade(&self.0);
-        let on_silence = move || {
+        let on_pulse = move |pulse| {
             if let Some(shared) = shared.upgrade() {
-                shared.silences.send_modify(|count| *count += 1);
+                shared.busy.store(pulse == Pulse::Busy, Ordering::Relaxed);
+                if pulse == Pulse::Silent {
+                    shared.silences.send_modify(|count| *count += 1);
+                }
             }
         };
         let server = Server {
             connection_url: connection_url.to_owned(),
         };
         *heartbeat = Some(HeartbeatTask(tokio::spawn(
-            Heartbeat::new(server).run(on_silence),
+            Heartbeat::new(server).run(on_pulse),
         )));
         Ok(())
     }
 
-    fn enter(&self, reading: Reading) -> InFlight<'_> {
+    fn enter(&self, purpose: Purpose) -> InFlight<'_> {
         let id = self.0.next_query.fetch_add(1, Ordering::Relaxed);
         let since = Instant::now();
         self.lock_running().insert(
             id,
             Running {
                 since,
-                reading: reading.clone(),
+                purpose: purpose.clone(),
             },
         );
         InFlight {
             health: self,
             id,
             since,
-            reading,
+            purpose,
         }
     }
 
@@ -234,7 +262,7 @@ struct InFlight<'a> {
     health: &'a SourceHealth,
     id: u64,
     since: Instant,
-    reading: Reading,
+    purpose: Purpose,
 }
 
 impl Drop for InFlight<'_> {
@@ -299,7 +327,8 @@ enum Pulse {
     Heard,
     /// The connection is dead while nothing says so.
     Silent,
-    /// The server takes connections and answers no query on any of them.
+    /// The server is there, with no capacity to answer. The question stays
+    /// open, so the next beat judges the same connection.
     Busy,
 }
 
@@ -311,22 +340,21 @@ impl<B: Beats> Heartbeat<B> {
         }
     }
 
-    async fn run(mut self, on_silence: impl Fn() + Send) {
+    async fn run(mut self, on_pulse: impl Fn(Pulse) + Send) {
         loop {
-            match self.beat().await {
+            let pulse = self.beat().await;
+            match pulse {
                 Pulse::Heard => {}
-                Pulse::Silent => {
-                    tracing::warn!(
-                        "the connections to the source went silent: a query on an open connection \
-                         got no answer, so every query running now is stopped and tried again",
-                    );
-                    on_silence();
-                }
+                Pulse::Silent => tracing::warn!(
+                    "the connections to the source went silent: a query on an open connection got \
+                     no answer, so every query running now is stopped and tried again",
+                ),
                 Pulse::Busy => tracing::warn!(
-                    "the source accepts connections and answers no query: the server, or a pooler \
-                     in front of it, has no capacity left. Running queries are left alone",
+                    "the source is reachable and answers no query: the server, or a pooler in \
+                     front of it, has no capacity left. Running queries are left alone",
                 ),
             }
+            on_pulse(pulse);
             sleep(BEAT_EVERY).await;
         }
     }
@@ -334,7 +362,8 @@ impl<B: Beats> Heartbeat<B> {
     /// One question. Unanswered in [`ANSWER_WITHIN`], it is judged beside a
     /// fresh connection: a pooler with no server connection free leaves a
     /// question waiting too, but it accepts the fresh connection and leaves
-    /// that one's question waiting as well, behind the first.
+    /// that one's question waiting as well, behind the first, or turns the
+    /// connection away out loud.
     async fn beat(&mut self) -> Pulse {
         let Some(mut connection) = self.connection.take() else {
             return match self.fresh(ANSWER_WITHIN + FRESH_WITHIN).await {
@@ -342,7 +371,7 @@ impl<B: Beats> Heartbeat<B> {
                     self.connection = Some(connection);
                     Pulse::Heard
                 }
-                Fresh::Refused => Pulse::Heard,
+                Fresh::TurnedAway | Fresh::Refused => Pulse::Heard,
                 Fresh::Unreachable => Pulse::Silent,
                 Fresh::Unanswered => Pulse::Busy,
             };
@@ -358,7 +387,11 @@ impl<B: Beats> Heartbeat<B> {
                 };
                 match fresh {
                     Err(answer) => answer,
-                    Ok(Fresh::Unanswered) => return Pulse::Busy,
+                    Ok(Fresh::Unanswered | Fresh::TurnedAway) => {
+                        drop(asked);
+                        self.connection = Some(connection);
+                        return Pulse::Busy;
+                    }
                     Ok(Fresh::Unreachable | Fresh::Refused) => return Pulse::Silent,
                     Ok(Fresh::Answered(connection)) => {
                         self.connection = Some(connection);
@@ -378,12 +411,12 @@ impl<B: Beats> Heartbeat<B> {
         let deadline = Instant::now() + within;
         let mut connection = match timeout_at(deadline, self.server.connect()).await {
             Ok(Ok(connection)) => connection,
-            Ok(Err(_)) => return Fresh::Refused,
+            Ok(Err(error)) => return Fresh::failed(&error),
             Err(_) => return Fresh::Unreachable,
         };
         match timeout_at(deadline, self.server.ask(&mut connection)).await {
             Ok(Ok(())) => Fresh::Answered(connection),
-            Ok(Err(_)) => Fresh::Refused,
+            Ok(Err(error)) => Fresh::failed(&error),
             Err(_) => Fresh::Unanswered,
         }
     }
@@ -392,12 +425,24 @@ impl<B: Beats> Heartbeat<B> {
 /// What became of a connection opened for one question.
 enum Fresh<C> {
     Answered(C),
-    /// An error came back, from either step.
+    /// The server, or a pooler, said no itself: too many connections, still
+    /// starting up.
+    TurnedAway,
+    /// The connection failed, at either step, with no word from the server.
     Refused,
     /// No connection in time.
     Unreachable,
     /// A connection, and no answer on it in time.
     Unanswered,
+}
+
+impl<C> Fresh<C> {
+    fn failed(error: &sqlx::Error) -> Self {
+        match error {
+            sqlx::Error::Database(_) => Self::TurnedAway,
+            _ => Self::Refused,
+        }
+    }
 }
 
 #[cfg(test)]

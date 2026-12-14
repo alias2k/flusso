@@ -56,7 +56,7 @@
 //! dropped identity index make Postgres refuse the partition's updates and
 //! deletes once it is published, and are set too.
 
-use crate::source_health::Reading;
+use crate::source_health::Purpose;
 use crate::sql_pool::SqlPool;
 use kernel::ColumnName;
 use source::{PreImageColumns, PreImageGap, PreImageReport, QualifiedTable, Result, SourceError};
@@ -168,7 +168,7 @@ impl Member {
 }
 
 /// What the inspection is reported as while it runs.
-const INSPECTING: Reading = Reading::Other("inspecting the replica identities");
+const INSPECTING: Purpose = Purpose::Other("inspecting the replica identities");
 
 /// `table` and, when it is partitioned, every partition beneath it.
 async fn members<'e>(
@@ -396,7 +396,7 @@ pub(crate) async fn apply(
 /// `REPLICA IDENTITY FULL` on one relation, in its own transaction.
 async fn alter(pool: &SqlPool, member: &Member) -> std::result::Result<(), sqlx::Error> {
     pool.run(
-        Reading::Other("setting a replica identity"),
+        Purpose::Other("setting a replica identity"),
         |pool| async move {
             let mut tx = pool.begin().await?;
             sqlx::query(sqlx::AssertSqlSafe(format!(

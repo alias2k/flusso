@@ -120,7 +120,7 @@ Each instance is **red**, **amber** or **green**, from its latest poll and the w
 | --- | --- |
 | Phase `starting`, `backfilling` or `stopping` | `phase` |
 | A transaction waits to become visible | `visibility_wait_seconds` is set |
-| A source query is slow | `slow_query` is set; the line says how long it has run and what it reads |
+| A source query is slow | `slow_query` is set; the line says how long it has run and what it is for |
 | The slot lag keeps growing | `slot_lag_bytes` rose 3 times in a row, each to a new value. A fall ends the streak, and so does one value held over 30 s (about two of flusso's [lag samples](cli.md#run)). Repeats of one value aren't counted either way. |
 | Documents failed to build | `script_failures.<index>.count` > 0 |
 | A backfill retries | `ingest.indexes.<index>.backfill.state` is `retrying` |

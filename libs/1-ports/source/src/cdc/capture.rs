@@ -28,9 +28,9 @@ pub struct SourcePosition(pub u64);
 pub struct SlowQuery {
     /// How long it has been running.
     pub running: Duration,
-    /// What it reads, in words for a person (``building documents of index
+    /// What it is for, in words for a person (``building documents of index
     /// `orders` ``).
-    pub reading: String,
+    pub purpose: String,
 }
 
 /// How far every lane that needs a change has landed it, in positions: what
@@ -232,10 +232,9 @@ pub trait ChangeCapture: std::fmt::Debug + Send + Sync {
     }
 
     /// The query of this source that has been running longest, once that is too
-    /// long to be healthy; `None` while every query answers in good time. The
-    /// source itself still answers: a source gone silent ends the live stream
-    /// with an error instead. Cheap and non-blocking: sampled out of band, like
-    /// [`lag`](Self::lag).
+    /// long to be healthy; `None` while every query answers in good time. It is
+    /// left running: a source found silent fails its queries instead. Cheap and
+    /// non-blocking: sampled out of band, like [`lag`](Self::lag).
     fn slow_query(&self) -> Option<SlowQuery> {
         None
     }

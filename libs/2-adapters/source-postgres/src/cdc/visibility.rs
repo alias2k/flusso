@@ -34,7 +34,7 @@
 use std::future::Future;
 use std::time::Duration;
 
-use crate::source_health::Reading;
+use crate::source_health::Purpose;
 use crate::sql_pool::SqlPool;
 use source::{Result, SourceError};
 
@@ -246,6 +246,8 @@ type WaitingSession = (
     Option<f64>,
 );
 
+const INSPECTING_A_HOLD: Purpose = Purpose::Other("inspecting a held commit");
+
 /// The source's own visibility, read through the capture's SQL pool.
 #[derive(Debug, Clone)]
 pub(crate) struct PgVisibility {
@@ -258,7 +260,7 @@ impl Visibility for PgVisibility {
     async fn snapshot(&self) -> Result<Snapshot> {
         let text: String = self
             .pool
-            .run(Reading::Other("reading a snapshot"), |pool| {
+            .run(Purpose::Other("reading a snapshot"), |pool| {
                 sqlx::query_scalar("SELECT pg_current_snapshot()::text").fetch_one(pool)
             })
             .await
@@ -270,7 +272,7 @@ impl Visibility for PgVisibility {
         let query = |e: sqlx::Error| SourceError::Query(format!("inspecting a held commit: {e}"));
         let (names, sync_state): (String, Option<String>) = self
             .pool
-            .run(Reading::Other("inspecting a held commit"), |pool| {
+            .run(INSPECTING_A_HOLD, |pool| {
                 sqlx::query_as(
                     "SELECT current_setting('synchronous_standby_names'), \
              (SELECT r.sync_state FROM pg_replication_slots s \
@@ -296,7 +298,7 @@ impl Visibility for PgVisibility {
         });
         let rows: Vec<WaitingSession> = self
             .pool
-            .run(Reading::Other("inspecting a held commit"), |pool| {
+            .run(INSPECTING_A_HOLD, |pool| {
                 sqlx::query_as(
                     "SELECT pid, usename::text, application_name, backend_xid::text, \
                  extract(epoch FROM clock_timestamp() - state_change)::float8 \

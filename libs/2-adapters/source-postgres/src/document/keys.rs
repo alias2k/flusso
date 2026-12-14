@@ -76,7 +76,7 @@ use kernel::{ColumnName, GenericValue, IndexName, IndexSchema};
 use source::{Result, RowKey, SourceError};
 use sqlx::Row;
 
-use crate::source_health::Reading;
+use crate::source_health::Purpose;
 
 use super::query::{WalkKey, WalkOperators};
 use super::{PgDocumentBuilder, changed_result_type, query, refused_for_privilege, value};
@@ -102,7 +102,7 @@ impl PgDocumentBuilder {
             };
             let row = self
                 .pool
-                .run(Reading::Keys(index.clone()), |pool| {
+                .run(Purpose::Keys(index.clone()), |pool| {
                     sqlx::query(query::last_key_query(schema, walk)).fetch_optional(pool)
                 })
                 .await;
@@ -190,7 +190,7 @@ impl PgDocumentBuilder {
         statement = query::bind_param(statement, through)?;
         let rows = match self
             .pool
-            .run(Reading::Keys(index.clone()), |pool| {
+            .run(Purpose::Keys(index.clone()), |pool| {
                 statement.fetch_all(pool)
             })
             .await
@@ -290,7 +290,7 @@ impl PgDocumentBuilder {
         let statement = query::bind_param(query::bind_param(sqlx::query(text), a)?, b)?;
         let row = self
             .pool
-            .run(Reading::Keys(index.clone()), |pool| {
+            .run(Purpose::Keys(index.clone()), |pool| {
                 statement.fetch_one(pool)
             })
             .await
@@ -321,7 +321,7 @@ impl PgDocumentBuilder {
         let table = format!("{}.{}", schema.db_schema, schema.table);
         let row = self
             .pool
-            .run(Reading::CATALOG, |pool| {
+            .run(Purpose::CATALOG, |pool| {
                 sqlx::query(WALK_ORDER_SQL)
                     .bind(table)
                     .bind(key.as_ref().to_owned())
@@ -383,7 +383,7 @@ impl PgDocumentBuilder {
         let table = format!("{}.{}", schema.db_schema, schema.table);
         let fetch = |sql: &'static str| {
             let table = table.clone();
-            self.pool.run(Reading::CATALOG, move |pool| {
+            self.pool.run(Purpose::CATALOG, move |pool| {
                 sqlx::query(sql)
                     .bind(table)
                     .bind(key.as_ref().to_owned())

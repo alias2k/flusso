@@ -513,8 +513,8 @@ pub(crate) fn register_slow_query_gauge(status: Arc<Status>) -> ObservableGauge<
         .f64_observable_gauge("flusso.source.slow_query")
         .with_unit("s")
         .with_description(
-            "Seconds the slowest source query has been running, once past 30 s (the source \
-             answers other queries; this one is left running); 0 while none is slow",
+            "Seconds the slowest source query has been running, once that is too long to be \
+             healthy; 0 while none is slow",
         )
         .with_callback(move |observer| {
             observer.observe(

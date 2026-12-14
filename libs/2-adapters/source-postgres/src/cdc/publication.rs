@@ -25,15 +25,15 @@
 
 use std::collections::BTreeSet;
 
-use crate::source_health::Reading;
+use crate::source_health::Purpose;
 use crate::sql_pool::SqlPool;
 use source::{CoverageReport, QualifiedTable, Result, SourceError};
 
-/// What the inspection is reported as while it runs.
-const INSPECTING: Reading = Reading::Other("inspecting the publication");
-
 use super::quote_ident;
 use sqlx::{AssertSqlSafe, Row};
+
+/// What the inspection is reported as while it runs.
+const INSPECTING: Purpose = Purpose::Other("inspecting the publication");
 
 fn query_err(e: sqlx::Error) -> SourceError {
     SourceError::Query(e.to_string())
@@ -306,7 +306,7 @@ pub(crate) async fn apply_publication(
         ))
     };
     pool.run(
-        Reading::Other("setting up the publication"),
+        Purpose::Other("setting up the publication"),
         |pool| async move {
             let mut tx = pool.begin().await?;
             // The SQL is assembled from `nutype`-validated, double-quoted

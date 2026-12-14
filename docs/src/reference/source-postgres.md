@@ -107,16 +107,17 @@ A connection can die without closing: a router, a NAT or a firewall drops it, or
 
 | | Noticed by | Within | Then |
 | --- | --- | --- | --- |
-| **The replication stream is silent** | Postgres pings a quiet stream every 15 s; nothing arrives, not even a ping | 30 s | The stream ends with `the replication stream went silent: …`, and the ingest engine restarts after the [`[backoff]`](config-toml.md#backoff) wait, as after any source failure. |
+| **The replication stream is silent** | nothing arrives for 30 s, not even the ping Postgres sends an idle stream every 15 s, and Postgres no longer serves the stream or can't be asked | 45 s | The stream ends with `the replication stream went silent: …`, and the ingest engine restarts after the [`[backoff]`](config-toml.md#backoff) wait, as after any source failure. |
 | **The stream doesn't open** | no answer while connecting | 30 s | The same, with `the source stayed silent: …`. |
 | **The SQL connections are silent** | the heartbeat, `SELECT 1` every 10 s on a connection of its own, gets no answer for 10 s, and a fresh connection shows that the server isn't merely busy | 30 s | Every source query running fails with `the connections to the source went silent: …` and is run again. |
 | **A pooled connection is dead** | a test as it is lent or given back | 3 s | It is replaced. |
-| **A query is slow** | it has run for 30 s while the heartbeat answers | 30 s | Never cut. It is reported until it ends: a warning, repeated every minute, [`slow_query`](http.md#get-status) and [`flusso.source.slow_query`](metrics.md). |
+| **A query is slow** | it has run for 30 s | 30 s | Never cut. It is reported until it ends: a warning, repeated every minute, [`slow_query`](http.md#get-status) and [`flusso.source.slow_query`](metrics.md). |
 
 These limits are fixed; no option changes them. Nothing is lost either way: a change is confirmed to the slot only once every sink has written it. What to do about each is in [Watch it run](../operate/watch-it-run.md#a-source-query-is-slow).
 
 - **`wal_sender_timeout` is 30 s on flusso's replication session**, whatever the server or the role sets. It makes Postgres ping a quiet stream, and it ends the walsender of a flusso that vanished without closing its connection, so the slot is free again within 30 s.
-- **A busy server isn't a silent one.** When a fresh connection opens and its query gets no answer either, the server, or the pooler in front of it, has no capacity left. flusso logs `the source accepts connections and answers no query: …` and cuts nothing.
+- **A busy server isn't a silent one.** When a fresh connection's query gets no answer either, or the connection is turned away (`too many clients`), the server, or the pooler in front of it, has no capacity left. flusso logs `the source is reachable and answers no query: …` and cuts nothing.
+- **A stream at work isn't a silent one.** Postgres can decode a large transaction for minutes and send nothing, such as one that rewrote a table. flusso asks it every 5 s whether it still serves the stream, and waits as long as it does.
 - **One connection dying alone reads as a slow query.** When a single SQL connection dies in the middle of a query while the others answer, the heartbeat answers too, so the query is reported as slow and waits until the operating system gives up on the connection: about two hours with Linux's defaults ([#609](https://github.com/alias2k/flusso/issues/609)). [How to tell, and what to do](../operate/watch-it-run.md#postgres-isnt-running-the-query).
 
 ## Capture

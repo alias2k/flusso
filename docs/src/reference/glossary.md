@@ -36,11 +36,11 @@ The project's nouns, each with a pointer to the page that owns it.
 | **script field** | A leaf computed by a Rhai script from the built document (`this` and `root`), typed by its type key like any field. | [Script fields](scripts.md) |
 | **searchable** | A fence level: a search at the destination sees the change. Trails applied by the destination's refresh while a backlog drains. | [HTTP endpoints](http.md#get-waitpositionposition) |
 | **seed marker** | The `flusso_meta` record saying an index's generation is fully backfilled. | [Sink: OpenSearch](sink-opensearch.md#seeding) |
-| **silent source** | A source whose connections stopped answering without closing. flusso notices within 30 s, and opens them again. | [Source: Postgres](source-postgres.md#silent-connections-and-slow-queries) |
+| **silent source** | A source whose connections stopped answering without closing. flusso notices within 45 s, and opens them again. | [Source: Postgres](source-postgres.md#silent-connections-and-slow-queries) |
 | **sink** | A destination: OpenSearch or stdout. Each runs its own engine over its own lanes, one per index; `backfill = false` opts a stateless one out of seeding. | [flusso.toml top level](config-toml.md#several-sinks) |
 | **slot** | The Postgres logical replication slot flusso consumes. Its confirmed position is the resume point. | [Source: Postgres](source-postgres.md#capture) |
 | **slot lag** | Bytes between the WAL head and the slot's confirmed position. | [Metrics](metrics.md) |
-| **slow query** | A source query running past 30 s while Postgres answers others. Reported, never cut. | [Watch it run](../operate/watch-it-run.md#a-source-query-is-slow) |
+| **slow query** | A source query running past 30 s. Reported, never cut. | [Watch it run](../operate/watch-it-run.md#a-source-query-is-slow) |
 | **soft-delete** | A row marked deleted by a column or field rather than a `DELETE`; emits a tombstone. | [Filters and soft_delete](filters-and-soft-delete.md#soft_delete) |
 | **source position** | A point in the source's own change order, as a client reads it after a commit (Postgres: the LSN of a marker message written after it). What a fence waits for. | [Source: Postgres](source-postgres.md#the-source-position) |
 | **tombstone** | A `delete` operation for a document whose row was deleted, soft-deleted, or left the root filter set. | [Filters and soft_delete](filters-and-soft-delete.md) |

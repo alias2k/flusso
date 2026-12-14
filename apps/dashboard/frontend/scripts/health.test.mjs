@@ -166,10 +166,10 @@ test("a visibility wait is amber", () => {
 });
 
 test("a slow source query is amber and says what it reads", () => {
-  const reading = "building documents of index `orders`";
-  const h = judge(status({ slow_query: { seconds: 41.7, reading } }));
+  const purpose = "building documents of index `orders`";
+  const h = judge(status({ slow_query: { seconds: 41.7, purpose } }));
   assert.equal(h.level, "amber");
-  assert.deepEqual(h.problems[0].vars, { seconds: 42, reading });
+  assert.deepEqual(h.problems[0].vars, { seconds: 42, purpose });
 });
 
 test("a flusso that doesn't report slow queries is healthy", () => {

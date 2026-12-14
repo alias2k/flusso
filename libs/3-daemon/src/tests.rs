@@ -340,14 +340,14 @@ fn status_reports_the_sources_slow_query() {
 
     let slow = slow_query(Some(SlowQuery {
         running: Duration::from_millis(42_500),
-        reading: "building documents of index `users`".to_owned(),
+        purpose: "building documents of index `users`".to_owned(),
     }));
 
     assert_eq!(
         slow,
         serde_json::json!({
             "seconds": 42.5,
-            "reading": "building documents of index `users`",
+            "purpose": "building documents of index `users`",
         })
     );
     assert!(slow_query(None).is_null());

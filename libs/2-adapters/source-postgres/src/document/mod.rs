@@ -72,7 +72,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
-use crate::source_health::{Reading, SourceHealth};
+use crate::source_health::{Purpose, SourceHealth};
 use crate::sql_pool::SqlPool;
 use async_trait::async_trait;
 use kernel::{
@@ -611,7 +611,7 @@ impl PgDocumentBuilder {
         );
         let row = self
             .pool
-            .run(Reading::Documents(index.clone()), |pool| {
+            .run(Purpose::Documents(index.clone()), |pool| {
                 sqlx::query(sqlx::AssertSqlSafe(sql)).fetch_optional(pool)
             })
             .await
@@ -655,7 +655,7 @@ impl PgDocumentBuilder {
         }
         let row = self
             .pool
-            .run(Reading::Documents(id.index.clone()), |pool| {
+            .run(Purpose::Documents(id.index.clone()), |pool| {
                 statement.fetch_optional(pool)
             })
             .await
@@ -752,7 +752,7 @@ impl PgDocumentBuilder {
         }
         let rows = match self
             .pool
-            .run(Reading::Documents((*index_name).clone()), |pool| {
+            .run(Purpose::Documents((*index_name).clone()), |pool| {
                 statement.fetch_all(pool)
             })
             .await
@@ -973,7 +973,7 @@ impl PgDocumentBuilder {
         }
         let probe = !self.privilege_probe_refused.load(Ordering::Relaxed);
         let fetch = |sql: &'static str| {
-            self.pool.run(Reading::CATALOG, move |pool| {
+            self.pool.run(Purpose::CATALOG, move |pool| {
                 sqlx::query(sql)
                     .bind(format!("{schema}.{table}"))
                     .bind(column.as_ref().to_owned())
@@ -1034,7 +1034,7 @@ impl PgDocumentBuilder {
     /// lookup resolves it.
     async fn table_exists(&self, schema: &DatabaseSchema, table: &TableName) -> Result<bool> {
         self.pool
-            .run(Reading::CATALOG, |pool| {
+            .run(Purpose::CATALOG, |pool| {
                 sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
                     .bind(format!("{schema}.{table}"))
                     .fetch_one(pool)
@@ -1379,7 +1379,7 @@ impl Catalog for PgDocumentBuilder {
     async fn tracks_nullability(&self, schema: &DatabaseSchema, table: &TableName) -> Result<bool> {
         let kind: Option<String> = self
             .pool
-            .run(Reading::CATALOG, |pool| {
+            .run(Purpose::CATALOG, |pool| {
                 sqlx::query_scalar("SELECT relkind::text FROM pg_class WHERE oid = to_regclass($1)")
                     .bind(format!("{schema}.{table}"))
                     .fetch_optional(pool)
@@ -1468,7 +1468,7 @@ impl PgDocumentBuilder {
     async fn probe(&self, probe: query::SqlString) -> Result<bool> {
         match self
             .pool
-            .run(Reading::CATALOG, |pool| sqlx::raw_sql(probe).execute(pool))
+            .run(Purpose::CATALOG, |pool| sqlx::raw_sql(probe).execute(pool))
             .await
         {
             Ok(_) => Ok(true),
@@ -1851,7 +1851,7 @@ pub(crate) async fn primary_key_column_names(
     qualified: String,
 ) -> Result<Vec<String>> {
     let rows = pool
-        .run(Reading::CATALOG, |pool| {
+        .run(Purpose::CATALOG, |pool| {
             sqlx::query(PRIMARY_KEY_SQL).bind(qualified).fetch_all(pool)
         })
         .await
@@ -1866,7 +1866,7 @@ pub(crate) async fn primary_key_column_names(
 /// Whether `qualified` (`schema.table`, in the form each caller already holds:
 /// the stream quotes it, the builder does not) names a partitioned table.
 pub(crate) async fn is_partitioned(pool: &SqlPool, qualified: &str) -> Result<bool> {
-    pool.run(Reading::CATALOG, |pool| {
+    pool.run(Purpose::CATALOG, |pool| {
         sqlx::query_scalar("SELECT relkind = 'p' FROM pg_class WHERE oid = $1::regclass")
             .bind(qualified)
             .fetch_one(pool)

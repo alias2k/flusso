@@ -116,7 +116,7 @@ export interface Status {
   slot_lag_bytes: number | null;
   pinned_by: PinnedBy | null;
   visibility_wait_seconds: number | null;
-  slow_query?: { seconds: number; reading: string } | null;
+  slow_query?: { seconds: number; purpose: string } | null;
   applied_position: string | null;
   searchable_position: string | null;
   detached?: LaneRef[];

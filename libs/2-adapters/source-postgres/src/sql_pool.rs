@@ -29,7 +29,7 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use sqlx::{Connection, PgConnection, PgPool};
 use url::Url;
 
-use crate::source_health::{Reading, SourceHealth};
+use crate::source_health::{Purpose, SourceHealth};
 
 /// The variable sqlx reads the server's address from.
 const HOST_ADDRESS_VAR: &str = "PGHOSTADDR";
@@ -51,13 +51,15 @@ pub(crate) struct SqlPool {
 }
 
 impl SqlPool {
-    /// A pool on `connection_url` with one connection open.
+    /// A pool on `connection_url` with one connection open. Any pool starts
+    /// the heartbeat of its `health`, so no query runs without one.
     pub(crate) async fn connect(
         connection_url: &str,
         pool: PgPoolOptions,
         health: SourceHealth,
     ) -> Result<Self> {
         let options = connect_options(connection_url)?;
+        health.watch(connection_url)?;
         let pool = tested(pool)
             .connect_with(options.clone())
             .await
@@ -72,6 +74,7 @@ impl SqlPool {
         health: SourceHealth,
     ) -> Result<Self> {
         let options = connect_options(connection_url)?;
+        health.watch(connection_url)?;
         let pool = tested(pool).connect_lazy_with(options.clone());
         Ok(Self::over(pool, options, health))
     }
@@ -94,7 +97,7 @@ impl SqlPool {
     /// and left to finish.
     pub(crate) async fn run<'p, T, Q>(
         &'p self,
-        reading: Reading,
+        purpose: Purpose,
         query: impl FnOnce(&'p PgPool) -> Q,
     ) -> sqlx::Result<T>
     where
@@ -103,7 +106,7 @@ impl SqlPool {
         if let Some(options) = &self.tls_options {
             self.pool.set_connect_options(without_kept_tls(options));
         }
-        self.health.attend(reading, query(&self.pool)).await
+        self.health.attend(purpose, query(&self.pool)).await
     }
 
     /// The health every pool of this source shares.

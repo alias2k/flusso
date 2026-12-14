@@ -66,7 +66,7 @@ function firstNonString(value: unknown, path: string): string | null {
 }
 
 const laneRef: Check = (v) => isObject(v) && string(v.index) && string(v.sink);
-const slowQuery: Check = (v) => isObject(v) && number(v.seconds) && string(v.reading);
+const slowQuery: Check = (v) => isObject(v) && number(v.seconds) && string(v.purpose);
 
 const lane = (item: Record<string, unknown>, at: string) =>
   firstMisfit(
