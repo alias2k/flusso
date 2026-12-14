@@ -55,38 +55,11 @@ use source::{PreImageColumns, QualifiedTable, Result, RowKey, SourceError};
 use tokio::time::Instant;
 
 use super::ack::Positions;
+use super::hold_clock::HoldClock;
 use super::pgoutput::{self, Decoded, Relation};
 use super::replica_identity;
 use super::visibility::{Visibility, poll_delay};
 use crate::ColumnTypes;
-
-/// How long a transaction may stay held before the stream warns about it, and
-/// checks whether the server made flusso a synchronous standby.
-const STALL_WARNING: Duration = Duration::from_secs(5);
-
-/// How often the warning repeats while the hold lasts.
-const STALL_REPEAT: Duration = Duration::from_secs(60);
-
-/// Which transaction the stream holds and since when, shared with the capture,
-/// which reports it. It outlives a stream: a reopened stream that holds the
-/// same transaction again goes on from the same instant, so the wait and its
-/// warning count from when the transaction was first found invisible, not
-/// from the last restart. Cleared once that transaction is emitted, and when
-/// the capture refuses the server.
-pub(crate) type HoldClock = Arc<Mutex<Option<(u32, Instant)>>>;
-
-/// How long the hold `clock` records has lasted; `None` when nothing waits.
-pub(crate) fn held_for(clock: &HoldClock) -> Option<Duration> {
-    clock
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .map(|(_, since)| since.elapsed())
-}
-
-/// Forget the hold `clock` records.
-pub(crate) fn clear_hold(clock: &HoldClock) {
-    *clock.lock().unwrap_or_else(PoisonError::into_inner) = None;
-}
 
 /// What the stream needs besides the connections.
 pub(crate) struct Settings {
@@ -97,7 +70,7 @@ pub(crate) struct Settings {
     pub(crate) read_tables: Option<HashSet<TableName>>,
     /// How many changes the stream reads ahead while a transaction is held.
     pub(crate) read_ahead: usize,
-    /// Where the stream records how long it has been holding.
+    /// Where the stream records how long transactions have been held.
     pub(crate) hold_clock: HoldClock,
 }
 
@@ -622,8 +595,7 @@ impl<C: Replication, V: Visibility> State<C, V> {
         self.refresh.wake.notify_one();
     }
 
-    /// A transaction was emitted: once the one the clock times is out, the
-    /// clock is cleared.
+    /// A transaction was emitted: the clock stops timing it.
     fn emitted(&mut self) {
         let Some(xid) = self.decode.last_emitted else {
             return;
@@ -631,13 +603,7 @@ impl<C: Replication, V: Visibility> State<C, V> {
         if self.hold.is_some_and(|hold| hold.xid == xid) {
             self.hold = None;
         }
-        let mut clock = self
-            .hold_clock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if clock.is_some_and(|(held, _)| held == xid) {
-            *clock = None;
-        }
+        self.hold_clock.emitted(xid);
     }
 
     /// Take the newest snapshot read, if one arrived, and mark what it sees.
@@ -655,6 +621,8 @@ impl<C: Replication, V: Visibility> State<C, V> {
             return Ok(());
         };
         self.decode.take_snapshot(read?, read_at);
+        self.hold_clock
+            .found_invisible(self.decode.unchecked.iter().copied());
         let spacing = match self.hold.as_mut() {
             Some(hold) if self.decode.held() == Some(hold.xid) => {
                 hold.delay = poll_delay(hold.since.elapsed(), hold.delay);
@@ -670,31 +638,18 @@ impl<C: Replication, V: Visibility> State<C, V> {
     }
 
     /// The front transaction `xid` is held: time it from when it was first
-    /// found invisible (by this stream or one before it), and past
-    /// [`STALL_WARNING`] report it.
+    /// found invisible (by this stream or one before it), and report it once
+    /// the clock says a warning is due.
     async fn holding(&mut self, xid: u32) -> std::result::Result<(), SourceError> {
         let hold = match self.hold {
             Some(hold) if hold.xid == xid => hold,
             _ => {
-                let since = {
-                    let mut clock = self
-                        .hold_clock
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    match *clock {
-                        Some((held, since)) if held == xid => since,
-                        _ => {
-                            let now = Instant::now();
-                            *clock = Some((xid, now));
-                            now
-                        }
-                    }
-                };
+                let since = self.hold_clock.holds_front(xid);
                 let hold = Hold {
                     xid,
                     since,
                     delay: Duration::ZERO,
-                    warn_at: since + STALL_WARNING,
+                    warn_at: self.hold_clock.warn_at(since),
                 };
                 self.hold = Some(hold);
                 hold
@@ -706,7 +661,7 @@ impl<C: Replication, V: Visibility> State<C, V> {
         Ok(())
     }
 
-    /// A transaction held past [`STALL_WARNING`]: stop if the server now waits
+    /// A transaction held too long: stop if the server now waits
     /// on flusso as a synchronous standby, else warn and name the sessions
     /// waiting on synchronous replication.
     ///
@@ -724,7 +679,7 @@ impl<C: Replication, V: Visibility> State<C, V> {
         let waiting = match inspected {
             Ok(stall) => {
                 if let Some(refusal) = stall.refusal {
-                    clear_hold(&self.hold_clock);
+                    self.hold_clock.clear();
                     return Err(refusal);
                 }
                 if stall.waiting.is_empty() {
@@ -743,8 +698,9 @@ impl<C: Replication, V: Visibility> State<C, V> {
              after it waits too. Postgres keeps a commit invisible while it waits for a \
              synchronous standby; check the standby and the sessions listed"
         );
+        self.hold_clock.warned();
         if let Some(current) = self.hold.as_mut() {
-            current.warn_at = Instant::now() + STALL_REPEAT;
+            current.warn_at = self.hold_clock.warn_at(current.since);
         }
         Ok(())
     }

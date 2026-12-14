@@ -20,6 +20,7 @@ use tokio::sync::OnceCell;
 
 use super::ack::{Listeners, Positions};
 use super::attentive::{Attentive, SILENT_AFTER, SlotWalsender, ping_setting};
+use super::hold_clock::HoldClock;
 use super::visibility::{PgVisibility, refuse_standby};
 use super::{publication, replica_identity, stream};
 use crate::ColumnTypes;
@@ -123,7 +124,7 @@ pub struct WalChangeCapture {
     /// via [`with_read_ahead`](Self::with_read_ahead).
     read_ahead: usize,
     /// Which transaction the stream holds and since when; outlives a stream.
-    hold_clock: stream::HoldClock,
+    hold_clock: HoldClock,
     /// The snapshot reads' own connection, opened on first use: a read never
     /// queues behind a catalog lookup or a lag probe on the admin pool.
     visibility_pool: Arc<OnceCell<SqlPool>>,
@@ -209,7 +210,7 @@ impl WalChangeCapture {
             coverage_ensured: Arc::new(AtomicBool::new(false)),
             streams_opened: Arc::new(AtomicU64::new(0)),
             read_ahead: READ_AHEAD,
-            hold_clock: Arc::default(),
+            hold_clock: HoldClock::default(),
             visibility_pool: Arc::new(OnceCell::new()),
             column_types: None,
             health: SourceHealth::default(),
@@ -258,7 +259,7 @@ impl WalChangeCapture {
     fn judge_server(&self, in_recovery: bool, names: &str) -> Result<()> {
         let judged = Self::judged(in_recovery, names, self.application_name());
         if judged.is_err() {
-            stream::clear_hold(&self.hold_clock);
+            self.hold_clock.clear();
         }
         judged
     }
@@ -647,7 +648,7 @@ impl ChangeCapture for WalChangeCapture {
                 pre_image_links: self.pre_image_columns.clone(),
                 read_tables,
                 read_ahead: self.read_ahead,
-                hold_clock: Arc::clone(&self.hold_clock),
+                hold_clock: self.hold_clock.clone(),
             },
             positions,
             self.column_types.clone(),
@@ -667,7 +668,7 @@ impl ChangeCapture for WalChangeCapture {
     }
 
     fn readable_wait(&self) -> Option<Duration> {
-        stream::held_for(&self.hold_clock)
+        self.hold_clock.waited()
     }
 
     fn slow_query(&self) -> Option<SlowQuery> {
@@ -1090,11 +1091,11 @@ mod tests {
     #[tokio::test]
     async fn a_refusal_clears_the_hold_clock() {
         let capture = WalChangeCapture::new(config(), "postgres://app@localhost/db");
-        *capture.hold_clock.lock().unwrap() = Some((7, tokio::time::Instant::now()));
+        capture.hold_clock.holds_front(7);
         assert!(capture.readable_wait().is_some());
         assert!(capture.judge_server(false, "flusso").is_err());
         assert_eq!(capture.readable_wait(), None);
-        *capture.hold_clock.lock().unwrap() = Some((7, tokio::time::Instant::now()));
+        capture.hold_clock.holds_front(7);
         assert!(capture.judge_server(false, "").is_ok());
         assert!(
             capture.readable_wait().is_some(),

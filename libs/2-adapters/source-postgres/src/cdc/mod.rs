@@ -25,6 +25,7 @@
 mod ack;
 mod attentive;
 mod capture;
+mod hold_clock;
 mod introspection;
 mod pgoutput;
 mod publication;
