@@ -37,6 +37,7 @@ export const status = (patch = {}) => ({
   slot_lag_bytes: 3211264,
   pinned_by: null,
   visibility_wait_seconds: null,
+  slow_query: null,
   applied_position: "0/16B3748",
   searchable_position: "0/16B3748",
   errors: 0,

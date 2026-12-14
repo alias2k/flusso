@@ -49,6 +49,23 @@ groups:
             standby back, or take it out of synchronous_standby_names and reload.
           runbook_url: https://alias2k.github.io/flusso/reference/source-postgres.html#behind-a-synchronous-standby
 
+      # A source query that has run past 30 s while the source answers other
+      # queries: a missing index, or a lock. flusso leaves it running, and what
+      # it builds waits for it. `/status` `slow_query` and the log name what it
+      # reads.
+      - alert: FlussoSlowQuery
+        expr: flusso_source_slow_query_seconds > 0
+        for: 1m
+        labels:
+          severity: page
+        annotations:
+          summary: "a source query of flusso has run for {{ $value | humanizeDuration }}"
+          description: >-
+            The source answers other queries, so this one is slow, not stuck:
+            look for a missing index or a lock. `slow_query` on /status and the
+            log say what it reads.
+          runbook_url: https://alias2k.github.io/flusso/operate/watch-it-run.html#a-source-query-is-slow
+
       # A lane (one index into one sink) that has landed nothing for 10
       # minutes pins the slot for every index: Postgres keeps every index's
       # WAL until it moves (ADR 0012). See the runbook, "A lane is stalled".

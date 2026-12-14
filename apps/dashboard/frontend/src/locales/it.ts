@@ -35,6 +35,7 @@ export const it: Record<string, string> = {
   "health.lane": "{index} su {sink} è {health}",
   "health.phase": "Fase: {phase}",
   "health.visibilityWait": "Una transazione attende da {seconds} s di diventare visibile",
+  "health.slowQuery": "Una query alla sorgente è in corso da {seconds} s: {reading}",
   "health.lagGrowing": "Il ritardo dello slot continua a crescere",
   "health.scriptFailures":
     "{count, plural, one {# documento} other {# documenti}} di {index} non {count, plural, one {è stato costruito} other {sono stati costruiti}}",

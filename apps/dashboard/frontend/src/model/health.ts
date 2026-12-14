@@ -5,8 +5,8 @@
 // - red: the instance doesn't answer, or its answer can't be read; the phase is `stopped`; a sink
 //   is `failed`; an index's ingest is `down`; `errors` grew within the window;
 //   `documents_quarantined` > 0; a lane is `refused`, `blocked` or detached.
-// - amber: the phase is `starting`, `backfilling` or `stopping`; `visibility_wait_seconds` is set;
-//   the slot lag keeps growing (`lagGrows`); a script failure exists; an index's backfill is
+// - amber: the phase is `starting`, `backfilling` or `stopping`; `visibility_wait_seconds` or
+//   `slow_query` is set; the slot lag keeps growing (`lagGrows`); a script failure exists; an index's backfill is
 //   retrying; a lane is `restaging`, attaching or rebuilding; the deployment's or a sink's phase,
 //   or a lane's health, is a word this dashboard doesn't know (a newer flusso's): never read as fine.
 // - green: no problem. `unknown` only until the first poll answers or fails.
@@ -86,6 +86,7 @@ export type Detail =
   | { kind: "laneAttaching"; index: string; sink: string }
   | { kind: "laneRebuilding"; index: string; sink: string }
   | { kind: "visibilityWait"; seconds: number }
+  | { kind: "slowQuery"; seconds: number; reading: string }
   | { kind: "lagGrowing" }
   | { kind: "script"; index: string; failures: ScriptFailure };
 
@@ -221,6 +222,18 @@ function amberProblems(status: Status, series: readonly Sample[]): Problem[] {
   if (status.visibility_wait_seconds !== null) {
     const seconds = Math.round(status.visibility_wait_seconds);
     out.push({ level: "amber", key: "health.visibilityWait", vars: { seconds }, kind: "visibilityWait", seconds });
+  }
+  if (status.slow_query) {
+    const { reading } = status.slow_query;
+    const seconds = Math.round(status.slow_query.seconds);
+    out.push({
+      level: "amber",
+      key: "health.slowQuery",
+      vars: { seconds, reading },
+      kind: "slowQuery",
+      seconds,
+      reading,
+    });
   }
   if (lagGrows(series)) out.push({ level: "amber", key: "health.lagGrowing", kind: "lagGrowing" });
   for (const [index, ingest] of Object.entries(status.ingest.indexes)) {

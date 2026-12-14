@@ -35,6 +35,7 @@ export const en: Record<string, string> = {
   "health.lane": "{index} on {sink} is {health}",
   "health.phase": "Phase {phase}",
   "health.visibilityWait": "A transaction has waited {seconds} s to become visible",
+  "health.slowQuery": "A source query has run for {seconds} s: {reading}",
   "health.lagGrowing": "The slot lag keeps growing",
   "health.scriptFailures": "{count, plural, one {# document} other {# documents}} of {index} failed to build",
   "health.laneAttaching": "{index} on {sink} waits to be attached",
