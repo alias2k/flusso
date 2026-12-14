@@ -142,8 +142,8 @@ metrics:
 
 # Prometheus Operator PrometheusRule with flusso's alerts: a stalled lane
 # (one index into one sink landing nothing, which pins the replication slot
-# for every index) and a commit held while not visible. Requires the
-# Prometheus Operator CRDs.
+# for every index) or parked, an index exempt or stuck, a commit held while
+# not visible, and a slow source query. Requires the Prometheus Operator CRDs.
 prometheusRule:
   enabled: false
   # Namespace to create the PrometheusRule in; defaults to the release namespace.

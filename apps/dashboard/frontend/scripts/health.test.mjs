@@ -165,6 +165,19 @@ test("a visibility wait is amber", () => {
   assert.deepEqual(h.problems[0].vars, { seconds: 6 });
 });
 
+test("a slow source query is amber and says what it reads", () => {
+  const purpose = "building documents of index `orders`";
+  const h = judge(status({ slow_query: { seconds: 41.7, purpose } }));
+  assert.equal(h.level, "amber");
+  assert.deepEqual(h.problems[0].vars, { seconds: 42, purpose });
+});
+
+test("a flusso that doesn't report slow queries is healthy", () => {
+  const older = status();
+  delete older.slow_query;
+  assert.equal(judge(older).level, "green");
+});
+
 /// The health after polls 2 s apart whose slot lags are `values`, the last one current.
 const lagsOf = (...values) => {
   const polls = values.map((v) => status({ slot_lag_bytes: v }));

@@ -104,7 +104,7 @@ class Filters(unittest.TestCase):
         nextest = parts.NEXTEST_TOML.read_text()
         query = ["flusso-query", "flusso-query-derive", "flusso-query-e2e", "flusso-cli", "flusso-dev-search-api"]
         kept = {entry["id"] for entry in parts.matrix(parts.PARTS, nextest, packages=query)}
-        self.assertEqual(kept, {"opensearch-1", "opensearch-3", "opensearch-detach", "boundary", "rest"})
+        self.assertEqual(kept, {"opensearch-1", "opensearch-3", "opensearch-detach", "opensearch-silent", "boundary", "rest"})
         stdout = {entry["id"] for entry in parts.matrix(parts.PARTS, nextest, packages=["flusso-sink-stdout"])}
         self.assertEqual(stdout, {"rest"})
 

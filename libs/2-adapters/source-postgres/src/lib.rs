@@ -8,6 +8,7 @@ mod cdc;
 mod config;
 mod connection_url;
 mod document;
+mod source_health;
 mod sql_pool;
 mod text_value;
 mod tls;
@@ -16,6 +17,7 @@ pub use cdc::{ReportedGaps, WalChangeCapture};
 pub use config::{Connection, PostgresConfig, SslMode, Tls};
 pub use connection_url::{ConnectionUrl, ConnectionUrlError, Scheme};
 pub use document::{Built, ColumnTypes, PgDocumentBuilder};
+pub use source_health::SourceHealth;
 pub use tls::{replication_config, sql_connection_url};
 
 // Re-exported so callers can build a capture without depending on

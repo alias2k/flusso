@@ -5,23 +5,41 @@
 //!
 //! - It keeps the first TLS setup it reads from the certificate files for the
 //!   pool's life, so a connection opened after a certificate was rotated would
-//!   be refused until flusso restarts. [`SqlPool::get`] makes a new connection
+//!   be refused until flusso restarts. [`SqlPool::run`] makes a new connection
 //!   read the files again.
 //! - It takes `PGHOSTADDR` from the environment over the URL's host, while the
 //!   replication stream connects to the host, so the two could read different
 //!   servers. [`SqlPool`] refuses to open then.
+//!
+//! A third would leave flusso waiting for good: sqlx tests a connection, as it
+//! hands it out and as it takes it back, with no time limit, so one that died
+//! without a word keeps its place in the pool. [`SqlPool`] tests connections
+//! itself, within [`TEST_WITHIN`], and every query goes through
+//! [`SourceHealth::attend`], which fails it once the connections are found
+//! silent.
 
+use std::future::Future;
 use std::net::IpAddr;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use source::{Result, SourceError};
-use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
+use sqlx::{Connection, PgConnection, PgPool};
 use url::Url;
+
+use crate::source_health::{Purpose, SourceHealth};
 
 /// The variable sqlx reads the server's address from.
 const HOST_ADDRESS_VAR: &str = "PGHOSTADDR";
+
+/// How long a pooled connection has to answer a test before it is replaced.
+const TEST_WITHIN: Duration = Duration::from_secs(3);
+
+/// How recently a connection was tested, as the pool took it back, to be
+/// handed out again without another test.
+const JUST_TESTED: Duration = Duration::from_secs(1);
 
 /// A pool of SQL connections to the source. Cheap to clone.
 #[derive(Debug, Clone)]
@@ -29,26 +47,39 @@ pub(crate) struct SqlPool {
     pool: PgPool,
     /// What the pool connects with, where a connection may use TLS.
     tls_options: Option<Arc<PgConnectOptions>>,
+    health: SourceHealth,
 }
 
 impl SqlPool {
-    /// A pool on `connection_url` with one connection open.
-    pub(crate) async fn connect(connection_url: &str, pool: PgPoolOptions) -> Result<Self> {
+    /// A pool on `connection_url` with one connection open. Any pool starts
+    /// the heartbeat of its `health`, so no query runs without one.
+    pub(crate) async fn connect(
+        connection_url: &str,
+        pool: PgPoolOptions,
+        health: SourceHealth,
+    ) -> Result<Self> {
         let options = connect_options(connection_url)?;
-        let pool = pool
+        health.watch(connection_url)?;
+        let pool = tested(pool)
             .connect_with(options.clone())
             .await
             .map_err(connection)?;
-        Ok(Self::over(pool, options))
+        Ok(Self::over(pool, options, health))
     }
 
     /// A pool on `connection_url` that opens its first connection when used.
-    pub(crate) fn connect_lazy(connection_url: &str, pool: PgPoolOptions) -> Result<Self> {
+    pub(crate) fn connect_lazy(
+        connection_url: &str,
+        pool: PgPoolOptions,
+        health: SourceHealth,
+    ) -> Result<Self> {
         let options = connect_options(connection_url)?;
-        Ok(Self::over(pool.connect_lazy_with(options.clone()), options))
+        health.watch(connection_url)?;
+        let pool = tested(pool).connect_lazy_with(options.clone());
+        Ok(Self::over(pool, options, health))
     }
 
-    fn over(pool: PgPool, options: PgConnectOptions) -> Self {
+    fn over(pool: PgPool, options: PgConnectOptions, health: SourceHealth) -> Self {
         let uses_tls = !matches!(
             options.get_ssl_mode(),
             PgSslMode::Disable | PgSslMode::Allow
@@ -56,17 +87,67 @@ impl SqlPool {
         Self {
             pool,
             tls_options: uses_tls.then(|| Arc::new(options)),
+            health,
         }
     }
 
-    /// The pool, to run one query or transaction on: a connection it opens
-    /// uses the certificate files as they are now.
-    pub(crate) fn get(&self) -> &PgPool {
+    /// Run one query or transaction on the pool: a connection it opens uses
+    /// the certificate files as they are now. Fails once the source's
+    /// connections are found silent; a query that is only slow is reported
+    /// and left to finish.
+    pub(crate) async fn run<'p, T, Q>(
+        &'p self,
+        purpose: Purpose,
+        query: impl FnOnce(&'p PgPool) -> Q,
+    ) -> sqlx::Result<T>
+    where
+        Q: Future<Output = sqlx::Result<T>>,
+    {
         if let Some(options) = &self.tls_options {
             self.pool.set_connect_options(without_kept_tls(options));
         }
-        &self.pool
+        self.health.attend(purpose, query(&self.pool)).await
     }
+
+    /// The health every pool of this source shares.
+    pub(crate) fn health(&self) -> &SourceHealth {
+        &self.health
+    }
+}
+
+/// `options`, testing each connection within [`TEST_WITHIN`] as the pool takes
+/// it back and, when it has been idle since, as it is handed out.
+fn tested(options: PgPoolOptions) -> PgPoolOptions {
+    options
+        .test_before_acquire(false)
+        .before_acquire(|connection, meta| {
+            Box::pin(async move {
+                if meta.idle_for > JUST_TESTED {
+                    answers(connection).await?;
+                }
+                Ok(true)
+            })
+        })
+        // HAZARD: sqlx tests the connection again after this hook, with no time
+        // limit. The hook goes first so a dead connection never gets that far;
+        // without it one keeps its place in the pool until TCP gives up.
+        .after_release(|connection, _| {
+            Box::pin(async move {
+                answers(connection).await?;
+                Ok(true)
+            })
+        })
+}
+
+async fn answers(connection: &mut PgConnection) -> sqlx::Result<()> {
+    tokio::time::timeout(TEST_WITHIN, connection.ping())
+        .await
+        .unwrap_or_else(|_| {
+            Err(sqlx::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("the connection did not answer within {TEST_WITHIN:?}"),
+            )))
+        })
 }
 
 #[cfg(any(test, feature = "bench"))]
@@ -75,6 +156,7 @@ impl From<PgPool> for SqlPool {
         Self {
             pool,
             tls_options: None,
+            health: SourceHealth::default(),
         }
     }
 }
@@ -85,7 +167,8 @@ fn without_kept_tls(options: &PgConnectOptions) -> PgConnectOptions {
     options.clone().ssl_mode(options.get_ssl_mode())
 }
 
-fn connect_options(connection_url: &str) -> Result<PgConnectOptions> {
+/// What a connection to `connection_url` is opened with.
+pub(crate) fn connect_options(connection_url: &str) -> Result<PgConnectOptions> {
     let options = PgConnectOptions::from_str(connection_url).map_err(connection)?;
     let address = std::env::var(HOST_ADDRESS_VAR).ok();
     refuse_other_address(&options, connection_url, address.as_deref())?;

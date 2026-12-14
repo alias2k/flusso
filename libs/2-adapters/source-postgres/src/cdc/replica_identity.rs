@@ -56,6 +56,7 @@
 //! dropped identity index make Postgres refuse the partition's updates and
 //! deletes once it is published, and are set too.
 
+use crate::source_health::Purpose;
 use crate::sql_pool::SqlPool;
 use kernel::ColumnName;
 use source::{PreImageColumns, PreImageGap, PreImageReport, QualifiedTable, Result, SourceError};
@@ -166,6 +167,9 @@ impl Member {
     }
 }
 
+/// What the inspection is reported as while it runs.
+const INSPECTING: Purpose = Purpose::Other("inspecting the replica identities");
+
 /// `table` and, when it is partitioned, every partition beneath it.
 async fn members<'e>(
     executor: impl sqlx::PgExecutor<'e>,
@@ -202,7 +206,8 @@ async fn members<'e>(
 pub(crate) async fn inspect(pool: &SqlPool, required: &PreImageColumns) -> Result<PreImageReport> {
     let mut report = PreImageReport::default();
     for (table, columns) in required {
-        let members = members(pool.get(), table)
+        let members = pool
+            .run(INSPECTING, |pool| members(pool, table))
             .await
             .map_err(|e| SourceError::Query(e.to_string()))?;
         let Some(gap) = shortfall(table, columns, &members) else {
@@ -369,7 +374,10 @@ pub(crate) async fn apply(
             gap.table
         ))
     };
-    let members = members(pool.get(), &gap.table).await.map_err(setup)?;
+    let members = pool
+        .run(INSPECTING, |pool| members(pool, &gap.table))
+        .await
+        .map_err(setup)?;
     let Some(plan) = plan(required, &members) else {
         return Ok(());
     };
@@ -387,18 +395,24 @@ pub(crate) async fn apply(
 
 /// `REPLICA IDENTITY FULL` on one relation, in its own transaction.
 async fn alter(pool: &SqlPool, member: &Member) -> std::result::Result<(), sqlx::Error> {
-    let mut tx = pool.get().begin().await?;
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'"
-    )))
-    .execute(&mut *tx)
-    .await?;
-    // Built from catalog names via `quote_ident` (no user free-text reaches
-    // it), so it is safe to run as a dynamic string.
-    sqlx::query(sqlx::AssertSqlSafe(member.alter_sql()))
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await
+    pool.run(
+        Purpose::Other("setting a replica identity"),
+        |pool| async move {
+            let mut tx = pool.begin().await?;
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'"
+            )))
+            .execute(&mut *tx)
+            .await?;
+            // Built from catalog names via `quote_ident` (no user free-text
+            // reaches it), so it is safe to run as a dynamic string.
+            sqlx::query(sqlx::AssertSqlSafe(member.alter_sql()))
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await
+        },
+    )
+    .await
 }
 
 /// A table's `pg_class.relreplident`.

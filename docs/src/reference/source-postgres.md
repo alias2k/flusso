@@ -88,6 +88,38 @@ A backfill's key pages are single statements on those pooled connections, so tra
 
 The connections that build documents and read the backfill also set `jit = off`; the one that reads the slot's lag doesn't. A batch over a partitioned root, or over a document with several `has_many`, passes the default `jit_above_cost` at a few hundred keys, and then compiles before it runs. Measured, turning it off made documents with several `has_many` 11 to 27% faster and one aggregate-heavy document about 3% slower. A transaction-mode pool may not keep the setting; set it on the role there: `ALTER ROLE flusso SET jit = off`. A server that refuses it, such as Postgres 10, which has no `jit`, keeps its own setting, and flusso logs a warning and runs.
 
+## Connections flusso holds
+
+Room to leave in the server's `max_connections`, the role's `CONNECTION LIMIT` and a pooler's pool. The default [`builds`](config-toml.md#concurrency) of 4 comes to at most 10 SQL connections beside the replication stream.
+
+| For | Connections |
+| --- | --- |
+| Building documents and reading a backfill's keys | up to `[concurrency] builds` + 1 |
+| Finding the documents a change reaches | 1 |
+| The slot, the publication and the slot lag | up to 2 |
+| Checking that a commit [is visible](#behind-a-synchronous-standby) | 1 |
+| The [heartbeat](#silent-connections-and-slow-queries) | 1, and a second for up to 10 s while the first doesn't answer |
+| The replication stream | 1, counted in `max_wal_senders`, not in `max_connections` |
+
+## Silent connections and slow queries
+
+A connection can die without closing: a router, a NAT or a firewall drops it, or the server freezes. Nothing reports that, and a query on it looks the same as one that's only slow. flusso tells the two apart: a silent connection is replaced, a slow query is left running.
+
+| | Noticed by | Within | Then |
+| --- | --- | --- | --- |
+| **The replication stream is silent** | nothing arrives for 30 s, not even the ping Postgres sends an idle stream every 15 s, and Postgres no longer serves the stream or can't be asked | 45 s | The stream ends with `the replication stream went silent: …`, and the ingest engine restarts after the [`[backoff]`](config-toml.md#backoff) wait, as after any source failure. |
+| **The stream doesn't open** | no answer while connecting | 30 s | The same, with `the source stayed silent: …`. |
+| **The SQL connections are silent** | the heartbeat, `SELECT 1` every 10 s on a connection of its own, gets no answer for 10 s, and a fresh connection shows that the server isn't merely busy | 30 s | Every source query running fails with `the connections to the source went silent: …` and is run again. |
+| **A pooled connection is dead** | a test as it is lent or given back | 3 s | It is replaced. |
+| **A query is slow** | it has run for 30 s | 30 s | Never cut. It is reported until it ends: a warning, repeated every minute, [`slow_query`](http.md#get-status) and [`flusso.source.slow_query`](metrics.md). |
+
+These limits are fixed; no option changes them. Nothing is lost either way: a change is confirmed to the slot only once every sink has written it. What to do about each is in [Watch it run](../operate/watch-it-run.md#a-source-query-is-slow).
+
+- **`wal_sender_timeout` is 30 s on flusso's replication session**, whatever the server or the role sets. It makes Postgres ping a quiet stream, and it ends the walsender of a flusso that vanished without closing its connection, so the slot is free again within 30 s.
+- **A busy server isn't a silent one.** When a fresh connection's query gets no answer either, or the connection is turned away (`too many clients`), the server, or the pooler in front of it, has no capacity left. flusso logs `the source is reachable and answers no query: …` and cuts nothing.
+- **A stream at work isn't a silent one.** Postgres can decode a large transaction for minutes and send nothing, such as one that rewrote a table. flusso asks it every 5 s whether it still serves the stream, and waits as long as it does.
+- **One connection dying alone reads as a slow query.** When a single SQL connection dies in the middle of a query while the others answer, the heartbeat answers too, so the query is reported as slow and waits until the operating system gives up on the connection: about two hours with Linux's defaults ([#609](https://github.com/alias2k/flusso/issues/609)). [How to tell, and what to do](../operate/watch-it-run.md#postgres-isnt-running-the-query).
+
 ## Capture
 
 flusso consumes a logical replication **slot** and subscribes to a **publication**. Both names are the `slot` and `publication` keys above; the `--slot` and `--publication` flags of [`run`](cli.md#run) override them.

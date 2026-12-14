@@ -72,6 +72,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
+use crate::source_health::{Purpose, SourceHealth};
 use crate::sql_pool::SqlPool;
 use async_trait::async_trait;
 use kernel::{
@@ -522,7 +523,7 @@ impl PgDocumentBuilder {
     #[tracing::instrument(name = "pg.connect", skip_all, err)]
     pub async fn on_own_pool(&self, connection_url: &str, max_connections: u32) -> Result<Self> {
         let options = sqlx::postgres::PgPoolOptions::new().max_connections(max_connections);
-        let pool = Self::open_pool(connection_url, options).await?;
+        let pool = Self::open_pool(connection_url, options, self.health()).await?;
         Ok(Self {
             pool,
             ..self.clone()
@@ -539,7 +540,7 @@ impl PgDocumentBuilder {
         // builds is rendered by the session's `bytea_output`, which this sets
         // on every connection a direct link keeps. A transaction-mode pooler
         // may not.
-        let pool = Self::open_pool(connection_url, options).await?;
+        let pool = Self::open_pool(connection_url, options, SourceHealth::default()).await?;
         tracing::info!(indexes = spec.indexes().count(), "connected to Postgres");
         Ok(Self::new(pool, spec))
     }
@@ -547,6 +548,7 @@ impl PgDocumentBuilder {
     async fn open_pool(
         connection_url: &str,
         options: sqlx::postgres::PgPoolOptions,
+        health: SourceHealth,
     ) -> Result<SqlPool> {
         let options = options.after_connect(|connection, _| {
             Box::pin(async move {
@@ -555,7 +557,7 @@ impl PgDocumentBuilder {
                 Ok(())
             })
         });
-        SqlPool::connect(connection_url, options).await
+        SqlPool::connect(connection_url, options, health).await
     }
 
     /// Build the document of the root row whose primary key reads as `id` (typed
@@ -607,8 +609,11 @@ impl PgDocumentBuilder {
             db_schema = schema.db_schema,
             table = schema.table,
         );
-        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
-            .fetch_optional(self.pool.get())
+        let row = self
+            .pool
+            .run(Purpose::Documents(index.clone()), |pool| {
+                sqlx::query(sqlx::AssertSqlSafe(sql)).fetch_optional(pool)
+            })
             .await
             .map_err(query_err)?;
         let Some(row) = row else {
@@ -648,8 +653,11 @@ impl PgDocumentBuilder {
         for param in &params {
             statement = query::bind_param(statement, param)?;
         }
-        let row = statement
-            .fetch_optional(self.pool.get())
+        let row = self
+            .pool
+            .run(Purpose::Documents(id.index.clone()), |pool| {
+                statement.fetch_optional(pool)
+            })
             .await
             .map_err(|error| self.failed_query(&id.index, schema, error))?;
 
@@ -742,7 +750,13 @@ impl PgDocumentBuilder {
         for param in &params {
             statement = query::bind_param(statement, param)?;
         }
-        let rows = match statement.fetch_all(self.pool.get()).await {
+        let rows = match self
+            .pool
+            .run(Purpose::Documents((*index_name).clone()), |pool| {
+                statement.fetch_all(pool)
+            })
+            .await
+        {
             Ok(rows) => rows,
             Err(error) if changed_result_type(&error) => return Ok(Some(Stale::ResultType)),
             Err(error) => return Err(self.failed_query(index_name, schema, error)),
@@ -959,10 +973,12 @@ impl PgDocumentBuilder {
         }
         let probe = !self.privilege_probe_refused.load(Ordering::Relaxed);
         let fetch = |sql: &'static str| {
-            sqlx::query(sql)
-                .bind(format!("{schema}.{table}"))
-                .bind(column.as_ref().to_owned())
-                .fetch_optional(self.pool.get())
+            self.pool.run(Purpose::CATALOG, move |pool| {
+                sqlx::query(sql)
+                    .bind(format!("{schema}.{table}"))
+                    .bind(column.as_ref().to_owned())
+                    .fetch_optional(pool)
+            })
         };
         let row = match fetch(if probe {
             COLUMN_META_SQL
@@ -1017,9 +1033,12 @@ impl PgDocumentBuilder {
     /// Whether `schema.table` names a relation, resolved the way a column
     /// lookup resolves it.
     async fn table_exists(&self, schema: &DatabaseSchema, table: &TableName) -> Result<bool> {
-        sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
-            .bind(format!("{schema}.{table}"))
-            .fetch_one(self.pool.get())
+        self.pool
+            .run(Purpose::CATALOG, |pool| {
+                sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+                    .bind(format!("{schema}.{table}"))
+                    .fetch_one(pool)
+            })
             .await
             .map_err(query_err)
     }
@@ -1066,6 +1085,12 @@ impl PgDocumentBuilder {
     /// changes.
     pub fn column_types(&self) -> ColumnTypes {
         self.col_type_cache.clone()
+    }
+
+    /// Whether this builder's connections answer and which of its queries is
+    /// slow, to hand to the WAL capture, which watches and reports both.
+    pub fn health(&self) -> SourceHealth {
+        self.pool.health().clone()
     }
 
     /// A document query of `index` failed: forget the column types of every
@@ -1352,12 +1377,15 @@ impl Catalog for PgDocumentBuilder {
     /// (a foreign table's declared `NOT NULL` is trusted, not enforced, and
     /// reads as not null, so it never asks).
     async fn tracks_nullability(&self, schema: &DatabaseSchema, table: &TableName) -> Result<bool> {
-        let kind: Option<String> =
-            sqlx::query_scalar("SELECT relkind::text FROM pg_class WHERE oid = to_regclass($1)")
-                .bind(format!("{schema}.{table}"))
-                .fetch_optional(self.pool.get())
-                .await
-                .map_err(query_err)?;
+        let kind: Option<String> = self
+            .pool
+            .run(Purpose::CATALOG, |pool| {
+                sqlx::query_scalar("SELECT relkind::text FROM pg_class WHERE oid = to_regclass($1)")
+                    .bind(format!("{schema}.{table}"))
+                    .fetch_optional(pool)
+            })
+            .await
+            .map_err(query_err)?;
         Ok(!matches!(kind.as_deref(), Some("v" | "m" | "f")))
     }
 
@@ -1438,7 +1466,11 @@ impl PgDocumentBuilder {
     /// [`SourceError::Unchecked`] with Postgres's message, which validation
     /// reports as a skipped check.
     async fn probe(&self, probe: query::SqlString) -> Result<bool> {
-        match sqlx::raw_sql(probe).execute(self.pool.get()).await {
+        match self
+            .pool
+            .run(Purpose::CATALOG, |pool| sqlx::raw_sql(probe).execute(pool))
+            .await
+        {
             Ok(_) => Ok(true),
             Err(sqlx::Error::Database(error))
                 if matches!(
@@ -1818,9 +1850,10 @@ pub(crate) async fn primary_key_column_names(
     pool: &SqlPool,
     qualified: String,
 ) -> Result<Vec<String>> {
-    let rows = sqlx::query(PRIMARY_KEY_SQL)
-        .bind(qualified)
-        .fetch_all(pool.get())
+    let rows = pool
+        .run(Purpose::CATALOG, |pool| {
+            sqlx::query(PRIMARY_KEY_SQL).bind(qualified).fetch_all(pool)
+        })
         .await
         .map_err(query_err)?;
     let mut names = Vec::with_capacity(rows.len());
@@ -1833,11 +1866,13 @@ pub(crate) async fn primary_key_column_names(
 /// Whether `qualified` (`schema.table`, in the form each caller already holds:
 /// the stream quotes it, the builder does not) names a partitioned table.
 pub(crate) async fn is_partitioned(pool: &SqlPool, qualified: &str) -> Result<bool> {
-    sqlx::query_scalar("SELECT relkind = 'p' FROM pg_class WHERE oid = $1::regclass")
-        .bind(qualified)
-        .fetch_one(pool.get())
-        .await
-        .map_err(query_err)
+    pool.run(Purpose::CATALOG, |pool| {
+        sqlx::query_scalar("SELECT relkind = 'p' FROM pg_class WHERE oid = $1::regclass")
+            .bind(qualified)
+            .fetch_one(pool)
+    })
+    .await
+    .map_err(query_err)
 }
 
 /// The type of an array column's elements, as a transform probe casts to:

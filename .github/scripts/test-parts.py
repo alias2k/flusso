@@ -124,6 +124,14 @@ PARTS = (
         group="opensearch",
         cargo=False,
     ),
+    # Waits out silences of half a minute and more, one test at a time: about 9 minutes.
+    Part(
+        "opensearch-silent",
+        "OpenSearch e2e: silent source",
+        ("flusso-cli::silent_source",),
+        group="opensearch",
+        cargo=False,
+    ),
     # Compiles thousands of cases with cargo: alone, so it has the runner's cores.
     Part("boundary", "derive boundary", ("flusso-query-derive::boundary",)),
     Part("rest", "unit, integration, Postgres e2e, ui", rest=True),

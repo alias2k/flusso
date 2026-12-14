@@ -276,7 +276,7 @@ curl -s localhost:9464/indexes/users/status | jq
 | `held_by: "lane"`, `held_sinks: ["primary"]` | A lane of that sink is full: the sink is slow, refusing or down. `FlussoLaneStalled` or `FlussoLaneParked` usually fires beside it. | Read the lane, `sinks.primary.lanes.users` in `/status`, and fix it from [step 2](#2-read-its-health). |
 | `working: false` | A sink has acknowledged nothing of the index for 5 s. | The same: find its lane whose `stall_seconds` climbs or whose `health` isn't `open`. |
 | `held_by: "budget"`, `working: true` | The memory budget refuses its live batch, but its sinks keep acknowledging: slow, not stuck. | Find the slow side in [When an index's backlog holds the slot](#when-an-indexs-backlog-holds-the-slot). |
-| `held_by: null`, `working: true`, `backlog_seconds` past 60 | Nothing holds it and its sinks acknowledge, yet its oldest change has waited a minute: its builds are that slow. | The `build` stage and the document queries, in [the same table](#when-an-indexs-backlog-holds-the-slot). |
+| `held_by: null`, `working: true`, `backlog_seconds` past 60 | Nothing holds it and its sinks acknowledge, yet its oldest change has waited a minute: its builds are that slow. | `slow_query` in `/status`: one build past 30 s has [its own runbook](watch-it-run.md#a-source-query-is-slow). Else the `build` stage and the document queries, in [the same table](#when-an-indexs-backlog-holds-the-slot). |
 | `exemption: "frozen"` | Its hold ended, or no other index works: it drains but doesn't grow. | Watch `documents_waiting` fall. |
 | `pacing_reader: true` | Reading for every index waits on this one right now. | Nothing on its own: this index sets the pace. |
 | `state: "down"` | Its live work failed, and it waits to restart alone. | Read `last_error`: [When an index is down](#when-an-index-is-down-or-its-backfill-keeps-failing). |
@@ -327,7 +327,7 @@ curl -s localhost:9464/indexes/orders/status | jq '{state, down_since, last_erro
 | ``document `42` in index `orders` could not be built: …`` | The row [can't be built](../reference/index-and-on-error.md#documents-that-fail-to-build), under `on_error = "stop"`. The message goes on with the field and why. It fails every time. | Fix the row, or the script if one failed ([Run scripts in production](../author/scripts/production.md)). To let the index go on first, set `on_error = "skip"` for it and restart. |
 | A query Postgres refuses, naming the index and `flusso check` | The schema and the database disagree: a column dropped or retyped, a link Postgres can't compare. | Run `flusso check`, then fix the schema or the database. The next retry builds it, with no restart. |
 | ``… Postgres refused a value while reading index `orders` …`` | SQL the index depends on fails on some row: [what can cause it](../reference/index-and-on-error.md#values-postgres-refuses). Postgres's own error leads the message. | Find the row and fix it, or fix the SQL. `on_error = "skip"` doesn't help. |
-| A connection lost, a timeout | Postgres was briefly unreachable for that build. | Usually nothing: the next retry builds it. Many in a row mean the database, not the index. |
+| A connection lost, a timeout, `the connections to the source went silent` | Postgres was briefly unreachable for that build. | Usually nothing: the next retry builds it. Many in a row mean the database, not the index. |
 
 **What to do.**
 

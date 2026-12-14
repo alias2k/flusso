@@ -808,6 +808,12 @@ impl Status {
             .and_then(|source| source.readable_wait())
     }
 
+    /// The source query running longest, once it is too long to be healthy.
+    /// Read live, not sampled.
+    pub fn slow_query(&self) -> Option<source::cdc::SlowQuery> {
+        self.source.as_ref().and_then(|source| source.slow_query())
+    }
+
     /// Each `(index, sink)` lane and the items routed to it it hasn't
     /// landed; empty without a fence. Read live, not sampled.
     pub fn lanes_outstanding(&self) -> Vec<(stream::LaneKey, usize)> {
@@ -1303,6 +1309,10 @@ impl Status {
                 .load(Ordering::Relaxed)
                 .then(|| self.slot_lag_bytes.load(Ordering::Relaxed)),
             visibility_wait_seconds: self.visibility_wait().map(|waited| waited.as_secs_f64()),
+            slow_query: self.slow_query().map(|slow| SlowQueryState {
+                seconds: slow.running.as_secs_f64(),
+                purpose: slow.purpose,
+            }),
             applied_position: positions.applied,
             searchable_position: positions.searchable,
             detached: self
@@ -1531,6 +1541,15 @@ pub struct IndexRestarts {
     pub backfill: u64,
 }
 
+/// A source query taking long to answer ([`StatusSnapshot::slow_query`]).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SlowQueryState {
+    /// How long it has been running.
+    pub seconds: f64,
+    /// What it is for, in words: naming the index or table where there is one.
+    pub purpose: String,
+}
+
 /// The `/status` document.
 #[derive(Debug, Clone, Serialize)]
 pub struct StatusSnapshot {
@@ -1556,6 +1575,10 @@ pub struct StatusSnapshot {
     /// (a transaction not visible: a synchronous standby that does not
     /// answer); every later change waits behind it. `None` while nothing waits.
     pub visibility_wait_seconds: Option<f64>,
+    /// The source query running longest, once that is too long to be
+    /// healthy; `None` while every query answers in good time. It is left
+    /// running.
+    pub slow_query: Option<SlowQueryState>,
     /// The source position every sink has applied, in the source's own text
     /// form: a fetch by id sees every commit at or before it. `None` until the
     /// source follows live changes.

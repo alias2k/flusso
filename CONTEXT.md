@@ -126,6 +126,14 @@ _Avoid_: sent, enqueued
 The live stream having no change ready right now. A change arriving on a quiet stream has nothing to batch with.
 _Avoid_: idle, empty, drained (that is the lanes)
 
+**Silent source**:
+A source whose connections stopped answering without closing, as when a router drops them or the server freezes. Nothing reports it, so flusso notices by asking and by listening for the source's own pings, and opens the connections again.
+_Avoid_: dead connection, disconnected (that one says so), hung, idle
+
+**Slow query**:
+A source query running far longer than any should. It is reported, never cut short; a query on a silent source is cut and run again.
+_Avoid_: stuck query, timeout
+
 **Source position**:
 A point in the source's own change order, as a client can read it from the source itself after a commit (Postgres: the WAL LSN of a marker, a non-transactional logical message written after the commit; `pg_current_wal_lsn()` also works, more slowly on a quiet database). Ordered: every commit made before it was read lies at or before it. Unlike a position, it is meaningful outside the source, so it is what a client hands to a fence.
 _Avoid_: token, LSN (outside the Postgres adapter), cursor, checkpoint, offset

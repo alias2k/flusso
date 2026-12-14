@@ -23,6 +23,7 @@
 //! `pgwire-replication` types are re-exported below for convenience.
 
 mod ack;
+mod attentive;
 mod capture;
 mod introspection;
 mod pgoutput;

@@ -25,11 +25,15 @@
 
 use std::collections::BTreeSet;
 
+use crate::source_health::Purpose;
 use crate::sql_pool::SqlPool;
 use source::{CoverageReport, QualifiedTable, Result, SourceError};
 
 use super::quote_ident;
 use sqlx::{AssertSqlSafe, Row};
+
+/// What the inspection is reported as while it runs.
+const INSPECTING: Purpose = Purpose::Other("inspecting the publication");
 
 fn query_err(e: sqlx::Error) -> SourceError {
     SourceError::Query(e.to_string())
@@ -135,15 +139,18 @@ pub(crate) async fn inspect_publication(
     required: &BTreeSet<QualifiedTable>,
 ) -> Result<CoverageReport> {
     // A row iff the publication exists; owning it is what ALTER needs.
-    let publication = sqlx::query(
-        "SELECT pg_has_role(current_user, p.pubowner, 'USAGE') AS owned, \
+    let publication = pool
+        .run(INSPECTING, |pool| {
+            sqlx::query(
+                "SELECT pg_has_role(current_user, p.pubowner, 'USAGE') AS owned, \
                 p.pubviaroot AS via_root \
          FROM pg_publication p WHERE p.pubname = $1",
-    )
-    .bind(name)
-    .fetch_optional(pool.get())
-    .await
-    .map_err(query_err)?;
+            )
+            .bind(name)
+            .fetch_optional(pool)
+        })
+        .await
+        .map_err(query_err)?;
     let (exists, owns_pub, via_root) = match publication {
         Some(row) => (
             true,
@@ -154,8 +161,10 @@ pub(crate) async fn inspect_publication(
         None => (false, false, true),
     };
 
-    let version: i32 = sqlx::query_scalar("SELECT current_setting('server_version_num')::int")
-        .fetch_one(pool.get())
+    let version: i32 = pool
+        .run(INSPECTING, |pool| {
+            sqlx::query_scalar("SELECT current_setting('server_version_num')::int").fetch_one(pool)
+        })
         .await
         .map_err(query_err)?;
     let table_sql = table_sql(version >= 150_000);
@@ -169,11 +178,14 @@ pub(crate) async fn inspect_publication(
     let mut blockers = Vec::new();
     let mut owns_all_missing = true;
     for table in required {
-        let row = sqlx::query(AssertSqlSafe(table_sql.clone()))
-            .bind(table.schema.as_ref())
-            .bind(table.table.as_ref())
-            .bind(name)
-            .fetch_optional(pool.get())
+        let row = pool
+            .run(INSPECTING, |pool| {
+                sqlx::query(AssertSqlSafe(table_sql.clone()))
+                    .bind(table.schema.as_ref())
+                    .bind(table.table.as_ref())
+                    .bind(name)
+                    .fetch_optional(pool)
+            })
             .await
             .map_err(query_err)?;
         let Some(row) = row else {
@@ -210,19 +222,25 @@ pub(crate) async fn inspect_publication(
     }
     let satisfied = missing.is_empty() && misrouted.is_empty();
 
-    let is_super: bool = sqlx::query_scalar(
-        "SELECT COALESCE(rolsuper, false) FROM pg_roles WHERE rolname = current_user",
-    )
-    .fetch_optional(pool.get())
-    .await
-    .map_err(query_err)?
-    .unwrap_or(false);
-    let can_create_db: bool = sqlx::query_scalar(
-        "SELECT has_database_privilege(current_user, current_database(), 'CREATE')",
-    )
-    .fetch_one(pool.get())
-    .await
-    .map_err(query_err)?;
+    let is_super: bool = pool
+        .run(INSPECTING, |pool| {
+            sqlx::query_scalar(
+                "SELECT COALESCE(rolsuper, false) FROM pg_roles WHERE rolname = current_user",
+            )
+            .fetch_optional(pool)
+        })
+        .await
+        .map_err(query_err)?
+        .unwrap_or(false);
+    let can_create_db: bool = pool
+        .run(INSPECTING, |pool| {
+            sqlx::query_scalar(
+                "SELECT has_database_privilege(current_user, current_database(), 'CREATE')",
+            )
+            .fetch_one(pool)
+        })
+        .await
+        .map_err(query_err)?;
 
     let manageable = if satisfied || is_super {
         true
@@ -273,28 +291,37 @@ pub(crate) async fn apply_publication(
     if missing.is_empty() && !reroute {
         return Ok(());
     }
-    let exists: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_publication WHERE pubname = $1)")
-            .bind(name)
-            .fetch_one(pool.get())
-            .await
-            .map_err(query_err)?;
+    let exists: bool = pool
+        .run(INSPECTING, |pool| {
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_publication WHERE pubname = $1)")
+                .bind(name)
+                .fetch_one(pool)
+        })
+        .await
+        .map_err(query_err)?;
     let setup = |e: sqlx::Error| {
         SourceError::Setup(format!(
             "failed to {} publication '{name}': {e}",
             if exists { "alter" } else { "create" },
         ))
     };
-    let mut tx = pool.get().begin().await.map_err(setup)?;
-    // The SQL is assembled from `nutype`-validated, double-quoted identifiers
-    // (no user free-text reaches it), so it is safe to run as a dynamic string.
-    for statement in publication_sql(exists, name, missing, reroute) {
-        sqlx::query(AssertSqlSafe(statement))
-            .execute(&mut *tx)
-            .await
-            .map_err(setup)?;
-    }
-    tx.commit().await.map_err(setup)
+    pool.run(
+        Purpose::Other("setting up the publication"),
+        |pool| async move {
+            let mut tx = pool.begin().await?;
+            // The SQL is assembled from `nutype`-validated, double-quoted
+            // identifiers (no user free-text reaches it), so it is safe to run
+            // as a dynamic string.
+            for statement in publication_sql(exists, name, missing, reroute) {
+                sqlx::query(AssertSqlSafe(statement))
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            tx.commit().await
+        },
+    )
+    .await
+    .map_err(setup)
 }
 
 #[cfg(test)]

@@ -3,11 +3,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use crate::source_health::{Purpose, SourceHealth};
 use crate::sql_pool::SqlPool;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use pgwire_replication::{Lsn, ReplicationClient, ReplicationConfig};
-use source::cdc::{AdvanceListener, ChangeCapture, Continuity, Landed, LiveChange, SourcePosition};
+use source::cdc::{
+    AdvanceListener, ChangeCapture, Continuity, Landed, LiveChange, SlowQuery, SourcePosition,
+};
 use source::{
     CaptureProvisioning, CoverageReport, PreImageColumns, PreImageReport, QualifiedTable, Result,
     SourceError,
@@ -16,15 +19,26 @@ use sqlx::Row;
 use tokio::sync::OnceCell;
 
 use super::ack::{Listeners, Positions};
+use super::attentive::{Attentive, SILENT_AFTER, SlotWalsender, ping_setting};
 use super::visibility::{PgVisibility, refuse_standby};
 use super::{publication, replica_identity, stream};
 use crate::ColumnTypes;
 
-/// How often the replication client reports the confirmed position to the
-/// server, and how long an idle connection waits before reporting anyway.
+/// How often the replication client reports a raised position to the server.
 /// Together with `confirm` handing the position over at once, the slot
 /// releases WAL within about this long after the last sink flush.
 const STATUS_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How long the client hears nothing before it reports an unmoved position.
+/// Above half of `attentive::SILENT_AFTER`, because a report puts off the
+/// server's ping, which an idle connection lives on. Below all of it, because
+/// a server that decodes or sends one change for longer than that hears from
+/// flusso only through these reports, and would end the connection.
+const IDLE_REPORT: Duration = Duration::from_secs(20);
+
+/// How long opening the stream may take, from connecting to streaming: as long
+/// as an open stream may be silent.
+const OPEN_WITHIN: Duration = SILENT_AFTER;
 
 /// The replication connection's `application_name`, shown in
 /// `pg_stat_replication` and `pg_stat_activity`, unless the caller set one.
@@ -33,6 +47,8 @@ const APPLICATION_NAME: &str = "flusso";
 /// How many changes the stream reads ahead while a transaction is held, unless
 /// the caller set it: sixteen of the engine's default batches.
 const READ_AHEAD: usize = 256 * 16;
+
+const READING_THE_SLOT: Purpose = Purpose::Other("reading the replication slot");
 
 /// Postgres change capture over logical replication (pgoutput).
 ///
@@ -115,6 +131,10 @@ pub struct WalChangeCapture {
     /// stream reads its `Relation`; set via
     /// [`with_column_types`](Self::with_column_types).
     column_types: Option<ColumnTypes>,
+    /// Whether the source's connections answer, and which query is slow;
+    /// shared with the document builder via
+    /// [`with_source_health`](Self::with_source_health).
+    health: SourceHealth,
     /// The gaps the caller already reported, which
     /// [`prepare`](ChangeCapture::prepare) logs at `debug` instead of
     /// warning again; set via [`with_reported_gaps`](Self::with_reported_gaps).
@@ -157,7 +177,9 @@ impl WalChangeCapture {
     /// Leave `config.start_lsn` at [`Lsn::ZERO`](pgwire_replication::Lsn::ZERO)
     /// to resume from the slot's `confirmed_flush_lsn` — the usual choice.
     /// A non-zero `start_lsn` is taken as already confirmed by every sink.
-    /// The client reports its position to the server every second, idle or not.
+    /// The client reports a raised position to the server within a second, and
+    /// answers the pings the server sends on a quiet connection; a server
+    /// silent for longer than two of them ends the stream with an error.
     ///
     /// `config.publication` names one publication: the one
     /// [`CaptureProvisioning`] inspects and provisions. Without an
@@ -169,7 +191,7 @@ impl WalChangeCapture {
         let named = config.application_name.is_some();
         let config = config
             .with_status_interval(STATUS_INTERVAL)
-            .with_wakeup_interval(STATUS_INTERVAL);
+            .with_wakeup_interval(IDLE_REPORT);
         Self {
             config: if named {
                 config
@@ -190,6 +212,7 @@ impl WalChangeCapture {
             hold_clock: Arc::default(),
             visibility_pool: Arc::new(OnceCell::new()),
             column_types: None,
+            health: SourceHealth::default(),
             reported: ReportedGaps::default(),
         }
     }
@@ -218,12 +241,17 @@ impl WalChangeCapture {
     /// become visible). Run before anything writes, and again by every
     /// [`live`](ChangeCapture::live).
     pub async fn check_server(&self) -> Result<()> {
-        let (in_recovery, names): (bool, String) = sqlx::query_as(
-            "SELECT pg_is_in_recovery(), current_setting('synchronous_standby_names')",
-        )
-        .fetch_one(self.admin_pool().await?.get())
-        .await
-        .map_err(|e| SourceError::Query(format!("checking the source server: {e}")))?;
+        let (in_recovery, names): (bool, String) = self
+            .admin_pool()
+            .await?
+            .run(Purpose::Other("checking the source server"), |pool| {
+                sqlx::query_as(
+                    "SELECT pg_is_in_recovery(), current_setting('synchronous_standby_names')",
+                )
+                .fetch_one(pool)
+            })
+            .await
+            .map_err(|e| SourceError::Query(format!("checking the source server: {e}")))?;
         self.judge_server(in_recovery, &names)
     }
 
@@ -252,10 +280,11 @@ impl WalChangeCapture {
 
     /// [`check_server`](Self::check_server) on the replication session itself,
     /// before it starts: the stream must read the same primary the checks do.
-    async fn check_replication_session(&self, client: &mut ReplicationClient) -> Result<()> {
+    async fn check_replication_session(&self, client: &mut ReplicationClient) -> Result<i32> {
         let rows = client
             .simple_query(
-                "SELECT pg_is_in_recovery()::text, current_setting('synchronous_standby_names')",
+                "SELECT pg_is_in_recovery()::text, current_setting('synchronous_standby_names'), \
+                 pg_backend_pid()::text",
             )
             .await
             .map_err(|e| {
@@ -268,7 +297,43 @@ impl WalChangeCapture {
                 .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
         };
         let in_recovery = text(0).as_deref() == Some("true");
-        self.judge_server(in_recovery, &text(1).unwrap_or_default())
+        self.judge_server(in_recovery, &text(1).unwrap_or_default())?;
+        text(2)
+            .and_then(|pid| pid.parse().ok())
+            .ok_or_else(|| SourceError::Connection("the replication session has no pid".to_owned()))
+    }
+
+    /// A replication session that streams: connected, set up, checked and
+    /// started.
+    async fn open_client(&self) -> Result<Attentive<ReplicationClient, SlotWalsender>> {
+        let mut client = ReplicationClient::connect_gated(self.config.clone())
+            .await
+            .map_err(|e| SourceError::Connection(e.to_string()))?;
+        for setting in crate::text_value::REPLICATION_SETTINGS {
+            client.simple_query(setting).await.map_err(|e| {
+                SourceError::Connection(format!(
+                    "the replication session refused `{setting}`, which flusso needs to read \
+                     keys from the WAL: {e}"
+                ))
+            })?;
+        }
+        let pings = ping_setting();
+        client.simple_query(&pings).await.map_err(|e| {
+            SourceError::Connection(format!(
+                "the replication session refused `{pings}`, which flusso needs to notice a \
+                 connection that died without closing: {e}"
+            ))
+        })?;
+        let walsender = SlotWalsender {
+            pool: self.admin_pool().await?.clone(),
+            slot: self.config.slot.clone(),
+            pid: self.check_replication_session(&mut client).await?,
+        };
+        client
+            .start()
+            .await
+            .map_err(|e| SourceError::Connection(e.to_string()))?;
+        Ok(Attentive::new(client, walsender))
     }
 
     fn application_name(&self) -> &str {
@@ -286,6 +351,16 @@ impl WalChangeCapture {
     /// after an `ALTER COLUMN … TYPE` is built from the column's new type.
     pub fn with_column_types(mut self, column_types: ColumnTypes) -> Self {
         self.column_types = Some(column_types);
+        self
+    }
+
+    /// Share the document builder's connection health
+    /// ([`PgDocumentBuilder::health`](crate::PgDocumentBuilder::health)): the
+    /// heartbeat this capture runs then fails the builder's queries too once
+    /// the connections go silent, and
+    /// [`slow_query`](ChangeCapture::slow_query) covers them.
+    pub fn with_source_health(mut self, health: SourceHealth) -> Self {
+        self.health = health;
         self
     }
 
@@ -340,7 +415,7 @@ impl WalChangeCapture {
                 let options = sqlx::postgres::PgPoolOptions::new()
                     .max_connections(1)
                     .acquire_timeout(stream::READ_TIMEOUT);
-                SqlPool::connect_lazy(&self.connection_url, options)
+                SqlPool::connect_lazy(&self.connection_url, options, self.health.clone())
             })
             .await
     }
@@ -352,7 +427,7 @@ impl WalChangeCapture {
         self.admin_pool
             .get_or_try_init(|| async {
                 let options = sqlx::postgres::PgPoolOptions::new().max_connections(2);
-                SqlPool::connect(&self.connection_url, options).await
+                SqlPool::connect(&self.connection_url, options, self.health.clone()).await
             })
             .await
     }
@@ -362,9 +437,12 @@ impl WalChangeCapture {
     /// consumer and must not be clobbered, so that is an error.
     async fn slot_continuity(&self) -> Result<Continuity> {
         let pool = self.admin_pool().await?;
-        let row = sqlx::query("SELECT plugin FROM pg_replication_slots WHERE slot_name = $1")
-            .bind(&self.config.slot)
-            .fetch_optional(pool.get())
+        let row = pool
+            .run(READING_THE_SLOT, |pool| {
+                sqlx::query("SELECT plugin FROM pg_replication_slots WHERE slot_name = $1")
+                    .bind(&self.config.slot)
+                    .fetch_optional(pool)
+            })
             .await
             .map_err(|e| SourceError::Query(e.to_string()))?;
         let Some(row) = row else {
@@ -388,18 +466,21 @@ impl WalChangeCapture {
     /// with Postgres's message.
     async fn ensure_slot_free(&self) -> Result<()> {
         let pool = self.admin_pool().await?;
-        let row = sqlx::query(
-            "SELECT s.active_pid, a.application_name, host(a.client_addr) AS client_addr, \
+        let row = pool
+            .run(READING_THE_SLOT, |pool| {
+                sqlx::query(
+                    "SELECT s.active_pid, a.application_name, host(a.client_addr) AS client_addr, \
                     a.client_port, \
                     to_char(a.backend_start AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') \
                         AS backend_start \
              FROM pg_replication_slots s \
              LEFT JOIN pg_stat_activity a ON a.pid = s.active_pid \
              WHERE s.slot_name = $1 AND s.active",
-        )
-        .bind(&self.config.slot)
-        .fetch_optional(pool.get())
-        .await;
+                )
+                .bind(&self.config.slot)
+                .fetch_optional(pool)
+            })
+            .await;
         let Ok(Some(row)) = row else {
             return Ok(());
         };
@@ -425,14 +506,17 @@ impl WalChangeCapture {
         }
         let confirmed = async {
             let pool = self.admin_pool().await?;
-            let row = sqlx::query(
-                "SELECT confirmed_flush_lsn::text AS lsn FROM pg_replication_slots \
+            let row = pool
+                .run(READING_THE_SLOT, |pool| {
+                    sqlx::query(
+                        "SELECT confirmed_flush_lsn::text AS lsn FROM pg_replication_slots \
                  WHERE slot_name = $1",
-            )
-            .bind(&self.config.slot)
-            .fetch_optional(pool.get())
-            .await
-            .map_err(|e| SourceError::Query(e.to_string()))?;
+                    )
+                    .bind(&self.config.slot)
+                    .fetch_optional(pool)
+                })
+                .await
+                .map_err(|e| SourceError::Query(e.to_string()))?;
             let text: Option<String> = match row {
                 Some(row) => row
                     .try_get("lsn")
@@ -467,16 +551,18 @@ impl WalChangeCapture {
             return Ok(());
         }
         let pool = self.admin_pool().await?;
-        sqlx::query("SELECT pg_create_logical_replication_slot($1, 'pgoutput')")
-            .bind(&self.config.slot)
-            .execute(pool.get())
-            .await
-            .map_err(|e| {
-                SourceError::Connection(format!(
-                    "failed to create replication slot '{}': {e}",
-                    self.config.slot,
-                ))
-            })?;
+        pool.run(Purpose::Other("creating the replication slot"), |pool| {
+            sqlx::query("SELECT pg_create_logical_replication_slot($1, 'pgoutput')")
+                .bind(&self.config.slot)
+                .execute(pool)
+        })
+        .await
+        .map_err(|e| {
+            SourceError::Connection(format!(
+                "failed to create replication slot '{}': {e}",
+                self.config.slot,
+            ))
+        })?;
         tracing::info!(slot = %self.config.slot, "created replication slot");
         Ok(())
     }
@@ -519,22 +605,14 @@ impl ChangeCapture for WalChangeCapture {
 
         let catalog = self.admin_pool().await?.clone();
         let visibility_pool = self.visibility_pool().await?.clone();
-        let mut client = ReplicationClient::connect_gated(self.config.clone())
+        let client = tokio::time::timeout(OPEN_WITHIN, self.open_client())
             .await
-            .map_err(|e| SourceError::Connection(e.to_string()))?;
-        for setting in crate::text_value::REPLICATION_SETTINGS {
-            client.simple_query(setting).await.map_err(|e| {
-                SourceError::Connection(format!(
-                    "the replication session refused `{setting}`, which flusso needs to read \
-                     keys from the WAL: {e}"
-                ))
+            .unwrap_or_else(|_| {
+                Err(SourceError::Connection(format!(
+                    "the source stayed silent: opening the replication stream got no answer \
+                     within {OPEN_WITHIN:?}"
+                )))
             })?;
-        }
-        self.check_replication_session(&mut client).await?;
-        client
-            .start()
-            .await
-            .map_err(|e| SourceError::Connection(e.to_string()))?;
 
         let start_lsn = self.stream_start_lsn().await;
         let mut slot = self
@@ -592,6 +670,10 @@ impl ChangeCapture for WalChangeCapture {
         stream::held_for(&self.hold_clock)
     }
 
+    fn slow_query(&self) -> Option<SlowQuery> {
+        self.health.slow_query()
+    }
+
     fn streams_opened(&self) -> Option<u64> {
         Some(self.streams_opened.load(Ordering::SeqCst))
     }
@@ -636,14 +718,17 @@ impl ChangeCapture for WalChangeCapture {
         // `pg_wal_lsn_diff` yields a numeric byte distance; cast to bigint so it
         // decodes as an integer. A slot whose consumer is fully caught up reads
         // zero; a never-connected slot has no row, hence `Option`.
-        let row = sqlx::query(
-            "SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)::bigint AS lag \
-             FROM pg_replication_slots WHERE slot_name = $1",
-        )
-        .bind(&self.config.slot)
-        .fetch_optional(pool.get())
-        .await
-        .map_err(|e| SourceError::Query(e.to_string()))?;
+        let row = pool
+            .run(Purpose::Other("measuring the replication lag"), |pool| {
+                sqlx::query(
+                    "SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)::bigint \
+                     AS lag FROM pg_replication_slots WHERE slot_name = $1",
+                )
+                .bind(&self.config.slot)
+                .fetch_optional(pool)
+            })
+            .await
+            .map_err(|e| SourceError::Query(e.to_string()))?;
 
         let lag = match row {
             Some(row) => {

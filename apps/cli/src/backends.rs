@@ -22,8 +22,8 @@ use source::cdc::ChangeCapture;
 use source::document::DocumentBuilder;
 use source::{CaptureProvisioning, Catalog, Diagnostic, DiagnosticKind, Severity, SourceSpec};
 use source_postgres::{
-    ColumnTypes, PgDocumentBuilder, PostgresConfig, WalChangeCapture, replication_config,
-    sql_connection_url,
+    ColumnTypes, PgDocumentBuilder, PostgresConfig, SourceHealth, WalChangeCapture,
+    replication_config, sql_connection_url,
 };
 use stream::{LaneKey, Stream};
 use stream_channel::ChannelStream;
@@ -66,13 +66,13 @@ impl Backends for FlussoBackends {
             .context("applying the source TLS settings to the connection URL")?;
 
         let spec = source_spec(&config);
-        let (documents, resolver, column_types, schema) =
-            build_documents(&sql_url, &config).await?;
+        let (documents, resolver, shared, schema) = build_documents(&sql_url, &config).await?;
         let capture = WalChangeCapture::new(replication, sql_url.clone())
             .with_publication_management(spec.all_tables(), postgres.manage_publication)
             .with_pre_image_management(spec.pre_images(), postgres.manage_replica_identity)
             .with_read_ahead(daemon::batch_policy(&config).max_changes.saturating_mul(16))
-            .with_column_types(column_types);
+            .with_column_types(shared.column_types)
+            .with_source_health(shared.health);
         capture
             .check_server()
             .await
@@ -188,16 +188,25 @@ fn resolve_connection_url(postgres: &PostgresConfig) -> anyhow::Result<String> {
     Ok(url.as_ref().to_owned())
 }
 
-/// The document builder, scripts applied, beside its column types, which the
-/// capture drops a table's entries from as the table changes, and what
-/// checking the schemas against the database found.
+/// What the capture shares with the document builder.
+struct SharedWithCapture {
+    /// The builder's column types: the capture drops a table's entries as the
+    /// table changes.
+    column_types: ColumnTypes,
+    /// Whether the builder's connections answer: the capture watches them and
+    /// reports a slow query.
+    health: SourceHealth,
+}
+
+/// The document builder, scripts applied, beside what it shares with the
+/// capture and what checking the schemas against the database found.
 async fn build_documents(
     connection_url: &str,
     config: &Config,
 ) -> anyhow::Result<(
     Arc<dyn DocumentBuilder>,
     Arc<dyn DocumentBuilder>,
-    ColumnTypes,
+    SharedWithCapture,
     SchemaFindings,
 )> {
     let scripts = compile_scripts(config)?;
@@ -214,7 +223,10 @@ async fn build_documents(
     .await
     .context("connecting to Postgres")?;
     let schema = validate_at_start(&spec, &builder, config).await?;
-    let column_types = builder.column_types();
+    let shared = SharedWithCapture {
+        column_types: builder.column_types(),
+        health: builder.health(),
+    };
     let resolver = builder
         .on_own_pool(connection_url, 1)
         .await
@@ -222,7 +234,7 @@ async fn build_documents(
     Ok((
         ScriptedBuilder::wrap(Arc::new(builder), scripts),
         Arc::new(resolver),
-        column_types,
+        shared,
         schema,
     ))
 }

@@ -25,6 +25,18 @@ spec:
               standby. Nothing after it is indexed until it is visible: bring the
               standby back, or take it out of synchronous_standby_names and reload.
             runbook_url: https://alias2k.github.io/flusso/reference/source-postgres.html#behind-a-synchronous-standby
+        - alert: FlussoSlowQuery
+          expr: max_over_time(flusso_source_slow_query_seconds[2m]) > 0
+          for: 3m
+          labels:
+            severity: {{ .Values.prometheusRule.severity }}
+          annotations:
+            summary: "a source query of flusso ran for {{ "{{" }} $value | humanizeDuration {{ "}}" }}"
+            description: >-
+              Queries on the source run far longer than they should, and what they
+              build waits: look for a missing index or a lock. `slow_query` on
+              /status and the log say what each is for.
+            runbook_url: https://alias2k.github.io/flusso/operate/watch-it-run.html#a-source-query-is-slow
         - alert: FlussoLaneStalled
           expr: flusso_lane_stall_age_seconds > {{ .Values.prometheusRule.laneStallSeconds }}
           for: {{ .Values.prometheusRule.for }}

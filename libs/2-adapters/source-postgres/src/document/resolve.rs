@@ -33,6 +33,8 @@ use kernel::{
 use source::document::DocumentId;
 use source::{Result, RowImage, RowKey, SourceError};
 
+use crate::source_health::Purpose;
+
 use super::fields::Step;
 use super::reads::PathReads;
 use super::{PgDocumentBuilder, query, value};
@@ -223,7 +225,8 @@ impl PgDocumentBuilder {
             &key,
             &col_types,
         )?;
-        self.run_reverse(sql, params, parent_pk.as_ref()).await
+        self.run_reverse(sql, params, (parent_table, parent_pk))
+            .await
     }
 
     /// Direct foreign key: the child row holds the parent key in `foreign_key`.
@@ -252,7 +255,7 @@ impl PgDocumentBuilder {
             &child_key.0,
             &col_types,
         )?;
-        self.run_reverse(sql, params, foreign_key.as_ref()).await
+        self.run_reverse(sql, params, (child, foreign_key)).await
     }
 
     /// Many-to-many, key in the far table: it matches `right_key` in the
@@ -283,7 +286,7 @@ impl PgDocumentBuilder {
             &key,
             &col_types,
         )?;
-        self.run_reverse(sql, params, left_key.as_ref()).await
+        self.run_reverse(sql, params, (junction, left_key)).await
     }
 
     /// Many-to-many, change on the junction itself, keyed without `left_key`
@@ -312,7 +315,7 @@ impl PgDocumentBuilder {
             &junction_key.0,
             &col_types,
         )?;
-        self.run_reverse(sql, params, left_key.as_ref()).await
+        self.run_reverse(sql, params, (junction, left_key)).await
     }
 
     /// The type each key value on `table` is cast to (`= $n::<type>`): the
@@ -341,26 +344,29 @@ impl PgDocumentBuilder {
     }
 
     /// Run a reverse query and collect the distinct, non-null values of its
-    /// single selected column.
+    /// single selected `column` of `table`.
     async fn run_reverse(
         &self,
         sql: query::SqlString,
         params: Vec<GenericValue>,
-        result_column: &str,
+        (table, column): (&TableName, &ColumnName),
     ) -> LookupResult<Vec<GenericValue>> {
         let mut query = sqlx::query(sql);
         for param in &params {
             query = query::bind_param(query, param)?;
         }
-        let rows = query
-            .fetch_all(self.pool.get())
+        let rows = self
+            .pool
+            .run(Purpose::Reached(table.clone()), |pool| {
+                query.fetch_all(pool)
+            })
             .await
             .map_err(|error| LookupError::Query(Box::new(error)))?;
 
         let mut seen = HashSet::new();
         let mut roots = Vec::new();
         for row in &rows {
-            let value = value::decode_key(row, result_column);
+            let value = value::decode_key(row, column.as_ref());
             if !matches!(value, GenericValue::Null) && seen.insert(value.clone()) {
                 roots.push(value);
             }
@@ -483,7 +489,7 @@ impl PgDocumentBuilder {
             links,
             &sql_type,
         )?;
-        self.run_reverse(sql, params, pk.as_ref()).await
+        self.run_reverse(sql, params, (&schema.table, pk)).await
     }
 }
 

@@ -29,9 +29,9 @@ flusso is running and you want to know whether it's keeping up, what it's done, 
 
    The series and their meanings are in [Metrics](../reference/metrics.md).
 
-4. **Add the rules.** Copy `dev/prometheus/rules/flusso.rules.yml` from the repository. It derives the net drain rate and a time-to-clear estimate from slot lag alone, and alerts on a stalled or parked lane (`FlussoLaneStalled`, `FlussoLaneParked`), an index exempt or stuck (`FlussoIndexBacklog`), and a long visibility wait (`FlussoVisibilityWait`). The first three share a runbook: [A lane is stalled](stalled-lane.md). No rule ships for a down index with nothing waiting, or a backfill that keeps failing: [add your own](stalled-lane.md#when-an-index-is-down-or-its-backfill-keeps-failing).
+4. **Add the rules.** Copy `dev/prometheus/rules/flusso.rules.yml` from the repository. It derives the net drain rate and a time-to-clear estimate from slot lag alone, and alerts on a stalled or parked lane (`FlussoLaneStalled`, `FlussoLaneParked`), an index exempt or stuck (`FlussoIndexBacklog`), a long visibility wait (`FlussoVisibilityWait`), and a source query running too long (`FlussoSlowQuery`: [A source query is slow](#a-source-query-is-slow)). The first three share a runbook: [A lane is stalled](stalled-lane.md). No rule ships for a down index with nothing waiting, or a backfill that keeps failing: [add your own](stalled-lane.md#when-an-index-is-down-or-its-backfill-keeps-failing).
 
-5. **Import the dashboard.** `dev/grafana/provisioning/dashboards/flusso.json` shows change throughput, in-flight backlog, slot lag with its trend, flush duration p95, documents built, errors, the drain ETA, and the visibility wait. Its per-index row plots each index's backlog age, which indexes are exempt, frozen, held or not working, how often and how long the reader waits at its lead, by bound ([`flusso.reader.waits`](../reference/metrics.md)), which indexes are down or retrying a backfill, and how often each index restarted, by kind. In the dev stack it's provisioned at `localhost:3000`.
+5. **Import the dashboard.** `dev/grafana/provisioning/dashboards/flusso.json` shows change throughput, in-flight backlog, slot lag with its trend, flush duration p95, documents built, errors, the drain ETA, the visibility wait, and the slowest source query. Its per-index row plots each index's backlog age, which indexes are exempt, frozen, held or not working, how often and how long the reader waits at its lead, by bound ([`flusso.reader.waits`](../reference/metrics.md)), which indexes are down or retrying a backfill, and how often each index restarted, by kind. In the dev stack it's provisioned at `localhost:3000`.
 
 6. **Alert on the three that matter.**
 
@@ -42,6 +42,72 @@ flusso is running and you want to know whether it's keeping up, what it's done, 
    | held by a commit | `flusso_replication_visibility_wait_seconds > 30 for 1m` | a commit isn't visible yet, so nothing after it is indexed; usually a synchronous standby not answering (see [Behind a synchronous standby](../reference/source-postgres.md#behind-a-synchronous-standby)) |
 
    Add `flusso_errors_total` increasing, `flusso_index_schema_errors > 0` (a start went on with an index that [won't work as written](../reference/checks.md#errors-a-start-goes-on-with)), and `up == 0` on the scrape target.
+
+## A source query is slow
+
+A query flusso runs on Postgres has passed 30 s: `slow_query` shows it from then on. `FlussoSlowQuery` fires when one runs for about a minute and a half, or when shorter ones keep coming for three minutes. flusso doesn't cut a slow query, and `/readyz` stays `200`. The log repeats `a source query is slow: …` every minute until it ends.
+
+**What waits for it** is in `purpose`:
+
+```sh
+curl -s localhost:9464/status | jq .slow_query
+```
+
+| `purpose` | What waits | Where to look first |
+| --- | --- | --- |
+| ``building documents of index `orders` `` | The documents of that build, and one of the `builds` slots. | An index on the `foreign_key` column of each table the schema joins or aggregates. |
+| ``looking in table `orders` for the documents a change reaches`` | New changes of every index: lookups run one at a time. | An index, in that table, on the column the schema links by: a `belongs_to`'s `column`, a junction's keys. |
+| ``reading the root keys of index `orders` `` | The index's backfill, and the other backfills' next pages. | A lock on the root table. |
+| anything else (`reading the catalog`, …) | The start, or a check flusso makes. | A lock. |
+
+**1. Find the query in Postgres.** Run this as flusso's role or with `pg_read_all_stats`; `flusso` stands for the role in `connection_url`.
+
+```sql
+SELECT pid, now() - query_start AS running, wait_event_type, wait_event,
+       pg_blocking_pids(pid) AS blocked_by, left(query, 200) AS query
+FROM pg_stat_activity
+WHERE usename = 'flusso' AND backend_type = 'client backend' AND state = 'active'
+ORDER BY query_start;
+```
+
+**2. Act on what it shows.**
+
+- **`blocked_by` lists a pid: it waits for a lock**, usually a migration or a transaction left open. Look at that session, then let it finish or end it:
+
+  ```sql
+  SELECT pid, usename, state, now() - xact_start AS open_for, left(query, 200) AS query
+  FROM pg_stat_activity WHERE pid = 4711;
+
+  SELECT pg_terminate_backend(4711);
+  ```
+
+- **`blocked_by` is empty: the query itself is slow**, most often for want of an index on a link column. Postgres indexes primary keys on its own, not the columns that point at them:
+
+  ```sql
+  CREATE INDEX CONCURRENTLY ON orders (customer_id);
+  ANALYZE orders;
+  ```
+
+  The query already running keeps its old plan. `SELECT pg_cancel_backend(<pid>);` on it makes flusso run it again, with the index.
+
+Nothing is lost either way: flusso tries a query that ended again, after its [`[backoff]`](../reference/config-toml.md#backoff) wait, and the slot keeps the WAL meanwhile. Once no query is slow, `slow_query` is null, the gauge is 0 and the alert clears.
+
+### Postgres isn't running the query
+
+When step 1 shows no query as old as `slow_query.seconds`, the connection under it died alone, and flusso waits for an answer that won't come ([why it can't tell](../reference/source-postgres.md#silent-connections-and-slow-queries)).
+
+- **If flusso's session is still there**, idle, end it with `pg_terminate_backend`. When the close gets through to flusso, the query is run again.
+- **Otherwise restart flusso.** The stop may run to its [deadline](../reference/cli.md#stopping) and exit `1`, since the dead query holds the drain. Nothing is lost: the next start reads on from the slot.
+
+## Postgres goes silent
+
+When every connection stops answering without closing, flusso notices within 45 s ([how](../reference/source-postgres.md#silent-connections-and-slow-queries)) and reconnects on its own:
+
+- **Meanwhile** `phase` is `starting`, `/readyz` is `503`, `errors` grows, and `last_error` says `… went silent …` or `… stayed silent …`.
+- **After it**, flusso follows the source again at its next try, at most one [`[backoff]` `max_ms`](../reference/config-toml.md#backoff) after Postgres answers. A try can first find the slot still held by the old connection, which Postgres frees within 30 s.
+- **What to do:** nothing for a single time. If it keeps coming back, look at what sits between flusso and Postgres: a NAT or firewall that drops connections, a proxy that failed over.
+
+A warning that `the source is reachable and answers no query` is something else: Postgres, or the pooler in front of it, is out of capacity. Check the pooler's pool size against [the connections flusso holds](../reference/source-postgres.md#connections-flusso-holds).
 
 ## Options and variations
 

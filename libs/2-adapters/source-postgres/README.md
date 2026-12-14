@@ -30,6 +30,15 @@ TLS.
 > 💡 **Did you know** — flusso only reads the WAL; it never polls your tables, so
 > follow-mode load on Postgres stays flat regardless of table size.
 
+> ⚠️ **Warning** — a connection a router dropped never errors on its own.
+> [`WalChangeCapture`] listens for the server's pings on the replication stream,
+> and a heartbeat (`SELECT 1` on a connection of its own) judges the SQL pools:
+> when the source goes silent, every query running fails and is retried. Hand the
+> capture the builder's [`SourceHealth`] ([`PgDocumentBuilder::health`],
+> [`WalChangeCapture::with_source_health`]) so one heartbeat judges the pools of
+> both. A query that is only slow is never cut: `ChangeCapture::slow_query`
+> reports it.
+
 ## The traits
 
 - **`ChangeCapture`** streams thin per-row changes (table + primary key) from a
@@ -66,6 +75,8 @@ TLS.
   metadata to extract each changed row's key, buffers per transaction and emits
   on commit tagged with the commit LSN, manages the replication slot and
   publication, and snapshots tables for backfill.
+- `source_health.rs`, `sql_pool.rs` — the heartbeat, the slow-query report, and
+  the pools every query goes through.
 - `document/` — document assembly. Resolves a changed row back to the document
   keys it affects (reverse resolution per join kind), generates one server-side
   SQL query per document (nested relations assembled with `json_build_object` /

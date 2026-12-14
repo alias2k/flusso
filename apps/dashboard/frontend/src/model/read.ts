@@ -66,6 +66,7 @@ function firstNonString(value: unknown, path: string): string | null {
 }
 
 const laneRef: Check = (v) => isObject(v) && string(v.index) && string(v.sink);
+const slowQuery: Check = (v) => isObject(v) && number(v.seconds) && string(v.purpose);
 
 const lane = (item: Record<string, unknown>, at: string) =>
   firstMisfit(
@@ -152,7 +153,7 @@ export function readStatus(value: unknown): Status | { misfit: string } {
         ingest: object,
         sinks: object,
       },
-      { detached: arrayOf(laneRef), script_failures: object },
+      { detached: arrayOf(laneRef), script_failures: object, slow_query: nullable(slowQuery) },
     ) ??
     firstNonString(value.indexes, "indexes") ??
     firstInMap((value.ingest as Record<string, unknown>).indexes, "ingest.indexes", ingestIndex) ??

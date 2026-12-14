@@ -11,7 +11,8 @@
 //!   holds, so a killed process's writes in flight never land.
 //! - [`PgProxy`]: TCP in front of Postgres; `sever` closes flusso's side of
 //!   every connection open then and keeps the server's side, so the server's
-//!   walsender holds the slot until `wal_sender_timeout`.
+//!   walsender holds the slot until `wal_sender_timeout`; `silence` stops
+//!   forwarding and closes nothing, as a network that drops packets does.
 //! - [`role`], [`deny_replication`], [`allow_replication`]: a Postgres role
 //!   per process; one whose `REPLICATION` is revoked stays off the slot while
 //!   its SQL works.
@@ -423,12 +424,36 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
+/// Which of flusso's connections [`PgProxy::silence`] acts on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Connections {
+    All,
+    /// The replication stream's.
+    Replication,
+    /// Every other one: the pools'.
+    Sql,
+}
+
+impl Connections {
+    fn include(self, replication: bool) -> bool {
+        match self {
+            Connections::All => true,
+            Connections::Replication => replication,
+            Connections::Sql => !replication,
+        }
+    }
+}
+
 /// A TCP proxy in front of Postgres that can close its clients' side while
-/// keeping the server's open.
+/// keeping the server's open, or stop forwarding while keeping both open.
 #[derive(Clone)]
 pub(crate) struct PgProxy {
     pub(crate) port: u16,
     severed: watch::Sender<u64>,
+    /// Every silence so far: which connections it took, by its place.
+    silenced: watch::Sender<Vec<Connections>>,
+    /// A new connection is accepted and never answered.
+    unreachable: Arc<AtomicBool>,
     kept: Arc<Mutex<Vec<TcpStream>>>,
 }
 
@@ -439,12 +464,18 @@ impl PgProxy {
         let proxy = Self {
             port,
             severed: watch::channel(0).0,
+            silenced: watch::channel(Vec::new()).0,
+            unreachable: Arc::default(),
             kept: Arc::new(Mutex::new(Vec::new())),
         };
         let accepting = proxy.clone();
         tokio::spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
                 let proxy = accepting.clone();
+                if proxy.unreachable.load(Ordering::SeqCst) {
+                    proxy.kept.lock().unwrap().push(client);
+                    continue;
+                }
                 tokio::spawn(async move {
                     let Ok(server) = TcpStream::connect(("127.0.0.1", target_port)).await else {
                         return;
@@ -457,9 +488,13 @@ impl PgProxy {
     }
 
     /// Forward both ways until either side closes, or a sever: then the
-    /// client's side is closed and the server's kept open, unread.
+    /// client's side is closed and the server's kept open, unread. A silence
+    /// keeps both open, unread.
     async fn relay(&self, mut client: TcpStream, mut server: TcpStream) {
         let mut severed = self.severed.subscribe();
+        let mut silenced = self.silenced.subscribe();
+        let mut seen = silenced.borrow_and_update().len();
+        let mut replication = false;
         let mut up = [0u8; 16384];
         let mut down = [0u8; 16384];
         loop {
@@ -467,6 +502,7 @@ impl PgProxy {
                 read = client.read(&mut up) => {
                     let Ok(n) = read else { return };
                     if n == 0 { return; }
+                    replication |= find(up.get(..n).unwrap(), b"replication\0database\0").is_some();
                     if server.write_all(up.get(..n).unwrap()).await.is_err() { return; }
                 }
                 read = server.read(&mut down) => {
@@ -478,6 +514,15 @@ impl PgProxy {
                     drop(client);
                     self.kept.lock().unwrap().push(server);
                     return;
+                }
+                _ = silenced.changed() => {
+                    let silences = silenced.borrow_and_update().clone();
+                    let mine = silences.iter().skip(seen).any(|taken| taken.include(replication));
+                    seen = silences.len();
+                    if mine {
+                        self.kept.lock().unwrap().extend([client, server]);
+                        return;
+                    }
                 }
             }
         }
@@ -493,6 +538,24 @@ impl PgProxy {
     /// timeouts. New connections are relayed as usual.
     pub(crate) fn sever(&self) {
         self.severed.send_modify(|n| *n += 1);
+    }
+
+    /// Stop forwarding on every one of `connections` open now and close
+    /// nothing: neither side hears from the other again. New connections are
+    /// relayed as usual, as after a laptop wakes or a NAT forgot its flows.
+    pub(crate) fn silence(&self, connections: Connections) {
+        self.silenced.send_modify(|taken| taken.push(connections));
+    }
+
+    /// [`silence`](Self::silence) every connection, and answer no new one
+    /// until [`reachable`](Self::reachable).
+    pub(crate) fn unreachable(&self) {
+        self.unreachable.store(true, Ordering::SeqCst);
+        self.silence(Connections::All);
+    }
+
+    pub(crate) fn reachable(&self) {
+        self.unreachable.store(false, Ordering::SeqCst);
     }
 }
 
