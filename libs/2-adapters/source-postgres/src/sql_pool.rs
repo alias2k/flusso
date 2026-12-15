@@ -1,4 +1,6 @@
-//! The pools every SQL query to the source goes through.
+//! The sqlx pools the document builder and the capture side query the source
+//! through. The heartbeat and the replication-stream check go through the
+//! [`sql`](crate::sql) layer instead.
 //!
 //! sqlx pools connect with [`PgConnectOptions`], and two of its habits would
 //! change what flusso connects to:
@@ -29,17 +31,11 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use sqlx::{Connection, PgConnection, PgPool};
 use url::Url;
 
-use crate::source_health::{Purpose, SourceHealth};
+use crate::source_health::{FromSilence, Purpose, SourceHealth};
+use crate::sql::{JUST_TESTED, TEST_WITHIN};
 
 /// The variable sqlx reads the server's address from.
 const HOST_ADDRESS_VAR: &str = "PGHOSTADDR";
-
-/// How long a pooled connection has to answer a test before it is replaced.
-const TEST_WITHIN: Duration = Duration::from_secs(3);
-
-/// How recently a connection was tested, as the pool took it back, to be
-/// handed out again without another test.
-const JUST_TESTED: Duration = Duration::from_secs(1);
 
 /// A pool of SQL connections to the source. Cheap to clone.
 #[derive(Debug, Clone)]
@@ -198,6 +194,23 @@ fn refuse_other_address(
          replication stream goes to the connection URL's host, {host}. Unset \
          {HOST_ADDRESS_VAR}, or use the address as the connection URL's host"
     )))
+}
+
+impl FromSilence for sqlx::Error {
+    fn went_silent() -> Self {
+        Self::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "the connections to the source went silent: Postgres stopped answering on them \
+             without closing them",
+        ))
+    }
+
+    fn no_answer(within: Duration) -> Self {
+        Self::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("no answer within {within:?}"),
+        ))
+    }
 }
 
 fn connection(error: sqlx::Error) -> SourceError {

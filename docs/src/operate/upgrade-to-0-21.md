@@ -4,7 +4,7 @@
 
 **Check before upgrading**
 
-- **flusso holds one more Postgres connection**, for a heartbeat: [One more Postgres connection](#one-more-postgres-connection).
+- **flusso holds two more Postgres connections**, for a heartbeat and for checking a quiet replication stream: [Two more Postgres connections](#two-more-postgres-connections).
 
 **Running flusso**
 
@@ -16,13 +16,13 @@
 
 - **`WalChangeCapture` takes the document builder's connection health**, so one heartbeat watches both: [Sharing the connection health](#sharing-the-connection-health).
 
-## One more Postgres connection
+## Two more Postgres connections
 
-**What changed.** flusso asks `SELECT 1` every 10 s on a connection of its own. With the default `builds = 4` it holds at most 10 SQL connections beside the replication stream, 9 before: [the list](../reference/source-postgres.md#connections-flusso-holds).
+**What changed.** flusso asks `SELECT 1` every 10 s on a connection of its own. When the replication stream says nothing for 30 s, it asks Postgres whether it still serves the stream on another one, closed after 10 minutes unused. With the default `builds = 4` it holds at most 11 SQL connections beside the replication stream, 9 before: [the list](../reference/source-postgres.md#connections-flusso-holds).
 
 **Who is affected.** A role with a tight `CONNECTION LIMIT`, a server near `max_connections`, a small PgBouncer pool.
 
-**What to do.** Leave room for one more.
+**What to do.** Leave room for two more.
 
 ## Silent connections are noticed
 

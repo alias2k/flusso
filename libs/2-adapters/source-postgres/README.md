@@ -75,8 +75,17 @@ TLS.
   metadata to extract each changed row's key, buffers per transaction and emits
   on commit tagged with the commit LSN, manages the replication slot and
   publication, and snapshots tables for backfill.
-- `source_health.rs`, `sql_pool.rs` — the heartbeat, the slow-query report, and
-  the pools every query goes through.
+- `source_health.rs` — the heartbeat and the slow-query report: every query on
+  either pool is attended, and a silence fails it and cuts the `sql/` pools'
+  connections.
+- `sql/` — the SQL connection layer on tokio-postgres and deadpool: the
+  connection URL read by flusso, sockets with TCP keepalive and
+  `TCP_USER_TIMEOUT`, TLS for every `sslmode`, the session settings, a
+  per-connection statement cache, one error type, and a pool that tests a
+  connection as it lends it and as it comes back. The heartbeat and the
+  replication-stream check run on it.
+- `sql_pool.rs` — the sqlx pools the document builder and the capture side
+  still query through.
 - `document/` — document assembly. Resolves a changed row back to the document
   keys it affects (reverse resolution per join kind), generates one server-side
   SQL query per document (nested relations assembled with `json_build_object` /

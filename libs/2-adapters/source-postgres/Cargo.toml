@@ -37,7 +37,16 @@ async-trait.workspace = true
 futures.workspace = true
 tracing.workspace = true
 sqlx.workspace = true
-tokio = { workspace = true, features = ["sync", "macros", "time"] }
+tokio = { workspace = true, features = ["sync", "macros", "time", "net", "rt", "fs", "io-util"] }
+# No `runtime` feature: flusso opens every socket itself.
+tokio-postgres.workspace = true
+deadpool = { workspace = true, features = ["managed", "rt_tokio_1"] }
+# `all`: `TCP_USER_TIMEOUT`.
+socket2 = { workspace = true, features = ["all"] }
+tokio-rustls = { workspace = true, features = ["ring", "tls12"] }
+rustls = { workspace = true, features = ["ring", "std", "tls12"] }
+webpki-root-certs.workspace = true
+thiserror.workspace = true
 url.workspace = true
 rust_decimal.workspace = true
 chrono.workspace = true
@@ -46,6 +55,10 @@ uuid.workspace = true
 # `float_roundtrip`: every other number is read correctly rounded; without it
 # about one `float8` in three reads one unit in the last place off (issue #366).
 serde_json = { workspace = true, features = ["raw_value", "float_roundtrip"] }
+
+# The default password file's place on Windows, named when the URL has no password.
+[target.'cfg(windows)'.dependencies]
+etcetera.workspace = true
 
 [dev-dependencies]
 sink.workspace = true

@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::source_health::{Purpose, SourceHealth};
+use crate::sql::{self, PoolOptions, Session};
 use crate::sql_pool::SqlPool;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
@@ -128,6 +129,9 @@ pub struct WalChangeCapture {
     /// The snapshot reads' own connection, opened on first use: a read never
     /// queues behind a catalog lookup or a lag probe on the admin pool.
     visibility_pool: Arc<OnceCell<SqlPool>>,
+    /// The walsender check's own connection, opened only once a stream has
+    /// been quiet long enough to be asked about.
+    walsender_pool: Arc<OnceCell<sql::Pool>>,
     /// The document builder's column types, dropped per table as each
     /// stream reads its `Relation`; set via
     /// [`with_column_types`](Self::with_column_types).
@@ -212,6 +216,7 @@ impl WalChangeCapture {
             read_ahead: READ_AHEAD,
             hold_clock: HoldClock::default(),
             visibility_pool: Arc::new(OnceCell::new()),
+            walsender_pool: Arc::new(OnceCell::new()),
             column_types: None,
             health: SourceHealth::default(),
             reported: ReportedGaps::default(),
@@ -326,7 +331,7 @@ impl WalChangeCapture {
             ))
         })?;
         let walsender = SlotWalsender {
-            pool: self.admin_pool().await?.clone(),
+            pool: self.walsender_pool().await?.clone(),
             slot: self.config.slot.clone(),
             pid: self.check_replication_session(&mut client).await?,
         };
@@ -417,6 +422,20 @@ impl WalChangeCapture {
                     .max_connections(1)
                     .acquire_timeout(stream::READ_TIMEOUT);
                 SqlPool::connect_lazy(&self.connection_url, options, self.health.clone())
+            })
+            .await
+    }
+
+    /// The walsender check's pool of one connection, which opens it on the
+    /// first check.
+    async fn walsender_pool(&self) -> Result<&sql::Pool> {
+        self.walsender_pool
+            .get_or_try_init(|| async {
+                sql::Pool::connect_lazy(
+                    &self.connection_url,
+                    PoolOptions::new(1, Session::Bare),
+                    self.health.clone(),
+                )
             })
             .await
     }

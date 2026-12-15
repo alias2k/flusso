@@ -1,0 +1,129 @@
+//! The statements a connection keeps prepared.
+//!
+//! A statement is keyed by its text and the types its parameters are declared
+//! with, so one text bound with other types is another statement. Past the
+//! capacity the least recently used one is handed back to be dropped, which
+//! sends Postgres its `Close`.
+
+use std::collections::HashMap;
+
+use tokio_postgres::error::SqlState;
+use tokio_postgres::types::Type;
+
+use super::error::SqlError;
+
+/// A connection's prepared statements, the least recently used evicted past
+/// the capacity.
+#[derive(Debug)]
+pub(crate) struct StatementCache<S> {
+    capacity: usize,
+    /// Looked up by `&str`, so a hit allocates nothing.
+    by_text: HashMap<Box<str>, Vec<Entry<S>>>,
+    len: usize,
+    /// Counts uses; an entry's `used` is the count at its last use.
+    clock: u64,
+}
+
+#[derive(Debug)]
+struct Entry<S> {
+    types: Box<[Type]>,
+    statement: S,
+    used: u64,
+}
+
+impl<S: Clone> StatementCache<S> {
+    /// An empty cache keeping at most `capacity` statements.
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            by_text: HashMap::new(),
+            len: 0,
+            clock: 0,
+        }
+    }
+
+    /// The statement prepared for `sql` with `types`, now the most recently
+    /// used.
+    pub(crate) fn get(&mut self, sql: &str, types: &[Type]) -> Option<S> {
+        self.clock += 1;
+        let clock = self.clock;
+        let entry = self
+            .by_text
+            .get_mut(sql)?
+            .iter_mut()
+            .find(|entry| *entry.types == *types)?;
+        entry.used = clock;
+        Some(entry.statement.clone())
+    }
+
+    /// Keep `statement` for `sql` with `types`; the statement evicted to make
+    /// room, for the caller to drop. With no capacity, `statement` itself.
+    pub(crate) fn insert(&mut self, sql: &str, types: &[Type], statement: S) -> Option<S> {
+        if self.capacity == 0 {
+            return Some(statement);
+        }
+        self.clock += 1;
+        self.by_text.entry(sql.into()).or_default().push(Entry {
+            types: types.into(),
+            statement,
+            used: self.clock,
+        });
+        self.len += 1;
+        if self.len > self.capacity {
+            return self.evict();
+        }
+        None
+    }
+
+    /// Forget the statement prepared for `sql` with `types`.
+    pub(crate) fn remove(&mut self, sql: &str, types: &[Type]) -> Option<S> {
+        let entries = self.by_text.get_mut(sql)?;
+        let at = entries.iter().position(|entry| *entry.types == *types)?;
+        let entry = entries.swap_remove(at);
+        if entries.is_empty() {
+            self.by_text.remove(sql);
+        }
+        self.len -= 1;
+        Some(entry.statement)
+    }
+
+    /// How many statements are kept.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    fn evict(&mut self) -> Option<S> {
+        let (text, types) = self
+            .by_text
+            .iter()
+            .flat_map(|(text, entries)| entries.iter().map(move |entry| (text, entry)))
+            .min_by_key(|(_, entry)| entry.used)
+            .map(|(text, entry)| (text.clone(), entry.types.clone()))?;
+        self.remove(&text, &types)
+    }
+}
+
+/// Why a cached statement no longer runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stale {
+    /// Its result type changed since it was prepared.
+    ResultType,
+    /// The server no longer has it: a `DEALLOCATE`, or a pooler that moved
+    /// the session to another server connection.
+    Missing,
+}
+
+/// Whether `error` says a cached statement went stale.
+pub(crate) fn stale(error: &SqlError) -> Option<Stale> {
+    let server = error.server()?;
+    if *server.code() == SqlState::INVALID_SQL_STATEMENT_NAME {
+        return Some(Stale::Missing);
+    }
+    let result_type_changed = *server.code() == SqlState::FEATURE_NOT_SUPPORTED
+        && server.routine() == Some("RevalidateCachedQuery");
+    result_type_changed.then_some(Stale::ResultType)
+}
+
+#[cfg(test)]
+mod tests;

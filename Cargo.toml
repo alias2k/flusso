@@ -127,6 +127,12 @@ tokio = { version = "1.*", default-features = false }
 clap = { version = "4.*", features = ["derive", "env"] }
 tracing-subscriber = { version = "0.3.*", features = ["env-filter", "json"] }
 url = { version = "2.*" }
+# The SQL connections to the source: flusso opens the socket (no `runtime`
+# feature), negotiates TLS through `tokio-rustls`, and pools with `deadpool`.
+tokio-postgres = { version = "0.7.19", default-features = false }
+deadpool = { version = "0.13.1", default-features = false }
+socket2 = { version = "0.6" }
+tokio-rustls = { version = "0.26.6", default-features = false }
 sqlx = { version = "0.9.*", default-features = false, features = [
   "runtime-tokio",
   "tls-rustls",
@@ -155,8 +161,11 @@ schemars = { version = "1.2.*", features = ["preserve_order"] }
 # reqwest 0.13 verifies against the OS trust store by default: our clients pin
 # the Mozilla bundle from `webpki-root-certs` instead (see `tls_roots`).
 reqwest = { version = "0.13.*", default-features = false }
-# Tests only: installing a process-default crypto provider, as
-# pgwire-replication does, to pin that our clients work under it.
+# `source-postgres` builds the TLS configs of its SQL connections with the
+# `ring` provider passed explicitly, so the process default
+# pgwire-replication installs is never needed. Elsewhere tests only: installing
+# a process-default crypto provider, as pgwire-replication does, to pin that our
+# clients work under it.
 # 0.23.46 fixes RUSTSEC-2026-0285 and RUSTSEC-2026-0349, in the TLS handshake.
 rustls = { version = "0.23.46", default-features = false }
 # 1.0.10 drops the roots RUSTSEC-2026-0383 distrusts.
