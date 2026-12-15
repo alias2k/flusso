@@ -1724,7 +1724,7 @@ async fn a_small_batch_reuses_its_plan() {
 /// A batch over a key column changed from `text` to `name`, the cache still
 /// stale, succeeds on its first try (issue #335). The statement prepared under
 /// `text` now compares under `name`'s collation, and Postgres refuses to run
-/// a cached plan whose result type changed; sqlx prepares it again.
+/// a cached plan whose result type changed; the connection prepares it again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires docker"]
 async fn a_batch_survives_its_key_column_changing_from_text_to_name() {
@@ -1735,8 +1735,9 @@ async fn a_batch_survives_its_key_column_changing_from_text_to_name() {
 }
 
 /// PgBouncer in transaction mode answers a statement prepared again under a
-/// text it knows with the plan it kept, so sqlx's second try is refused too:
-/// the batch forgets its types and runs again as another statement.
+/// text it knows with the plan it kept, so the connection's second try is
+/// refused too: the batch forgets its types and runs again as another
+/// statement.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires docker"]
 async fn a_batch_survives_its_key_column_changing_behind_a_transaction_pooler() {
@@ -2693,4 +2694,150 @@ async fn a_query_postgres_refuses_over_a_value_names_the_index() {
         error.contains("index `things`") && error.contains("on_error"),
         "{error}"
     );
+}
+
+/// Keys and documents read through PgBouncer in transaction mode equal a direct
+/// builder's, though the database and the role set other `DateStyle`s and
+/// `TimeZone`s and another client on the pool sets its own between flusso's
+/// statements: the builder's session `SET`s are reported parameters, which
+/// PgBouncer replays on every server link it hands a statement to. With and
+/// without `server_reset_query_always`. A `float8` keeps its shortest exact
+/// text on a database at `extra_float_digits = 0` once the role sets `2`,
+/// since PgBouncer does not replay a session's `extra_float_digits`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn keys_and_documents_read_through_a_transaction_pooler_equal_a_direct_builders() {
+    let container = test_postgres::image().start().await.unwrap();
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    for statement in [
+        "ALTER DATABASE postgres SET DateStyle = 'SQL, DMY'",
+        "ALTER DATABASE postgres SET TimeZone = 'America/New_York'",
+        "ALTER DATABASE postgres SET extra_float_digits = 0",
+        "ALTER ROLE postgres SET TimeZone = 'Asia/Kolkata'",
+        "ALTER ROLE postgres SET extra_float_digits = 2",
+        "CREATE EXTENSION citext",
+        "CREATE TABLE days (day date PRIMARY KEY, at timestamptz, ratio float8)",
+        "INSERT INTO days VALUES \
+         ('2024-03-01', '2024-03-01 12:00:00+00', 0.1::float8 + 0.2::float8), \
+         ('2024-12-31', '2024-12-31 23:30:00+00', 1.0 / 3), \
+         ('0044-03-15 BC', '0044-03-15 06:00:00+00 BC', NULL), \
+         ('12345-06-07', NULL, NULL)",
+        "CREATE TABLE names (name citext PRIMARY KEY, label text)",
+        "INSERT INTO names VALUES ('Ada', 'first'), ('bob', 'second')",
+    ] {
+        sqlx::query(statement).execute(&pool).await.unwrap();
+    }
+    let address = container.get_bridge_ip_address().await.unwrap();
+    let spec = Arc::new(SourceSpec::new(BTreeMap::from([
+        (
+            index_name("days"),
+            schema_from(
+                "version: 1\ntable: days\nprimary_key: day\nfields:\n  - timestamp: at\n    required: false\n  - double: ratio\n    required: false\n",
+            ),
+        ),
+        (
+            index_name("names"),
+            schema_from(
+                "version: 1\ntable: names\nprimary_key: name\nfields:\n  - keyword: label\n    required: false\n",
+            ),
+        ),
+    ])));
+    let direct = PgDocumentBuilder::connect(&url, Arc::clone(&spec))
+        .await
+        .unwrap();
+    let read = async |builder: &PgDocumentBuilder, index: &str, table_name: &str| -> String {
+        let index = index_name(index);
+        let last = builder.last_key(&index).await.unwrap().unwrap();
+        let keys = builder.keys(&index, None, &last, 100).await.unwrap();
+        let ids: Vec<DocumentId> = keys
+            .iter()
+            .map(|key| DocumentId {
+                index: index.clone(),
+                key: key.clone(),
+            })
+            .collect();
+        let documents = builder.build_many(&ids).await.unwrap();
+        let rendered: Vec<String> = documents
+            .iter()
+            .map(|document| match document {
+                Document::Upsert { body, .. } => sink::to_json(body).to_string(),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        let mut resolved = Vec::new();
+        for key in &keys {
+            resolved.push(
+                builder
+                    .resolve(&table(table_name), key, None, None)
+                    .await
+                    .unwrap(),
+            );
+        }
+        format!("{last:?}\n{keys:?}\n{documents:?}\n{rendered:?}\n{resolved:?}")
+    };
+    let expected_days = read(&direct, "days", "days").await;
+    let expected_names = read(&direct, "names", "names").await;
+    assert!(
+        expected_days.contains("Date(2024-03-01)")
+            && expected_days.contains("TimestampTz(")
+            && expected_days.contains("0.30000000000000004"),
+        "{expected_days}"
+    );
+
+    for reset_always in ["0", "1"] {
+        let pooler = GenericImage::new("edoburu/pgbouncer", "v1.26.1-p0")
+            .with_exposed_port(5432.tcp())
+            .with_env_var("DB_HOST", address.to_string())
+            .with_env_var("DB_PORT", "5432")
+            .with_env_var("DB_USER", "postgres")
+            .with_env_var("DB_PASSWORD", "postgres")
+            .with_env_var("AUTH_TYPE", "scram-sha-256")
+            .with_env_var("POOL_MODE", "transaction")
+            .with_env_var("DEFAULT_POOL_SIZE", "2")
+            .with_env_var("SERVER_RESET_QUERY_ALWAYS", reset_always)
+            .start()
+            .await
+            .unwrap();
+        let pooled_port = pooler.get_host_port_ipv4(5432.tcp()).await.unwrap();
+        let pooled = format!("postgres://postgres:postgres@127.0.0.1:{pooled_port}/postgres");
+        let other_client = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                match PgPoolOptions::new()
+                    .max_connections(1)
+                    .connect(&pooled)
+                    .await
+                {
+                    Ok(pool) => return pool,
+                    Err(_) => tokio::time::sleep(std::time::Duration::from_millis(200)).await,
+                }
+            }
+        })
+        .await
+        .expect("PgBouncer accepts a connection");
+        let through_pooler =
+            PgDocumentBuilder::connect_with_max_connections(&pooled, Arc::clone(&spec), 4)
+                .await
+                .unwrap();
+
+        for round in 0..20 {
+            sqlx::raw_sql("SET TimeZone = 'Asia/Kolkata'; SET DateStyle = 'SQL, DMY'")
+                .execute(&other_client)
+                .await
+                .unwrap();
+            let (days, names) = tokio::join!(
+                read(&through_pooler, "days", "days"),
+                read(&through_pooler, "names", "names"),
+            );
+            assert_eq!(
+                days, expected_days,
+                "reset_always = {reset_always}, round {round}"
+            );
+            assert_eq!(
+                names, expected_names,
+                "reset_always = {reset_always}, round {round}"
+            );
+        }
+    }
 }

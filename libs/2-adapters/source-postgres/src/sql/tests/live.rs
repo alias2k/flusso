@@ -5,9 +5,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use testcontainers_modules::testcontainers::ImageExt;
-use testcontainers_modules::testcontainers::core::CopyDataSource;
+use testcontainers_modules::testcontainers::core::{CopyDataSource, IntoContainerPort};
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
+use testcontainers_modules::testcontainers::{ContainerAsync, GenericImage, ImageExt};
 use tokio::time::{Instant, sleep};
 use tokio_postgres::error::SqlState;
 
@@ -15,7 +15,7 @@ use crate::source_health::{Purpose, SourceHealth};
 use crate::sql::connection::{Returned, State, on_return};
 use crate::sql::row::raw;
 use crate::sql::{
-    ConnectSpec, Connection, Ending, Pool, PoolOptions, Session, SqlError, Type, get,
+    ConnectSpec, Connection, Ending, Pool, PoolOptions, Session, SqlError, Type, get, position,
 };
 
 const TEST: Purpose = Purpose::Other("a test");
@@ -920,4 +920,164 @@ async fn a_pool_and_a_transaction_serve_every_kind_of_statement() {
     transaction.commit().await.unwrap();
     assert_eq!(connection.freshness().state, State::Idle);
     assert_eq!(count(&mut connection, "SELECT count(*) FROM t").await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn a_column_is_read_by_the_first_of_its_name() {
+    let (_container, url) = postgres().await;
+    let mut connection = open(&url, Session::Builder).await;
+
+    let row = connection
+        .query_one("SELECT 1 AS a, 2 AS a, 3 AS b", &[])
+        .await
+        .unwrap();
+
+    assert_eq!(position(&row, "a"), Some(0));
+    assert_eq!(position(&row, "b"), Some(2));
+    assert_eq!(position(&row, "c"), None);
+    assert_eq!(get::<i32>(&row, "a").unwrap(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn a_result_of_an_extension_type_reads_many_rows_on_a_fresh_connection() {
+    let (_container, url) = postgres().await;
+    let mut admin = open(&url, Session::Plain).await;
+    admin
+        .batch_execute(
+            "CREATE EXTENSION citext; \
+             CREATE TYPE mood AS ENUM ('calm', 'busy')",
+        )
+        .await
+        .unwrap();
+    let pool = pool(&url, PoolOptions::new(1, Session::Builder)).await;
+
+    let started = Instant::now();
+    let rows = pool
+        .query(
+            TEST,
+            "SELECT i::text::citext AS c, \
+                    (CASE WHEN i % 2 = 0 THEN 'calm' ELSE 'busy' END)::mood AS m \
+             FROM generate_series(1, 50000) AS i",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(rows.len(), 50_000);
+    let last = rows.last().unwrap();
+    assert_eq!(get::<String>(last, "c").unwrap(), "50000");
+    let (mood, ty) = raw(last, 1).unwrap();
+    assert_eq!(mood.bytes, Some(&b"calm"[..]));
+    assert_eq!(ty.name(), "mood");
+}
+
+/// PgBouncer 1.26.1 in transaction mode in front of `postgres`, its links
+/// reset after every transaction when `reset_always` is `"1"`.
+async fn transaction_pooler(
+    postgres: &test_postgres::Container,
+    reset_always: &str,
+) -> (ContainerAsync<GenericImage>, String) {
+    let address = postgres.get_bridge_ip_address().await.unwrap();
+    let pooler = GenericImage::new("edoburu/pgbouncer", "v1.26.1-p0")
+        .with_exposed_port(5432.tcp())
+        .with_env_var("DB_HOST", address.to_string())
+        .with_env_var("DB_PORT", "5432")
+        .with_env_var("DB_USER", "postgres")
+        .with_env_var("DB_PASSWORD", "postgres")
+        .with_env_var("AUTH_TYPE", "scram-sha-256")
+        .with_env_var("POOL_MODE", "transaction")
+        .with_env_var("DEFAULT_POOL_SIZE", "2")
+        .with_env_var("SERVER_RESET_QUERY_ALWAYS", reset_always)
+        .start()
+        .await
+        .unwrap();
+    let port = pooler.get_host_port_ipv4(5432.tcp()).await.unwrap();
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres?sslmode=disable");
+    (pooler, url)
+}
+
+/// A builder session through a pooler that is still starting.
+async fn open_when_ready(url: &str) -> Connection {
+    let spec = Arc::new(ConnectSpec::parse(url).unwrap());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match Connection::open(&spec, Session::Builder).await {
+            Ok(connection) => return connection,
+            Err(error) if Instant::now() < deadline => {
+                tracing::debug!(%error, "the pooler is not ready yet");
+                sleep(Duration::from_millis(200)).await;
+            }
+            Err(error) => panic!("the pooler never accepted a connection: {error}"),
+        }
+    }
+}
+
+/// `DateStyle`, `TimeZone` and the server process, read in one statement so
+/// all three come from the one link it ran on.
+async fn settings_and_link(connection: &mut Connection) -> (String, String, i32) {
+    let row = connection
+        .query_one(
+            "SELECT current_setting('DateStyle'), current_setting('TimeZone'), pg_backend_pid()",
+            &[],
+        )
+        .await
+        .unwrap();
+    (
+        get(&row, 0).unwrap(),
+        get(&row, 1).unwrap(),
+        get(&row, 2).unwrap(),
+    )
+}
+
+/// A builder session whose `SET`s changed nothing on its link (another
+/// builder session had already set them there, so the server reported no
+/// change to the pooler) still reads `ISO, MDY` and `UTC` on a fresh link
+/// at the database's and role's other settings, with and without
+/// `server_reset_query_always`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn a_builder_session_keeps_its_settings_on_a_fresh_pooled_link() {
+    let (container, url) = postgres().await;
+    let mut admin = open(&url, Session::Plain).await;
+    admin
+        .batch_execute(
+            "ALTER DATABASE postgres SET DateStyle = 'SQL, DMY'; \
+             ALTER DATABASE postgres SET TimeZone = 'America/New_York'; \
+             ALTER ROLE postgres SET TimeZone = 'Asia/Kolkata'",
+        )
+        .await
+        .unwrap();
+    let iso_utc = |(date_style, time_zone, _): &(String, String, i32)| {
+        (date_style.clone(), time_zone.clone()) == ("ISO, MDY".to_owned(), "UTC".to_owned())
+    };
+
+    for reset_always in ["0", "1"] {
+        let (_pooler, pooled) = transaction_pooler(&container, reset_always).await;
+        let mut first = open_when_ready(&pooled).await;
+        let mut second = open_when_ready(&pooled).await;
+        let on_first = settings_and_link(&mut first).await;
+        let on_second = settings_and_link(&mut second).await;
+        let (held, on_fresh_link) = tokio::join!(
+            first.query_one("SELECT pg_backend_pid() FROM pg_sleep(1)", &[]),
+            async {
+                sleep(Duration::from_millis(300)).await;
+                settings_and_link(&mut second).await
+            },
+        );
+        let held: i32 = get(&held.unwrap(), 0).unwrap();
+
+        assert_eq!(on_first.2, on_second.2, "both sessions began on one link");
+        assert_eq!(held, on_first.2, "the first session held that link");
+        assert_ne!(on_fresh_link.2, held, "the second session moved to another");
+        for read in [&on_first, &on_second, &on_fresh_link] {
+            assert!(iso_utc(read), "reset_always = {reset_always}: {read:?}");
+        }
+    }
 }

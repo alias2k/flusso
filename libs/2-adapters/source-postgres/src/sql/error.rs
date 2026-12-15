@@ -12,6 +12,7 @@ use std::time::Duration;
 use tokio_postgres::error::{DbError, SqlState};
 
 use super::connection::Ending;
+use super::statements::{self, Stale};
 use crate::source_health::FromSilence;
 
 /// A SQL operation on the source failed.
@@ -77,12 +78,23 @@ impl SqlError {
             _ => None,
         }
     }
+
+    /// Why the cached statement this error refused went stale; `None` when it
+    /// says no such thing.
+    pub(crate) fn stale(&self) -> Option<Stale> {
+        statements::stale(self)
+    }
 }
 
 impl ServerError {
     /// The SQLSTATE.
     pub(crate) fn code(&self) -> &SqlState {
         &self.code
+    }
+
+    /// Postgres's message, without its detail and hint.
+    pub(crate) fn message(&self) -> &str {
+        &self.message
     }
 
     /// The source routine that raised it, which tells two errors of one code

@@ -82,10 +82,10 @@ TLS.
   connection URL read by flusso, sockets with TCP keepalive and
   `TCP_USER_TIMEOUT`, TLS for every `sslmode`, the session settings, a
   per-connection statement cache, one error type, and a pool that tests a
-  connection as it lends it and as it comes back. The heartbeat and the
-  replication-stream check run on it.
-- `sql_pool.rs` — the sqlx pools the document builder and the capture side
-  still query through.
+  connection as it lends it and as it comes back. The heartbeat, the
+  replication-stream check and the document builder run on it.
+- `sql_pool.rs` — the sqlx pools of the capture side, until the capture moves
+  onto `sql/`.
 - `document/` — document assembly. Resolves a changed row back to the document
   keys it affects (reverse resolution per join kind), generates one server-side
   SQL query per document (nested relations assembled with `json_build_object` /

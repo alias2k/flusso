@@ -2,24 +2,26 @@
 //! decision.
 //!
 //! One resolved connection URL drives two kinds of connections — the
-//! logical-replication stream (`pgwire-replication`) and the SQL pools
-//! (`sqlx`) — and both must agree on TLS. The effective settings come from two
+//! logical-replication stream (`pgwire-replication`) and the SQL connections
+//! (the `sql` layer and, until the capture moves onto it, the capture's sqlx
+//! pools) — and both must agree on TLS. The effective settings come from two
 //! places, merged here in one spot:
 //!
 //! - the URL's own libpq-style query parameters — `sslmode`, `sslrootcert`,
-//!   `sslcert`, `sslkey` (what sqlx reads natively);
+//!   `sslcert`, `sslkey` (what every SQL connection reads from the URL);
 //! - the deployment's declared [`Tls`] (the flat `ssl_*` keys in
 //!   `flusso.toml`), which **override** the URL's parameters.
 //!
 //! When neither side specifies a mode, the default is `prefer` — try TLS,
-//! fall back to plaintext — matching libpq's and sqlx's own default, so the
-//! replication stream never silently diverges from the query connections.
-//! `sslmode=allow` (which the replication stack doesn't model) is treated as
-//! `prefer`. The SNI hostname override is config-only and applies to the
-//! replication stream only — sqlx has no such knob.
+//! fall back to plaintext — matching libpq's and the SQL connections' own
+//! default, so the replication stream never silently diverges from the query
+//! connections. `sslmode=allow` (which the replication stack doesn't model) is
+//! treated as `prefer`. The SNI hostname override is config-only and applies
+//! to the replication stream only — the SQL connections take no such key.
 //!
 //! [`replication_config`] builds the stream side; [`sql_connection_url`]
-//! projects the same decision back onto the URL handed to every sqlx pool.
+//! projects the same decision back onto the URL handed to every SQL
+//! connection.
 //!
 //! ```rust
 //! use source_postgres::{Tls, replication_config};
@@ -73,12 +75,13 @@ pub fn replication_config(
     )
 }
 
-/// The connection URL to hand to the SQL pools (sqlx): the deployment's
-/// config-declared TLS settings written onto the query string as the libpq
-/// parameters sqlx reads (`sslmode`, `sslrootcert`, `sslcert`, `sslkey`),
-/// overriding any the URL already carries. With no config key set the URL is
-/// returned unchanged — its own parameters (or sqlx's `prefer` default)
-/// already say everything. The SNI override is not representable here; it
+/// The connection URL to hand to every SQL connection (the `sql` layer and,
+/// until the capture moves onto it, the capture's sqlx pools): the
+/// deployment's config-declared TLS settings written onto the query string as
+/// the libpq parameters both read (`sslmode`, `sslrootcert`, `sslcert`,
+/// `sslkey`), overriding any the URL already carries. With no config key set
+/// the URL is returned unchanged — its own parameters (or the `prefer`
+/// default) already say everything. The SNI override is not representable here; it
 /// applies to the replication stream only.
 pub fn sql_connection_url(connection_url: &str, tls: &Tls) -> Result<String, SourceError> {
     let overrides: Vec<(&str, String)> = [

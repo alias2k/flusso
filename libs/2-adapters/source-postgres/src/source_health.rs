@@ -71,6 +71,11 @@ pub(crate) trait FromSilence {
 
 /// Something holding SQL connections that a silence must close.
 pub(crate) trait CutOnSilence: Send + Sync + fmt::Debug {
+    /// Mark every connection held as about to be cut, closing none: a query
+    /// that ends on the silence before [`cut`](Self::cut) runs then discards
+    /// its connection with no cancel request.
+    fn condemn(&self);
+
     /// Close every connection held, lent or idle.
     fn cut(&self);
 }
@@ -249,10 +254,9 @@ impl SourceHealth {
         }
         // Parsed here, so a URL flusso cannot read fails the caller, not the task.
         let spec = ConnectSpec::parse(connection_url)?;
-        refuse_mixed_environment(&spec.ignored_environment(
-            |name| std::env::var(name).ok(),
-            sql::default_password_file(),
-        ))?;
+        let var = |name: &str| std::env::var(name).ok();
+        refuse_mixed_environment(&spec.ignored_environment(var, sql::default_password_file()))?;
+        refuse_environment_options(var)?;
         let shared = Arc::downgrade(&self.0);
         let on_pulse = move |pulse| {
             if let Some(shared) = shared.upgrade() {
@@ -313,15 +317,21 @@ impl Shared {
         if pulse != Pulse::Silent {
             return;
         }
-        // HAZARD: the silence counter moves before any connection is cut, so
-        // every attended query sees the silence by the time its connection
-        // reports "connection closed".
-        self.silences.send_modify(|count| *count += 1);
         let holders: Vec<_> = {
             let mut cut = self.lock_cut();
             cut.retain(|holder| holder.strong_count() > 0);
             cut.iter().filter_map(Weak::upgrade).collect()
         };
+        // HAZARD: condemn, then move the silence counter, then cut. A query
+        // woken by the counter drops its connection at once, on another
+        // worker: condemned first, that connection is discarded instead of
+        // sending a cancel to the silent server. Cut last, every attended
+        // query sees the silence by the time its connection reports
+        // "connection closed".
+        for holder in &holders {
+            holder.condemn();
+        }
+        self.silences.send_modify(|count| *count += 1);
         for holder in holders {
             holder.cut();
         }
@@ -332,9 +342,10 @@ impl Shared {
     }
 }
 
-/// Refuses an environment that sends the heartbeat and the walsender check
-/// elsewhere than the sqlx pools, which still read these variables: one
-/// refused a login, or on another server, would judge nothing.
+/// Refuses an environment that sends the heartbeat, the walsender check and
+/// the document builder elsewhere than the capture's sqlx pools, which still
+/// read these variables: one refused a login, or on another server, would
+/// judge nothing. `PGOPTIONS` is [`refuse_environment_options`]'s.
 // TODO(#614): delete with the last sqlx pool on the SQL side, which reads these; the warning
 // `ConnectSpec::parse` logs stays, reworded to cover every SQL connection.
 fn refuse_mixed_environment(ignored: &[Ignored]) -> Result<()> {
@@ -350,8 +361,8 @@ fn refuse_mixed_environment(ignored: &[Ignored]) -> Result<()> {
         "PGSSLCERT",
         "PGSSLKEY",
     ];
-    const DIFFERENTLY: &str = "flusso's heartbeat and replication-stream check would connect \
-                               differently from its other SQL connections";
+    const DIFFERENTLY: &str = "flusso's heartbeat, replication-stream check and document builder \
+                               would connect differently from the capture's SQL connections";
     let refused = ignored
         .iter()
         .find(|ignored| ignored.found == Found::Exists || ELSEWHERE.contains(&ignored.variable));
@@ -373,6 +384,23 @@ fn refuse_mixed_environment(ignored: &[Ignored]) -> Result<()> {
              {DIFFERENTLY}. Put the password in the URL, or move {variable}"
         ),
     }))
+}
+
+/// Refuses a set `PGOPTIONS`, whether or not the connection URL has `options`:
+/// the capture's sqlx pools add the URL's `options` to it rather than replace
+/// it, so their sessions would run other settings than the builder's.
+// TODO(#614): delete with `refuse_mixed_environment`.
+fn refuse_environment_options(var: impl Fn(&str) -> Option<String>) -> Result<()> {
+    if !var("PGOPTIONS").is_some_and(|value| !value.is_empty()) {
+        return Ok(());
+    }
+    Err(SourceError::Setup(
+        "PGOPTIONS is set: the capture's SQL connections add it to the connection URL's \
+         `options`, while flusso's heartbeat, replication-stream check and document builder \
+         read the URL alone, so their sessions would run with other settings. Unset PGOPTIONS \
+         and put the settings in the URL's `options`"
+            .to_owned(),
+    ))
 }
 
 /// A query's entry in [`Shared::running`], removed when the query ends or is

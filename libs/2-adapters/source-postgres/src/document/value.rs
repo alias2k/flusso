@@ -20,8 +20,8 @@ use serde::de::{self, DeserializeSeed, Deserializer, Error as _, MapAccess, SeqA
 use serde_json::value::RawValue;
 use source::SourceError;
 use source::document::BuildFailure;
-use sqlx::postgres::{PgRow, PgValueFormat};
-use sqlx::{Column as _, Row, TypeInfo, ValueRef as _};
+use tokio_postgres::Row;
+use tokio_postgres::types::{Kind, Type};
 use uuid::Uuid;
 
 use super::query::UNDECODABLE;
@@ -39,9 +39,9 @@ mod private_keys;
 /// from its text alone. Postgres refuses to run a prepared statement whose
 /// result type changed under it ("cached plan must not change result type"),
 /// and PgBouncer in transaction mode keeps one per text for every client, past
-/// sqlx's own second try: without the cast, a key column that changed type
-/// (`int` → `bigint`) would fail every lookup through it, with the same text
-/// after.
+/// the connection's own second try: without the cast, a key column that
+/// changed type (`int` → `bigint`) would fail every lookup through it, with
+/// the same text after.
 pub(crate) fn key_select(expr: &str, alias: &str, key_type: &str, base_name: &str) -> String {
     format!(
         "{} AS \"{alias}\", {expr}::{key_type} AS \"{alias}{TYPED}\"",
@@ -56,30 +56,48 @@ const TYPED: &str = ":typed";
 /// change carries for it.
 /// [`GenericValue::Null`] for a null, a missing column, or a type that can't
 /// be a key (warned).
-pub(crate) fn decode_key(row: &PgRow, alias: &str) -> GenericValue {
+pub(crate) fn decode_key(row: &Row, alias: &str) -> GenericValue {
     let typed = format!("{alias}{TYPED}");
-    let Some(column) = row.columns().iter().find(|column| column.name() == typed) else {
+    let Some(at) = crate::sql::position(row, &typed) else {
         return GenericValue::Null;
     };
-    if row
-        .try_get_raw(column.ordinal())
-        .map_or(true, |raw| raw.is_null())
-    {
+    let Ok((value, ty)) = crate::sql::raw(row, at) else {
+        return GenericValue::Null;
+    };
+    if value.bytes.is_none() {
         return GenericValue::Null;
     }
-    let info = column.type_info();
-    let oid = info.oid().map_or(0, |oid| oid.0);
-    if !crate::text_value::is_key_type(oid, info.name()) {
-        tracing::warn!(column = %alias, r#type = %info.name(), "unsupported key type; treating as null");
-        return GenericValue::Null;
-    }
-    match row.try_get::<String, _>(alias) {
-        Ok(text) => crate::text_value::read_back(&text, oid),
+    let text = match crate::sql::get::<Option<String>>(row, alias) {
+        Ok(text) => text,
         Err(error) => {
             tracing::warn!(column = %alias, %error, "could not read a key; treating as null");
-            GenericValue::Null
+            return GenericValue::Null;
         }
+    };
+    key_from(text, ty, alias)
+}
+
+/// A key read back: its `text`, parsed by the type the row description names
+/// it by, a domain by its base type.
+fn key_from(text: Option<String>, ty: &Type, alias: &str) -> GenericValue {
+    let base = base_type(ty);
+    if !crate::text_value::is_key_type(base.oid(), base.name()) {
+        tracing::warn!(column = %alias, r#type = %base.name(), "unsupported key type; treating as null");
+        return GenericValue::Null;
     }
+    text.map_or(GenericValue::Null, |text| {
+        crate::text_value::read_back(&text, base.oid())
+    })
+}
+
+/// `ty` through every domain. Postgres's row description already names a
+/// domain by its base type; this holds for any server or pooler that does not.
+fn base_type(ty: &Type) -> &Type {
+    let mut base = ty;
+    while let Kind::Domain(inner) = base.kind() {
+        base = inner;
+    }
+    base
 }
 
 /// The base types (`pg_type.typname`) a key may have: the ones
@@ -310,18 +328,16 @@ pub(crate) fn bench_reader(fields: Vec<Field>) -> impl Fn(&[u8]) -> Option<Gener
 /// one a row that holds no document, which is the query's doing. `None` is a
 /// JSON `null`: the query found that a column type it was written for changed.
 pub(crate) fn read_document(
-    row: &PgRow,
+    row: &Row,
     fields: &[Field],
     plan: &DocumentPlan,
 ) -> source::Result<Option<Result<GenericValue, BuildFailure>>> {
-    let raw = row.try_get_raw("document").map_err(super::query_err)?;
-    let mut json = raw
-        .as_bytes()
-        .map_err(|error| SourceError::Query(format!("reading a document: {error}")))?;
-    // A `jsonb` in the binary format leads with its format version.
-    if raw.type_info().name() == "JSONB" && raw.format() == PgValueFormat::Binary {
-        json = json.get(1..).unwrap_or_default();
-    }
+    let at = crate::sql::position(row, "document").ok_or_else(|| {
+        SourceError::Query("reading a document: the query returned no document column".into())
+    })?;
+    let (value, ty) = crate::sql::raw(row, at).map_err(super::query_err)?;
+    let json = document_text(value.bytes, ty)
+        .ok_or_else(|| SourceError::Query("reading a document: the query returned NULL".into()))?;
     if json == b"null" {
         return Ok(None);
     }
@@ -330,6 +346,16 @@ pub(crate) fn read_document(
         Err(DocumentError::Failed(failure)) => Ok(Some(Err(failure))),
         Err(DocumentError::Malformed(malformed)) => malformed.failure().map(|f| Some(Err(f))),
     }
+}
+
+/// The JSON text of a `document` value: a `jsonb` without the format version
+/// byte its binary form leads with, a `json` as it is. `None` for SQL `NULL`.
+fn document_text<'a>(bytes: Option<&'a [u8]>, ty: &Type) -> Option<&'a [u8]> {
+    let bytes = bytes?;
+    if *ty == Type::JSONB {
+        return Some(bytes.get(1..).unwrap_or_default());
+    }
+    Some(bytes)
 }
 
 /// Where a value sits in the document: rendered only for a failure, and

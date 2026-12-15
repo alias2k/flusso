@@ -724,9 +724,9 @@ async fn key_relations(
             super::quote_ident(relation.namespace.as_ref()),
             super::quote_ident(relation.table.as_ref())
         );
-        relation.partitioned = Some(crate::document::is_partitioned(catalog, &qualified).await?);
+        relation.partitioned = Some(relation_is_partitioned(catalog, &qualified).await?);
         retype_domains(catalog, &mut relation.columns).await?;
-        relation.primary_key = crate::document::primary_key_column_names(catalog, qualified)
+        relation.primary_key = relation_primary_key(catalog, qualified)
             .await?
             .into_iter()
             .map(|name| {
@@ -738,6 +738,36 @@ async fn key_relations(
         record_untraceable(state, oid);
     }
     Ok(())
+}
+
+/// The primary-key column names of the table `qualified` names, read by
+/// [`PRIMARY_KEY_SQL`](crate::document::PRIMARY_KEY_SQL).
+// TODO(#614): read through `crate::document::primary_key_column_names` once
+// the capture's catalog pool moves onto the `sql` layer.
+async fn relation_primary_key(catalog: &SqlPool, qualified: String) -> Result<Vec<String>> {
+    catalog
+        .run(Purpose::CATALOG, |pool| {
+            sqlx::query_scalar(crate::document::PRIMARY_KEY_SQL)
+                .bind(qualified)
+                .fetch_all(pool)
+        })
+        .await
+        .map_err(|e| SourceError::Query(e.to_string()))
+}
+
+/// Whether the table `qualified` names is partitioned, read by
+/// [`IS_PARTITIONED_SQL`](crate::document::IS_PARTITIONED_SQL).
+// TODO(#614): read through `crate::document::is_partitioned` once the
+// capture's catalog pool moves onto the `sql` layer.
+async fn relation_is_partitioned(catalog: &SqlPool, qualified: &str) -> Result<bool> {
+    catalog
+        .run(Purpose::CATALOG, |pool| {
+            sqlx::query_scalar(crate::document::IS_PARTITIONED_SQL)
+                .bind(qualified)
+                .fetch_one(pool)
+        })
+        .await
+        .map_err(|e| SourceError::Query(e.to_string()))
 }
 
 /// Replace each domain column's type OID with its base type's, through nested

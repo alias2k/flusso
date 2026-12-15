@@ -131,6 +131,7 @@ url = { version = "2.*" }
 # feature), negotiates TLS through `tokio-rustls`, and pools with `deadpool`.
 tokio-postgres = { version = "0.7.19", default-features = false }
 deadpool = { version = "0.13.1", default-features = false }
+bytes = { version = "1" }
 socket2 = { version = "0.6" }
 tokio-rustls = { version = "0.26.6", default-features = false }
 sqlx = { version = "0.9.*", default-features = false, features = [

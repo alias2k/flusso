@@ -549,6 +549,15 @@ impl Connection {
         self.driving.0.as_ref().map(JoinHandle::abort_handle)
     }
 
+    /// Whether its pool announced or ran a cut of every connection after it
+    /// registered: its task is aborted or about to be, so it must not be
+    /// returned or cancelled.
+    pub(super) fn was_cut(&self) -> bool {
+        self.registration
+            .as_ref()
+            .is_some_and(Registration::was_cut)
+    }
+
     /// Keep `registration` until this connection drops.
     pub(super) fn register(&mut self, registration: Registration) {
         self.registration = Some(registration);

@@ -368,6 +368,8 @@ async fn a_url_flusso_cannot_read_fails_the_caller() {
 struct Counting(AtomicU64);
 
 impl CutOnSilence for Counting {
+    fn condemn(&self) {}
+
     fn cut(&self) {
         self.0.fetch_add(1, Ordering::Relaxed);
     }
@@ -488,6 +490,41 @@ fn the_mixed_environment_is_refused_while_sqlx_reads_it() {
     };
     assert!(refuse_mixed_environment(&[application]).is_ok());
     assert!(refuse_mixed_environment(&[]).is_ok());
+}
+
+#[test]
+fn options_from_the_environment_are_refused_even_beside_options_in_the_url() {
+    let with_options =
+        ConnectSpec::parse("postgres://h/d?options=-c%20statement_timeout%3D0").unwrap();
+    let environment = |name: &str| (name == "PGOPTIONS").then(|| "-c search_path=app".to_owned());
+
+    let ignored = with_options.ignored_environment(environment, None);
+    let error = refuse_environment_options(environment)
+        .unwrap_err()
+        .to_string();
+
+    assert!(refuse_mixed_environment(&ignored).is_ok(), "{ignored:?}");
+    assert!(
+        error.contains("PGOPTIONS is set")
+            && error.contains("document builder")
+            && error.contains("Unset PGOPTIONS"),
+        "{error}"
+    );
+}
+
+#[test]
+fn options_left_out_of_the_url_are_refused_by_the_options_check_alone() {
+    let options = Ignored {
+        variable: "PGOPTIONS",
+        url_key: "options",
+        found: Found::Set,
+    };
+
+    let mixed = refuse_mixed_environment(&[options]);
+    let unset = refuse_environment_options(|_| None);
+    let empty = refuse_environment_options(|_| Some(String::new()));
+
+    assert!(mixed.is_ok() && unset.is_ok() && empty.is_ok());
 }
 
 #[test]

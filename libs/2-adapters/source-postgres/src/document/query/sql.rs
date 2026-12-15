@@ -8,6 +8,7 @@ use kernel::{
     AggregateOp, BinaryOp, ColumnName, DatabaseSchema, Direction, Expression, GenericValue, Geo,
     OrderBy, TableName, Transform,
 };
+use tokio_postgres::types::Type;
 
 /// Wrap a per-row `object` over a filtered/ordered/limited `inner` subquery in a
 /// `json_agg`, aliasing the derived rows as `derived` (which `object` and its
@@ -159,35 +160,65 @@ fn sql_string(text: &str) -> String {
 /// text (a value its type's parser can't represent, like `infinity`), so the
 /// database parses it as it rendered it.
 ///
-/// The bound type is spelled out because sqlx caches a prepared statement by
-/// its text with the parameter types of its first use, on each pooled
-/// connection: an `int4` bound where an `int8` was prepared (a key decoded
-/// before and after its column changed type) would be sent in the wrong
-/// binary format. Postgres casts from the bound type either way, so the
-/// spelling changes nothing else. `None` for a value that can't be bound.
+/// The bound type is spelled out so a statement's text names every
+/// parameter's type: the connection keys its prepared statements by text and
+/// declared types, PgBouncer and `pg_stat_statements` by text alone, and a
+/// text bound with another type than it was prepared with would read its
+/// value in the wrong binary format. Postgres casts from the bound type
+/// either way, so the spelling changes nothing else. `None` for a value that
+/// can't be bound.
 pub(super) fn key_cast(value: &GenericValue, key_type: &str) -> Option<String> {
-    bound_type(value).map(|bound| format!("::{bound}::{key_type}"))
+    bound_type(value).map(|bound| format!("::{}::{key_type}", bound.name()))
 }
 
-/// The SQL type a value is bound as; `None` for one that can't be bound.
-pub(super) fn bound_type(value: &GenericValue) -> Option<&'static str> {
+/// The SQL type a value is bound as, declared with that type and spelled by
+/// its [`name`](Type::name) in a statement's text; `None` for one that can't
+/// be bound.
+pub(super) fn bound_type(value: &GenericValue) -> Option<Type> {
     Some(match value {
-        GenericValue::Bool(_) => "bool",
-        GenericValue::SmallInt(_) => "int2",
-        GenericValue::Int(_) => "int4",
-        GenericValue::BigInt(_) => "int8",
-        GenericValue::Float(_) => "float4",
-        GenericValue::Double(_) => "float8",
-        GenericValue::Decimal(_) => "numeric",
-        GenericValue::String(_) | GenericValue::BigDecimal(_) => "text",
-        GenericValue::Uuid(_) => "uuid",
-        GenericValue::Date(_) => "date",
-        GenericValue::Time(_) => "time",
-        GenericValue::Timestamp(_) => "timestamp",
-        GenericValue::TimestampTz(_) => "timestamptz",
-        GenericValue::Bytes(_) => "bytea",
+        GenericValue::Bool(_) => Type::BOOL,
+        GenericValue::SmallInt(_) => Type::INT2,
+        GenericValue::Int(_) => Type::INT4,
+        GenericValue::BigInt(_) => Type::INT8,
+        GenericValue::Float(_) => Type::FLOAT4,
+        GenericValue::Double(_) => Type::FLOAT8,
+        GenericValue::Decimal(_) => Type::NUMERIC,
+        GenericValue::String(_) | GenericValue::BigDecimal(_) => Type::TEXT,
+        GenericValue::Uuid(_) => Type::UUID,
+        GenericValue::Date(_) => Type::DATE,
+        GenericValue::Time(_) => Type::TIME,
+        GenericValue::Timestamp(_) => Type::TIMESTAMP,
+        GenericValue::TimestampTz(_) => Type::TIMESTAMPTZ,
+        GenericValue::Bytes(_) => Type::BYTEA,
         GenericValue::Null | GenericValue::Array(_) | GenericValue::Map(_) => return None,
     })
+}
+
+/// Each type [`bound_type`] names, with the type of an array of it.
+const ARRAYS: [(Type, Type); 14] = [
+    (Type::BOOL, Type::BOOL_ARRAY),
+    (Type::INT2, Type::INT2_ARRAY),
+    (Type::INT4, Type::INT4_ARRAY),
+    (Type::INT8, Type::INT8_ARRAY),
+    (Type::FLOAT4, Type::FLOAT4_ARRAY),
+    (Type::FLOAT8, Type::FLOAT8_ARRAY),
+    (Type::NUMERIC, Type::NUMERIC_ARRAY),
+    (Type::TEXT, Type::TEXT_ARRAY),
+    (Type::UUID, Type::UUID_ARRAY),
+    (Type::DATE, Type::DATE_ARRAY),
+    (Type::TIME, Type::TIME_ARRAY),
+    (Type::TIMESTAMP, Type::TIMESTAMP_ARRAY),
+    (Type::TIMESTAMPTZ, Type::TIMESTAMPTZ_ARRAY),
+    (Type::BYTEA, Type::BYTEA_ARRAY),
+];
+
+/// The array of `element`, one of the types [`bound_type`] names;
+/// [`Type::UNKNOWN`] for any other, which no parameter is declared as.
+pub(super) fn array_of(element: &Type) -> Type {
+    ARRAYS
+        .iter()
+        .find(|(scalar, _)| scalar == element)
+        .map_or(Type::UNKNOWN, |(_, array)| array.clone())
 }
 
 pub(super) fn qident(ident: &str) -> String {

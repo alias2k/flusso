@@ -94,3 +94,17 @@ fn a_silence_reads_as_before() {
         "no answer within 5s"
     );
 }
+
+#[test]
+fn a_server_errors_message_leaves_out_its_detail_and_hint() {
+    assert_eq!(refused().message(), "division by zero");
+}
+
+#[test]
+fn a_stale_statement_is_told_by_the_error_itself() {
+    let changed = ServerError::new(SqlState::FEATURE_NOT_SUPPORTED, "refused")
+        .with_routine("RevalidateCachedQuery");
+
+    assert_eq!(SqlError::Server(changed).stale(), Some(Stale::ResultType));
+    assert_eq!(SqlError::Server(refused()).stale(), None);
+}

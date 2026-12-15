@@ -12,9 +12,13 @@
 //!   query was abandoned is dropped, and the server asked to cancel its query.
 //! - Every query goes through [`SourceHealth::attend`], and a silence the
 //!   heartbeat finds closes every connection the pool holds, lent or idle.
+//! - A connection the server refuses for a moment (a refused socket, too many
+//!   clients, a server starting up) is opened again with a growing pause
+//!   until the lend's wait ends.
 
 use std::collections::HashMap;
 use std::fmt;
+use std::io;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
@@ -29,6 +33,7 @@ use tokio::runtime::Handle;
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::{Instant, timeout};
 use tokio_postgres::Row;
+use tokio_postgres::error::SqlState;
 
 use super::TEST_WITHIN;
 use super::connection::{Connection, Lending, Returned, expired, on_lend, on_return};
@@ -58,6 +63,16 @@ pub(super) const MAX_LIFETIME: Duration = Duration::from_secs(30 * 60);
 
 /// How often idle connections past either limit are closed.
 const REAP_EVERY: Duration = Duration::from_secs(60);
+
+/// The first pause before a refused connection is opened again. A server
+/// finishing its startup accepts within milliseconds, so a short first pause
+/// reaches it at once; each pause doubles, up to a fifth of the lend's time
+/// left when it began, so a server down for longer is not hammered.
+const FIRST_RETRY_AFTER: Duration = Duration::from_millis(10);
+
+/// Where [`Pool::unconnected`] points: port 1 refuses every connection.
+#[cfg(any(test, feature = "bench"))]
+const NOWHERE: &str = "postgres://flusso@127.0.0.1:1/flusso?sslmode=disable";
 
 /// A pool of SQL connections to the source. Cheap to clone. Every query goes
 /// through [`SourceHealth::attend`], and a silence cuts every connection it
@@ -121,13 +136,6 @@ impl Pool {
     ///
     /// `SourceError::Setup` for a URL that cannot be read,
     /// `SourceError::Connection` when the first connection fails.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the capture's admin pool connects eagerly once it moves onto this layer"
-        )
-    )]
     pub(crate) async fn connect(
         connection_url: &str,
         options: PoolOptions,
@@ -182,6 +190,45 @@ impl Pool {
         Ok(Self { shared })
     }
 
+    /// A pool that never connects (port 1 refuses), with no heartbeat and no
+    /// reaper: an offline builder's, for the benches and unit tests.
+    #[cfg(any(test, feature = "bench"))]
+    #[expect(
+        clippy::expect_used,
+        reason = "a constant URL and a builder given its runtime cannot fail"
+    )]
+    pub(crate) fn unconnected(options: PoolOptions) -> Self {
+        Self::unwatched(NOWHERE, options).expect("the offline URL parses")
+    }
+
+    /// A pool on `connection_url` with no heartbeat and no reaper, so only
+    /// its lends open connections.
+    #[cfg(any(test, feature = "bench"))]
+    fn unwatched(connection_url: &str, options: PoolOptions) -> Result<Self, SourceError> {
+        let spec = Arc::new(ConnectSpec::parse(connection_url)?);
+        let manager = Manager {
+            spec,
+            session: options.session,
+            sockets: Arc::default(),
+        };
+        let pool = managed::Pool::builder(manager)
+            .max_size(options.max_size)
+            .wait_timeout(Some(options.wait))
+            .create_timeout(Some(CREATE_WITHIN))
+            .recycle_timeout(Some(TEST_WITHIN))
+            .runtime(deadpool::Runtime::Tokio1)
+            .build()
+            .map_err(|error| SourceError::Setup(format!("building the SQL pool: {error}")))?;
+        Ok(Self {
+            shared: Arc::new(Shared {
+                pool,
+                health: SourceHealth::default(),
+                wait: options.wait,
+                _reaper: None,
+            }),
+        })
+    }
+
     /// The health every pool of this source shares.
     pub(crate) fn health(&self) -> &SourceHealth {
         &self.shared.health
@@ -193,13 +240,6 @@ impl Pool {
     ///
     /// What the lend, the server or the connection answered;
     /// `SqlError::WentSilent` once the connections are found silent.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the document builder queries this way once it moves onto this layer"
-        )
-    )]
     pub(crate) async fn query(
         &self,
         purpose: Purpose,
@@ -215,13 +255,6 @@ impl Pool {
     /// # Errors
     ///
     /// As [`query`](Self::query).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the document builder queries this way once it moves onto this layer"
-        )
-    )]
     pub(crate) async fn query_first(
         &self,
         purpose: Purpose,
@@ -274,13 +307,6 @@ impl Pool {
     /// # Errors
     ///
     /// As [`Connection::batch_execute`]; as [`query`](Self::query).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the capture's provisioning writes this way once it moves onto this layer"
-        )
-    )]
     pub(crate) async fn batch_execute(&self, purpose: Purpose, sql: &str) -> Result<(), SqlError> {
         self.attend(purpose, async |lent| lent.batch_execute(sql).await)
             .await
@@ -328,21 +354,28 @@ impl Pool {
     /// One connection, the whole lend bounded by the pool's wait: deadpool's
     /// own wait covers only the free slot, not the tests and the new
     /// connection after it. Time that ran out while a connection was being
-    /// opened is `SqlError::ConnectTimedOut`, so a server that never answers
-    /// is not reported as a full pool.
+    /// opened is the last refusal a retry was paused on, else
+    /// `SqlError::ConnectTimedOut`, so a server that never answers is not
+    /// reported as a full pool and one that keeps refusing is reported by
+    /// what it answered.
     pub(super) async fn lend(&self) -> Result<Lent, SqlError> {
         let started = Instant::now();
-        let opening = Arc::new(OnceLock::new());
-        let got = OPENING.scope(Arc::clone(&opening), self.shared.pool.get());
+        let clock = Arc::new(LendClock {
+            deadline: started + self.shared.wait,
+            opening: OnceLock::new(),
+            refused: Mutex::new(None),
+        });
+        let got = LEND.scope(Arc::clone(&clock), self.shared.pool.get());
         match timeout(self.shared.wait, got).await {
-            Err(_) => Err(match opening.get() {
-                Some(since) => SqlError::ConnectTimedOut {
+            Err(_) => Err(match (clock.take_refusal(), clock.opening.get()) {
+                (Some(refused), _) => refused,
+                (None, Some(since)) => SqlError::ConnectTimedOut {
                     within: self
                         .shared
                         .wait
                         .saturating_sub(since.duration_since(started)),
                 },
-                None => SqlError::PoolTimedOut {
+                (None, None) => SqlError::PoolTimedOut {
                     waited: self.shared.wait,
                 },
             }),
@@ -359,9 +392,34 @@ impl Pool {
 }
 
 tokio::task_local! {
-    /// When the lend running in this task began opening a connection: deadpool
-    /// calls [`Manager::create`] inside the lend's own future.
-    static OPENING: Arc<OnceLock<Instant>>;
+    /// The lend running in this task: deadpool calls [`Manager::create`] inside
+    /// the lend's own future.
+    static LEND: Arc<LendClock>;
+}
+
+/// When a lend must be done, when it began opening a connection, and the
+/// refusal its last retry was paused on.
+#[derive(Debug)]
+struct LendClock {
+    deadline: Instant,
+    opening: OnceLock<Instant>,
+    /// The error [`Manager::open_until`] is retrying after: a last attempt
+    /// that started just before the deadline is cut by the lend's timeout,
+    /// which then reports this instead of the bare timeout.
+    refused: Mutex<Option<SqlError>>,
+}
+
+impl LendClock {
+    fn refuse(&self, error: SqlError) {
+        *self.refused.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
+    }
+
+    fn take_refusal(&self) -> Option<SqlError> {
+        self.refused
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
 }
 
 fn from_pool(error: PoolError<SqlError>, waited: Duration) -> SqlError {
@@ -381,6 +439,10 @@ fn from_pool(error: PoolError<SqlError>, waited: Duration) -> SqlError {
 }
 
 impl CutOnSilence for Shared {
+    fn condemn(&self) {
+        self.pool.manager().sockets.condemn();
+    }
+
     fn cut(&self) {
         let removed = self.pool.retain(|_, _| false).removed;
         let idle = removed.len();
@@ -450,7 +512,12 @@ impl Drop for Lent {
         let Some(object) = self.object.take() else {
             return;
         };
-        match on_return(&object.freshness()) {
+        let returned = if object.was_cut() {
+            Returned::Discard("cut after a silence")
+        } else {
+            on_return(&object.freshness())
+        };
+        match returned {
             Returned::Discard(reason) => {
                 tracing::debug!(
                     pid = object.backend_pid(),
@@ -504,12 +571,16 @@ impl managed::Manager for Manager {
     type Error = SqlError;
 
     async fn create(&self) -> Result<Connection, SqlError> {
-        OPENING
-            .try_with(|opening| {
-                opening.get_or_init(Instant::now);
+        let clock = LEND
+            .try_with(|clock| {
+                clock.opening.get_or_init(Instant::now);
+                Arc::clone(clock)
             })
-            .unwrap_or_default();
-        let mut connection = Connection::open(&self.spec, self.session).await?;
+            .ok();
+        let mut connection = match clock {
+            Some(clock) => self.open_until(&clock).await?,
+            None => Connection::open(&self.spec, self.session).await?,
+        };
         if let Some(task) = connection.abort_handle() {
             connection.register(self.sockets.register(task));
         }
@@ -525,26 +596,85 @@ impl managed::Manager for Manager {
     }
 }
 
+impl Manager {
+    /// Open a connection, again after a pause while the server refuses it for
+    /// a moment ([`retryable`]) and the next try would start before
+    /// the lend's deadline. The last error once out of time, so a server that
+    /// stays away is reported by what it answered; each error retried after
+    /// is left on `clock` for a lend whose time runs out mid-attempt.
+    async fn open_until(&self, clock: &LendClock) -> Result<Connection, SqlError> {
+        let deadline = clock.deadline;
+        let longest = deadline.saturating_duration_since(Instant::now()) / 5;
+        let mut pause = FIRST_RETRY_AFTER;
+        loop {
+            let error = match Connection::open(&self.spec, self.session).await {
+                Ok(connection) => {
+                    clock.take_refusal();
+                    return Ok(connection);
+                }
+                Err(error) => error,
+            };
+            if !retryable(&error) || Instant::now() + pause >= deadline {
+                return Err(error);
+            }
+            tracing::debug!(%error, ?pause, "the source refused a connection; trying again");
+            clock.refuse(error);
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(longest);
+        }
+    }
+}
+
+/// Whether a connection failed in a way a server starting up or busy for a
+/// moment fails it: a refused socket, `53300` too many clients, `57P03` not
+/// accepting connections yet, or a session setup cut by a closed connection.
+/// A server refusing a session setting is not: it refuses it every time.
+fn retryable(error: &SqlError) -> bool {
+    match error {
+        SqlError::Connect { source, .. } => source.kind() == io::ErrorKind::ConnectionRefused,
+        SqlError::Server(server) => {
+            [SqlState::TOO_MANY_CONNECTIONS, SqlState::CANNOT_CONNECT_NOW].contains(server.code())
+        }
+        SqlError::Closed { .. } => true,
+        _ => false,
+    }
+}
+
 /// The driving task of every connection a pool opened, so a silence can close
 /// the lent ones.
 #[derive(Debug, Default)]
 struct Sockets {
     next: AtomicU64,
     tasks: Mutex<HashMap<u64, AbortHandle>>,
+    /// How many cuts were announced ([`condemn`](Self::condemn)) or ran
+    /// ([`cut_all`](Self::cut_all)): a connection registered before the last
+    /// one reads as cut.
+    epoch: AtomicU64,
 }
 
 impl Sockets {
     fn register(self: &Arc<Self>, task: AbortHandle) -> Registration {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let epoch = self.epoch.load(Ordering::Acquire);
         self.lock().insert(id, task);
         Registration {
             sockets: Arc::clone(self),
             id,
+            epoch,
         }
     }
 
-    /// Abort every registered task; how many there were.
+    /// Count a cut ahead of [`cut_all`](Self::cut_all): every connection
+    /// registered now reads as cut, though its task still runs.
+    fn condemn(&self) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Abort every registered task; how many there were. It counts a cut too,
+    /// so a connection registered since [`condemn`](Self::condemn) reads as
+    /// cut.
     fn cut_all(&self) -> usize {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
         let tasks = std::mem::take(&mut *self.lock());
         for task in tasks.values() {
             task.abort();
@@ -562,6 +692,16 @@ impl Sockets {
 pub(super) struct Registration {
     sockets: Arc<Sockets>,
     id: u64,
+    /// The cut count when it was registered.
+    epoch: u64,
+}
+
+impl Registration {
+    /// Whether a cut was announced or ran since it registered: its task is
+    /// aborted or about to be, so it must not be returned or cancelled.
+    pub(super) fn was_cut(&self) -> bool {
+        self.sockets.epoch.load(Ordering::Acquire) > self.epoch
+    }
 }
 
 impl Drop for Registration {

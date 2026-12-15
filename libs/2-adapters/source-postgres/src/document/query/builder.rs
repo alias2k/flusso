@@ -16,6 +16,7 @@ use kernel::{
     JoinKind, NullOp, Relation, SoftDelete, TableName, ValueOpFilter, ViaHop,
 };
 use source::{Result, SourceError};
+use tokio_postgres::types::Type;
 
 use super::sql::{
     agg_function, arithmetic, column_value, element_transformed, exact_arithmetic, geo_value,
@@ -587,7 +588,7 @@ impl Builder<'_> {
     pub(super) fn key_array(
         &mut self,
         keys: Vec<GenericValue>,
-        bound: &str,
+        bound: &Type,
         table: &TableName,
         column: &ColumnName,
     ) -> Result<String> {
@@ -599,7 +600,11 @@ impl Builder<'_> {
             })?
             .clone();
         self.params.push(GenericValue::Array(keys));
-        Ok(format!("${}::{bound}[]::{key_type}[]", self.params.len()))
+        Ok(format!(
+            "${}::{}[]::{key_type}[]",
+            self.params.len(),
+            bound.name()
+        ))
     }
 
     /// Positions as one `bigint[]` parameter.

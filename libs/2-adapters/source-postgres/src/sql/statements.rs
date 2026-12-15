@@ -114,14 +114,26 @@ pub(crate) enum Stale {
     Missing,
 }
 
-/// Whether `error` says a cached statement went stale.
+/// The message Postgres raises a [`Stale::ResultType`] with, read where a
+/// server or a proxy sends no routine.
+const RESULT_TYPE_CHANGED: &str = "cached plan must not change result type";
+
+/// Whether `error` says a cached statement went stale. A `0A000` is
+/// [`Stale::ResultType`] when `RevalidateCachedQuery` raised it, or, with no
+/// routine sent, when its message says so: Postgres always names the routine,
+/// a server or proxy speaking its protocol may not.
 pub(crate) fn stale(error: &SqlError) -> Option<Stale> {
     let server = error.server()?;
     if *server.code() == SqlState::INVALID_SQL_STATEMENT_NAME {
         return Some(Stale::Missing);
     }
-    let result_type_changed = *server.code() == SqlState::FEATURE_NOT_SUPPORTED
-        && server.routine() == Some("RevalidateCachedQuery");
+    if *server.code() != SqlState::FEATURE_NOT_SUPPORTED {
+        return None;
+    }
+    let result_type_changed = match server.routine() {
+        Some(routine) => routine == "RevalidateCachedQuery",
+        None => server.message().contains(RESULT_TYPE_CHANGED),
+    };
     result_type_changed.then_some(Stale::ResultType)
 }
 

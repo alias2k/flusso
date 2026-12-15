@@ -39,7 +39,9 @@ tracing.workspace = true
 sqlx.workspace = true
 tokio = { workspace = true, features = ["sync", "macros", "time", "net", "rt", "fs", "io-util"] }
 # No `runtime` feature: flusso opens every socket itself.
-tokio-postgres.workspace = true
+tokio-postgres = { workspace = true, features = ["with-chrono-0_4", "with-uuid-1"] }
+# `BytesMut` in `ToSql::to_sql`'s signature.
+bytes.workspace = true
 deadpool = { workspace = true, features = ["managed", "rt_tokio_1"] }
 # `all`: `TCP_USER_TIMEOUT`.
 socket2 = { workspace = true, features = ["all"] }
@@ -48,7 +50,8 @@ rustls = { workspace = true, features = ["ring", "std", "tls12"] }
 webpki-root-certs.workspace = true
 thiserror.workspace = true
 url.workspace = true
-rust_decimal.workspace = true
+# `db-tokio-postgres`: a `numeric` parameter bound with its scale.
+rust_decimal = { workspace = true, features = ["db-tokio-postgres"] }
 chrono.workspace = true
 uuid.workspace = true
 # `raw_value`: a `decimal` field reads the exact number text Postgres wrote.

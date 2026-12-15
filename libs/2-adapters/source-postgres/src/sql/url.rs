@@ -6,8 +6,8 @@
 //! so a URL could turn keepalive off or reach another server than the
 //! replication stream. No libpq environment variable is read either; the first parse of a
 //! process names the ones that are set and would have mattered. Until the last sqlx pool
-//! goes, only the heartbeat and the replication-stream check connect through this layer:
-//! the document builder and the capture's queries still read those variables.
+//! goes, the heartbeat, the replication-stream check and the document builder connect
+//! through this layer: the capture's queries still read those variables.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -433,8 +433,9 @@ impl ConnectSpec {
         tracing::warn!(
             variables,
             url_keys,
-            "flusso's heartbeat and replication-stream check do not read these libpq variables \
-             (its other SQL connections still do). Put each setting in the connection URL",
+            "flusso's heartbeat, replication-stream check and document builder do not read these \
+             libpq variables (the capture's SQL connections still do). Put each setting in the \
+             connection URL",
         );
     }
 

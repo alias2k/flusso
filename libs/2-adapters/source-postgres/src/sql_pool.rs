@@ -1,5 +1,5 @@
-//! The sqlx pools the document builder and the capture side query the source
-//! through. The heartbeat and the replication-stream check go through the
+//! The sqlx pools the capture side queries the source through. The document
+//! builder, the heartbeat and the replication-stream check go through the
 //! [`sql`](crate::sql) layer instead.
 //!
 //! sqlx pools connect with [`PgConnectOptions`], and two of its habits would
@@ -104,11 +104,6 @@ impl SqlPool {
         }
         self.health.attend(purpose, query(&self.pool)).await
     }
-
-    /// The health every pool of this source shares.
-    pub(crate) fn health(&self) -> &SourceHealth {
-        &self.health
-    }
 }
 
 /// `options`, testing each connection within [`TEST_WITHIN`] as the pool takes
@@ -146,7 +141,7 @@ async fn answers(connection: &mut PgConnection) -> sqlx::Result<()> {
         })
 }
 
-#[cfg(any(test, feature = "bench"))]
+#[cfg(test)]
 impl From<PgPool> for SqlPool {
     fn from(pool: PgPool) -> Self {
         Self {
@@ -169,6 +164,25 @@ pub(crate) fn connect_options(connection_url: &str) -> Result<PgConnectOptions> 
     let address = std::env::var(HOST_ADDRESS_VAR).ok();
     refuse_other_address(&options, connection_url, address.as_deref())?;
     Ok(options)
+}
+
+/// Refuses a `PGHOSTADDR` that sends the capture's sqlx queries elsewhere
+/// than `connection_url`'s host, for a pool that does not read it: the
+/// document builder's. A URL sqlx cannot read is left to that pool to report.
+///
+/// # Errors
+///
+/// `SourceError::Setup` naming the variable, as [`connect_options`] does.
+pub(crate) fn refuse_host_address(connection_url: &str) -> Result<()> {
+    let address = std::env::var(HOST_ADDRESS_VAR).ok();
+    refuse_host_address_in(connection_url, address.as_deref())
+}
+
+fn refuse_host_address_in(connection_url: &str, address: Option<&str>) -> Result<()> {
+    let Ok(options) = PgConnectOptions::from_str(connection_url) else {
+        return Ok(());
+    };
+    refuse_other_address(&options, connection_url, address)
 }
 
 /// Refuses an `address` (the value of `PGHOSTADDR`) that sqlx would connect to
@@ -244,6 +258,18 @@ mod tests {
                 "{refusal}"
             );
         }
+    }
+
+    #[test]
+    fn the_builder_is_refused_an_address_the_capture_would_connect_to_instead() {
+        let refused = refuse_host_address_in("postgres://u@db.internal/d", Some("10.0.0.2"));
+        assert!(
+            refused.is_err_and(|error| error.to_string().contains("PGHOSTADDR is set to 10.0.0.2"))
+        );
+
+        assert!(refuse_host_address_in("postgres://u@10.0.0.2/d", Some("10.0.0.2")).is_ok());
+        assert!(refuse_host_address_in("postgres://u@db.internal/d", None).is_ok());
+        assert!(refuse_host_address_in("not a url", Some("10.0.0.2")).is_ok());
     }
 
     #[test]

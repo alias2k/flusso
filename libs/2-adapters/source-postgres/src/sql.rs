@@ -49,9 +49,10 @@ pub(crate) use connection::{Connection, Ending};
 pub(crate) use error::ServerError;
 pub(crate) use error::SqlError;
 pub(crate) use pool::{Pool, PoolOptions};
-pub(crate) use row::get;
+pub(crate) use row::{Bind, get, position, raw};
 pub(crate) use session::Session;
 pub(crate) use socket::USER_TIMEOUT;
+pub(crate) use statements::Stale;
 pub(crate) use tokio_postgres::types::Type;
 pub(crate) use url::{ConnectSpec, Found, Ignored, default_password_file};
 

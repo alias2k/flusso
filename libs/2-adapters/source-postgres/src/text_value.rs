@@ -19,8 +19,8 @@
 //!   ([`key_text`]), so a transaction-mode pooler can't change it either:
 //!   `bytea` as hex, a float as its exact bits, and everything else through
 //!   its output function, which for dates and times follows the `DateStyle`
-//!   and `TimeZone` sqlx sends at startup (`ISO`, `UTC`; PgBouncer passes
-//!   both in every pool mode).
+//!   and `TimeZone` the builder's session sets (`ISO`, `UTC`; PgBouncer
+//!   replays both in every pool mode).
 //!
 //! A value the parser can't represent (an infinite date, a numeric `NaN`)
 //! stays the text it reads as, on both sides alike, and is bound back as text
@@ -95,55 +95,10 @@ pub(crate) fn is_decoded(type_oid: u32) -> bool {
 /// extension type, whose OID varies) reads back as a key. Every other type
 /// reads as null, and `validate_indexes` refuses it as a root key
 /// (`document::value::KEY_TYPES` lists the same types by name). The name is
-/// the type's `regtype` text, as sqlx gives it: schema-qualified when the
-/// schema is off the search path (`ext.citext`), each part double-quoted when
-/// it needs to be, so `citext` is matched as the last identifier.
+/// the type's `pg_type.typname` as the row description names it, unquoted and
+/// without its schema, so a `citext` is one in any schema.
 pub(crate) fn is_key_type(type_oid: u32, type_name: &str) -> bool {
-    (is_decoded(type_oid) && type_oid != 26)
-        || TEXT.contains(&type_oid)
-        || identifiers(type_name)
-            .is_some_and(|parts| parts.last().is_some_and(|last| last == "citext"))
-}
-
-/// The identifiers of a qualified name as Postgres writes it (`a."b.c"`:
-/// `a`, `b.c`), a quoted one with its `""` read as `"`; `None` for text that
-/// is no such name.
-fn identifiers(name: &str) -> Option<Vec<String>> {
-    let mut parts = Vec::new();
-    let mut chars = name.chars().peekable();
-    loop {
-        let mut part = String::new();
-        if chars.peek() == Some(&'"') {
-            chars.next();
-            loop {
-                match chars.next()? {
-                    '"' if chars.peek() == Some(&'"') => {
-                        chars.next();
-                        part.push('"');
-                    }
-                    '"' => break,
-                    other => part.push(other),
-                }
-            }
-        } else {
-            while let Some(&next) = chars.peek() {
-                if next == '.' || next == '"' {
-                    break;
-                }
-                part.push(next);
-                chars.next();
-            }
-        }
-        if part.is_empty() {
-            return None;
-        }
-        parts.push(part);
-        match chars.next() {
-            None => return Some(parts),
-            Some('.') => {}
-            Some(_) => return None,
-        }
-    }
+    (is_decoded(type_oid) && type_oid != 26) || TEXT.contains(&type_oid) || type_name == "citext"
 }
 
 /// Interpret a Postgres text value by its type OID, as rendered under

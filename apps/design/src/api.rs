@@ -3500,7 +3500,7 @@ fn build_capture(config: &Config) -> Result<WalChangeCapture> {
 }
 
 /// The SQL-side connection URL with the config's declared TLS settings applied
-/// — what every sqlx connection in the designer must use.
+/// — what every SQL connection in the designer must use.
 fn source_sql_url(connection_url: &str, postgres: &PostgresConfig) -> Result<String> {
     sql_connection_url(connection_url, &postgres.tls())
         .context("applying the source TLS settings to the connection URL")

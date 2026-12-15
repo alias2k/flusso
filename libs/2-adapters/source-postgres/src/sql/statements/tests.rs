@@ -81,7 +81,7 @@ fn a_zero_capacity_cache_keeps_nothing() {
 }
 
 #[test]
-fn stale_matches_what_sqlx_retried() {
+fn stale_is_a_lost_statement_or_a_changed_result_type_by_routine_or_message() {
     let server = |code: SqlState, routine: Option<&str>| {
         let error = ServerError::new(code, "refused");
         SqlError::Server(match routine {
@@ -102,6 +102,23 @@ fn stale_matches_what_sqlx_retried() {
             None,
         ),
         (server(SqlState::FEATURE_NOT_SUPPORTED, None), None),
+        (
+            SqlError::Server(ServerError::new(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                "cached plan must not change result type",
+            )),
+            Some(Stale::ResultType),
+        ),
+        (
+            SqlError::Server(
+                ServerError::new(
+                    SqlState::FEATURE_NOT_SUPPORTED,
+                    "cached plan must not change result type",
+                )
+                .with_routine("ExecSecLabelStmt"),
+            ),
+            None,
+        ),
         (
             server(SqlState::INVALID_SQL_STATEMENT_NAME, None),
             Some(Stale::Missing),
