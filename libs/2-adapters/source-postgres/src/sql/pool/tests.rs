@@ -26,6 +26,26 @@ async fn the_pool_futures_are_send() {
     }));
 }
 
+/// A query future small enough to sit in a caller that rarely queries: the
+/// lend and the query are boxed, not inline.
+#[tokio::test]
+async fn a_query_future_keeps_the_lend_and_the_query_out_of_line() {
+    let pool = Pool::connect_lazy(
+        "postgres://u@127.0.0.1:1/d?sslmode=disable",
+        PoolOptions::new(1, Session::Plain),
+        SourceHealth::default(),
+    )
+    .unwrap();
+
+    let query = pool.query(Purpose::Other("a test"), "SELECT 1", &[]);
+    let run = pool.run(Purpose::Other("a test"), |lent| {
+        Box::pin(async move { lent.execute("SELECT 1", &[]).await })
+    });
+
+    assert!(size_of_val(&query) < 1024, "{} bytes", size_of_val(&query));
+    assert!(size_of_val(&run) < 1024, "{} bytes", size_of_val(&run));
+}
+
 #[tokio::test]
 async fn a_pool_is_never_built_with_deadpools_default_size() {
     for max_size in [1, 3] {

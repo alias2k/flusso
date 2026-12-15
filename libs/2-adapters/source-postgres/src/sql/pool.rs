@@ -334,7 +334,8 @@ impl Pool {
             let mut lent = self.lend().await?;
             work(&mut lent).await
         };
-        self.shared.health.attend(purpose, ran).await
+        // HAZARD: boxed for the reason given on `attend`.
+        self.shared.health.attend(purpose, Box::pin(ran)).await
     }
 
     /// Lend a connection and run `work` on it, inside `attend`, so the wait
@@ -348,7 +349,14 @@ impl Pool {
             let mut lent = self.lend().await?;
             work(&mut lent).await
         };
-        self.shared.health.attend(purpose, ran).await
+        // HAZARD: keep the box. Unboxed, the lend (deadpool's wait plus
+        // `Manager::create` opening a connection) and the query, about 18 KB,
+        // sit inline in every caller's future, which is then that large even
+        // on paths that never query. `PgDocumentBuilder::resolve` is boxed by
+        // `async_trait` on each call, so a resolve that runs no query would
+        // allocate and move all of it, more than doubling its time. The box
+        // costs one allocation per query, next to a round trip.
+        self.shared.health.attend(purpose, Box::pin(ran)).await
     }
 
     /// One connection, the whole lend bounded by the pool's wait: deadpool's

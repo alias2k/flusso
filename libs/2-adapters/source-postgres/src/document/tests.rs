@@ -107,6 +107,23 @@ fn image(email: &str, last_seen: i64) -> RowImage {
     ])
 }
 
+/// `resolve` is boxed on every call, a table no index reads included, so its
+/// future must not carry a query's lend and round trip inline.
+#[test]
+fn the_resolve_future_stays_small_on_paths_that_never_query() {
+    let builder = builder();
+    let (table, key) = (users(), key());
+    let mut links = RootLinks::default();
+
+    let resolving = builder.resolve_change(&table, &key, None, None, None, &mut links);
+
+    assert!(
+        size_of_val(&resolving) < 4096,
+        "{} bytes",
+        size_of_val(&resolving)
+    );
+}
+
 #[tokio::test]
 async fn a_root_update_of_unread_columns_resolves_to_nothing() {
     let ids = builder()
