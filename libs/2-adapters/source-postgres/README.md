@@ -24,8 +24,26 @@ declared TLS settings ([`Tls`], from [`PostgresConfig::tls`]) into a
 `ReplicationConfig` — merging the config keys over the URL's libpq `ssl*`
 parameters (config wins; no mode anywhere means `prefer`) — and
 `sql_connection_url` projects the same decision onto the URL handed to the SQL
-pools, so the replication stream and the query connections can't disagree on
+connections, so the replication stream and the query connections can't disagree on
 TLS.
+
+**SQL connections** run on tokio-postgres, pooled by deadpool. flusso reads the
+URL itself and no libpq environment variable or `~/.pgpass`, opens the socket
+with TCP keepalive (and `TCP_USER_TIMEOUT` on Linux), so a connection a router
+dropped fails within 30 s, and sets `DateStyle`, `TimeZone` and, for the
+document builder, `extra_float_digits`, `bytea_output` and `jit` on every
+connection. The driver logs bound parameters (row values) at `debug`: a binary
+embedding this crate adds [`QUIET_DRIVER_LOGS`] to its filter unless
+`RUST_LOG` names `tokio_postgres` ([`names_the_driver`]). Server notices log
+under [`NOTICE_TARGET`].
+
+```rust
+assert_eq!(source_postgres::QUIET_DRIVER_LOGS, "tokio_postgres=info");
+assert!(!source_postgres::names_the_driver("debug"));
+```
+
+The URL keys, the connections each pool holds and the PgBouncer notes are in
+the [Postgres source reference](https://alias2k.github.io/flusso/reference/source-postgres.html).
 
 > 💡 **Did you know** — flusso only reads the WAL; it never polls your tables, so
 > follow-mode load on Postgres stays flat regardless of table size.
@@ -76,7 +94,7 @@ TLS.
   on commit tagged with the commit LSN, manages the replication slot and
   publication, and snapshots tables for backfill.
 - `source_health.rs` — the heartbeat and the slow-query report: every query on
-  either pool is attended, and a silence fails it and cuts the `sql/` pools'
+  every pool is attended, and a silence fails it and cuts the `sql/` pools'
   connections.
 - `sql/` — the SQL connection layer on tokio-postgres and deadpool: the
   connection URL read by flusso, sockets with TCP keepalive and

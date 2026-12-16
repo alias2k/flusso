@@ -1,20 +1,49 @@
 # Upgrade to 0.21
 
-0.21 notices connections to Postgres that died without closing, and reports a source query that runs too long. Each change below links to its section.
+0.21 notices connections to Postgres that died without closing, reports a source query that runs too long, and opens its SQL connections itself, on tokio-postgres instead of sqlx. Each change below links to its section.
 
 **Check before upgrading**
 
+- **`PG*` variables and `~/.pgpass` are no longer read** (breaking for whoever relies on one): the connection URL says everything: [The URL is the whole connection](#the-url-is-the-whole-connection).
 - **flusso holds one more Postgres connection**, for a heartbeat: [One more Postgres connection](#one-more-postgres-connection).
+- **Behind PgBouncer**, `extra_float_digits` joins the settings a transaction-mode pool doesn't keep, and `ignore_startup_parameters` no longer needs it: [Behind PgBouncer](#behind-pgbouncer).
 
 **Running flusso**
 
-- **A connection that dies without closing is noticed within 45 s** and replaced, where flusso used to stay `live` and index nothing: [Silent connections are noticed](#silent-connections-are-noticed).
+- **A connection that dies without closing is noticed within 45 s** and replaced, where flusso used to stay `live` and index nothing; one dying alone mid-query fails within 30 s, where it read as a slow query for two hours: [Silent connections are noticed](#silent-connections-are-noticed).
 - **A source query past 30 s is reported**, in the log, `/status`, a metric, an alert and both dashboards: [A slow source query is reported](#a-slow-source-query-is-reported).
 - **The slot of a flusso that vanished is free within 30 s**, whatever the server's `wal_sender_timeout`: [The slot is freed within 30 s](#the-slot-is-freed-within-30-s).
+- **0.20's `PGHOSTADDR` refusal is gone**: [PGHOSTADDR is no longer refused](#pghostaddr-is-no-longer-refused).
+- **Errors from Postgres read as Postgres wrote them**, with its detail and hint: [Error messages](#error-messages).
+- **sqlx's log lines are gone**, notices have a new target, and the driver stays at `info`: [Log lines](#log-lines).
+- **Postgres sees other statement names and a few statements per new connection**: [What Postgres sees](#what-postgres-sees).
 
 **Code that embeds the crates**
 
 - **`WalChangeCapture` takes the document builder's connection health**, so one heartbeat watches both: [Sharing the connection health](#sharing-the-connection-health).
+- **A binary that embeds the source adds the driver's log filter**: [Keeping row values out of the log](#keeping-row-values-out-of-the-log).
+
+## The URL is the whole connection
+
+**What changed.** flusso's SQL connections read no libpq environment variable and no password file. Up to 0.20 they filled in any part the URL left out from `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLCERT`, `PGSSLKEY`, `PGAPPNAME`, `PGOPTIONS` or `~/.pgpass`, while the replication stream read none of them. Now both connect with exactly what the URL and the `ssl_*` keys say: [Environment variables and password files](../reference/source-postgres.md#environment-variables-and-password-files).
+
+**Who is affected.** A deployment that keeps a part of its connection outside the URL: a password in `PGPASSWORD` or `~/.pgpass`, a `PGSSLMODE=verify-full`, a CA in `PGSSLROOTCERT`.
+
+**What to do.** Move each into the config. flusso warns at start, once, naming every variable it finds set and the URL key that replaces it (`flusso's SQL connections do not read these libpq variables …`). Mind TLS above all: an ignored `PGSSLMODE=verify-full` still connects, at `prefer`, verifying nothing.
+
+```toml
+[source]
+type = "postgres"
+ssl_mode = "verify-full"
+ssl_root_cert = "/etc/flusso/ca.pem"
+
+[source.connection_url]
+host = "db.internal"
+database = "app"
+user = "flusso"
+password = { env = "PGPASSWORD" }
+```
+
 
 ## One more Postgres connection
 
@@ -32,6 +61,7 @@
 
 - **The replication stream** ends with `the replication stream went silent: …` once Postgres has said nothing for 30 s and no longer serves it. flusso reconnects as after any source failure: `phase` is `starting` and `/readyz` `503` until it follows the source again. Opening the stream gives up after 30 s too.
 - **SQL queries** running when the connections go silent fail and are run again.
+- **One SQL connection dying alone** in the middle of a query, while the others answer, fails within 30 s and its query is run again (issue #609). Every connection now carries TCP keepalive and, on Linux, `TCP_USER_TIMEOUT`, so the operating system gives up on a dead path; before, it waited about two hours and the query read as slow. Behind PgBouncer or a TCP proxy the pooler answers the probes, so a link dying behind it still reads as slow: [Postgres isn't running the query](watch-it-run.md#postgres-isnt-running-the-query).
 
 A quiet database isn't a silent one: Postgres pings an idle stream every 15 s. The details are in [Silent connections and slow queries](../reference/source-postgres.md#silent-connections-and-slow-queries).
 
@@ -43,7 +73,7 @@ A quiet database isn't a silent one: Postgres pings an idle stream every 15 s. T
 
 | Where | What |
 | --- | --- |
-| The log | a warning, `a source query is slow: …`, repeated every minute |
+| The log | a warning, `a source query is slow. It is left running: …`, repeated every minute |
 | [`/status`](../reference/http.md#get-status) | `slow_query`: `null`, or `seconds` and `purpose` |
 | [`/metrics`](../reference/metrics.md) | `flusso_source_slow_query_seconds`, `0` while none is slow |
 | Alerts | `FlussoSlowQuery`, in `dev/prometheus/rules/flusso.rules.yml` and the Helm chart's `prometheusRule` |
@@ -61,6 +91,70 @@ A quiet database isn't a silent one: Postgres pings an idle stream every 15 s. T
 
 **What to do.** Nothing.
 
+## Behind PgBouncer
+
+**What changed.** The settings flusso's SQL connections need are `SET` on each new connection, not sent at startup:
+
+- **`ignore_startup_parameters = extra_float_digits` is no longer needed.** No connection sends a startup parameter PgBouncer refuses. Keeping it does no harm.
+- **`extra_float_digits` joins `bytea_output` and `jit`**: the connections that build documents set it to `2`, and in transaction mode it stays on whichever server connection ran the `SET`, reaching other clients of the pool too. `DateStyle` and `TimeZone` are `SET`s as well, and PgBouncer keeps those for flusso.
+- **`max_prepared_statements = 0` fails later.** The start used to stop with `prepared statement "sqlx_s_1" already exists`. Now `check` and the start pass and queries fail now and then with `prepared statement "s…" does not exist`. The requirement is unchanged: above `0`.
+
+**Who is affected.** flusso behind PgBouncer in transaction mode.
+
+**What to do.** On Postgres 10 or 11, or with `extra_float_digits` at `0` or below on the database or role, set it on flusso's role, or a document's floats can come out with other digits on another server connection and be rewritten for nothing:
+
+```sql
+ALTER ROLE flusso SET extra_float_digits = 2;
+```
+
+On Postgres 12 and later at the default, nothing. The details: [Behind PgBouncer](../reference/source-postgres.md#behind-pgbouncer).
+
+## PGHOSTADDR is no longer refused
+
+**What changed.** 0.20 refused to start while `PGHOSTADDR` named another address than the connection URL's host, since its SQL connections followed the variable and the replication stream didn't. Nothing reads it now, so nothing refuses it.
+
+**What to do.** An `env -u PGHOSTADDR` wrapper can go. To connect to an address, write it as the URL's host.
+
+## Error messages
+
+**What changed.** An error Postgres returns reads as Postgres wrote it, with its `DETAIL` and `HINT` lines when it sends them. The connection errors are flusso's own:
+
+| Up to 0.20 | 0.21 |
+| --- | --- |
+| `error returned from database: <message>` | `<message>`, then `DETAIL: …` and `HINT: …` lines |
+| `pool timed out while waiting for an open connection` | `no connection free in the pool within 30s`, or the last error opening one, such as `connecting to db.internal:5432: Connection refused` |
+| `error communicating with database: …` | `connection closed: …`, with the cause, or `the connections to the source went silent: …` |
+
+Wrapping text flusso adds (`failed to set REPLICA IDENTITY FULL on …`, `connecting to Postgres`) is unchanged. `/status`'s `last_error` and the designer's *Test connection* show the new texts.
+
+**Who is affected.** An alert or a log search matching sqlx's wording.
+
+**What to do.** Match Postgres's message, or the SQLSTATE you care about, instead.
+
+## Log lines
+
+**What changed.**
+
+- **sqlx's lines are gone**: the `slow statement: execution time exceeded alert threshold` warnings (target `sqlx::query`), the `acquired connection, but time to acquire exceeded slow threshold` ones (`sqlx::pool::acquire`), and every statement at `debug`. A slow query is [reported](#a-slow-source-query-is-reported) instead.
+- **Notices log under `flusso::postgres::notice`**, at the same levels as under `sqlx::postgres::notice`.
+- **The driver, `tokio_postgres`, stays at `info`** unless `RUST_LOG` names it, since at `debug` it logs row values.
+- **New lines** about connections: `a source connection failed`, `the source closed a connection`, and the warning naming ignored `PG*` variables. What each means: [Read the source's log lines](watch-it-run.md#read-the-sources-log-lines).
+
+**Who is affected.** A `RUST_LOG` filter or a log pipeline that names `sqlx` targets.
+
+**What to do.** Replace `sqlx::postgres::notice` with `flusso::postgres::notice`; drop the other `sqlx` directives. [Logging](../reference/environment.md#logging-and-telemetry) has the levels.
+
+## What Postgres sees
+
+**What changed.** The document, lookup and catalog statements are the same texts. Around them:
+
+- **Prepared statements are named `s1`, `s2`, …**, not `sqlx_s_1`, still prepared once per connection and kept up to 100.
+- **Each new connection runs its setup**: `SET DateStyle`, `SET TimeZone` and `SELECT pg_backend_pid()`, plus `SET extra_float_digits`, `SET bytea_output` and `SET jit = off` on the ones that build documents. They show in `pg_stat_statements` and under `log_statement = 'all'`. sqlx's own `pg_type` lookups are gone; a `citext` or enum key shows the driver's type lookup once per connection instead.
+- **A query flusso gives up on is cancelled.** It closes the connection and sends a cancel request, so the server log shows `canceling statement due to user request`. sqlx left it running.
+- **`statement-cache-capacity=0`** in the URL prepares, runs and closes each statement, rather than using the unnamed statement.
+
+**What to do.** Nothing, unless a monitor counts statements by name.
+
 ## Sharing the connection health
 
 **What changed.** `source_postgres::SourceHealth` is new: whether the source's SQL connections answer, and which query is slow. Each one runs a heartbeat of its own.
@@ -76,8 +170,27 @@ let capture = WalChangeCapture::new(replication, sql_url)
 
 `ChangeCapture` has a new method, `slow_query()`, which answers `None` by default.
 
+## Keeping row values out of the log
+
+**What changed.** The source's SQL connections run on tokio-postgres, which logs every bound parameter at `debug`: row values. `flusso` and `flusso-design` filter it to `info`; a binary of your own that embeds `source_postgres` doesn't, unless it asks.
+
+**Who is affected.** A program that builds a `PgDocumentBuilder` or a `WalChangeCapture` and logs at `debug`.
+
+**What to do.** Add `source_postgres::QUIET_DRIVER_LOGS` to the filter unless `RUST_LOG` names the driver itself:
+
+```rust
+let rust_log = std::env::var("RUST_LOG").unwrap_or_else(|_| "info".into());
+let mut filter = EnvFilter::new(&rust_log);
+if !source_postgres::names_the_driver(&rust_log) {
+    filter = filter.add_directive(source_postgres::QUIET_DRIVER_LOGS.parse()?);
+}
+```
+
+Server notices log under `source_postgres::NOTICE_TARGET`.
+
 ## Related
 
 - [Source: Postgres](../reference/source-postgres.md#silent-connections-and-slow-queries)
+- [Behind PgBouncer](../reference/source-postgres.md#behind-pgbouncer)
 - [Watch it run](watch-it-run.md)
 - [Upgrade to 0.20](upgrade-to-0-20.md)

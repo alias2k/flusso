@@ -45,7 +45,7 @@ flusso is running and you want to know whether it's keeping up, what it's done, 
 
 ## A source query is slow
 
-A query flusso runs on Postgres has passed 30 s: `slow_query` shows it from then on. `FlussoSlowQuery` fires when one runs for about a minute and a half, or when shorter ones keep coming for three minutes. flusso doesn't cut a slow query, and `/readyz` stays `200`. The log repeats `a source query is slow: …` every minute until it ends.
+A query flusso runs on Postgres has passed 30 s: `slow_query` shows it from then on. `FlussoSlowQuery` fires when one runs for about a minute and a half, or when shorter ones keep coming for three minutes. flusso doesn't cut a slow query, and `/readyz` stays `200`. The log repeats `a source query is slow. It is left running: …` every minute until it ends.
 
 **What waits for it** is in `purpose`:
 
@@ -94,10 +94,11 @@ Nothing is lost either way: flusso tries a query that ended again, after its [`[
 
 ### Postgres isn't running the query
 
-When step 1 shows no query as old as `slow_query.seconds`, the connection under it died alone, and flusso waits for an answer that won't come ([why it can't tell](../reference/source-postgres.md#silent-connections-and-slow-queries)).
+When step 1 shows no query as old as `slow_query.seconds`, the connection under it died, and flusso waits for an answer that won't come. Connected straight to Postgres this doesn't last: the operating system gives up on a dead connection within 30 s, the query fails and runs again. Behind PgBouncer or a TCP proxy it can: the pooler keeps flusso's side alive while the link behind it is gone ([why](../reference/source-postgres.md#silent-connections-and-slow-queries)).
 
 - **If flusso's session is still there**, idle, end it with `pg_terminate_backend`. When the close gets through to flusso, the query is run again.
 - **Otherwise restart flusso.** The stop may run to its [deadline](../reference/cli.md#stopping) and exit `1`, since the dead query holds the drain. Nothing is lost: the next start reads on from the slot.
+- **If it keeps happening**, let the pooler notice dead server links sooner: PgBouncer's `tcp_keepalive`, `tcp_keepidle`, `tcp_keepintvl` and `tcp_keepcnt`.
 
 ## Postgres goes silent
 
@@ -108,6 +109,23 @@ When every connection stops answering without closing, flusso notices within 45 
 - **What to do:** nothing for a single time. If it keeps coming back, look at what sits between flusso and Postgres: a NAT or firewall that drops connections, a proxy that failed over.
 
 A warning that `the source is reachable and answers no query` is something else: Postgres, or the pooler in front of it, is out of capacity. Check the pooler's pool size against [the connections flusso holds](../reference/source-postgres.md#connections-flusso-holds).
+
+## Read the source's log lines
+
+The lines flusso logs about its connections to Postgres, and what each asks of you. The silences and slow queries above have their own sections.
+
+| Line | Level | Means | Do |
+| --- | --- | --- | --- |
+| `a source connection failed` | `warn` | The operating system ended a connection: a reset, or keepalive found the path dead (`kind=TimedOut`). Its query runs again. | Nothing for one. Many: look at the network path. |
+| `the source closed a connection` | `info` | Postgres ended a session (`reason` holds its message): `pg_terminate_backend`, a restart, `idle_session_timeout`. | Nothing; a new one opens when needed. |
+| `closed the source connections after a silence` | `info` | Follows [Postgres goes silent](#postgres-goes-silent): every connection open then is dropped. | Nothing. |
+| `the heartbeat cannot log in to the source` | `warn` | The heartbeat's connection is refused, so a silence goes unnoticed. Repeats once a minute. | Fix what `error` names: a password, `pg_hba.conf`, the role's `CONNECTION LIMIT`. |
+| `flusso's SQL connections do not read these libpq variables` | `warn` | A `PG*` variable or `~/.pgpass` would have changed the connection under another client. | Put the setting in the URL ([which key](../reference/source-postgres.md#environment-variables-and-password-files)). |
+| `ignoring unrecognized connect parameter` | `warn` | The connection URL has a key flusso doesn't read (`key`). | Remove it, or use the [key flusso reads](../reference/source-postgres.md#url-parameters). |
+| `could not turn JIT compilation off for this session` | `warn` | The server has no `jit` setting (Postgres 10) or refuses it. | Nothing. |
+| `server notice` | the notice's | Postgres sent a notice: a `RAISE` in a function a [raw filter](../reference/filters-and-soft-delete.md) calls, a server `WARNING`. `severity`, `code`, `message`, `detail` and `hint` are fields. | Read `message`. The target is `flusso::postgres::notice`; its levels are in [Logging](../reference/environment.md#logging-and-telemetry). |
+
+The Postgres driver itself stays at `info`, even under `RUST_LOG=debug`: at `debug` it logs bound parameters, which are row values. To see them anyway, name it: `RUST_LOG=debug,tokio_postgres=debug`.
 
 ## Options and variations
 

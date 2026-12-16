@@ -39,9 +39,30 @@ password = { env = "PGPASSWORD" }
 
 Whichever shape is written, the override variable `SOURCE_POSTGRES_CONNECTION_URL` replaces it when set, and supplies it when `connection_url` is omitted. A parts table's `password` takes `SOURCE_POSTGRES_CONNECTION_URL_PASSWORD`. Precedence and the full rule set live in [Environment variables](environment.md#config-values).
 
-### PGHOSTADDR
+### URL parameters
 
-flusso reads no libpq variable on its own, `PGHOSTADDR` included, and no `~/.pgpass`: every connection, SQL and replication alike, goes to the connection URL's host. To connect to an address, write it as the URL's host.
+flusso reads the URL itself; no libpq is involved. Two kinds of connection read it, and they read different parts:
+
+| Part or parameter | Replication stream | SQL connections | Meaning |
+| --- | --- | --- | --- |
+| host, port, user, password, path | yes | yes | The server, the role and the database. A user is required; port `5432` by default; with no database, Postgres takes the user's name. |
+| `sslmode`, `sslrootcert`, `sslcert`, `sslkey` | yes | yes | TLS, see [TLS](#tls). |
+| `ssl-mode`, `ssl-root-cert`, `ssl-ca`, `ssl-cert`, `ssl-key` | no | yes | Aliases of the four above. Only the SQL connections read them, so write the plain names. |
+| `host`, `hostaddr`, `port`, `dbname`, `user`, `password` | no | yes | The same parts as query parameters. `hostaddr` is an IP address connected to instead of resolving the host; the host still names the server for TLS. A `host` starting with `/`, or a URL host spelled `%2F…`, is a Unix socket directory. |
+| `application_name` | no | yes | Sent at startup; see [Capture](#capture) for the replication connection's own name. |
+| `options`, `options[name]=value` | no | yes | Startup `options`; `options[name]=value` adds `-c name=value`. PgBouncer refuses startup options. |
+| `statement-cache-capacity` | no | yes | Prepared statements kept per connection, `100` by default. `0` keeps none: each statement is prepared, run and closed. |
+| anything else | no | no | Ignored with a warning naming the key, never its value: `ignoring unrecognized connect parameter`. `keepalives`, `connect_timeout` and the like change nothing; flusso's own [timeouts](#silent-connections-and-slow-queries) apply. |
+
+> ⚠️ **Warning** — Write the server in the URL's own parts. A server named only by a query parameter (`?host=`, `?hostaddr=`, a Unix socket) reaches the SQL connections but not the replication stream, so flusso could follow one server's changes and build documents from another.
+
+### Environment variables and password files
+
+flusso reads no libpq environment variable and no password file. `PGHOST`, `PGHOSTADDR`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGPASSFILE`, `PGDATABASE`, `PGAPPNAME`, `PGOPTIONS`, `PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLCERT`, `PGSSLKEY` and `~/.pgpass` change nothing. Every connection goes where the URL says, with what it says.
+
+When one of them is set (or `~/.pgpass` exists) and the URL leaves the matching part out, flusso logs one warning per process, `flusso's SQL connections do not read these libpq variables. Put each setting in the connection URL`, with each one and the URL key to use instead in its fields (`PGSSLMODE → sslmode`, `PGPASSWORD → password`). The TLS ones come first: a `PGSSLMODE=verify-full` that flusso ignores leaves the connection at `prefer`.
+
+To take a value from the environment anyway, name the variable in a [`{ env = "…" }` reference](environment.md#config-values), such as `password = { env = "PGPASSWORD" }` in a parts table.
 
 ## TLS
 
@@ -58,7 +79,9 @@ TLS settings come from two surfaces, merged: the URL's libpq parameters (`sslmod
 > ⚠️ **Warning** — `require` encrypts but verifies nothing: a self-signed certificate from an attacker is accepted. That is the standard libpq meaning. Use `verify-full` in production, with `ssl_root_cert` when the CA isn't in the bundled Mozilla roots.
 
 - **One decision, both connection kinds.** flusso opens a replication stream *and* ordinary SQL connections from one `connection_url`. The merged settings drive both, so a mode can't apply to half the traffic.
-- **`sslmode=allow`** isn't modeled; it's treated as `prefer`.
+- **`sslmode=allow`** isn't modeled. The replication stream treats it as `prefer`, the SQL connections as `disable`.
+- **Rotated certificate files are picked up.** Each new SQL connection reads `sslrootcert`, `sslcert` and `sslkey` again, so replaced files take effect without a restart as connections are replaced.
+- **The trusted roots** are the bundled Mozilla roots plus every certificate in `ssl_root_cert`. The operating system's store isn't read.
 - **Mutual TLS** needs both `ssl_cert` and `ssl_key` (or both URL parameters). One without the other is a config error.
 - **`ssl_sni_hostname`** is for connecting by IP or through a load balancer while the certificate names the real host. `verify-full` to an IP address requires it. It has no URL parameter and applies to the replication stream only.
 
@@ -67,13 +90,17 @@ TLS settings come from two surfaces, merged: the URL's libpq parameters (`sslmod
 flusso connects through PgBouncer in session and in transaction mode alike, the replication connection included, once PgBouncer is set up for it:
 
 - **PgBouncer 1.23 or newer.** Older versions refuse the replication connection. flusso then logs `unsupported startup parameter: replication` on each retry and indexes nothing.
-- **`max_prepared_statements` above `0` in transaction mode.** flusso uses prepared statements. With `0` the start fails with an error naming a prepared statement.
+- **`max_prepared_statements` above `0` in transaction mode.** flusso prepares its statements (named `s1`, `s2`, …) and runs them again. With `0` a statement prepared on one server connection can be run on another: queries fail now and then with `prepared statement "s…" does not exist`, often only under load, after `check` and the start went fine. flusso prepares such a statement again and retries it once, which hides some of the failures but not all.
 
 No key depends on a setting a pooled connection could drop. Nor does a `bytea` column a document reads as a value: queries render it in a form no session setting changes. That covers any field type, a domain over `bytea`, [`array: true`](field-types.md#array) over `bytea[]`, over an array of such a domain or over a domain of either, joins, and `ids`, `min` and `max` aggregates.
 
-A key that moved between `timestamp` and `timestamptz` while flusso ran is compared at UTC, the `TimeZone` flusso's SQL connections set at startup. A pooler that doesn't keep that setting on the server connection, or a function a [raw filter](filters-and-soft-delete.md) calls that changes the session's zone, breaks it: a change read before such an `ALTER` may then miss its row.
+A key that moved between `timestamp` and `timestamptz` while flusso ran is compared at UTC, the `TimeZone` each of flusso's SQL connections sets when it opens. Postgres reports `TimeZone` and `DateStyle` back to the client, so PgBouncer keeps both for flusso on every server connection it hands over. A pooler that doesn't, or a function a [raw filter](filters-and-soft-delete.md) calls that changes the session's zone, breaks it: a change read before such an `ALTER` may then miss its row.
 
 A `bytea` nested inside another value is different: a field of a composite type, an array of composites, a range, or a multi-dimensional `bytea[]` read by a field that isn't `binary`. So is a column changed to `bytea` while flusso runs, until its table's next change or a restart. Postgres renders it by the session's `bytea_output`. flusso sets `bytea_output = hex` on each connection it opens, and a transaction-mode pool may not keep it. If a document reads such a value, set it on the database or role too: `ALTER ROLE flusso SET bytea_output = 'hex'`.
+
+A `real` or `double precision` value inside a document is rendered by `extra_float_digits`, which the connections that build documents set to `2`; a transaction-mode pool doesn't keep that either. On Postgres 12 and later the default, `1`, renders the same digits, so nothing changes. On Postgres 10 or 11, or where the database or role sets it to `0` or below, a document built on another server connection can come out with other digits and be rewritten for nothing: set it on the role, `ALTER ROLE flusso SET extra_float_digits = 2`. Keys never depend on it.
+
+These settings are `SET`s, and a `SET` stays on the server connection after flusso's statement ends: in transaction mode, `bytea_output`, `extra_float_digits` and `jit` can reach other clients of the same pool. Setting them on flusso's role instead, as above, keeps them to flusso.
 
 A backfill's key pages are single statements on those pooled connections, so transaction mode serves them as it serves any query.
 
@@ -87,10 +114,15 @@ Room to leave in the server's `max_connections`, the role's `CONNECTION LIMIT` a
 | --- | --- |
 | Building documents and reading a backfill's keys | up to `[concurrency] builds` + 1 |
 | Finding the documents a change reaches | 1 |
-| The slot, the publication, catalog lookups, the slot lag and the question whether Postgres still serves a [quiet replication stream](#silent-connections-and-slow-queries) | up to 2 |
-| Checking that a commit [is visible](#behind-a-synchronous-standby) | 1 |
+| The slot, the publication, replica identities, catalog lookups, the server check, the slot lag and the question whether Postgres still serves a [quiet replication stream](#silent-connections-and-slow-queries) | up to 2 |
+| Checking that a commit [is visible](#behind-a-synchronous-standby) | 1, and for a moment a second while a read that timed out is cancelled |
 | The [heartbeat](#silent-connections-and-slow-queries) | 1, and a second for up to 10 s while the first doesn't answer |
 | The replication stream | 1, counted in `max_wal_senders`, not in `max_connections` |
+
+- **Opened on demand.** A pool opens a connection when a query needs one and none is free, and one at start for building documents, so a wrong URL or password fails the start.
+- **Closed when idle or old.** A connection idle for 10 minutes is closed, and one open for 30 minutes is replaced when it's next free.
+- **A query flusso gives up on is cancelled.** When flusso stops waiting for a query (a timeout, a stop), it closes the connection and sends Postgres a cancel request, so the query doesn't hold a backend. A query on a connection that [went silent](#silent-connections-and-slow-queries) can't be cancelled, since nothing reaches the server that way: its backend stays until Postgres notices the client is gone, on its next write or at `client_connection_check_interval` (Postgres 14 and later).
+- **Each connection sets up its session** on opening: `DateStyle`, `TimeZone`, and for the ones that build documents `extra_float_digits`, `bytea_output` and `jit` too, then reads its backend pid. In `pg_stat_statements` and a `log_statement` log these show as `SET` statements and `SELECT pg_backend_pid()`, once per connection.
 
 ## Silent connections and slow queries
 
@@ -102,6 +134,7 @@ A connection can die without closing: a router, a NAT or a firewall drops it, or
 | **The stream doesn't open** | no answer while connecting | 30 s | The same, with `the source stayed silent: …`. |
 | **The SQL connections are silent** | the heartbeat, `SELECT 1` every 10 s on a connection of its own, gets no answer for 10 s, and a fresh connection shows that the server isn't merely busy | 30 s | Every source query running fails with `the connections to the source went silent: …` and is run again. |
 | **A pooled connection is dead** | a test as it is lent or given back | 3 s | It is replaced. |
+| **One connection is dead mid-query** | TCP keepalive: a probe after 10 s without traffic, then every 5 s, 3 unanswered; on Linux also `TCP_USER_TIMEOUT`, 25 s for data sent and never acknowledged | 30 s | The operating system closes it, the query fails with `connection closed: … timed out`, and it is run again. |
 | **A query is slow** | it has run for 30 s | 30 s | Never cut. It is reported until it ends: a warning, repeated every minute, [`slow_query`](http.md#get-status) and [`flusso.source.slow_query`](metrics.md). |
 
 These limits are fixed; no option changes them. Nothing is lost either way: a change is confirmed to the slot only once every sink has written it. What to do about each is in [Watch it run](../operate/watch-it-run.md#a-source-query-is-slow).
@@ -110,7 +143,8 @@ These limits are fixed; no option changes them. Nothing is lost either way: a ch
 - **A busy server isn't a silent one.** When a fresh connection's query gets no answer either, or the connection is turned away (`too many clients`), the server, or the pooler in front of it, has no capacity left. flusso logs `the source is reachable and answers no query: …` and cuts nothing.
 - **A refused question isn't silence either.** The check on a quiet replication stream borrows one of the two connections flusso keeps for the slot, the publication and the slot lag. When the server turns it away (`too many clients`, a pooler with no free slot), or neither connection is free within 7 s, flusso logs `could not ask the source whether the replication stream is alive; asking again` once a minute and asks again every 5 s. The stream is never ended for it.
 - **A stream at work isn't a silent one.** Postgres can decode a large transaction for minutes and send nothing, such as one that rewrote a table. flusso asks it every 5 s whether it still serves the stream, and waits as long as it does.
-- **One connection dying alone reads as a slow query.** When a single SQL connection dies in the middle of a query while the others answer, the heartbeat answers too, so the query is reported as slow and waits until the operating system gives up on the connection: about two hours with Linux's defaults ([#609](https://github.com/alias2k/flusso/issues/609)). [How to tell, and what to do](../operate/watch-it-run.md#postgres-isnt-running-the-query).
+- **Keepalive reaches the next hop only.** Behind PgBouncer or a TCP proxy, the pooler answers the probes. A link that dies between it and Postgres is the pooler's to notice (PgBouncer's `tcp_keepalive` settings); until it does, a query on that link reads as slow while the heartbeat, on another link, answers. [How to tell, and what to do](../operate/watch-it-run.md#postgres-isnt-running-the-query).
+- **Outside Linux** keepalive covers a connection waiting for an answer, the usual case; data sent and never acknowledged waits for the operating system's own retransmission limit.
 
 ## Capture
 
@@ -286,7 +320,7 @@ A root table's primary key is the document id. It must be of a type flusso reads
 - **A domain** counts as its base type: a domain over `integer` is an `integer` key.
 - **A BC date** counts years from zero, as ISO 8601 does: 15 March 44 BC is `-0043-03-15`. A year past 9999 carries a `+`.
 - **Fractional seconds** have three, six or nine digits, as many as the value needs.
-- **Session settings don't change an id.** Queries render each key in a form no setting changes, and the replication connection sets `DateStyle`, `TimeZone`, `bytea_output` and `extra_float_digits` itself before it streams; a server that refuses one fails the stream with an error naming it, and flusso retries with backoff.
+- **Session settings don't change an id.** Queries render each key in a form no setting changes, every SQL connection sets `DateStyle` and `TimeZone` when it opens, and the replication connection sets `DateStyle`, `TimeZone`, `bytea_output` and `extra_float_digits` itself before it streams; a server that refuses one fails the stream with an error naming it, and flusso retries with backoff.
 - **An id OpenSearch can't take**, such as an empty-string key or one longer than 512 bytes: see [Document ids](sink-opensearch.md#document-ids) on the OpenSearch sink.
 
 ### A link spelled differently

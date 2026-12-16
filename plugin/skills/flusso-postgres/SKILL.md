@@ -78,7 +78,8 @@ flusso's replication stream and its SQL connections negotiate TLS from **one mer
 - **`require` verifies nothing** (libpq semantics — any cert accepted); use `verify-full` in production, with `ssl_root_cert` for an internal CA / RDS bundle.
 - **mTLS** needs both `ssl_cert` and `ssl_key`; one without the other is a config error.
 - **`ssl_sni_hostname`** (config-only, replication-only): the handshake hostname when connecting by IP or through a load balancer — `verify-full` to an IP requires it.
-- `sslmode=allow` in a URL is treated as `prefer`.
+- `sslmode=allow` in a URL is `prefer` on the replication stream and `disable` on the SQL connections; don't use it.
+- **No libpq environment**: `PGSSLMODE`, `PGPASSWORD`, `~/.pgpass` and every other `PG*` variable are ignored (flusso warns at start, naming each it finds). Put everything in the URL's own parts (host, port, user, password, path, `sslmode`/`sslrootcert`/`sslcert`/`sslkey`): query keys like `?host=` or `?hostaddr=` reach the SQL connections only, not the replication stream.
 
 Full reference: the [Postgres source reference, TLS section](https://alias2k.github.io/flusso/main/reference/source-postgres.html#tls).
 

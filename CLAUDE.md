@@ -426,18 +426,17 @@ Postgres wrote: a mapped number field is an item-level rejection `on_error` deci
   stop: the primary reaps the standby's postmaster and would restart). `test_postgres::route` silences one route to a
   container at packet level (`Route::open`/`silence`; Linux only, gate on `cfg(target_os = "linux")`), so a
   test sees keepalive and `TCP_USER_TIMEOUT` end a connection: a proxy would answer the probes.
-  `test_postgres::sql` is the setup client every test and bench uses (DDL, seeds, reading back; no
-  sqlx anywhere): `connect` opens one tokio-postgres session over TCP, no TLS, with
+  `test_postgres::sql` is the setup client every test and bench uses (DDL, seeds, reading back): `connect` opens one tokio-postgres session over TCP, no TLS, with
   `DateStyle`/`TimeZone`/`extra_float_digits` set as flusso's `Session::Builder` sets them
-  (`sslmode=require` refused); `Pool`/`PoolOptions` (sqlx's defaults: 10 sessions, one opened by
+  (`sslmode=require` refused); `Pool`/`PoolOptions` (10 sessions by default, one opened by
   `connect`, a lend tested by one round trip and bounded as a whole by `acquire_timeout`, a refused or
   starting server retried until it, a session lent again only once every statement on it returned: one
   with a statement dropped mid-way, a broken link or a `begin` transaction dropped open is closed; a
-  `BEGIN` in a statement's own text is the caller's to end, as with sqlx) with `lease`/`begin`/`Lease::detach`; `query`/`query_scalar`/`query_as`/`raw_sql` declare each
-  parameter as sqlx declared its Rust type (`Bind::TYPE`), prepare then run, and `fetch_one` reads the
+  `BEGIN` in a statement's own text is the caller's to end) with `lease`/`begin`/`Lease::detach`; `query`/`query_scalar`/`query_as`/`raw_sql` declare each
+  parameter as its Rust type's Postgres type (`Bind::TYPE`), prepare then run, and `fetch_one` reads the
   first row. One file (`sql.rs`): `review-ab-setup-client.py` lays it over older bases, adding the
-  manifest's dependencies and widening their features. `test_postgres::sql::ping` is the round trip a
-  sqlx pool sent before each lend, kept in the `select_1` baselines and the scenario writers so their
+  manifest's dependencies and widening their features. `test_postgres::sql::ping` is the round trip the
+  pre-#614 pool sent before each lend, kept in the `select_1` baselines and the scenario writers so their
   series stay comparable; flusso's own connections stay on the `sql` layer. `review-ab.sh` reads its default `--pg` from the crate's `DEFAULT_TAG`.
   `testcontainers-modules`' own `Postgres::default()` is `11-alpine`. Guard:
   `.github/scripts/check-postgres-image.py` (via `test_check_postgres_image.py`, CI's `scripts` job)
