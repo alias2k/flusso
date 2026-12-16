@@ -24,15 +24,17 @@ declared TLS settings ([`Tls`], from [`PostgresConfig::tls`]) into a
 `ReplicationConfig` — merging the config keys over the URL's libpq `ssl*`
 parameters (config wins; no mode anywhere means `prefer`) — and
 `sql_connection_url` projects the same decision onto the URL handed to the SQL
-connections, so the replication stream and the query connections can't disagree on
-TLS.
+connections, so the replication stream and the query connections share one TLS
+mode and one set of files. Their trusted roots differ once a CA file is set: the
+SQL connections trust the Mozilla roots plus that file, the replication stream
+only that file.
 
 **SQL connections** run on tokio-postgres, pooled by deadpool. flusso reads the
 URL itself and no libpq environment variable or `~/.pgpass`, opens the socket
 with TCP keepalive (and `TCP_USER_TIMEOUT` on Linux), so a connection a router
 dropped fails within 30 s, and sets `DateStyle`, `TimeZone` and, for the
 document builder, `extra_float_digits`, `bytea_output` and `jit` on every
-connection. The driver logs bound parameters (row values) at `debug`: a binary
+connection but the heartbeat's, which sends only `SELECT 1`. The driver logs bound parameters (row values) at `debug`: a binary
 embedding this crate adds [`QUIET_DRIVER_LOGS`] to its filter unless
 `RUST_LOG` names `tokio_postgres` ([`names_the_driver`]). Server notices log
 under [`NOTICE_TARGET`].

@@ -4402,8 +4402,9 @@ Two CI guards in the `designer-frontend` job enforce this and will fail the buil
   one (a refusal, a lock timeout, a lost connection) is that table's reason in its warning, and the rest still run. The `sql` layer reads the connection URL itself
   (`ConnectSpec`, never `Config::from_str`, no PG* variable or `~/.pgpass`), opens the socket
   (keepalive, `TCP_USER_TIMEOUT`), does TLS for every `sslmode` (`tls.rs`: ring, Mozilla roots plus
-  the URL's CA, the files read again per connection), sets the session on every connection
-  (`session.rs`), caches named statements per connection (evicted and run once more on `0A000`/
+  the URL's CA, the files read again per connection; the replication stream, through
+  pgwire-replication, trusts only that CA once one is set), sets the session on every connection
+  but the heartbeat's (`session.rs`'s `Session::Bare`), caches named statements per connection (evicted and run once more on `0A000`/
   `26000` outside a transaction) and renders one `SqlError`. tokio-postgres logs bound values at
   `debug`, so both binaries add `source_postgres::QUIET_DRIVER_LOGS` (`tokio_postgres=info`) unless
   `RUST_LOG` names the driver (`names_the_driver`); server notices log under `NOTICE_TARGET` at their

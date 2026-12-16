@@ -138,7 +138,7 @@ Wrapping text flusso adds (`failed to set REPLICA IDENTITY FULL on …`, `connec
 - **sqlx's lines are gone**: the `slow statement: execution time exceeded alert threshold` warnings (target `sqlx::query`), the `acquired connection, but time to acquire exceeded slow threshold` ones (`sqlx::pool::acquire`), and every statement at `debug`. A slow query is [reported](#a-slow-source-query-is-reported) instead.
 - **Notices log under `flusso::postgres::notice`**, at the same levels as under `sqlx::postgres::notice`.
 - **The driver, `tokio_postgres`, stays at `info`** unless `RUST_LOG` names it, since at `debug` it logs row values.
-- **New lines** about connections: `a source connection failed`, `the source closed a connection`, and the warning naming ignored `PG*` variables. What each means: [Read the source's log lines](watch-it-run.md#read-the-sources-log-lines).
+- **New lines** about connections: `a source connection failed`, `the source closed a connection`, `a source connection closed`, and the warning naming ignored `PG*` variables. What each means: [Read the source's log lines](watch-it-run.md#read-the-sources-log-lines).
 
 **Who is affected.** A `RUST_LOG` filter or a log pipeline that names `sqlx` targets.
 
@@ -149,7 +149,7 @@ Wrapping text flusso adds (`failed to set REPLICA IDENTITY FULL on …`, `connec
 **What changed.** The document, lookup and catalog statements are the same texts. Around them:
 
 - **Prepared statements are named `s1`, `s2`, …**, not `sqlx_s_1`, still prepared once per connection and kept up to 100.
-- **Each new connection runs its setup**: `SET DateStyle`, `SET TimeZone` and `SELECT pg_backend_pid()`, plus `SET extra_float_digits`, `SET bytea_output` and `SET jit = off` on the ones that build documents. They show in `pg_stat_statements` and under `log_statement = 'all'`. sqlx's own `pg_type` lookups are gone; a `citext` or enum key shows the driver's type lookup once per connection instead.
+- **Each new connection but the heartbeat's runs its setup**: `SET DateStyle`, `SET TimeZone` and `SELECT pg_backend_pid()`, plus `SET extra_float_digits`, `SET bytea_output` and `SET jit = off` on the ones that build documents. The heartbeat's connection sends only `SELECT 1`. They show in `pg_stat_statements` and under `log_statement = 'all'`. sqlx's own `pg_type` lookups are gone; a `citext` or enum key shows the driver's type lookup once per connection instead.
 - **A query flusso gives up on is cancelled.** It closes the connection and sends a cancel request, so the server log shows `canceling statement due to user request`. sqlx left it running.
 - **`statement-cache-capacity=0`** in the URL prepares, runs and closes each statement, rather than using the unnamed statement.
 

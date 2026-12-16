@@ -78,10 +78,10 @@ TLS settings come from two surfaces, merged: the URL's libpq parameters (`sslmod
 
 > ⚠️ **Warning** — `require` encrypts but verifies nothing: a self-signed certificate from an attacker is accepted. That is the standard libpq meaning. Use `verify-full` in production, with `ssl_root_cert` when the CA isn't in the bundled Mozilla roots.
 
-- **One decision, both connection kinds.** flusso opens a replication stream *and* ordinary SQL connections from one `connection_url`. The merged settings drive both, so a mode can't apply to half the traffic.
+- **One decision, both connection kinds.** flusso opens a replication stream *and* ordinary SQL connections from one `connection_url`. The merged mode and files drive both, so a mode can't apply to half the traffic. The roots they trust can still differ (below).
 - **`sslmode=allow`** isn't modeled. The replication stream treats it as `prefer`, the SQL connections as `disable`.
 - **Rotated certificate files are picked up.** Each new SQL connection reads `sslrootcert`, `sslcert` and `sslkey` again, so replaced files take effect without a restart as connections are replaced.
-- **The trusted roots** are the bundled Mozilla roots plus every certificate in `ssl_root_cert`. The operating system's store isn't read.
+- **The trusted roots differ by connection kind** once `ssl_root_cert` is set. The SQL connections trust the bundled Mozilla roots plus every certificate in it; the replication stream trusts only the certificates in it. Without it, both trust the Mozilla roots. So when both must verify, put the server's whole chain, up to its root, in the `ssl_root_cert` file. The operating system's store isn't read.
 - **Mutual TLS** needs both `ssl_cert` and `ssl_key` (or both URL parameters). One without the other is a config error.
 - **`ssl_sni_hostname`** is for connecting by IP or through a load balancer while the certificate names the real host. `verify-full` to an IP address requires it. It has no URL parameter and applies to the replication stream only.
 
@@ -122,7 +122,7 @@ Room to leave in the server's `max_connections`, the role's `CONNECTION LIMIT` a
 - **Opened on demand.** A pool opens a connection when a query needs one and none is free, and one at start for building documents, so a wrong URL or password fails the start.
 - **Closed when idle or old.** A connection idle for 10 minutes is closed, and one open for 30 minutes is replaced when it's next free.
 - **A query flusso gives up on is cancelled.** When flusso stops waiting for a query (a timeout, a stop), it closes the connection and sends Postgres a cancel request, so the query doesn't hold a backend. A query on a connection that [went silent](#silent-connections-and-slow-queries) can't be cancelled, since nothing reaches the server that way: its backend stays until Postgres notices the client is gone, on its next write or at `client_connection_check_interval` (Postgres 14 and later).
-- **Each connection sets up its session** on opening: `DateStyle`, `TimeZone`, and for the ones that build documents `extra_float_digits`, `bytea_output` and `jit` too, then reads its backend pid. In `pg_stat_statements` and a `log_statement` log these show as `SET` statements and `SELECT pg_backend_pid()`, once per connection.
+- **Each connection but the heartbeat's sets up its session** on opening: `DateStyle`, `TimeZone`, and for the ones that build documents `extra_float_digits`, `bytea_output` and `jit` too, then reads its backend pid. In `pg_stat_statements` and a `log_statement` log these show as `SET` statements and `SELECT pg_backend_pid()`, once per connection. The heartbeat's connection sends only `SELECT 1`.
 
 ## Silent connections and slow queries
 
