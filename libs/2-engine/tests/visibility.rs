@@ -50,14 +50,13 @@ use source::SourceSpec;
 use source::cdc::ChangeCapture;
 use source::document::DocumentBuilder;
 use source_postgres::{PgDocumentBuilder, WalChangeCapture};
-use sqlx::PgPool;
-use sqlx::postgres::PgPoolOptions;
 use stream::Stream;
 use stream_channel::ChannelStream;
 use test_postgres::standby::{self, Standby};
 
 mod common;
 use common::{SyncRep, column, column_field, field, index_name, replication, sent_to, table};
+use test_postgres::sql::{self, Pool, PoolOptions};
 
 /// How long a commit stays held with nothing written: past any fixed delay a
 /// pipeline could wait out instead of checking visibility.
@@ -423,7 +422,7 @@ async fn flusso_named_a_synchronous_standby_while_running_stops() {
     common::standbys_in_force(&scene.pool).await;
     let pool = scene.pool.clone();
     let waiting = tokio::spawn(async move {
-        sqlx::query("UPDATE parents SET name = 'p1 waits on flusso' WHERE id = 1")
+        sql::query("UPDATE parents SET name = 'p1 waits on flusso' WHERE id = 1")
             .execute(&pool)
             .await
             .unwrap();
@@ -480,7 +479,7 @@ async fn a_commit_waiting_to_be_replayed_is_indexed_once_the_standby_replays_it(
         .await
         .until_replayed();
     let standby = scene.standby().await;
-    let replica = PgPoolOptions::new()
+    let replica = PoolOptions::new()
         .max_connections(1)
         .connect(&url_at(standby.port()))
         .await
@@ -489,7 +488,7 @@ async fn a_commit_waiting_to_be_replayed_is_indexed_once_the_standby_replays_it(
         .await;
     scene.lands(&[(2, parent("p2 replayed", &[], 0))]).await;
 
-    sqlx::query("SELECT pg_wal_replay_pause()")
+    sql::query("SELECT pg_wal_replay_pause()")
         .execute(&replica)
         .await
         .unwrap();
@@ -503,7 +502,7 @@ async fn a_commit_waiting_to_be_replayed_is_indexed_once_the_standby_replays_it(
         .quiet(HELD, "while the standby has not replayed the commit")
         .await;
 
-    sqlx::query("SELECT pg_wal_replay_resume()")
+    sql::query("SELECT pg_wal_replay_resume()")
         .execute(&replica)
         .await
         .unwrap();
@@ -689,7 +688,7 @@ struct Scene {
     container: test_postgres::Container,
     port: u16,
     url: String,
-    pool: PgPool,
+    pool: Pool,
     sink: Arc<DocumentSink>,
     capture: Option<Arc<WalChangeCapture>>,
     engine: Option<tokio::task::JoinHandle<engine::Result<()>>>,
@@ -702,12 +701,12 @@ impl Scene {
     /// all published, the slot made; then `setup`.
     async fn new(server: &[&str], setup: &str) -> Self {
         let (container, port, url) = common::start_postgres_with(server).await;
-        let pool = PgPoolOptions::new()
+        let pool = PoolOptions::new()
             .max_connections(8)
             .connect(&url)
             .await
             .unwrap();
-        sqlx::raw_sql(
+        sql::raw_sql(
             "CREATE TABLE parents (id int PRIMARY KEY, name text); \
              CREATE TABLE kids (id int PRIMARY KEY, parent int, name text); \
              CREATE TABLE noise (id int PRIMARY KEY); \
@@ -720,12 +719,9 @@ impl Scene {
         .await
         .unwrap();
         if !setup.is_empty() {
-            sqlx::raw_sql(sqlx::AssertSqlSafe(setup))
-                .execute(&pool)
-                .await
-                .unwrap();
+            sql::raw_sql(setup).execute(&pool).await.unwrap();
         }
-        sqlx::query("SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')")
+        sql::query("SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')")
             .execute(&pool)
             .await
             .unwrap();
@@ -783,7 +779,7 @@ impl Scene {
             engine.abort();
             let _ = engine.await;
         }
-        sqlx::query(
+        sql::query(
             "SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots \
              WHERE slot_name = 'flusso' AND active_pid IS NOT NULL",
         )
@@ -791,7 +787,7 @@ impl Scene {
         .await
         .unwrap();
         common::eventually("the slot released", async || {
-            sqlx::query_scalar::<_, bool>(
+            sql::query_scalar::<bool>(
                 "SELECT NOT active FROM pg_replication_slots WHERE slot_name = 'flusso'",
             )
             .fetch_one(&self.pool)
@@ -840,20 +836,20 @@ impl Scene {
             )],
         )
         .await;
-        let mut fresh = PgPoolOptions::new()
+        let mut fresh = PoolOptions::new()
             .max_connections(1)
             .connect(&self.url)
             .await
             .unwrap();
         common::eventually("the reloaded standby names", async || {
-            let shown: String = sqlx::query_scalar("SHOW synchronous_standby_names")
+            let shown: String = sql::query_scalar("SHOW synchronous_standby_names")
                 .fetch_one(&fresh)
                 .await
                 .unwrap();
             if shown == names {
                 return true;
             }
-            fresh = PgPoolOptions::new()
+            fresh = PoolOptions::new()
                 .max_connections(1)
                 .connect(&self.url)
                 .await
@@ -864,21 +860,18 @@ impl Scene {
     }
 
     async fn exec(&self, sql: &str) {
-        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
-            .execute(&self.pool)
-            .await
-            .unwrap();
+        sql::raw_sql(sql).execute(&self.pool).await.unwrap();
     }
 
     async fn current_lsn(&self) -> String {
-        sqlx::query_scalar("SELECT pg_current_wal_lsn()::text")
+        sql::query_scalar("SELECT pg_current_wal_lsn()::text")
             .fetch_one(&self.pool)
             .await
             .unwrap()
     }
 
     async fn confirmed_lsn(&self) -> String {
-        sqlx::query_scalar(
+        sql::query_scalar(
             "SELECT confirmed_flush_lsn::text FROM pg_replication_slots \
              WHERE slot_name = 'flusso'",
         )
@@ -888,7 +881,7 @@ impl Scene {
     }
 
     async fn at_or_before(&self, lsn: &str, bound: &str) -> bool {
-        sqlx::query_scalar("SELECT $1::pg_lsn <= $2::pg_lsn")
+        sql::query_scalar("SELECT $1::pg_lsn <= $2::pg_lsn")
             .bind(lsn)
             .bind(bound)
             .fetch_one(&self.pool)

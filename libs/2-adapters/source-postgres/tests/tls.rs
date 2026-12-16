@@ -33,7 +33,6 @@ use source::cdc::ChangeCapture;
 use source_postgres::{
     PgDocumentBuilder, SslMode, Tls, WalChangeCapture, replication_config, sql_connection_url,
 };
-use sqlx::postgres::PgPoolOptions;
 use testcontainers_modules::testcontainers::ImageExt;
 use testcontainers_modules::testcontainers::core::{CopyDataSource, ExecCommand};
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
@@ -101,28 +100,34 @@ async fn tls_required_server_accepts_require_and_rejects_disable() {
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let base = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
 
-    // The SQL side honors the URL's sslmode (sqlx): require connects,
-    // disable is turned away by the hostssl-only HBA.
-    let pool = PgPoolOptions::new()
-        .connect(&format!("{base}?sslmode=require"))
-        .await
-        .unwrap();
-    assert!(
-        PgPoolOptions::new()
-            .connect(&format!("{base}?sslmode=disable"))
-            .await
-            .is_err(),
-        "a plaintext connection must be rejected by the hostssl-only server",
-    );
+    shell(
+        &container,
+        "psql -qU postgres -c 'CREATE TABLE t (id int PRIMARY KEY)' \
+         -c 'CREATE PUBLICATION flusso_tls FOR TABLE t'",
+    )
+    .await;
 
-    sqlx::query("CREATE TABLE t (id int PRIMARY KEY)")
-        .execute(&pool)
+    // flusso's SQL connections honour the URL's sslmode: require connects,
+    // disable is turned away by the hostssl-only HBA.
+    let schema =
+        "version: 1\ntable: t\nprimary_key: id\nfields:\n  - integer: id\n    required: true\n";
+    let schema = IndexSchema::try_from(SchemaYaml::try_parse(schema).unwrap()).unwrap();
+    let spec = Arc::new(SourceSpec::new(BTreeMap::from([(
+        IndexName::try_new("t").unwrap(),
+        schema,
+    )])));
+    PgDocumentBuilder::connect(&format!("{base}?sslmode=require"), Arc::clone(&spec))
         .await
         .unwrap();
-    sqlx::query("CREATE PUBLICATION flusso_tls FOR TABLE t")
-        .execute(&pool)
+    let plaintext = PgDocumentBuilder::connect(&format!("{base}?sslmode=disable"), spec)
         .await
-        .unwrap();
+        .err()
+        .expect("a plaintext connection must be rejected by the hostssl-only server")
+        .to_string();
+    assert!(
+        plaintext.contains("pg_hba.conf") && plaintext.contains("no encryption"),
+        "the server's refusal of a plaintext session: {plaintext}",
+    );
 
     // The replication stream: `live` creates the slot over the (TLS'd) admin
     // pool and opens the pgwire replication connection — the handshake this
@@ -131,10 +136,11 @@ async fn tls_required_server_accepts_require_and_rejects_disable() {
     let mut stream = capture(&url, &Tls::default()).live().await.unwrap();
 
     // A change flows over the encrypted stream end-to-end.
-    sqlx::query("INSERT INTO t (id) VALUES (1)")
-        .execute(&pool)
-        .await
-        .unwrap();
+    shell(
+        &container,
+        "psql -qU postgres -c 'INSERT INTO t (id) VALUES (1)'",
+    )
+    .await;
     let change = tokio::time::timeout(std::time::Duration::from_secs(10), stream.next())
         .await
         .expect("a change should arrive over the TLS stream")

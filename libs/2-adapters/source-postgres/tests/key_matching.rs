@@ -39,7 +39,7 @@ use rust_decimal::Decimal;
 use source::document::{Document, DocumentBuilder, DocumentId};
 use source::{RowKey, SourceSpec};
 use source_postgres::PgDocumentBuilder;
-use sqlx::postgres::PgPoolOptions;
+use test_postgres::sql::{self, Pool, PoolOptions};
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 
 /// The key column types, one table each.
@@ -286,7 +286,7 @@ async fn the_batched_build_serves_the_ids_a_single_build_serves() {
     let container = test_postgres::image().start().await.unwrap();
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "ALTER DATABASE postgres SET timezone = 'Asia/Tokyo'",
         "CREATE EXTENSION citext",
@@ -327,12 +327,10 @@ async fn the_batched_build_serves_the_ids_a_single_build_serves() {
             )
             .await;
         }
-        let keys: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT format('%s', id) FROM {table}"
-        )))
-        .fetch_all(&pool)
-        .await
-        .unwrap();
+        let keys: Vec<String> = sql::query_scalar(format!("SELECT format('%s', id) FROM {table}"))
+            .fetch_all(&pool)
+            .await
+            .unwrap();
         stored_keys.insert(table.clone(), keys);
         schemas.insert(index_name(&table), schema(&table));
     }
@@ -451,11 +449,8 @@ fn id(table: &str, key: GenericValue) -> DocumentId {
     }
 }
 
-async fn execute(pool: &sqlx::PgPool, sql: &str) -> Result<(), sqlx::Error> {
-    sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()))
-        .execute(pool)
-        .await
-        .map(|_| ())
+async fn execute(pool: &Pool, sql: &str) -> Result<(), sql::Error> {
+    sql::raw_sql(sql.to_owned()).execute(pool).await
 }
 
 fn schema(table: &str) -> IndexSchema {

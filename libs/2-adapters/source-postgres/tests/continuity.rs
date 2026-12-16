@@ -17,8 +17,7 @@ use std::time::{Duration, Instant};
 
 use source::cdc::{ChangeCapture, Continuity, Landed, SourcePosition};
 use source_postgres::{ReplicationConfig, WalChangeCapture};
-use sqlx::Row;
-use sqlx::postgres::PgPoolOptions;
+use test_postgres::sql::{self, PoolOptions};
 use testcontainers_modules::testcontainers::ImageExt;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 
@@ -40,7 +39,7 @@ async fn continuity_is_read_only_and_prepare_creates_the_slot() {
         .unwrap();
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
 
     // One capture per "run", as each `flusso run` builds its own.
     let run = || {
@@ -56,11 +55,11 @@ async fn continuity_is_read_only_and_prepare_creates_the_slot() {
         WalChangeCapture::new(replication, url.clone())
     };
     let slot_exists = || async {
-        sqlx::query("SELECT count(*) AS n FROM pg_replication_slots WHERE slot_name = 'flusso'")
+        sql::query("SELECT count(*) AS n FROM pg_replication_slots WHERE slot_name = 'flusso'")
             .fetch_one(&pool)
             .await
             .unwrap()
-            .try_get::<i64, _>("n")
+            .try_get::<_, i64>("n")
             .unwrap()
             == 1
     };
@@ -89,7 +88,7 @@ async fn continuity_is_read_only_and_prepare_creates_the_slot() {
 
     // The operator drops the slot (a replaced database drops it too, since
     // Postgres refuses DROP DATABASE while a logical slot is bound to it).
-    sqlx::query("SELECT pg_drop_replication_slot('flusso')")
+    sql::query("SELECT pg_drop_replication_slot('flusso')")
         .execute(&pool)
         .await
         .unwrap();

@@ -2,9 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::str::FromStr;
 
-use sqlx::postgres::{PgConnectOptions, PgSslMode};
 use tokio_postgres::config::SslMode;
 
 use super::*;
@@ -171,121 +169,336 @@ fn a_plus_in_a_query_value_is_a_space() {
     );
 }
 
-/// Set in the child process the differential runs in.
-const DIFFERENTIAL_CHILD: &str = "FLUSSO_URL_DIFFERENTIAL_CHILD";
-
-// sqlx fills every key a URL leaves out from the PG* variables, and a missing
-// password from a password file, so the comparison runs in a child process
-// with an empty environment and a home holding no password file.
-#[test]
-fn every_url_sqlx_parses_parses_the_same() {
-    if std::env::var_os(DIFFERENTIAL_CHILD).is_some() {
-        compare_with_sqlx();
-        return;
-    }
-    let home = Scratch::new();
-
-    let child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "sql::url::tests::every_url_sqlx_parses_parses_the_same",
-            "--exact",
-            "--test-threads=1",
-        ])
-        .env_clear()
-        .env(DIFFERENTIAL_CHILD, "1")
-        .env("HOME", home.path())
-        .output()
-        .unwrap();
-
-    let stdout = String::from_utf8_lossy(&child.stdout);
-    assert!(
-        child.status.success() && stdout.contains("1 passed"),
-        "{stdout}\n{}",
-        String::from_utf8_lossy(&child.stderr)
-    );
+/// What sqlx 0.9.1's `PgConnectOptions::from_str` read from one URL,
+/// recorded at `52e23ecde` from its getters and its `Debug` (the fields
+/// without a getter), in a process with an empty environment.
+struct Sqlx {
+    url: &'static str,
+    target: Recorded,
+    port: u16,
+    user: &'static str,
+    password: Option<&'static str>,
+    database: Option<&'static str>,
+    application_name: Option<&'static str>,
+    options: Option<&'static str>,
+    mode: SqlSslMode,
+    root_cert: Option<&'static str>,
+    client_cert: Option<&'static str>,
+    client_key: Option<&'static str>,
+    capacity: usize,
 }
 
-fn compare_with_sqlx() {
-    let corpus = [
-        "postgres://u:p@db.example:6543/shop",
-        "postgres://u:p%2Fss@db/d?statement-cache-capacity=7",
-        "postgres://u@db/d?password=pw&hostaddr=10.0.0.9",
-        "postgres://u@db/d?sslmode=require&application_name=app",
-        "postgres://u@db/d?sslmode=verify-full&sslrootcert=/a/ca.crt&sslcert=/a/c.crt&sslkey=/a/c.key",
-        "postgres://u@db/d?ssl-ca=/b/ca.crt&ssl-cert=/b/c.crt&ssl-key=/b/c.key",
-        "postgres://u@db/d?ssl-root-cert=/c/ca.crt",
-        "postgres://u@db/d?options=-c%20a%3Db&options[c]=d%20e",
-        "postgres://u@%2Fvar%2Frun%2Fpostgresql/d",
-        "postgres://u@db/d?host=/tmp&port=6000",
-        "postgres://u@[::1]:5433/d?sslmode=verify-ca",
-        "postgres://u@db/d?dbname=other&user=v",
-        "postgresql://u@h/d?SSLMODE=disable",
-        "postgres://u@db/d?ssl-mode=VERIFY-FULL",
-    ];
-    for url in corpus {
+/// Where sqlx connected: a host and its `hostaddr`, or a socket directory.
+enum Recorded {
+    Tcp {
+        host: &'static str,
+        hostaddr: Option<&'static str>,
+    },
+    Unix(&'static str),
+}
+
+const SQLX_READ: [Sqlx; 14] = [
+    Sqlx {
+        url: "postgres://u:p@db.example:6543/shop",
+        target: Recorded::Tcp {
+            host: "db.example",
+            hostaddr: None,
+        },
+        port: 6543,
+        user: "u",
+        password: Some("p"),
+        database: Some("shop"),
+        application_name: None,
+        options: None,
+        mode: SqlSslMode::Prefer,
+        root_cert: None,
+        client_cert: None,
+        client_key: None,
+        capacity: 100,
+    },
+    Sqlx {
+        url: "postgres://u:p%2Fss@db/d?statement-cache-capacity=7",
+        target: Recorded::Tcp {
+            host: "db",
+            hostaddr: None,
+        },
+        port: 5432,
+        user: "u",
+        password: Some("p/ss"),
+        database: Some("d"),
+        application_name: None,
+        options: None,
+        mode: SqlSslMode::Prefer,
+        root_cert: None,
+        client_cert: None,
+        client_key: None,
+        capacity: 7,
+    },
+    Sqlx {
+        url: "postgres://u@db/d?password=pw&hostaddr=10.0.0.9",
+        target: Recorded::Tcp {
+            host: "db",
+            hostaddr: Some("10.0.0.9"),
+        },
+        port: 5432,
+        user: "u",
+        password: Some("pw"),
+        database: Some("d"),
+        application_name: None,
+        options: None,
+        mode: SqlSslMode::Prefer,
+        root_cert: None,
+        client_cert: None,
+        client_key: None,
+        capacity: 100,
+    },
+    Sqlx {
+        url: "postgres://u@db/d?sslmode=require&application_name=app",
+        target: Recorded::Tcp {
+            host: "db",
+            hostaddr: None,
+        },
+        port: 5432,
+        user: "u",
+        password: None,
+        database: Some("d"),
+        application_name: Some("app"),
+        options: None,
+        mode: SqlSslMode::Require,
+        root_cert: None,
+        client_cert: None,
+        client_key: None,
+        capacity: 100,
+    },
+    Sqlx {
+        url: "postgres://u@db/d?sslmode=verify-full&sslrootcert=/a/ca.crt&sslcert=/a/c.crt&sslkey=/a/c.key",
+        target: Recorded::Tcp {
+            host: "db",
+            hostaddr: None,
+        },
+        port: 5432,
+        user: "u",
+        password: None,
+        database: Some("d"),
+        application_name: None,
+        options: None,
+        mode: SqlSslMode::VerifyFull,
+        root_cert: Some("/a/ca.crt"),
+        client_cert: Some("/a/c.crt"),
+        client_key: Some("/a/c.key"),
+        capacity: 100,
+    },
+    Sqlx {
+        url: "postgres://u@db/d?ssl-ca=/b/ca.crt&ssl-cert=/b/c.crt&ssl-key=/b/c.key",
+        target: Recorded::Tcp {
+            host: "db",
+            hostaddr: None,
+        },
+        port: 5432,
+        user: "u",
+        password: None,
+        database: Some("d"),
+        application_name: None,
+        options: None,
+        mode: SqlSslMode::Prefer,
+        root_cert: Some("/b/ca.crt"),
+        client_cert: Some("/b/c.crt"),
+        client_key: Some("/b/c.key"),
+        capacity: 100,
+    },
+    Sqlx {
+        url: "postgres://u@db/d?ssl-root-cert=/c/ca.crt",
+        target: Recorded::Tcp {
+            host: "db",
+            hostaddr: None,
+        },
+        port: 5432,
+        user: "u",
+        password: None,
+        database: Some("d"),
+        application_name: None,
+        options: None,
+        mode: SqlSslMode::Prefer,
+        root_cert: Some("/c/ca.crt"),
+        client_cert: None,
+        client_key: None,
+        capacity: 100,
+    },
+    Sqlx {
+        url: "postgres://u@db/d?options=-c%20a%3Db&options[c]=d%20e",
+        target: Recorded::Tcp {
+            host: "db",
+            hostaddr: None,
+        },
+        port: 5432,
+        user: "u",
+        password: None,
+        database: Some("d"),
+        application_name: None,
+        options: Some("-c a=b -c c=d\\ e"),
+        mode: SqlSslMode::Prefer,
+        root_cert: None,
+        client_cert: None,
+        client_key: None,
+        capacity: 100,
+    },
+    Sqlx {
+        url: "postgres://u@%2Fvar%2Frun%2Fpostgresql/d",
+        target: Recorded::Unix("/var/run/postgresql"),
+        port: 5432,
+        user: "u",
+        password: None,
+        database: Some("d"),
+        application_name: None,
+        options: None,
+        mode: SqlSslMode::Prefer,
+        root_cert: None,
+        client_cert: None,
+        client_key: None,
+        capacity: 100,
+    },
+    Sqlx {
+        url: "postgres://u@db/d?host=/tmp&port=6000",
+        target: Recorded::Unix("/tmp"),
+        port: 6000,
+        user: "u",
+        password: None,
+        database: Some("d"),
+        application_name: None,
+        options: None,
+        mode: SqlSslMode::Prefer,
+        root_cert: None,
+        client_cert: None,
+        client_key: None,
+        capacity: 100,
+    },
+    Sqlx {
+        url: "postgres://u@[::1]:5433/d?sslmode=verify-ca",
+        target: Recorded::Tcp {
+            host: "[::1]",
+            hostaddr: None,
+        },
+        port: 5433,
+        user: "u",
+        password: None,
+        database: Some("d"),
+        application_name: None,
+        options: None,
+        mode: SqlSslMode::VerifyCa,
+        root_cert: None,
+        client_cert: None,
+        client_key: None,
+        capacity: 100,
+    },
+    Sqlx {
+        url: "postgres://u@db/d?dbname=other&user=v",
+        target: Recorded::Tcp {
+            host: "db",
+            hostaddr: None,
+        },
+        port: 5432,
+        user: "v",
+        password: None,
+        database: Some("other"),
+        application_name: None,
+        options: None,
+        mode: SqlSslMode::Prefer,
+        root_cert: None,
+        client_cert: None,
+        client_key: None,
+        capacity: 100,
+    },
+    Sqlx {
+        url: "postgresql://u@h/d?SSLMODE=disable",
+        target: Recorded::Tcp {
+            host: "h",
+            hostaddr: None,
+        },
+        port: 5432,
+        user: "u",
+        password: None,
+        database: Some("d"),
+        application_name: None,
+        options: None,
+        mode: SqlSslMode::Prefer,
+        root_cert: None,
+        client_cert: None,
+        client_key: None,
+        capacity: 100,
+    },
+    Sqlx {
+        url: "postgres://u@db/d?ssl-mode=VERIFY-FULL",
+        target: Recorded::Tcp {
+            host: "db",
+            hostaddr: None,
+        },
+        port: 5432,
+        user: "u",
+        password: None,
+        database: Some("d"),
+        application_name: None,
+        options: None,
+        mode: SqlSslMode::VerifyFull,
+        root_cert: None,
+        client_cert: None,
+        client_key: None,
+        capacity: 100,
+    },
+];
+
+#[test]
+fn every_url_sqlx_parses_parses_the_same() {
+    for theirs in &SQLX_READ {
+        let url = theirs.url;
+
         let ours = spec(url);
-        let theirs = PgConnectOptions::from_str(url).unwrap();
-        // `PgConnectOptions` has no getter for the password, `hostaddr`, the
-        // TLS files or the statement capacity; its `Debug` prints each field.
-        let their_fields = format!("{theirs:?}");
-        let has = |field: String| {
-            assert!(
-                their_fields.contains(&field),
-                "{url}: sqlx has no `{field}` in {their_fields}"
-            );
-        };
-        match ours.target() {
-            Target::Tcp {
-                host,
-                address,
-                port,
-            } => {
-                assert_eq!(theirs.get_socket(), None, "{url}");
-                assert_eq!(theirs.get_host(), host, "{url}");
-                assert_eq!(theirs.get_port(), *port, "{url}");
-                has(format!("hostaddr: {address:?}"));
+
+        match (ours.target(), &theirs.target) {
+            (
+                Target::Tcp {
+                    host,
+                    address,
+                    port,
+                },
+                Recorded::Tcp {
+                    host: their_host,
+                    hostaddr,
+                },
+            ) => {
+                assert_eq!(host, their_host, "{url}");
+                assert_eq!(*port, theirs.port, "{url}");
+                assert_eq!(
+                    address.map(|address| address.to_string()).as_deref(),
+                    *hostaddr,
+                    "{url}"
+                );
             }
-            Target::Unix { directory, port } => {
-                assert_eq!(theirs.get_socket(), Some(directory), "{url}");
-                assert_eq!(theirs.get_port(), *port, "{url}");
+            (Target::Unix { directory, port }, Recorded::Unix(their_directory)) => {
+                assert_eq!(directory, &PathBuf::from(their_directory), "{url}");
+                assert_eq!(*port, theirs.port, "{url}");
             }
+            (target, _) => panic!("{url}: we read {target:?}, sqlx the other kind"),
         }
         let config = ours.config();
-        assert_eq!(config.get_user(), Some(theirs.get_username()), "{url}");
-        let password = config
-            .get_password()
-            .map(|bytes| String::from_utf8(bytes.to_vec()).unwrap());
-        has(format!("password: {password:?}"));
-        assert_eq!(config.get_dbname(), theirs.get_database(), "{url}");
+        assert_eq!(config.get_user(), Some(theirs.user), "{url}");
         assert_eq!(
-            config.get_application_name(),
-            theirs.get_application_name(),
+            config.get_password(),
+            theirs.password.map(str::as_bytes),
             "{url}"
         );
-        assert_eq!(config.get_options(), theirs.get_options(), "{url}");
-        let mode = match theirs.get_ssl_mode() {
-            PgSslMode::Disable => SqlSslMode::Disable,
-            PgSslMode::Allow => SqlSslMode::Allow,
-            PgSslMode::Prefer => SqlSslMode::Prefer,
-            PgSslMode::Require => SqlSslMode::Require,
-            PgSslMode::VerifyCa => SqlSslMode::VerifyCa,
-            PgSslMode::VerifyFull => SqlSslMode::VerifyFull,
-        };
-        assert_eq!(ours.tls().mode, mode, "{url}");
-        let file = |path: &Option<PathBuf>| match path {
-            Some(path) => format!("Some(File({path:?}))"),
-            None => "None".to_owned(),
-        };
-        has(format!("ssl_root_cert: {}", file(&ours.tls().root_cert)));
-        has(format!(
-            "ssl_client_cert: {}",
-            file(&ours.tls().client_cert)
-        ));
-        has(format!("ssl_client_key: {}", file(&ours.tls().client_key)));
-        has(format!(
-            "statement_cache_capacity: {}",
-            ours.statement_capacity()
-        ));
+        assert_eq!(config.get_dbname(), theirs.database, "{url}");
+        assert_eq!(
+            config.get_application_name(),
+            theirs.application_name,
+            "{url}"
+        );
+        assert_eq!(config.get_options(), theirs.options, "{url}");
+        assert_eq!(ours.tls().mode, theirs.mode, "{url}");
+        let file = |path: Option<&str>| path.map(PathBuf::from);
+        assert_eq!(ours.tls().root_cert, file(theirs.root_cert), "{url}");
+        assert_eq!(ours.tls().client_cert, file(theirs.client_cert), "{url}");
+        assert_eq!(ours.tls().client_key, file(theirs.client_key), "{url}");
+        assert_eq!(ours.statement_capacity(), theirs.capacity, "{url}");
     }
 }
 

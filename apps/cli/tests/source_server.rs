@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
-use sqlx::postgres::PgPoolOptions;
+use test_postgres::sql::{self, PoolOptions};
 use test_postgres::standby::{self, Standby};
 use testcontainers_modules::testcontainers::ImageExt;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
@@ -88,10 +88,10 @@ async fn check_and_run_refuse_a_standby_until_it_is_promoted() {
     let request = test_postgres::image().with_cmd(["postgres", "-c", "wal_level=logical"]);
     let container = standby::publish(request).start().await.unwrap();
     let primary = url_at(container.get_host_port_ipv4(5432).await.unwrap());
-    let pool = PgPoolOptions::new().connect(&primary).await.unwrap();
+    let pool = PoolOptions::new().connect(&primary).await.unwrap();
     // What `run` would make on a primary exists already, so nothing but the
     // refusal stands between it and the standby.
-    sqlx::raw_sql(
+    sql::raw_sql(
         "CREATE TABLE t (id int PRIMARY KEY, name text); \
          ALTER TABLE t REPLICA IDENTITY FULL; \
          CREATE PUBLICATION p_replica FOR TABLE t;",
@@ -113,8 +113,8 @@ async fn check_and_run_refuse_a_standby_until_it_is_promoted() {
     let ran_text = text(&ran);
     assert!(!ran.status.success(), "{ran_text}");
     assert!(ran_text.contains(REFUSAL), "{ran_text}");
-    let replica = PgPoolOptions::new().connect(&url).await.unwrap();
-    let slots: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_replication_slots")
+    let replica = PoolOptions::new().connect(&url).await.unwrap();
+    let slots: i64 = sql::query_scalar("SELECT count(*) FROM pg_replication_slots")
         .fetch_one(&replica)
         .await
         .unwrap();
@@ -196,24 +196,24 @@ fn text(output: &Output) -> String {
 
 /// Set `synchronous_standby_names` and wait until a new session reads it.
 async fn standby_names(url: &str, names: &str) {
-    let pool = PgPoolOptions::new().connect(url).await.unwrap();
-    sqlx::query(sqlx::AssertSqlSafe(format!(
+    let pool = PoolOptions::new().connect(url).await.unwrap();
+    sql::query(format!(
         "ALTER SYSTEM SET synchronous_standby_names = '{names}'"
-    )))
+    ))
     .execute(&pool)
     .await
     .unwrap();
-    sqlx::query("SELECT pg_reload_conf()")
+    sql::query("SELECT pg_reload_conf()")
         .execute(&pool)
         .await
         .unwrap();
     for _ in 0..100 {
-        let fresh = PgPoolOptions::new()
+        let fresh = PoolOptions::new()
             .max_connections(1)
             .connect(url)
             .await
             .unwrap();
-        let shown: String = sqlx::query_scalar("SHOW synchronous_standby_names")
+        let shown: String = sql::query_scalar("SHOW synchronous_standby_names")
             .fetch_one(&fresh)
             .await
             .unwrap();

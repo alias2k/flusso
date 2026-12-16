@@ -65,9 +65,9 @@ use source::SourceSpec;
 use source::cdc::ChangeCapture;
 use source::document::DocumentBuilder;
 use source_postgres::{PgDocumentBuilder, ReplicationConfig, WalChangeCapture};
-use sqlx::postgres::{PgPool, PgPoolOptions};
 use stream::Stream;
 use stream_channel::ChannelStream;
+use test_postgres::sql::{self, Pool, PoolOptions};
 use tokio::task::JoinHandle;
 
 mod common;
@@ -150,7 +150,7 @@ async fn a_burst_of_unread_column_updates_releases_the_slot() {
     let backfilled = sink.ops();
 
     for i in 0..500 {
-        sqlx::query("UPDATE users SET last_seen = $1 WHERE id = $2")
+        sql::query("UPDATE users SET last_seen = $1 WHERE id = $2")
             .bind(i)
             .bind(i % 100 + 1)
             .execute(&pool)
@@ -158,7 +158,7 @@ async fn a_burst_of_unread_column_updates_releases_the_slot() {
             .unwrap();
     }
     for i in 0..10 {
-        sqlx::query("UPDATE users SET last_seen = $1")
+        sql::query("UPDATE users SET last_seen = $1")
             .bind(i)
             .execute(&pool)
             .await
@@ -195,17 +195,17 @@ async fn filtered_soft_deleted_and_orphaned_rows_release_the_slot() {
     let mut expected = BTreeSet::new();
     for i in 0..ROWS {
         let (excluded, soft_deleted, missing_parent) = (10_000 + i, 20_000 + i, 90_000 + i);
-        sqlx::query("INSERT INTO nodes (id, parent_id, name) VALUES ($1, 1, 'child')")
+        sql::query("INSERT INTO nodes (id, parent_id, name) VALUES ($1, 1, 'child')")
             .bind(excluded)
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO nodes (id, name, deleted) VALUES ($1, 'gone', true)")
+        sql::query("INSERT INTO nodes (id, name, deleted) VALUES ($1, 'gone', true)")
             .bind(soft_deleted)
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO notes (id, node_id, body) VALUES ($1, $2, 'x')")
+        sql::query("INSERT INTO notes (id, node_id, body) VALUES ($1, $2, 'x')")
             .bind(30_000 + i)
             .bind(missing_parent)
             .execute(&pool)
@@ -298,7 +298,7 @@ async fn idle_after_a_burst_the_slot_reaches_the_current_wal_position() {
     wait_until_live(&run, &pool, &sink, 0).await;
 
     for id in 1..=ROWS {
-        sqlx::query("INSERT INTO users (id, email) VALUES ($1, 'a')")
+        sql::query("INSERT INTO users (id, email) VALUES ($1, 'a')")
             .bind(id)
             .execute(&pool)
             .await
@@ -354,7 +354,7 @@ async fn a_stalled_sink_pins_the_slot_until_it_catches_up() {
     exec(&pool, "INSERT INTO users (id, email) VALUES (1, 'a')").await;
     let first_unflushed = current_lsn(&pool).await;
     for id in 2..=ROWS {
-        sqlx::query("INSERT INTO users (id, email) VALUES ($1, 'a')")
+        sql::query("INSERT INTO users (id, email) VALUES ($1, 'a')")
             .bind(id)
             .execute(&pool)
             .await
@@ -417,7 +417,7 @@ async fn a_live_only_sink_beside_a_backfilled_one_does_not_pin_the_slot() {
     wait_until_live(&run, &pool, &backfilled, BACKFILLED).await;
 
     for id in 1..=100 {
-        sqlx::query("UPDATE users SET email = $1 WHERE id = $2")
+        sql::query("UPDATE users SET email = $1 WHERE id = $2")
             .bind(format!("e{id}"))
             .bind(id)
             .execute(&pool)
@@ -457,7 +457,7 @@ async fn the_slot_confirms_within_seconds_of_the_last_flush() {
     for round in 0..3 {
         let expected = sink.ops().len() + usize::try_from(ROWS).unwrap();
         for id in 1..=ROWS {
-            sqlx::query("UPDATE users SET email = $1 WHERE id = $2")
+            sql::query("UPDATE users SET email = $1 WHERE id = $2")
                 .bind(format!("burst{round}-{id}"))
                 .bind(id)
                 .execute(&pool)
@@ -472,7 +472,7 @@ async fn the_slot_confirms_within_seconds_of_the_last_flush() {
 
     for id in 1..=3 {
         let expected = sink.ops().len() + 1;
-        sqlx::query("UPDATE users SET email = 'lone' WHERE id = $1")
+        sql::query("UPDATE users SET email = 'lone' WHERE id = $1")
             .bind(id)
             .execute(&pool)
             .await
@@ -666,16 +666,16 @@ async fn stop(run: Deployment) {
     run.task.abort();
 }
 
-async fn connect(url: &str) -> PgPool {
-    PgPoolOptions::new().connect(url).await.unwrap()
+async fn connect(url: &str) -> Pool {
+    PoolOptions::new().connect(url).await.unwrap()
 }
 
-async fn exec(pool: &PgPool, sql: &'static str) {
-    sqlx::raw_sql(sql).execute(pool).await.unwrap();
+async fn exec(pool: &Pool, sql: &'static str) {
+    sql::raw_sql(sql).execute(pool).await.unwrap();
 }
 
-async fn current_lsn(pool: &PgPool) -> String {
-    sqlx::query_scalar("SELECT pg_current_wal_lsn()::text")
+async fn current_lsn(pool: &Pool) -> String {
+    sql::query_scalar("SELECT pg_current_wal_lsn()::text")
         .fetch_one(pool)
         .await
         .unwrap()
@@ -684,12 +684,12 @@ async fn current_lsn(pool: &PgPool) -> String {
 /// Waits for the slot to exist (the source prepared) and the backfill to
 /// complete. Waiting on the op count alone would let a write the test makes
 /// next land in the snapshot as well.
-async fn wait_until_live(run: &Deployment, pool: &PgPool, sink: &RecordingSink, backfilled: usize) {
+async fn wait_until_live(run: &Deployment, pool: &Pool, sink: &RecordingSink, backfilled: usize) {
     let deadline = Instant::now() + SETUP_BOUND;
     loop {
         run.alive();
         let slot: Option<i32> =
-            sqlx::query_scalar("SELECT 1 FROM pg_replication_slots WHERE slot_name = $1")
+            sql::query_scalar("SELECT 1 FROM pg_replication_slots WHERE slot_name = $1")
                 .bind(SLOT)
                 .fetch_optional(pool)
                 .await
@@ -730,7 +730,7 @@ enum SlotLsn {
 }
 
 /// Whether the slot's `lsn` is at or past `target`.
-async fn passes(pool: &PgPool, lsn: SlotLsn, target: &str) -> bool {
+async fn passes(pool: &Pool, lsn: SlotLsn, target: &str) -> bool {
     let sql = match lsn {
         SlotLsn::Confirmed => {
             "SELECT pg_wal_lsn_diff(confirmed_flush_lsn, $1::pg_lsn)::bigint \
@@ -741,7 +741,7 @@ async fn passes(pool: &PgPool, lsn: SlotLsn, target: &str) -> bool {
              FROM pg_replication_slots WHERE slot_name = $2"
         }
     };
-    let ahead: i64 = sqlx::query_scalar(sql)
+    let ahead: i64 = sql::query_scalar(sql)
         .bind(target)
         .bind(SLOT)
         .fetch_one(pool)
@@ -754,7 +754,7 @@ async fn passes(pool: &PgPool, lsn: SlotLsn, target: &str) -> bool {
 /// took.
 async fn wait_until_passes(
     run: &Deployment,
-    pool: &PgPool,
+    pool: &Pool,
     lsn: SlotLsn,
     target: &str,
     bound: Duration,
@@ -781,7 +781,7 @@ async fn wait_until_passes(
 }
 
 /// Waits, within [`CONFIRM_BOUND`], for the slot to confirm `target`.
-async fn wait_until_confirmed(run: &Deployment, pool: &PgPool, target: &str, case: &str) {
+async fn wait_until_confirmed(run: &Deployment, pool: &Pool, target: &str, case: &str) {
     let confirmed =
         wait_until_passes(run, pool, SlotLsn::Confirmed, target, CONFIRM_BOUND, case).await;
     println!("[{case}] confirmed after {confirmed:?}");
@@ -789,14 +789,14 @@ async fn wait_until_confirmed(run: &Deployment, pool: &PgPool, target: &str, cas
 
 /// Waits for the slot to confirm `target` within [`CONFIRM_BOUND`] and to
 /// retain no WAL before it within [`RELEASE_BOUND`], and prints both times.
-async fn wait_until_released(run: &Deployment, pool: &PgPool, target: &str, case: &str) {
+async fn wait_until_released(run: &Deployment, pool: &Pool, target: &str, case: &str) {
     wait_until_released_within(run, pool, target, CONFIRM_BOUND, case).await;
 }
 
 /// [`wait_until_released`], with `confirm_bound` for `confirmed_flush_lsn`.
 async fn wait_until_released_within(
     run: &Deployment,
-    pool: &PgPool,
+    pool: &Pool,
     target: &str,
     confirm_bound: Duration,
     case: &str,
@@ -820,7 +820,7 @@ async fn wait_until_released_within(
 /// prints both times, measured from that flush.
 async fn wait_until_released_after_flush(
     run: &Deployment,
-    pool: &PgPool,
+    pool: &Pool,
     sink: &RecordingSink,
     target: &str,
     case: &str,
@@ -838,8 +838,8 @@ async fn wait_until_released_after_flush(
 }
 
 /// The WAL the slot holds back: `pg_current_wal_lsn() - restart_lsn`, in bytes.
-async fn retained(pool: &PgPool) -> i64 {
-    sqlx::query_scalar(
+async fn retained(pool: &Pool) -> i64 {
+    sql::query_scalar(
         "SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)::bigint \
          FROM pg_replication_slots WHERE slot_name = $1",
     )
@@ -849,8 +849,8 @@ async fn retained(pool: &PgPool) -> i64 {
     .unwrap()
 }
 
-async fn describe_slot(pool: &PgPool) -> String {
-    sqlx::query_scalar(
+async fn describe_slot(pool: &Pool) -> String {
+    sql::query_scalar(
         "SELECT format('current %s, confirmed %s, restart %s', pg_current_wal_lsn(), \
          confirmed_flush_lsn, restart_lsn) FROM pg_replication_slots WHERE slot_name = $1",
     )

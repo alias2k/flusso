@@ -134,15 +134,6 @@ deadpool = { version = "0.13.1", default-features = false }
 bytes = { version = "1" }
 socket2 = { version = "0.6" }
 tokio-rustls = { version = "0.26.6", default-features = false }
-sqlx = { version = "0.9.*", default-features = false, features = [
-  "runtime-tokio",
-  "tls-rustls",
-  "postgres",
-  "rust_decimal",
-  "chrono",
-  "uuid",
-  "json",
-] }
 chrono = { version = "0.4.*", default-features = false, features = ["std", "serde"] }
 jiff = { version = "1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }
 uuid = { version = "1.*", features = ["serde"] }

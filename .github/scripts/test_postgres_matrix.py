@@ -242,6 +242,18 @@ class Issue(unittest.TestCase):
         self.assertIn("would run: gh issue create", done.stdout)
 
 
+def nextest_clause(path):
+    """The nextest filter naming the tests in `path`: its integration binary, or its lib module."""
+    crate = next(parent for parent in path.parents if (parent / "Cargo.toml").exists())
+    manifest = (crate / "Cargo.toml").read_text(encoding="utf-8")
+    package = re.search(r'^name = "([^"]+)"', manifest, re.M).group(1)
+    inside = path.relative_to(crate)
+    if inside.parts[0] != "src":
+        return f"package({package}) & binary({path.stem})"
+    module = "::".join(inside.with_suffix("").parts[1:])
+    return f"package({package}) & kind(lib) & test(/^{module}::/)"
+
+
 class PinnedOutput(unittest.TestCase):
     def test_every_binary_with_a_pinned_start_keeps_its_passing_output(self):
         """The `ci` profile stores passing output only where a test calls `test_postgres::pinned`."""
@@ -254,9 +266,7 @@ class PinnedOutput(unittest.TestCase):
                 continue
             if "test_postgres::pinned" not in path.read_text(encoding="utf-8"):
                 continue
-            manifest = (path.parent.parent / "Cargo.toml").read_text(encoding="utf-8")
-            package = re.search(r'^name = "([^"]+)"', manifest, re.M).group(1)
-            pinned.add(f"package({package}) & binary({path.stem})")
+            pinned.add(nextest_clause(path))
         self.assertTrue(pinned, "no test calls test_postgres::pinned")
         clauses = {clause.strip() for clause in stored.group(1).split("|")}
         self.assertEqual(pinned - clauses, set(), "add these to the override in .config/nextest.toml")

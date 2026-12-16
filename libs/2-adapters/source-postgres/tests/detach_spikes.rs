@@ -16,8 +16,7 @@
 
 #![allow(clippy::unwrap_used, unused_crate_dependencies)]
 
-use sqlx::Row;
-use sqlx::postgres::PgPoolOptions;
+use test_postgres::sql::{self, PoolOptions};
 use testcontainers_modules::testcontainers::ImageExt;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 
@@ -32,25 +31,25 @@ struct Read {
 }
 
 async fn read(url: &str) -> Read {
-    let pool = PgPoolOptions::new()
+    let pool = PoolOptions::new()
         .max_connections(1)
         .connect(url)
         .await
         .unwrap();
-    let show: String = sqlx::query_scalar("SHOW max_slot_wal_keep_size")
+    let show: String = sql::query_scalar("SHOW max_slot_wal_keep_size")
         .fetch_one(&pool)
         .await
         .unwrap();
-    let current: String = sqlx::query_scalar("SELECT current_setting('max_slot_wal_keep_size')")
+    let current: String = sql::query_scalar("SELECT current_setting('max_slot_wal_keep_size')")
         .fetch_one(&pool)
         .await
         .unwrap();
     let row =
-        sqlx::query("SELECT setting, unit FROM pg_settings WHERE name = 'max_slot_wal_keep_size'")
+        sql::query("SELECT setting, unit FROM pg_settings WHERE name = 'max_slot_wal_keep_size'")
             .fetch_one(&pool)
             .await
             .unwrap();
-    let slot = sqlx::query(
+    let slot = sql::query(
         "SELECT wal_status, safe_wal_size FROM pg_replication_slots WHERE slot_name = 'spike'",
     )
     .fetch_one(&pool)
@@ -77,8 +76,8 @@ async fn the_deployments_role_reads_the_slots_wal_limit() {
         .unwrap();
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let admin_url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let admin = PgPoolOptions::new().connect(&admin_url).await.unwrap();
-    let version: String = sqlx::query_scalar("SHOW server_version")
+    let admin = PoolOptions::new().connect(&admin_url).await.unwrap();
+    let version: String = sql::query_scalar("SHOW server_version")
         .fetch_one(&admin)
         .await
         .unwrap();
@@ -86,9 +85,9 @@ async fn the_deployments_role_reads_the_slots_wal_limit() {
         "CREATE ROLE flusso_app LOGIN REPLICATION PASSWORD 'flusso'",
         "SELECT pg_create_logical_replication_slot('spike', 'pgoutput')",
     ] {
-        sqlx::query(statement).execute(&admin).await.unwrap();
+        sql::query(statement).execute(&admin).await.unwrap();
     }
-    let role: (bool, bool) = sqlx::query_as(
+    let role: (bool, bool) = sql::query_as(
         "SELECT rolsuper, pg_has_role('flusso_app', 'pg_monitor', 'member') \
          FROM pg_roles WHERE rolname = 'flusso_app'",
     )
@@ -115,11 +114,11 @@ async fn the_deployments_role_reads_the_slots_wal_limit() {
         "Postgres {version}"
     );
 
-    sqlx::query("ALTER SYSTEM SET max_slot_wal_keep_size = '64MB'")
+    sql::query("ALTER SYSTEM SET max_slot_wal_keep_size = '64MB'")
         .execute(&admin)
         .await
         .unwrap();
-    sqlx::query("SELECT pg_reload_conf()")
+    sql::query("SELECT pg_reload_conf()")
         .execute(&admin)
         .await
         .unwrap();
@@ -139,8 +138,8 @@ async fn the_deployments_role_reads_the_slots_wal_limit() {
     // Postgres counts the headroom to the end of the WAL segment the slot's
     // limit ends in: bounded by the limit plus one segment, how far past the
     // limit depending on where the WAL stands in its segment.
-    let app = PgPoolOptions::new().connect(&app_url).await.unwrap();
-    let segment: String = sqlx::query_scalar("SHOW wal_segment_size")
+    let app = PoolOptions::new().connect(&app_url).await.unwrap();
+    let segment: String = sql::query_scalar("SHOW wal_segment_size")
         .fetch_one(&app)
         .await
         .unwrap();

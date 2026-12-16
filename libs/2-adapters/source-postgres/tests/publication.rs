@@ -25,8 +25,7 @@ use kernel::{
 };
 use source::{CaptureProvisioning, PreImageColumns, QualifiedTable, SourceSpec};
 use source_postgres::{ReplicationConfig, WalChangeCapture};
-use sqlx::PgPool;
-use sqlx::postgres::PgPoolOptions;
+use test_postgres::sql::{self, Pool, PoolOptions};
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 
 const PUBLICATION: &str = "flusso";
@@ -38,8 +37,8 @@ async fn postgres() -> test_postgres::Container {
 }
 
 /// Whether the publication streams partitioned tables under their own name.
-async fn via_root(pool: &PgPool) -> bool {
-    sqlx::query_scalar("SELECT pubviaroot FROM pg_publication WHERE pubname = $1")
+async fn via_root(pool: &Pool) -> bool {
+    sql::query_scalar("SELECT pubviaroot FROM pg_publication WHERE pubname = $1")
         .bind(PUBLICATION)
         .fetch_one(pool)
         .await
@@ -70,8 +69,8 @@ fn required(tables: &[&str]) -> BTreeSet<QualifiedTable> {
 }
 
 /// Tables the publication currently streams, as `schema.table` strings.
-async fn published_tables(pool: &PgPool) -> Vec<String> {
-    sqlx::query_scalar::<_, String>(
+async fn published_tables(pool: &Pool) -> Vec<String> {
+    sql::query_scalar::<String>(
         "SELECT schemaname || '.' || tablename FROM pg_publication_tables \
          WHERE pubname = $1 ORDER BY 1",
     )
@@ -87,13 +86,13 @@ async fn privileged_role_creates_extends_and_respects_opt_out() {
     let container = postgres().await;
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let admin_url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPoolOptions::new().connect(&admin_url).await.unwrap();
+    let pool = PoolOptions::new().connect(&admin_url).await.unwrap();
     for statement in [
         "CREATE TABLE users (id int PRIMARY KEY)",
         "CREATE TABLE orders (id int PRIMARY KEY)",
         "CREATE TABLE items (id int PRIMARY KEY)",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
 
     let cap = capture(port, "postgres", "postgres", "postgres");
@@ -144,7 +143,7 @@ async fn read_only_role_reports_gap_without_creating() {
     let container = postgres().await;
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let admin_url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPoolOptions::new().connect(&admin_url).await.unwrap();
+    let pool = PoolOptions::new().connect(&admin_url).await.unwrap();
     for statement in [
         "CREATE TABLE users (id int PRIMARY KEY)",
         "CREATE TABLE orders (id int PRIMARY KEY, user_id int NOT NULL)",
@@ -153,7 +152,7 @@ async fn read_only_role_reports_gap_without_creating() {
         "CREATE ROLE reader LOGIN PASSWORD 'reader'",
         "GRANT SELECT ON ALL TABLES IN SCHEMA public TO reader",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
 
     let cap = capture(port, "reader", "reader", "postgres");
@@ -193,7 +192,7 @@ async fn partitioned_tables_are_published_via_their_root() {
     let container = postgres().await;
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let admin_url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPoolOptions::new().connect(&admin_url).await.unwrap();
+    let pool = PoolOptions::new().connect(&admin_url).await.unwrap();
     for statement in [
         "CREATE TABLE users (id int PRIMARY KEY)",
         "CREATE TABLE parted (id int PRIMARY KEY) PARTITION BY RANGE (id)",
@@ -201,7 +200,7 @@ async fn partitioned_tables_are_published_via_their_root() {
         "CREATE ROLE reader LOGIN PASSWORD 'reader'",
         "GRANT SELECT ON ALL TABLES IN SCHEMA public TO reader",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
     let admin = capture(port, "postgres", "postgres", "postgres");
     let reader = capture(port, "reader", "reader", "postgres");
@@ -221,7 +220,7 @@ async fn partitioned_tables_are_published_via_their_root() {
     assert!(admin.inspect_coverage(&both).await.unwrap().satisfied);
 
     // Someone else's publication streams the partitions under their own names.
-    sqlx::query("ALTER PUBLICATION flusso SET (publish_via_partition_root = false)")
+    sql::query("ALTER PUBLICATION flusso SET (publish_via_partition_root = false)")
         .execute(&pool)
         .await
         .unwrap();
@@ -280,7 +279,7 @@ async fn partitioned_tables_are_published_via_their_root() {
         "ALTER PUBLICATION flusso ADD TABLE solo_only",
         "ALTER PUBLICATION flusso SET (publish_via_partition_root = false)",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
     let all = required(&["users", "parted", "solo"]);
     admin.ensure_coverage(&all, true).await.unwrap();
@@ -299,7 +298,7 @@ async fn partitioned_tables_are_published_via_their_root() {
         "ALTER PUBLICATION flusso ADD TABLE bare",
         "ALTER PUBLICATION flusso SET (publish_via_partition_root = false)",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
     let with_bare = required(&["users", "parted", "bare"]);
     let report = admin.inspect_coverage(&with_bare).await.unwrap();
@@ -319,7 +318,7 @@ async fn a_for_all_tables_publication_covers_partitioned_tables() {
     let container = postgres().await;
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let admin_url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPoolOptions::new().connect(&admin_url).await.unwrap();
+    let pool = PoolOptions::new().connect(&admin_url).await.unwrap();
     for statement in [
         "CREATE TABLE users (id int PRIMARY KEY)",
         "CREATE TABLE parted (id int PRIMARY KEY) PARTITION BY RANGE (id)",
@@ -327,7 +326,7 @@ async fn a_for_all_tables_publication_covers_partitioned_tables() {
         "CREATE TABLE bare (id int PRIMARY KEY) PARTITION BY RANGE (id)",
         "CREATE PUBLICATION flusso FOR ALL TABLES",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
     let admin = capture(port, "postgres", "postgres", "postgres");
     let tables = required(&["users", "parted", "bare"]);
@@ -365,7 +364,7 @@ async fn pre_image_gaps_follow_each_tables_replica_identity() {
     let container = postgres().await;
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let admin_url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPoolOptions::new().connect(&admin_url).await.unwrap();
+    let pool = PoolOptions::new().connect(&admin_url).await.unwrap();
     for statement in [
         "CREATE TABLE users (id int PRIMARY KEY)",
         "CREATE TABLE by_default (id int PRIMARY KEY, user_id int NOT NULL)",
@@ -394,7 +393,7 @@ async fn pre_image_gaps_follow_each_tables_replica_identity() {
         "CREATE FOREIGN TABLE spread_far PARTITION OF spread \
          FOR VALUES FROM (1000) TO (2000) SERVER remote",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
 
     let cap = capture(port, "postgres", "postgres", "postgres");
@@ -461,7 +460,7 @@ async fn pre_image_gaps_follow_each_tables_replica_identity() {
             .satisfied()
     );
     let identity: String =
-        sqlx::query_scalar("SELECT relreplident::text FROM pg_class WHERE relname = 'by_default'")
+        sql::query_scalar("SELECT relreplident::text FROM pg_class WHERE relname = 'by_default'")
             .fetch_one(&pool)
             .await
             .unwrap();
@@ -480,7 +479,7 @@ async fn pre_image_gaps_follow_each_tables_replica_identity() {
     );
     cap.ensure_pre_image(&parted, true).await.unwrap();
     assert!(cap.inspect_pre_image(&parted).await.unwrap().satisfied());
-    let identities: Vec<(String, String)> = sqlx::query_as(
+    let identities: Vec<(String, String)> = sql::query_as(
         "SELECT relname::text, relreplident::text FROM pg_class \
          WHERE relname LIKE 'parted%' AND relkind IN ('r', 'p') ORDER BY relname",
     )
@@ -505,7 +504,7 @@ async fn pre_image_gaps_follow_each_tables_replica_identity() {
     );
     cap.ensure_pre_image(&spread, true).await.unwrap();
     let near: String =
-        sqlx::query_scalar("SELECT relreplident::text FROM pg_class WHERE relname = 'spread_near'")
+        sql::query_scalar("SELECT relreplident::text FROM pg_class WHERE relname = 'spread_near'")
             .fetch_one(&pool)
             .await
             .unwrap();
@@ -513,7 +512,7 @@ async fn pre_image_gaps_follow_each_tables_replica_identity() {
 
     // A partition created later doesn't inherit the parent's identity: the
     // next inspection reports it.
-    sqlx::query("CREATE TABLE parted_late PARTITION OF parted FOR VALUES FROM (2000) TO (3000)")
+    sql::query("CREATE TABLE parted_late PARTITION OF parted FOR VALUES FROM (2000) TO (3000)")
         .execute(&pool)
         .await
         .unwrap();
@@ -604,8 +603,8 @@ const USERS_TABLES: &[&str] = &[
 ];
 
 /// `relreplident` of each of `users`, `teams`, `orders`, by name.
-async fn identities(pool: &PgPool) -> Vec<(String, String)> {
-    sqlx::query_as(
+async fn identities(pool: &Pool) -> Vec<(String, String)> {
+    sql::query_as(
         "SELECT relname::text, relreplident::text FROM pg_class \
          WHERE relname IN ('users', 'teams', 'orders') ORDER BY relname",
     )
@@ -627,9 +626,9 @@ async fn every_table_an_index_reads_is_set_to_full() {
     let container = postgres().await;
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let admin_url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPoolOptions::new().connect(&admin_url).await.unwrap();
+    let pool = PoolOptions::new().connect(&admin_url).await.unwrap();
     for statement in USERS_TABLES {
-        sqlx::query(*statement).execute(&pool).await.unwrap();
+        sql::query(*statement).execute(&pool).await.unwrap();
     }
     let cap = capture(port, "postgres", "postgres", "postgres");
     let required = users_spec().pre_images();
@@ -654,13 +653,13 @@ async fn every_table_an_index_reads_is_set_to_full() {
     );
 
     // A table held by a long transaction times out; the others are still set.
-    let mut blocker = pool.begin().await.unwrap();
-    sqlx::query("SELECT count(*) FROM users")
-        .execute(&mut *blocker)
+    let blocker = pool.begin().await.unwrap();
+    sql::query("SELECT count(*) FROM users")
+        .execute(&blocker)
         .await
         .unwrap();
     cap.ensure_pre_image(&required, true).await.unwrap();
-    let rolled_back: Vec<i32> = sqlx::query_scalar(
+    let rolled_back: Vec<i32> = sql::query_scalar(
         "SELECT pid FROM pg_stat_activity \
          WHERE query = 'ROLLBACK' AND state = 'idle' AND pid <> pg_backend_pid()",
     )
@@ -687,7 +686,7 @@ async fn every_table_an_index_reads_is_set_to_full() {
     let watched_until = std::time::Instant::now() + std::time::Duration::from_secs(1);
     while std::time::Instant::now() < watched_until {
         let connected: bool =
-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1)")
+            sql::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1)")
                 .bind(rolled_back)
                 .fetch_one(&pool)
                 .await
@@ -701,8 +700,8 @@ async fn every_table_an_index_reads_is_set_to_full() {
 }
 
 /// `relreplident` of the relation named `name`.
-async fn identity(pool: &PgPool, name: &str) -> String {
-    sqlx::query_scalar("SELECT relreplident::text FROM pg_class WHERE relname = $1")
+async fn identity(pool: &Pool, name: &str) -> String {
+    sql::query_scalar("SELECT relreplident::text FROM pg_class WHERE relname = $1")
         .bind(name)
         .fetch_one(pool)
         .await
@@ -715,7 +714,7 @@ async fn an_identity_index_carrying_the_link_is_kept_and_the_rest_are_set_to_ful
     let container = postgres().await;
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let admin_url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPoolOptions::new().connect(&admin_url).await.unwrap();
+    let pool = PoolOptions::new().connect(&admin_url).await.unwrap();
     for statement in [
         "CREATE TABLE by_index (id int PRIMARY KEY, parent_id int NOT NULL)",
         "CREATE UNIQUE INDEX by_index_identity ON by_index (id, parent_id)",
@@ -731,7 +730,7 @@ async fn an_identity_index_carrying_the_link_is_kept_and_the_rest_are_set_to_ful
         "CREATE UNIQUE INDEX parted_high_identity ON parted_high (id, parent_id)",
         "ALTER TABLE parted_high REPLICA IDENTITY USING INDEX parted_high_identity",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
     let cap = capture(port, "postgres", "postgres", "postgres");
     let required = links(&[
@@ -781,7 +780,7 @@ async fn a_root_is_kept_only_on_an_identity_index_carrying_its_primary_key() {
     let container = postgres().await;
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let admin_url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPoolOptions::new().connect(&admin_url).await.unwrap();
+    let pool = PoolOptions::new().connect(&admin_url).await.unwrap();
     for statement in [
         "CREATE TABLE on_pk (id int PRIMARY KEY, slug text NOT NULL)",
         "ALTER TABLE on_pk REPLICA IDENTITY USING INDEX on_pk_pkey",
@@ -797,7 +796,7 @@ async fn a_root_is_kept_only_on_an_identity_index_carrying_its_primary_key() {
         "ALTER TABLE dropped REPLICA IDENTITY USING INDEX dropped_identity",
         "DROP INDEX dropped_identity",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
     assert_eq!(
         identity(&pool, "dropped").await,
@@ -858,14 +857,14 @@ async fn a_table_the_role_does_not_own_is_reported_and_the_rest_are_set() {
     let container = postgres().await;
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let admin_url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPoolOptions::new().connect(&admin_url).await.unwrap();
+    let pool = PoolOptions::new().connect(&admin_url).await.unwrap();
     for statement in USERS_TABLES.iter().copied().chain([
         "CREATE ROLE app LOGIN PASSWORD 'app'",
         "GRANT SELECT ON ALL TABLES IN SCHEMA public TO app",
         "ALTER TABLE teams OWNER TO app",
         "ALTER TABLE orders OWNER TO app",
     ]) {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
     let cap = capture(port, "app", "app", "postgres");
     let required = users_spec().pre_images();

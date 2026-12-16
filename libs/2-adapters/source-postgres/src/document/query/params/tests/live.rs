@@ -1,92 +1,24 @@
-//! Every parameter against a real Postgres, beside sqlx's binding of the same
-//! value. Requires Docker.
+//! Every parameter against a real Postgres, beside the text sqlx 0.9.1's
+//! binding of the same value read back. Requires Docker.
+//!
+//! sqlx's texts are a recording, `sqlx_texts.jsonl`, made with sqlx 0.9.1 at
+//! `52e23ecde` on Postgres 14, 16 and 18 (all three identical): one JSON
+//! value per corpus value, in corpus order. `null` is a SQL null, a string is
+//! the text, and `{"sha256", "bytes"}` stands for a text past 1 KiB. sqlx is
+//! gone, so a value added to [`corpus`] can't be recorded: it goes into the
+//! unit tests' bytes instead.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use sqlx::postgres::{PgArguments, PgPoolOptions};
-use sqlx::{Postgres, Row as _};
+use sha2::Digest as _;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 
 use super::*;
 use crate::source_health::{Purpose, SourceHealth};
 use crate::sql::{Pool, PoolOptions, Session, get};
 
-type SqlxQuery<'q> = sqlx::query::Query<'q, Postgres, PgArguments>;
-
-/// The settings sqlx's startup sent, which the layer's builder session sets.
-const SQLX_SESSION: &str = "SET DateStyle = 'ISO, MDY'; SET TimeZone = 'UTC'; \
-                            SET extra_float_digits = 2; SET bytea_output = 'hex'";
-
-/// How sqlx bound a scalar parameter: a copy of the binding the builder used
-/// while it ran on sqlx.
-// TODO(#614): delete with sqlx, the proof then being the unit tests' bytes;
-// it stays while sqlx is a dependency.
-fn sqlx_bind<'q>(query: SqlxQuery<'q>, value: &GenericValue) -> SqlxQuery<'q> {
-    match value {
-        GenericValue::Bool(b) => query.bind(*b),
-        GenericValue::SmallInt(i) => query.bind(*i),
-        GenericValue::Int(i) => query.bind(*i),
-        GenericValue::BigInt(i) => query.bind(*i),
-        GenericValue::Float(f) => query.bind(*f),
-        GenericValue::Double(f) => query.bind(*f),
-        GenericValue::Decimal(d) => query.bind(*d),
-        GenericValue::BigDecimal(d) => query.bind(d.as_str().to_owned()),
-        GenericValue::String(s) => query.bind(s.clone()),
-        GenericValue::Uuid(u) => query.bind(*u),
-        GenericValue::Date(d) => query.bind(*d),
-        GenericValue::Time(t) => query.bind(*t),
-        GenericValue::Timestamp(ts) => query.bind(*ts),
-        GenericValue::TimestampTz(ts) => query.bind(*ts),
-        GenericValue::Bytes(bytes) => query.bind(bytes.clone()),
-        GenericValue::Array(items) => sqlx_bind_array(query, items),
-        GenericValue::Null | GenericValue::Map(_) => unreachable!("never bound"),
-    }
-}
-
-/// How sqlx bound an array parameter of one kind.
-fn sqlx_bind_array<'q>(query: SqlxQuery<'q>, items: &[GenericValue]) -> SqlxQuery<'q> {
-    macro_rules! all {
-        ($($variant:ident => $take:expr),* $(,)?) => {
-            match items.first().unwrap() {
-                $(GenericValue::$variant(_) => query.bind(
-                    items
-                        .iter()
-                        .map(|item| match item {
-                            GenericValue::$variant(v) => $take(v),
-                            _ => unreachable!("one kind"),
-                        })
-                        .collect::<Vec<_>>(),
-                ),)*
-                GenericValue::String(_) | GenericValue::BigDecimal(_) => query.bind(
-                    items
-                        .iter()
-                        .map(|item| match item {
-                            GenericValue::String(s) => s.clone(),
-                            GenericValue::BigDecimal(d) => d.as_str().to_owned(),
-                            _ => unreachable!("one kind"),
-                        })
-                        .collect::<Vec<_>>(),
-                ),
-                _ => unreachable!("never bound"),
-            }
-        };
-    }
-    all!(
-        Bool => |v: &bool| *v,
-        SmallInt => |v: &i16| *v,
-        Int => |v: &i32| *v,
-        BigInt => |v: &i64| *v,
-        Float => |v: &f32| *v,
-        Double => |v: &f64| *v,
-        Decimal => |v: &Decimal| *v,
-        Uuid => |v: &Uuid| *v,
-        Date => |v: &NaiveDate| *v,
-        Time => |v: &NaiveTime| *v,
-        Timestamp => |v: &NaiveDateTime| *v,
-        TimestampTz => |v: &DateTime<Utc>| *v,
-        Bytes => |v: &Vec<u8>| v.clone(),
-    )
-}
+/// What sqlx read back for each corpus value, one JSON value per line.
+const SQLX_TEXTS: &str = include_str!("sqlx_texts.jsonl");
 
 /// The values a key or a filter operand takes, at every edge the key
 /// differential reads: infinite and BC dates, years past 9999, signed zeros,
@@ -156,33 +88,35 @@ async fn every_parameter_reaches_postgres_as_sqlx_sent_it() {
     )
     .await
     .unwrap();
-    let sqlx_pool = PgPoolOptions::new()
-        .max_connections(1)
-        .after_connect(|connection, _| {
-            Box::pin(async move {
-                sqlx::Executor::execute(&mut *connection, sqlx::raw_sql(SQLX_SESSION)).await?;
-                Ok(())
-            })
-        })
-        .connect(&url)
-        .await
-        .unwrap();
+    let corpus = corpus();
+    let recorded: Vec<serde_json::Value> = SQLX_TEXTS
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(corpus.len(), recorded.len(), "one recorded text per value");
 
-    for value in corpus() {
-        let sql = as_text(&value);
-        let bound = params(std::slice::from_ref(&value)).unwrap();
+    for (value, theirs) in corpus.iter().zip(&recorded) {
+        let sql = as_text(value);
+        let bound = params(std::slice::from_ref(value)).unwrap();
         let row = pool
             .query_one(Purpose::Other("a test"), &sql, &binds(&bound))
             .await
             .unwrap_or_else(|error| panic!("{value:?}: {error}"));
         let ours: Option<String> = get(&row, 0).unwrap();
 
-        let theirs: Option<String> = sqlx_bind(sqlx::query(sqlx::AssertSqlSafe(sql)), &value)
-            .fetch_one(&sqlx_pool)
-            .await
-            .unwrap_or_else(|error| panic!("sqlx, {value:?}: {error}"))
-            .get(0);
+        assert_eq!(recorded_form(ours.as_deref()), *theirs, "{value:?}");
+    }
+}
 
-        assert_eq!(ours, theirs, "{value:?}");
+/// `text` as the recording holds it.
+fn recorded_form(text: Option<&str>) -> serde_json::Value {
+    match text {
+        None => serde_json::Value::Null,
+        Some(text) if text.len() <= 1024 => serde_json::Value::String(text.to_owned()),
+        Some(text) => {
+            let digest = sha2::Sha256::digest(text.as_bytes());
+            let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+            serde_json::json!({"sha256": hex, "bytes": text.len()})
+        }
     }
 }

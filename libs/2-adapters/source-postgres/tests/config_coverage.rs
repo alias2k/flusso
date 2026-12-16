@@ -31,7 +31,7 @@ use kernel::{
 use source::document::{Document, DocumentBuilder, DocumentId};
 use source::{Anchor, DiagnosticKind, RowKey, Severity, SourceSpec, validate_indexes};
 use source_postgres::PgDocumentBuilder;
-use sqlx::postgres::PgPoolOptions;
+use test_postgres::sql::{self, PoolOptions};
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 
 // ---------------------------------------------------------------------------
@@ -98,9 +98,9 @@ async fn start_seeded() -> (test_postgres::Container, String) {
     let container = test_postgres::image().start().await.unwrap();
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in SEED {
-        sqlx::query(*statement).execute(&pool).await.unwrap();
+        sql::query(*statement).execute(&pool).await.unwrap();
     }
     (container, url)
 }
@@ -367,9 +367,9 @@ fn ids_of(map: &BTreeMap<String, GenericValue>, key: &str) -> Vec<i64> {
 #[ignore = "requires docker"]
 async fn aggregates_over_a_junction_entity_honour_distinct_and_both_filter_sets() {
     let (_pg, url) = start_seeded().await;
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in PURCHASES {
-        sqlx::query(*statement).execute(&pool).await.unwrap();
+        sql::query(*statement).execute(&pool).await.unwrap();
     }
 
     let weight = || AggregateOp::Sum(column("weight").into());
@@ -425,7 +425,7 @@ async fn aggregates_over_a_junction_entity_honour_distinct_and_both_filter_sets(
         .await
         .unwrap();
     assert_eq!(parents.iter().map(id_of).collect::<Vec<_>>(), vec![1]);
-    sqlx::query("UPDATE purchases SET status = 'ok' WHERE id = 3")
+    sql::query("UPDATE purchases SET status = 'ok' WHERE id = 3")
         .execute(&pool)
         .await
         .unwrap();
@@ -714,7 +714,7 @@ fn strings(items: &[&str]) -> GenericValue {
 #[ignore = "requires docker"]
 async fn array_columns_clean_up_their_value_and_are_checked_against_the_catalog() {
     let (_pg, url) = start_seeded().await;
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE DOMAIN tag_list AS text[]",
         "CREATE DOMAIN tag_doc AS jsonb",
@@ -727,7 +727,7 @@ async fn array_columns_clean_up_their_value_and_are_checked_against_the_catalog(
         "UPDATE users SET prefs = '\"Solo\"' WHERE id = 2",
         "UPDATE users SET labels = '{}', prefs = '[{\"bad\": 1}]' WHERE id = 3",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
     let integer = |name: &str| {
         let mut field = col(name, name);
@@ -1129,8 +1129,8 @@ async fn belongs_to_assembles_and_reverse_resolves() {
     let (_pg, url) = start_seeded().await;
 
     // An order pointing at a user that does not exist — a dangling reference.
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
-    sqlx::query(
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
+    sql::query(
         "INSERT INTO orders (id, user_id, total, status, placed_at)
          VALUES (30, 999, 1.00, 'pending', '2021-04-01T00:00:00Z')",
     )
@@ -1243,8 +1243,8 @@ async fn root_filters_scope_which_rows_become_documents() {
     assert_eq!((documents.len(), upserts), (3, 1));
 
     // A row that leaves the set on UPDATE tombstones on its next rebuild.
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
-    sqlx::query("UPDATE users SET status = 'banned' WHERE id = 1")
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
+    sql::query("UPDATE users SET status = 'banned' WHERE id = 1")
         .execute(&pool)
         .await
         .unwrap();
@@ -1692,14 +1692,14 @@ async fn validation_reports_a_typo_in_every_root_position() {
 #[ignore = "requires docker"]
 async fn an_enum_or_domain_column_is_a_type_mismatch_that_still_builds() {
     let (_pg, url) = start_seeded().await;
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE TYPE mood AS ENUM ('calm', 'busy')",
         "CREATE DOMAIN email_address AS text CHECK (VALUE LIKE '%@%')",
         "ALTER TABLE users ADD COLUMN mood mood DEFAULT 'calm', \
          ADD COLUMN contact email_address DEFAULT 'ada@example.com'",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
     let mut mood = col("mood", "mood");
     if let FieldSource::Column(column) = &mut mood.source {
@@ -1742,12 +1742,12 @@ async fn an_enum_or_domain_column_is_a_type_mismatch_that_still_builds() {
 #[ignore = "requires docker"]
 async fn required_over_a_views_column_is_a_warning_and_over_a_tables_an_error() {
     let (_pg, url) = start_seeded().await;
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE VIEW users_v AS SELECT id, name, status FROM users",
         "CREATE MATERIALIZED VIEW users_mv AS SELECT id, name, status FROM users",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
     let required = |name: &str| {
         let mut field = col(name, name);
@@ -1807,14 +1807,14 @@ async fn required_over_a_views_column_is_a_warning_and_over_a_tables_an_error() 
 #[ignore = "requires docker"]
 async fn a_time_of_day_under_a_date_mapping_is_reported() {
     let (_pg, url) = start_seeded().await;
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE DOMAIN opening AS time(3)",
         "ALTER TABLE users ADD COLUMN opens time, ADD COLUMN closes timetz, \
          ADD COLUMN slots time[], ADD COLUMN door opening",
         "ALTER TABLE orders ADD COLUMN slot time with time zone",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
     let column = |name: &str, source: &str, ty: &str, extra: serde_json::Value| {
         let mut field = serde_json::json!({ "field": name, "source": { "column": {
@@ -1940,14 +1940,14 @@ async fn a_time_of_day_under_a_date_mapping_is_reported() {
 #[ignore = "requires docker"]
 async fn a_root_key_the_builder_cannot_read_back_is_refused() {
     let (_pg, url) = start_seeded().await;
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE EXTENSION citext",
         "CREATE TYPE mood AS ENUM ('calm', 'busy')",
         "CREATE DOMAIN score AS int",
         "CREATE DOMAIN tag AS citext",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
     let keyed = [
         ("inet", "'10.0.0.1'", false),
@@ -1967,10 +1967,10 @@ async fn a_root_key_the_builder_cannot_read_back_is_refused() {
         ("timestamptz", "'2024-01-01 10:00+00'", true),
     ];
     for (n, (sql_type, value, _)) in keyed.iter().enumerate() {
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        sql::raw_sql(format!(
             "CREATE TABLE keyed_{n} (id {sql_type} PRIMARY KEY, name text); \
              INSERT INTO keyed_{n} VALUES ({value}, 'a')"
-        )))
+        ))
         .execute(&pool)
         .await
         .unwrap();
@@ -2028,7 +2028,7 @@ async fn a_root_key_the_builder_cannot_read_back_is_refused() {
 #[ignore = "requires docker"]
 async fn validation_reports_a_link_postgres_cannot_compare_with_its_key() {
     let (_pg, url) = start_seeded().await;
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE TABLE owners (id uuid PRIMARY KEY, code text, name text)",
         "CREATE TABLE codes (id uuid PRIMARY KEY, name text)",
@@ -2040,10 +2040,7 @@ async fn validation_reports_a_link_postgres_cannot_compare_with_its_key() {
         "CREATE TABLE kept (id int PRIMARY KEY, owner_id uuid, name text)",
         "INSERT INTO owners VALUES ('00000000-0000-0000-0000-00000000000a', 'x', 'o')",
     ] {
-        sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
-            .execute(&pool)
-            .await
-            .unwrap();
+        sql::raw_sql(statement).execute(&pool).await.unwrap();
     }
     let pair = |local: &str, related: &str| ColumnPair {
         local: column(local),
@@ -2258,7 +2255,7 @@ async fn validation_reports_a_link_postgres_cannot_compare_with_its_key() {
 #[ignore = "requires docker"]
 async fn a_refused_link_probe_is_asked_once_per_type_pair() {
     let (_pg, url) = start_seeded().await;
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE SCHEMA hidden",
         "CREATE DOMAIN hidden.ref AS int",
@@ -2266,7 +2263,7 @@ async fn a_refused_link_probe_is_asked_once_per_type_pair() {
         "CREATE ROLE reader LOGIN PASSWORD 'reader'",
         "GRANT SELECT ON ALL TABLES IN SCHEMA public TO reader",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
     let (_, address) = url.rsplit_once('@').unwrap();
     let reader_url = format!("postgres://reader:reader@{address}");
@@ -2298,7 +2295,7 @@ async fn a_refused_link_probe_is_asked_once_per_type_pair() {
         .unwrap();
     assert_eq!(kinds(first), ["check_skipped"]);
 
-    sqlx::query("GRANT USAGE ON SCHEMA hidden TO reader")
+    sql::query("GRANT USAGE ON SCHEMA hidden TO reader")
         .execute(&pool)
         .await
         .unwrap();
@@ -2320,7 +2317,7 @@ async fn a_refused_link_probe_is_asked_once_per_type_pair() {
 #[ignore = "requires docker"]
 async fn a_check_the_role_may_not_run_is_reported_as_skipped() {
     let (_pg, url) = start_seeded().await;
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE SCHEMA hidden",
         "CREATE DOMAIN hidden.label AS text",
@@ -2331,7 +2328,7 @@ async fn a_check_the_role_may_not_run_is_reported_as_skipped() {
         "CREATE ROLE reader LOGIN PASSWORD 'reader'",
         "GRANT SELECT ON ALL TABLES IN SCHEMA public TO reader",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
     let (_, address) = url.rsplit_once('@').unwrap();
     let reader_url = format!("postgres://reader:reader@{address}");
@@ -2421,12 +2418,12 @@ async fn a_check_the_role_may_not_run_is_reported_as_skipped() {
 #[ignore = "requires docker"]
 async fn validation_checks_an_ids_element_type_against_the_related_key() {
     let (_pg, url) = start_seeded().await;
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for key in ["bigint", "int", "uuid", "numeric", "text", "bytea"] {
         let name = key.replace(' ', "_");
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        sql::raw_sql(format!(
             "CREATE TABLE keyed_{name} (id {key} PRIMARY KEY, user_id int)"
-        )))
+        ))
         .execute(&pool)
         .await
         .unwrap();
@@ -2573,7 +2570,7 @@ fn doc_keyed(key: &str) -> DocumentId {
 #[ignore = "requires docker"]
 async fn validation_reports_what_no_document_build_gets_past() {
     let (_pg, url) = start_seeded().await;
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE TABLE notes (user_id int, body text)",
         "INSERT INTO notes (user_id, body) VALUES (1, 'first')",
@@ -2592,7 +2589,7 @@ async fn validation_reports_what_no_document_build_gets_past() {
          ADD COLUMN extra jsonb DEFAULT '{}', \
          ADD COLUMN rank score DEFAULT 1",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
     let found = |schema: IndexSchema| {
         let url = url.clone();

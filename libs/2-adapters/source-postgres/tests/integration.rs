@@ -22,7 +22,7 @@ use kernel::{
 use source::document::{Document, DocumentBuilder, DocumentId};
 use source::{RowImage, RowKey, SourceSpec};
 use source_postgres::PgDocumentBuilder;
-use sqlx::postgres::PgPoolOptions;
+use test_postgres::sql::{self, Pool, PoolOptions};
 use testcontainers_modules::testcontainers::core::IntoContainerPort;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use testcontainers_modules::testcontainers::{GenericImage, ImageExt};
@@ -35,14 +35,14 @@ async fn assembles_documents_resolves_and_tombstones() {
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
 
     // Seed schema + data.
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE TABLE users (id bigint PRIMARY KEY, email text, deleted boolean NOT NULL DEFAULT false)",
         "CREATE TABLE orders (id bigint PRIMARY KEY, user_id bigint NOT NULL, total numeric NOT NULL)",
         "INSERT INTO users (id, email) VALUES (1, 'ada@x.io')",
         "INSERT INTO orders (id, user_id, total) VALUES (10, 1, 19.99), (11, 1, 5.00)",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
 
     let builder = PgDocumentBuilder::connect(&url, Arc::new(users_spec()))
@@ -74,7 +74,7 @@ async fn assembles_documents_resolves_and_tombstones() {
     assert_eq!(affected, vec![document_id(1)]);
 
     // soft-delete: the document becomes a tombstone.
-    sqlx::query("UPDATE users SET deleted = true WHERE id = 1")
+    sql::query("UPDATE users SET deleted = true WHERE id = 1")
         .execute(&pool)
         .await
         .unwrap();
@@ -96,7 +96,7 @@ async fn build_many_assembles_a_set_and_tombstones_absent_keys() {
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
 
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE TABLE users (id bigint PRIMARY KEY, email text, deleted boolean NOT NULL DEFAULT false)",
         "CREATE TABLE orders (id bigint PRIMARY KEY, user_id bigint NOT NULL, total numeric NOT NULL)",
@@ -105,7 +105,7 @@ async fn build_many_assembles_a_set_and_tombstones_absent_keys() {
         // User 3 is soft-deleted, so it must come back as a tombstone.
         "UPDATE users SET deleted = true WHERE id = 3",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
 
     let builder = PgDocumentBuilder::connect(&url, Arc::new(users_spec()))
@@ -176,7 +176,7 @@ async fn uuid_keys_round_trip_through_build_build_many_and_resolve() {
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
 
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE TABLE users (id uuid PRIMARY KEY, email text, deleted boolean NOT NULL DEFAULT false)",
         "CREATE TABLE orders (id uuid PRIMARY KEY, user_id uuid NOT NULL, total numeric NOT NULL)",
@@ -187,7 +187,7 @@ async fn uuid_keys_round_trip_through_build_build_many_and_resolve() {
          ('aaaaaaaa-0000-0000-0000-000000000001', '11111111-1111-1111-1111-111111111111', 19.99), \
          ('aaaaaaaa-0000-0000-0000-000000000002', '11111111-1111-1111-1111-111111111111', 5.00)",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
 
     let builder = PgDocumentBuilder::connect(&url, Arc::new(users_spec()))
@@ -245,14 +245,14 @@ async fn typed_columns_coerce_to_canonical_variants_in_the_body() {
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
 
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE TABLE events (id uuid PRIMARY KEY, name text, born date, seen timestamptz, n bigint)",
         "INSERT INTO events (id, name, born, seen, n) VALUES \
          ('11111111-1111-1111-1111-111111111111', 'launch', '2024-01-02', \
           '2024-01-02T03:04:05Z', 9000000000)",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
 
     let typed_field = |name: &str, ty: FlussoType| Field {
@@ -347,12 +347,12 @@ async fn binary_columns_and_constants_build_under(settings: &[&'static str]) {
     let container = test_postgres::image().start().await.unwrap();
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in settings {
-        sqlx::query(*statement).execute(&pool).await.unwrap();
+        sql::query(*statement).execute(&pool).await.unwrap();
     }
-    let fresh = PgPoolOptions::new().connect(&url).await.unwrap();
-    let output: String = sqlx::query_scalar("SHOW bytea_output")
+    let fresh = PoolOptions::new().connect(&url).await.unwrap();
+    let output: String = sql::query_scalar("SHOW bytea_output")
         .fetch_one(&fresh)
         .await
         .unwrap();
@@ -366,7 +366,7 @@ async fn binary_columns_and_constants_build_under(settings: &[&'static str]) {
         "INSERT INTO blobs VALUES (1, '\\x00ff7f80', ARRAY['\\x01'::bytea, '\\x0203'::bytea]), \
          (2, '\\x', NULL)",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
     let binary = |name: &str, array: bool| Field {
         field: field(name),
@@ -486,12 +486,12 @@ async fn a_document_that_fails_to_build_is_reported_as_the_failure() {
     let container = test_postgres::image().start().await.unwrap();
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE TABLE things (id bigint PRIMARY KEY, tags jsonb)",
         "INSERT INTO things VALUES (1, '[\"a\", {\"b\": 1}]')",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
     let mut tags = column_field("tags", "tags");
     if let FieldSource::Column(column) = &mut tags.source {
@@ -552,7 +552,7 @@ async fn items_tree(statements: &[&'static str]) -> (impl Drop, String) {
     let container = test_postgres::image().start().await.unwrap();
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE TABLE items (id bigint PRIMARY KEY, parent_id bigint REFERENCES items (id), name text)",
         "INSERT INTO items (id, parent_id, name) VALUES (1, NULL, 'root'), (2, 1, 'child'), (3, 2, 'grandchild'), (4, NULL, 'other')",
@@ -561,7 +561,7 @@ async fn items_tree(statements: &[&'static str]) -> (impl Drop, String) {
     .chain(statements)
     .copied()
     {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
     (container, url)
 }
@@ -952,7 +952,7 @@ async fn a_raw_filter_reads_the_root_rows_columns_in_a_batched_build() {
     let container = test_postgres::image().start().await.unwrap();
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE TABLE items (id int PRIMARY KEY, k int NOT NULL, n int NOT NULL, \
          document text, doc_position int, root text, requested text)",
@@ -963,7 +963,7 @@ async fn a_raw_filter_reads_the_root_rows_columns_in_a_batched_build() {
         "INSERT INTO plain VALUES (1), (2), (3)",
         "INSERT INTO notes SELECT g, g % 3 + 1, g % 4 FROM generate_series(1, 24) g",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
 
     let schema = |table: &str| {
@@ -1140,7 +1140,7 @@ async fn a_raw_filter_names_the_root_rows_columns_whatever_the_batched_query_nam
         .unwrap();
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE EXTENSION pg_stat_statements",
         "CREATE TABLE plain (id int PRIMARY KEY)",
@@ -1148,7 +1148,7 @@ async fn a_raw_filter_names_the_root_rows_columns_whatever_the_batched_query_nam
         "INSERT INTO plain VALUES (1), (2)",
         "INSERT INTO notes SELECT g, g % 6 + 1, g % 5 FROM generate_series(1, 60) g",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
 
     let spec = SourceSpec::new(BTreeMap::from([(
@@ -1163,7 +1163,7 @@ async fn a_raw_filter_names_the_root_rows_columns_whatever_the_batched_query_nam
         .build_many(&bigint_ids("plain", [1, 2]))
         .await
         .unwrap();
-    let statements: Vec<(String,)> = sqlx::query_as(
+    let statements: Vec<(String,)> = sql::query_as(
         "SELECT query FROM pg_stat_statements WHERE query LIKE '%\"plain\"%' \
          AND query NOT LIKE '%pg_stat_statements%'",
     )
@@ -1183,10 +1183,10 @@ async fn a_raw_filter_names_the_root_rows_columns_whatever_the_batched_query_nam
         .iter()
         .map(|name| format!("\"{name}\" int NOT NULL"))
         .collect();
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+    sql::raw_sql(format!(
         "CREATE TABLE items (id int PRIMARY KEY, {})",
         columns.join(", ")
-    )))
+    ))
     .execute(&pool)
     .await
     .unwrap();
@@ -1194,10 +1194,10 @@ async fn a_raw_filter_names_the_root_rows_columns_whatever_the_batched_query_nam
         let values: Vec<String> = (0..names.len())
             .map(|position| ((row * 7 + position * 3) % 11).to_string())
             .collect();
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        sql::raw_sql(format!(
             "INSERT INTO items VALUES ({row}, {})",
             values.join(", ")
-        )))
+        ))
         .execute(&pool)
         .await
         .unwrap();
@@ -1242,15 +1242,15 @@ async fn the_builders_sessions_run_without_jit() {
     let container = test_postgres::image().start().await.unwrap();
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE TABLE plain (id int PRIMARY KEY)",
         "CREATE TABLE notes (id int PRIMARY KEY, item_id int NOT NULL, rank int NOT NULL)",
         "INSERT INTO plain VALUES (1), (2)",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
-    let (default,): (String,) = sqlx::query_as("SHOW jit").fetch_one(&pool).await.unwrap();
+    let (default,): (String,) = sql::query_as("SHOW jit").fetch_one(&pool).await.unwrap();
     assert_eq!(default, "on", "the server's own default");
 
     let jit_off = "current_setting(''jit'') = ''off''";
@@ -1280,7 +1280,7 @@ async fn a_key_several_rows_share_builds_the_same_row_both_ways() {
     let container = test_postgres::image().start().await.unwrap();
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE TABLE keyless (id int, name text)",
         "CREATE TABLE composite (id int, sub int, name text, PRIMARY KEY (id, sub))",
@@ -1296,7 +1296,7 @@ async fn a_key_several_rows_share_builds_the_same_row_both_ways() {
         "INSERT INTO ranged VALUES (1, '2030-01-01', 'b'), (1, '2010-01-01', 'a'), \
          (2, '2010-01-01', 'c'), (3, '2030-06-01', 'e'), (3, '2010-06-01', 'd')",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
     let schema = |table: &str| {
         schema_from(&format!(
@@ -1402,7 +1402,7 @@ async fn a_batched_build_pairs_positions_without_a_nested_loop() {
     let container = test_postgres::image().start().await.unwrap();
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE TABLE plain (id int PRIMARY KEY)",
         "CREATE TABLE notes (id int PRIMARY KEY, item_id int NOT NULL, rank int NOT NULL)",
@@ -1414,7 +1414,7 @@ async fn a_batched_build_pairs_positions_without_a_nested_loop() {
         "ALTER DATABASE postgres SET auto_explain.log_min_duration = 0",
         "ALTER DATABASE postgres SET auto_explain.log_format = 'json'",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
     let spec = SourceSpec::new(BTreeMap::from([(
         index_name("plain"),
@@ -1488,12 +1488,12 @@ async fn a_batch_by_key_with_a_stale_type_cache_still_finds_its_rows() {
     let container = test_postgres::image().start().await.unwrap();
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE TABLE drift (id int PRIMARY KEY, name text)",
         "INSERT INTO drift VALUES (1, 'a'), (2, 'b'), (3, 'c')",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
     let schema = schema_from(
         "
@@ -1516,7 +1516,7 @@ fields:
             .all(|document| matches!(document, Document::Upsert { .. }))
     );
 
-    sqlx::query("ALTER TABLE drift ALTER COLUMN id TYPE numeric(10,2)")
+    sql::query("ALTER TABLE drift ALTER COLUMN id TYPE numeric(10,2)")
         .execute(&pool)
         .await
         .unwrap();
@@ -1544,7 +1544,7 @@ async fn choosing_a_shared_keys_row_reads_no_column_the_document_does_not_read()
     let container = test_postgres::image().start().await.unwrap();
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE TABLE wide (k int, d int, v text, PRIMARY KEY (k, d))",
         "INSERT INTO wide VALUES (1, 2, 'b'), (1, 1, 'a'), (2, 1, 'c')",
@@ -1552,7 +1552,7 @@ async fn choosing_a_shared_keys_row_reads_no_column_the_document_does_not_read()
          $$ BEGIN RAISE EXCEPTION 'read a column the document does not read'; END $$",
         "CREATE VIEW wide_view AS SELECT k, d, v, boom() AS big FROM wide",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
     let schema = |table: &str| {
         schema_from(&format!(
@@ -1605,10 +1605,10 @@ async fn a_server_that_refuses_the_jit_setting_still_connects() {
         .unwrap();
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
-    let refused = sqlx::query("SET jit = off").execute(&pool).await;
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
+    let refused = sql::query("SET jit = off").execute(&pool).await;
     assert!(refused.is_err(), "Postgres 10 has no jit parameter");
-    sqlx::query("CREATE TABLE plain (id int PRIMARY KEY)")
+    sql::query("CREATE TABLE plain (id int PRIMARY KEY)")
         .execute(&pool)
         .await
         .unwrap();
@@ -1657,7 +1657,7 @@ async fn a_small_batch_reuses_its_plan() {
         .unwrap();
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE EXTENSION pg_stat_statements",
         "CREATE TABLE plain (id int PRIMARY KEY)",
@@ -1667,9 +1667,9 @@ async fn a_small_batch_reuses_its_plan() {
         "INSERT INTO notes SELECT g, g % 1000 + 1, g % 5 FROM generate_series(1, 10000) g",
         "ANALYZE",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
-    let (track_planning,): (String,) = sqlx::query_as("SHOW pg_stat_statements.track_planning")
+    let (track_planning,): (String,) = sql::query_as("SHOW pg_stat_statements.track_planning")
         .fetch_one(&pool)
         .await
         .unwrap();
@@ -1700,12 +1700,12 @@ async fn a_small_batch_reuses_its_plan() {
         }
     };
     run_every_statement().await;
-    sqlx::query("SELECT pg_stat_statements_reset()")
+    sql::query("SELECT pg_stat_statements_reset()")
         .execute(&pool)
         .await
         .unwrap();
     run_every_statement().await;
-    let (plans, calls): (i64, i64) = sqlx::query_as(
+    let (plans, calls): (i64, i64) = sql::query_as(
         "SELECT coalesce(sum(plans), 0)::int8, coalesce(sum(calls), 0)::int8 \
          FROM pg_stat_statements \
          WHERE query LIKE '%\"plain\"%' AND query LIKE '%ANY%'",
@@ -1759,7 +1759,7 @@ async fn a_batch_survives_its_key_column_changing_behind_a_transaction_pooler() 
     let port = pooler.get_host_port_ipv4(5432.tcp()).await.unwrap();
     let pooled = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        while PgPoolOptions::new().connect(&pooled).await.is_err() {
+        while PoolOptions::new().connect(&pooled).await.is_err() {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
     })
@@ -1770,12 +1770,12 @@ async fn a_batch_survives_its_key_column_changing_behind_a_transaction_pooler() 
 
 /// The table's key changes over `url`, the builder reads over `builder_url`.
 async fn batch_survives_its_key_changing_from_text_to_name(url: &str, builder_url: &str) {
-    let pool = PgPoolOptions::new().connect(url).await.unwrap();
+    let pool = PoolOptions::new().connect(url).await.unwrap();
     for statement in [
         "CREATE TABLE named (id text PRIMARY KEY, label text)",
         "INSERT INTO named VALUES ('a', 'first'), ('b', 'second')",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
     let spec = SourceSpec::new(BTreeMap::from([(
         index_name("named"),
@@ -1801,7 +1801,7 @@ async fn batch_survives_its_key_changing_from_text_to_name(url: &str, builder_ur
         builder.build_many(&ids(&["a", "b"])).await.unwrap();
         builder.build(&ids(&["a"])[0]).await.unwrap();
     }
-    sqlx::query("ALTER TABLE named ALTER COLUMN id TYPE name")
+    sql::query("ALTER TABLE named ALTER COLUMN id TYPE name")
         .execute(&pool)
         .await
         .unwrap();
@@ -1834,7 +1834,7 @@ async fn the_two_scopes_of_a_resolve_are_the_whole_resolve() {
     let container = test_postgres::image().start().await.unwrap();
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE TABLE teams (id bigint PRIMARY KEY, name text, motto text)",
         "CREATE TABLE users (id bigint PRIMARY KEY, email text, last_seen bigint, team_id bigint)",
@@ -1855,7 +1855,7 @@ async fn the_two_scopes_of_a_resolve_are_the_whole_resolve() {
         "INSERT INTO tags VALUES (1, 'new', 'r'), (2, 'vip', 'g')",
         "INSERT INTO user_tags VALUES (1, 1), (1, 2), (2, 1), (3, 2)",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
 
     let users = "
@@ -2247,7 +2247,7 @@ async fn a_row_holding_json_flusso_cannot_read_fails_its_own_document_alone() {
     let container = test_postgres::image().start().await.unwrap();
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE TABLE things (id int PRIMARY KEY, doc jsonb)",
         "CREATE TABLE parts (id int PRIMARY KEY, thing_id int, payload jsonb)",
@@ -2256,7 +2256,7 @@ async fn a_row_holding_json_flusso_cannot_read_fails_its_own_document_alone() {
         "UPDATE things SET doc = (repeat('[', 200) || repeat(']', 200))::jsonb WHERE id = 2",
         "INSERT INTO parts VALUES (102, 4, (repeat('[', 200) || repeat(']', 200))::jsonb)",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
     let schema = schema_from(
         "
@@ -2314,11 +2314,11 @@ fields:
 async fn things(
     statements: &[&str],
     schema: &str,
-) -> (test_postgres::Container, sqlx::PgPool, PgDocumentBuilder) {
+) -> (test_postgres::Container, Pool, PgDocumentBuilder) {
     let container = test_postgres::image().start().await.unwrap();
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in statements {
         run(&pool, statement).await;
     }
@@ -2332,8 +2332,8 @@ async fn things(
     (container, pool, builder)
 }
 
-async fn run(pool: &sqlx::PgPool, statement: &str) {
-    sqlx::query(sqlx::AssertSqlSafe(statement.to_owned()))
+async fn run(pool: &Pool, statement: &str) {
+    sql::query(statement.to_owned())
         .execute(pool)
         .await
         .unwrap();
@@ -2470,9 +2470,9 @@ async fn an_aggregate_expression_builds_what_postgres_computes_natively() {
         for divisor in ["(i - 2)", "2.5", "2", "3"].into_iter().chain(columns) {
             native = native.replace(&format!("/ {divisor}"), &format!("/ NULLIF({divisor}, 0)"));
         }
-        let expected: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        let expected: Option<String> = sql::query_scalar(format!(
             "SELECT to_json({op}({native}))::text FROM lines WHERE thing_id = 1"
-        )))
+        ))
         .fetch_one(&pool)
         .await
         .unwrap();
@@ -2640,7 +2640,7 @@ async fn an_array_element_postgres_cannot_decode_fails_its_own_document() {
         .copied()
         .chain(good.iter().map(|(json, _)| *json));
     for (index, json) in values.enumerate() {
-        sqlx::query("INSERT INTO things VALUES ($1, $2::json)")
+        sql::query("INSERT INTO things VALUES ($1, $2::json)")
             .bind(i32::try_from(index + 1).unwrap())
             .bind(json)
             .execute(&pool)
@@ -2710,7 +2710,7 @@ async fn keys_and_documents_read_through_a_transaction_pooler_equal_a_direct_bui
     let container = test_postgres::image().start().await.unwrap();
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "ALTER DATABASE postgres SET DateStyle = 'SQL, DMY'",
         "ALTER DATABASE postgres SET TimeZone = 'America/New_York'",
@@ -2727,7 +2727,7 @@ async fn keys_and_documents_read_through_a_transaction_pooler_equal_a_direct_bui
         "CREATE TABLE names (name citext PRIMARY KEY, label text)",
         "INSERT INTO names VALUES ('Ada', 'first'), ('bob', 'second')",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
     let address = container.get_bridge_ip_address().await.unwrap();
     let spec = Arc::new(SourceSpec::new(BTreeMap::from([
@@ -2804,11 +2804,7 @@ async fn keys_and_documents_read_through_a_transaction_pooler_equal_a_direct_bui
         let pooled = format!("postgres://postgres:postgres@127.0.0.1:{pooled_port}/postgres");
         let other_client = tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
-                match PgPoolOptions::new()
-                    .max_connections(1)
-                    .connect(&pooled)
-                    .await
-                {
+                match PoolOptions::new().max_connections(1).connect(&pooled).await {
                     Ok(pool) => return pool,
                     Err(_) => tokio::time::sleep(std::time::Duration::from_millis(200)).await,
                 }
@@ -2822,7 +2818,7 @@ async fn keys_and_documents_read_through_a_transaction_pooler_equal_a_direct_bui
                 .unwrap();
 
         for round in 0..20 {
-            sqlx::raw_sql("SET TimeZone = 'Asia/Kolkata'; SET DateStyle = 'SQL, DMY'")
+            sql::raw_sql("SET TimeZone = 'Asia/Kolkata'; SET DateStyle = 'SQL, DMY'")
                 .execute(&other_client)
                 .await
                 .unwrap();

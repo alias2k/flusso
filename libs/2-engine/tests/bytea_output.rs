@@ -39,7 +39,6 @@ use source::SourceSpec;
 use source::cdc::ChangeCapture;
 use source::document::DocumentBuilder;
 use source_postgres::{PgDocumentBuilder, ReplicationConfig, WalChangeCapture};
-use sqlx::postgres::PgPoolOptions;
 use stream::Stream;
 use stream_channel::ChannelStream;
 use testcontainers_modules::testcontainers::core::IntoContainerPort;
@@ -48,6 +47,7 @@ use testcontainers_modules::testcontainers::{GenericImage, ImageExt};
 
 mod common;
 use common::{column, field, index_name, table};
+use test_postgres::sql::{self, Pool, PoolOptions};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires docker"]
@@ -134,7 +134,7 @@ async fn connect_over(
     let bounced_port = bouncer.get_host_port_ipv4(5432.tcp()).await.unwrap();
     let bounced = format!("postgres://postgres:postgres@127.0.0.1:{bounced_port}/postgres");
     let deadline = Instant::now() + Duration::from_secs(30);
-    while PgPoolOptions::new().connect(&bounced).await.is_err() {
+    while PoolOptions::new().connect(&bounced).await.is_err() {
         assert!(
             Instant::now() < deadline,
             "PgBouncer never accepted a connection"
@@ -148,7 +148,7 @@ async fn connect_over(
 /// `bytea_output` is `setting`, read over `route`.
 async fn every_bytea_value_reads_as_hex(setting: &str, route: Route) {
     let (postgres, port, url) = start_postgres().await;
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         format!("ALTER DATABASE postgres SET bytea_output = '{setting}'"),
         "CREATE DOMAIN blob AS bytea".to_owned(),
@@ -166,12 +166,12 @@ async fn every_bytea_value_reads_as_hex(setting: &str, route: Route) {
             .to_owned(),
         r"INSERT INTO parts VALUES ('\x0001', 1, '\x5c00'), ('\x0002', 1, '\x')".to_owned(),
     ] {
-        sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
+        sql::raw_sql(statement)
             .execute(&pool)
             .await
             .unwrap();
     }
-    sqlx::query("SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')")
+    sql::query("SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')")
         .execute(&pool)
         .await
         .unwrap();
@@ -207,10 +207,7 @@ async fn every_bytea_value_reads_as_hex(setting: &str, route: Route) {
         r"UPDATE parts SET blob = '\xabcd' WHERE id = '\x0002'",
         r"INSERT INTO docs VALUES (2, NULL, '\x', '{}', NULL, NULL, '\x00', NULL, NULL, NULL)",
     ] {
-        sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
-            .execute(&pool)
-            .await
-            .unwrap();
+        sql::raw_sql(statement).execute(&pool).await.unwrap();
     }
     assert_eq!(
         document(&mut engine, &recorded, "2").await,
@@ -258,18 +255,15 @@ async fn every_bytea_value_reads_as_hex(setting: &str, route: Route) {
 #[ignore = "requires docker"]
 async fn a_column_changing_type_mid_run_recovers_after_one_restart() {
     let (_postgres, port, url) = start_postgres().await;
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE TABLE kws (id int PRIMARY KEY, b_kw bytea, t_kw text)",
         "CREATE PUBLICATION flusso FOR TABLE kws",
         r"INSERT INTO kws VALUES (1, '\x0102', 'hello')",
     ] {
-        sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
-            .execute(&pool)
-            .await
-            .unwrap();
+        sql::raw_sql(statement).execute(&pool).await.unwrap();
     }
-    sqlx::query("SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')")
+    sql::query("SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')")
         .execute(&pool)
         .await
         .unwrap();
@@ -318,7 +312,7 @@ async fn a_column_changing_type_mid_run_recovers_after_one_restart() {
 #[ignore = "requires docker"]
 async fn a_column_changing_type_mid_run_is_read_by_its_new_type_without_a_restart() {
     let (postgres, port, url) = start_postgres().await;
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "ALTER DATABASE postgres SET bytea_output = 'escape'",
         "CREATE TABLE kws (id int PRIMARY KEY, b_kw bytea, t_kw text)",
@@ -327,7 +321,7 @@ async fn a_column_changing_type_mid_run_is_read_by_its_new_type_without_a_restar
     ] {
         alter(&pool, statement).await;
     }
-    sqlx::query("SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')")
+    sql::query("SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')")
         .execute(&pool)
         .await
         .unwrap();
@@ -382,11 +376,8 @@ fn kws_schema() -> IndexSchema {
     }
 }
 
-async fn alter(pool: &sqlx::PgPool, sql: &str) {
-    sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()))
-        .execute(pool)
-        .await
-        .unwrap();
+async fn alter(pool: &Pool, sql: &str) {
+    sql::raw_sql(sql.to_owned()).execute(pool).await.unwrap();
 }
 
 /// Run the deployment the way the daemon supervises it: restart it after an

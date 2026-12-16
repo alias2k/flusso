@@ -36,8 +36,7 @@ use source::cdc::{ChangeCapture, ChangeEvent};
 use source::document::{DocumentBuilder, DocumentId};
 use source::{CaptureProvisioning, RowKey, SourceSpec};
 use source_postgres::{PgDocumentBuilder, ReplicationConfig, WalChangeCapture};
-use sqlx::PgPool;
-use sqlx::postgres::PgPoolOptions;
+use test_postgres::sql::{self, Pool, PoolOptions};
 use testcontainers_modules::testcontainers::ImageExt;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 
@@ -51,7 +50,7 @@ async fn changes_on_partitions_resolve_to_the_partitioned_tables_documents() {
         .unwrap();
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE TABLE events (id bigint PRIMARY KEY, name text) PARTITION BY RANGE (id)",
         "CREATE TABLE events_low PARTITION OF events FOR VALUES FROM (0) TO (1000)",
@@ -68,7 +67,7 @@ async fn changes_on_partitions_resolve_to_the_partitioned_tables_documents() {
         // their own names.
         "CREATE PUBLICATION flusso FOR TABLE events, users, orders",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
 
     let spec = Arc::new(spec());
@@ -146,7 +145,7 @@ async fn changes_on_partitions_resolve_to_the_partitioned_tables_documents() {
         "INSERT INTO orders VALUES (1001, 1)",
         "DELETE FROM orders WHERE id = 10",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
 
     let mut changes = Vec::new();
@@ -325,7 +324,7 @@ async fn a_keyless_child_partition_under_a_full_parent_still_rebuilds_the_parent
         .unwrap();
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE TABLE users (id bigint PRIMARY KEY, email text)",
         "CREATE TABLE orders (id bigint PRIMARY KEY, user_id bigint NOT NULL, \
@@ -338,7 +337,7 @@ async fn a_keyless_child_partition_under_a_full_parent_still_rebuilds_the_parent
         "INSERT INTO users VALUES (77, 'ada@x.io'), (78, 'bob@x.io')",
         "INSERT INTO orders VALUES (1, 77, 'a'), (2, 77, 'b')",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
     let spec = Arc::new(users_spec());
     let capture = keyless_capture(&spec, &url, port, false);
@@ -365,7 +364,7 @@ async fn a_keyless_child_partition_under_a_full_parent_still_rebuilds_the_parent
         "UPDATE orders SET user_id = 78 WHERE id = 1",
         "INSERT INTO orders VALUES (1500, 78, 'sentinel')",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
     let mut changes = Vec::new();
     while changes.len() < 3 {
@@ -444,7 +443,7 @@ fn users_spec() -> SourceSpec {
 /// `logs`, range-partitioned on `id` (the primary key), with one partition on
 /// `REPLICA IDENTITY USING INDEX (code)`: legal, since a partition is an
 /// ordinary table and its own unique index need not hold the partition key.
-async fn keyless_partition_database() -> (test_postgres::Container, PgPool, String, u16) {
+async fn keyless_partition_database() -> (test_postgres::Container, Pool, String, u16) {
     let container = test_postgres::image()
         .with_cmd(["postgres", "-c", "wal_level=logical"])
         .start()
@@ -452,7 +451,7 @@ async fn keyless_partition_database() -> (test_postgres::Container, PgPool, Stri
         .unwrap();
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE TABLE logs (id bigint PRIMARY KEY, code text NOT NULL) PARTITION BY RANGE (id)",
         "CREATE TABLE logs_low PARTITION OF logs FOR VALUES FROM (0) TO (1000)",
@@ -461,7 +460,7 @@ async fn keyless_partition_database() -> (test_postgres::Container, PgPool, Stri
         "ALTER TABLE logs_low REPLICA IDENTITY USING INDEX logs_low_code",
         "INSERT INTO logs VALUES (1, 'a'), (2, 'b')",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
     (container, pool, url, port)
 }
@@ -488,7 +487,7 @@ fn keyless_capture(spec: &SourceSpec, url: &str, port: u16, manage: bool) -> Wal
 /// read up to the sentinel, as `(op, key)`.
 async fn keyless_partition_changes(
     capture: &WalChangeCapture,
-    pool: &PgPool,
+    pool: &Pool,
 ) -> Vec<(&'static str, RowKey)> {
     let mut stream = capture.live().await.unwrap();
     for statement in [
@@ -496,7 +495,7 @@ async fn keyless_partition_changes(
         "DELETE FROM logs WHERE id = 2",
         "INSERT INTO logs VALUES (1500, 'sentinel')",
     ] {
-        sqlx::query(statement).execute(pool).await.unwrap();
+        sql::query(statement).execute(pool).await.unwrap();
     }
     let mut changes = Vec::new();
     loop {
@@ -533,8 +532,8 @@ fn logs_spec() -> SourceSpec {
 }
 
 /// Each relation matching `pattern` with its `relreplident`, sorted by name.
-async fn identities(pool: &PgPool, pattern: &str) -> Vec<(String, String)> {
-    sqlx::query_as(
+async fn identities(pool: &Pool, pattern: &str) -> Vec<(String, String)> {
+    sql::query_as(
         "SELECT relname::text, relreplident::text FROM pg_class \
          WHERE relname LIKE $1 AND relkind IN ('r', 'p') ORDER BY relname",
     )
@@ -645,8 +644,8 @@ async fn a_batched_build_on_a_partitioned_root_is_not_jit_compiled() {
     let container = test_postgres::image().start().await.unwrap();
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
-    let (jit_available,): (bool,) = sqlx::query_as("SELECT pg_jit_available()")
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
+    let (jit_available,): (bool,) = sql::query_as("SELECT pg_jit_available()")
         .fetch_one(&pool)
         .await
         .unwrap();
@@ -679,7 +678,7 @@ async fn a_batched_build_on_a_partitioned_root_is_not_jit_compiled() {
         "ALTER DATABASE postgres SET auto_explain.log_analyze = on",
         "ALTER DATABASE postgres SET auto_explain.log_format = 'json'",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
 
     let yaml = "
@@ -748,7 +747,7 @@ async fn a_batch_is_pruned_to_its_keys_partitions_under_a_generic_plan() {
     let container = test_postgres::image().start().await.unwrap();
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE TABLE ranged (id int PRIMARY KEY, name text) PARTITION BY RANGE (id)",
         "DO $$ BEGIN FOR i IN 0..9 LOOP EXECUTE format('CREATE TABLE ranged_%s PARTITION OF \
@@ -765,7 +764,7 @@ async fn a_batch_is_pruned_to_its_keys_partitions_under_a_generic_plan() {
         "ALTER DATABASE postgres SET auto_explain.log_analyze = on",
         "ALTER DATABASE postgres SET auto_explain.log_format = 'json'",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
     let schema = |table: &str| {
         IndexSchema::try_from(

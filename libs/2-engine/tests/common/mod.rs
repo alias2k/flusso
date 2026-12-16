@@ -15,6 +15,7 @@ use kernel::{
     IndexSchema, TableName,
 };
 use source::SourceSpec;
+use test_postgres::sql::{self, Pool};
 use testcontainers_modules::testcontainers::ImageExt;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 
@@ -163,7 +164,7 @@ pub(crate) fn index_name(name: &str) -> IndexName {
 /// It changes server settings with `ALTER SYSTEM`. Each test starts its own
 /// container, so they never reach another test.
 pub(crate) struct SyncRep {
-    pool: sqlx::PgPool,
+    pool: Pool,
     standby: String,
     /// The `synchronous_commit` a commit this holds is made with.
     level: &'static str,
@@ -171,13 +172,13 @@ pub(crate) struct SyncRep {
 
 impl SyncRep {
     /// Name the standby that never answers.
-    pub(crate) async fn configure(pool: &sqlx::PgPool) -> Self {
+    pub(crate) async fn configure(pool: &Pool) -> Self {
         Self::naming(pool, "nobody").await
     }
 
     /// Name `standby`, which must not be answering yet: commits are known to
     /// wait for it only once one was seen waiting.
-    pub(crate) async fn naming(pool: &sqlx::PgPool, standby: &str) -> Self {
+    pub(crate) async fn naming(pool: &Pool, standby: &str) -> Self {
         configure(
             pool,
             &[
@@ -206,10 +207,10 @@ impl SyncRep {
     /// Run `sql` as one transaction that waits on the standby, and return once
     /// its commit does.
     pub(crate) async fn commit(&self, sql: &str) {
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        sql::raw_sql(format!(
             "BEGIN; SET LOCAL synchronous_commit = {}; {sql}; COMMIT;",
             self.level
-        )))
+        ))
         .execute(&self.pool)
         .await
         .unwrap();
@@ -224,34 +225,28 @@ impl SyncRep {
     /// Run `statement` as written (a `COMMIT PREPARED`, say) and return once it
     /// waits on the standby.
     pub(crate) async fn hold_statement(&self, statement: String) -> Held {
-        let mut connection = self.pool.acquire().await.unwrap().detach();
-        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-            .fetch_one(&mut connection)
+        let connection = self.pool.lease().await.unwrap().detach();
+        let pid: i32 = sql::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&connection)
             .await
             .unwrap();
         eventually("the reloaded standby names", async || {
-            let names: String = sqlx::query_scalar("SHOW synchronous_standby_names")
-                .fetch_one(&mut connection)
+            let names: String = sql::query_scalar("SHOW synchronous_standby_names")
+                .fetch_one(&connection)
                 .await
                 .unwrap();
             names == self.standby
         })
         .await;
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-            "SET synchronous_commit = {}",
-            self.level
-        )))
-        .execute(&mut connection)
-        .await
-        .unwrap();
+        sql::raw_sql(format!("SET synchronous_commit = {}", self.level))
+            .execute(&connection)
+            .await
+            .unwrap();
         let commit = tokio::spawn(async move {
-            sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
-                .execute(&mut connection)
-                .await
-                .unwrap();
+            sql::raw_sql(statement).execute(&connection).await.unwrap();
         });
         eventually("the commit waiting on its standby", async || {
-            sqlx::query_scalar::<_, bool>(
+            sql::query_scalar::<bool>(
                 "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
                  WHERE pid = $1 AND wait_event = 'SyncRep')",
             )
@@ -271,7 +266,7 @@ impl SyncRep {
 
 /// One held commit.
 pub(crate) struct Held {
-    pool: sqlx::PgPool,
+    pool: Pool,
     pid: i32,
     commit: tokio::task::JoinHandle<()>,
 }
@@ -280,7 +275,7 @@ impl Held {
     /// Cancel this commit's standby wait alone: its transaction leaves the proc
     /// array and becomes visible, and its session returns.
     pub(crate) async fn release(self) {
-        let cancelled: bool = sqlx::query_scalar("SELECT pg_cancel_backend($1)")
+        let cancelled: bool = sql::query_scalar("SELECT pg_cancel_backend($1)")
             .bind(self.pid)
             .fetch_one(&self.pool)
             .await
@@ -301,13 +296,13 @@ impl Held {
 
 /// Wait until the replication client named `application_name` was sent every
 /// WAL byte written so far.
-pub(crate) async fn sent_to(pool: &sqlx::PgPool, application_name: &str) {
-    let flushed: String = sqlx::query_scalar("SELECT pg_current_wal_flush_lsn()::text")
+pub(crate) async fn sent_to(pool: &Pool, application_name: &str) {
+    let flushed: String = sql::query_scalar("SELECT pg_current_wal_flush_lsn()::text")
         .fetch_one(pool)
         .await
         .unwrap();
     eventually("the WAL sent to the replication client", async || {
-        sqlx::query_scalar::<_, bool>(
+        sql::query_scalar::<bool>(
             "SELECT EXISTS (SELECT 1 FROM pg_stat_replication \
              WHERE application_name = $1 AND sent_lsn >= $2::pg_lsn)",
         )
@@ -330,10 +325,10 @@ pub(crate) async fn sent_to(pool: &sqlx::PgPool, application_name: &str) {
 /// unpublished probe table until one is seen waiting, then cancel its wait.
 /// The reload signal also reaches each session a little later, so every write
 /// the helper doesn't mean to hold sets its commit level itself.
-pub(crate) async fn standbys_in_force(pool: &sqlx::PgPool) {
+pub(crate) async fn standbys_in_force(pool: &Pool) {
     // Locally: a session the reload signal hasn't reached yet still has
     // `synchronous_commit = on`, and its commit would wait forever.
-    sqlx::raw_sql(
+    sql::raw_sql(
         "BEGIN; SET LOCAL synchronous_commit = local; \
          CREATE TABLE IF NOT EXISTS flusso_syncrep_probe (x int); COMMIT;",
     )
@@ -342,22 +337,22 @@ pub(crate) async fn standbys_in_force(pool: &sqlx::PgPool) {
     .unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     loop {
-        let mut connection = pool.acquire().await.unwrap().detach();
-        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-            .fetch_one(&mut connection)
+        let connection = pool.lease().await.unwrap().detach();
+        let pid: i32 = sql::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&connection)
             .await
             .unwrap();
-        sqlx::raw_sql("SET synchronous_commit = on")
-            .execute(&mut connection)
+        sql::raw_sql("SET synchronous_commit = on")
+            .execute(&connection)
             .await
             .unwrap();
         let probe = tokio::spawn(async move {
-            let _ = sqlx::raw_sql("INSERT INTO flusso_syncrep_probe VALUES (1)")
-                .execute(&mut connection)
+            let _ = sql::raw_sql("INSERT INTO flusso_syncrep_probe VALUES (1)")
+                .execute(&connection)
                 .await;
         });
         loop {
-            let waiting: bool = sqlx::query_scalar(
+            let waiting: bool = sql::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
                  WHERE pid = $1 AND wait_event = 'SyncRep')",
             )
@@ -366,7 +361,7 @@ pub(crate) async fn standbys_in_force(pool: &sqlx::PgPool) {
             .await
             .unwrap();
             if waiting {
-                sqlx::query("SELECT pg_cancel_backend($1)")
+                sql::query("SELECT pg_cancel_backend($1)")
                     .bind(pid)
                     .execute(pool)
                     .await
@@ -389,12 +384,9 @@ pub(crate) async fn standbys_in_force(pool: &sqlx::PgPool) {
 
 /// `ALTER SYSTEM` each statement (one per call: it refuses a transaction
 /// block), then reload the configuration.
-pub(crate) async fn configure(pool: &sqlx::PgPool, statements: &[&str]) {
+pub(crate) async fn configure(pool: &Pool, statements: &[&str]) {
     for statement in statements.iter().chain(&["SELECT pg_reload_conf()"]) {
-        sqlx::query(sqlx::AssertSqlSafe(*statement))
-            .execute(pool)
-            .await
-            .unwrap();
+        sql::query(*statement).execute(pool).await.unwrap();
     }
 }
 

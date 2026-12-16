@@ -100,10 +100,10 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 
 # Passing tests' output too, for the binaries with a `test_postgres::pinned`
 # test: the postgres-matrix summary finds them by the one line it prints. A
-# pinned test in another binary needs its binary added here
-# (test_postgres_matrix.py checks it).
+# pinned test in another binary needs its binary added here, and one in a
+# crate's own unit tests its module (test_postgres_matrix.py checks both).
 [[profile.ci.overrides]]
-filter = 'package(flusso-engine) & binary(bytea_output) | package(flusso-source-postgres) & binary(integration)'
+filter = 'package(flusso-engine) & binary(bytea_output) | package(flusso-source-postgres) & binary(integration) | package(flusso-source-postgres) & kind(lib) & test(/^sql::tests::live::/)'
 junit.store-success-output = true
 
 [[profile.ci.overrides]]

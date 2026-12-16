@@ -121,10 +121,9 @@ use source::SourceSpec;
 use source::cdc::ChangeCapture;
 use source::document::DocumentBuilder;
 use source_postgres::{PgDocumentBuilder, ReplicationConfig, WalChangeCapture};
-use sqlx::AssertSqlSafe;
-use sqlx::postgres::{PgPool, PgPoolOptions};
 use stream::Stream;
 use stream_channel::ChannelStream;
+use test_postgres::sql::{self, Pool, PoolOptions};
 use testcontainers_modules::testcontainers::core::wait::HttpWaitStrategy;
 use testcontainers_modules::testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
@@ -1831,8 +1830,8 @@ async fn restart_rebuilds_when_the_replication_slot_was_dropped() {
 // ───────────────────── an id OpenSearch refuses (issue #301) ─────────────────────
 
 /// The slot's `confirmed_flush_lsn` has reached `lsn`.
-async fn slot_confirmed_past(pool: &PgPool, lsn: &str) -> bool {
-    sqlx::query_scalar::<_, bool>(
+async fn slot_confirmed_past(pool: &Pool, lsn: &str) -> bool {
+    sql::query_scalar::<bool>(
         "SELECT confirmed_flush_lsn >= $1::pg_lsn FROM pg_replication_slots \
          WHERE slot_name = 'flusso'",
     )
@@ -1842,8 +1841,8 @@ async fn slot_confirmed_past(pool: &PgPool, lsn: &str) -> bool {
     .unwrap()
 }
 
-async fn current_lsn(pool: &PgPool) -> String {
-    sqlx::query_scalar("SELECT pg_current_wal_lsn()::text")
+async fn current_lsn(pool: &Pool) -> String {
+    sql::query_scalar("SELECT pg_current_wal_lsn()::text")
         .fetch_one(pool)
         .await
         .unwrap()
@@ -2178,7 +2177,7 @@ async fn a_float8_is_indexed_as_the_double_postgres_holds() {
     live.await_seeded(1).await;
 
     let held = async || -> Vec<(&'static str, String)> {
-        let row: (String, String, String, String, String, String) = sqlx::query_as(
+        let row: (String, String, String, String, String, String) = sql::query_as(
             "SELECT db::text, (dbs[1])::text, (dbs[2])::text, fl::text, \
              (dj->>'n'), (SELECT avg(v)::text FROM samples WHERE float_id = 1) \
              FROM floats WHERE id = 1",
@@ -2188,7 +2187,7 @@ async fn a_float8_is_indexed_as_the_double_postgres_holds() {
         .unwrap();
         let single: f32 = row.3.parse().unwrap();
         let cast: (String, String) =
-            sqlx::query_as("SELECT fd::float4::text, fnum::float4::text FROM floats WHERE id = 1")
+            sql::query_as("SELECT fd::float4::text, fnum::float4::text FROM floats WHERE id = 1")
                 .fetch_one(&pg.pool)
                 .await
                 .unwrap();
@@ -2471,7 +2470,7 @@ async fn a_non_finite_number_reaches_the_sink_as_postgres_wrote_it() {
 /// A running Postgres with logical replication and a connection pool.
 struct Pg {
     _container: test_postgres::Container,
-    pool: PgPool,
+    pool: Pool,
     url: String,
     port: u16,
 }
@@ -2814,7 +2813,7 @@ impl Pipeline {
         let _ = self.engine.await;
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            let active: Option<i32> = sqlx::query_scalar(
+            let active: Option<i32> = sql::query_scalar(
                 "SELECT active_pid FROM pg_replication_slots WHERE slot_name = 'flusso'",
             )
             .fetch_optional(&pg.pool)
@@ -2824,7 +2823,7 @@ impl Pipeline {
             match active {
                 None => return,
                 Some(pid) => {
-                    let _ = sqlx::query("SELECT pg_terminate_backend($1)")
+                    let _ = sql::query("SELECT pg_terminate_backend($1)")
                         .bind(pid)
                         .execute(&pg.pool)
                         .await;
@@ -2978,7 +2977,7 @@ async fn start_postgres() -> Pg {
         .unwrap();
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     Pg {
         _container: container,
         pool,
@@ -3011,15 +3010,12 @@ async fn start_opensearch() -> Os {
     }
 }
 
-async fn create_table(pool: &PgPool, ddl: &str) {
+async fn create_table(pool: &Pool, ddl: &str) {
     exec(pool, ddl).await;
 }
 
-async fn exec(pool: &PgPool, sql: &str) {
-    sqlx::query(AssertSqlSafe(sql.to_owned()))
-        .execute(pool)
-        .await
-        .unwrap();
+async fn exec(pool: &Pool, sql: &str) {
+    sql::query(sql.to_owned()).execute(pool).await.unwrap();
 }
 
 fn opensearch_sink(os_url: &str) -> OpensearchSink {

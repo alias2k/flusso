@@ -68,7 +68,7 @@ config.workspace = true
 source.workspace = true
 kernel.workspace = true
 toml.workspace = true
-sqlx.workspace = true
+sha2.workspace = true
 uuid.workspace = true
 async-trait.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "test-util"] }

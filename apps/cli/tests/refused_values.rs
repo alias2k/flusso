@@ -23,6 +23,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use live::{Flusso, Project};
+use test_postgres::sql;
 
 const LIMIT: Duration = Duration::from_secs(90);
 const BAD: &str = r#"["A", "\u0000"]"#;
@@ -131,10 +132,7 @@ async fn a_row_postgres_refused_to_build_stalls_no_index() {
         ]);
     }
     for statement in statements {
-        sqlx::query(sqlx::AssertSqlSafe(statement))
-            .execute(&pool)
-            .await
-            .unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
     let project = project(&pg_url, &os_url);
 

@@ -38,13 +38,12 @@ use source::cdc::ChangeCapture;
 use source::document::{Document, DocumentBuilder, DocumentId};
 use source::{RowImage, RowKey, SourceSpec};
 use source_postgres::{PgDocumentBuilder, WalChangeCapture};
-use sqlx::PgPool;
-use sqlx::postgres::PgPoolOptions;
 use stream::Stream;
 use stream_channel::ChannelStream;
 
 mod common;
 use common::{column, column_field, field, index_name, replication, start_postgres_with, table};
+use test_postgres::sql::{self, Pool, PoolOptions};
 
 const INDEXES: [&str; 3] = ["items", "live_items", "parents"];
 const ITEMS: i64 = 5_000;
@@ -109,7 +108,7 @@ impl Sink for LastWrite {
 #[derive(Debug)]
 struct WritesAfterEachPage {
     inner: PgDocumentBuilder,
-    pool: PgPool,
+    pool: Pool,
     pages: Arc<AtomicUsize>,
     stop: Option<(usize, Stop)>,
     mode: Mode,
@@ -163,10 +162,7 @@ impl DocumentBuilder for WritesAfterEachPage {
             }
         };
         if let Some((_, statement)) = fire {
-            sqlx::query(sqlx::AssertSqlSafe(statement))
-                .execute(&self.pool)
-                .await
-                .unwrap();
+            sql::query(statement).execute(&self.pool).await.unwrap();
         }
         Ok(built)
     }
@@ -232,13 +228,13 @@ fn id_of(key: &RowKey) -> i64 {
 }
 
 /// The `n`th page of new greatest keys: `limit` rows past every key.
-async fn ahead(pool: &PgPool, n: usize, limit: usize) {
+async fn ahead(pool: &Pool, n: usize, limit: usize) {
     let first = 1_000_000 + n * limit;
-    sqlx::query(sqlx::AssertSqlSafe(format!(
+    sql::query(format!(
         "INSERT INTO items (id, parent_id, label) \
          SELECT g, g % {PARENTS} + 1, 'ahead' FROM generate_series({first}, {}) g",
         first + limit - 1
-    )))
+    ))
     .execute(pool)
     .await
     .unwrap();
@@ -247,7 +243,7 @@ async fn ahead(pool: &PgPool, n: usize, limit: usize) {
 /// The `n`th set of writes, around `k`, the last key of the page just read.
 /// Rows `k - 2 …` are in that page (read, not built yet), `k - 300 …` behind
 /// the cursor, `k + 300 …` ahead of it.
-async fn writes(pool: &PgPool, n: usize, k: i64) {
+async fn writes(pool: &Pool, n: usize, k: i64) {
     let n = i64::try_from(n).unwrap();
     let (inpage, behind, ahead) = (k - 2, k - 300, k + 300);
     let statements = [
@@ -300,10 +296,7 @@ async fn writes(pool: &PgPool, n: usize, k: i64) {
         ),
     ];
     for statement in statements {
-        sqlx::query(sqlx::AssertSqlSafe(statement))
-            .execute(pool)
-            .await
-            .unwrap();
+        sql::query(statement).execute(pool).await.unwrap();
     }
 }
 
@@ -397,9 +390,9 @@ fn spec() -> SourceSpec {
 
 /// Postgres with the tables filled, a publication and a slot made before
 /// anything is read (the order `prepare` keeps).
-async fn database(partitioned: bool) -> (test_postgres::Container, u16, String, PgPool) {
+async fn database(partitioned: bool) -> (test_postgres::Container, u16, String, Pool) {
     let (container, port, url) = start_postgres_with(&[]).await;
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     let mut statements = vec![
         "CREATE TABLE parents (id int PRIMARY KEY, name text)".to_owned(),
         format!(
@@ -435,17 +428,14 @@ async fn database(partitioned: bool) -> (test_postgres::Container, u16, String, 
         "SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')".to_owned(),
     ]);
     for statement in statements {
-        sqlx::query(sqlx::AssertSqlSafe(statement))
-            .execute(&pool)
-            .await
-            .unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
     (container, port, url, pool)
 }
 
 /// Every index as a `build` of each current root row gives it: `upsert
 /// <json>` or `delete`.
-async fn expected(url: &str, pool: &PgPool) -> BTreeMap<(String, String), String> {
+async fn expected(url: &str, pool: &Pool) -> BTreeMap<(String, String), String> {
     let documents = PgDocumentBuilder::connect(url, Arc::new(spec()))
         .await
         .unwrap();
@@ -456,12 +446,10 @@ async fn expected(url: &str, pool: &PgPool) -> BTreeMap<(String, String), String
         } else {
             "items"
         };
-        let ids: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT id::int8 FROM {table} ORDER BY id"
-        )))
-        .fetch_all(pool)
-        .await
-        .unwrap();
+        let ids: Vec<i64> = sql::query_scalar(format!("SELECT id::int8 FROM {table} ORDER BY id"))
+            .fetch_all(pool)
+            .await
+            .unwrap();
         let ids: Vec<DocumentId> = ids
             .into_iter()
             .map(|id| DocumentId {
@@ -518,7 +506,7 @@ fn differences(
 async fn run(
     port: u16,
     url: &str,
-    pool: &PgPool,
+    pool: &Pool,
     sink: &Arc<LastWrite>,
     pages: &Arc<AtomicUsize>,
     stop_after: Option<usize>,
@@ -556,7 +544,7 @@ impl Default for Plan {
 async fn run_with(
     port: u16,
     url: &str,
-    pool: &PgPool,
+    pool: &Pool,
     sink: &Arc<LastWrite>,
     pages: &Arc<AtomicUsize>,
     plan: Plan,
@@ -653,7 +641,7 @@ impl Engines {
 /// Wait until the sink equals the table, the live stream still running.
 /// The bound only ends a run that stopped converging: a loaded machine takes
 /// several times the quiet 12 s, and the test asserts what was built, not how fast.
-async fn settles(url: &str, pool: &PgPool, sink: &LastWrite) {
+async fn settles(url: &str, pool: &Pool, sink: &LastWrite) {
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         let want = expected(url, pool).await;

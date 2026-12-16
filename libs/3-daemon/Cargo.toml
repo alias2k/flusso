@@ -48,7 +48,6 @@ source-postgres.workspace = true
 # strips it: a version would have the registry's copy of the adapter offer
 # `testing` before the libs train has published it.
 sink-opensearch = { path = "../2-adapters/sink-opensearch", package = "flusso-sink-opensearch", features = ["testing"] }
-sqlx.workspace = true
 testcontainers-modules = { workspace = true, features = ["postgres", "http_wait"] }
 test-postgres.workspace = true
 # The fence marker e2e reads its position with the statements the query

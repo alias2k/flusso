@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use pgwire_replication::{ReplicationClient, ReplicationConfig, ReplicationEvent};
-use sqlx::postgres::PgPoolOptions;
+use test_postgres::sql::{self, PoolOptions};
 use testcontainers_modules::testcontainers::ImageExt;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 
@@ -46,7 +46,7 @@ async fn record_pgoutput_fixture() {
         .unwrap();
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
 
     for statement in [
         "CREATE TABLE users (id int PRIMARY KEY, email text NOT NULL, full_name text, \
@@ -60,7 +60,7 @@ async fn record_pgoutput_fixture() {
         "CREATE PUBLICATION bench FOR ALL TABLES",
         "SELECT pg_create_logical_replication_slot('bench', 'pgoutput')",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
 
     // Every statement below is one transaction (autocommit), so the recorder
@@ -108,10 +108,7 @@ async fn record_pgoutput_fixture() {
     statements.push("TRUNCATE sessions".to_owned());
     assert_eq!(statements.len(), TRANSACTIONS);
     for statement in statements {
-        sqlx::query(sqlx::AssertSqlSafe(statement))
-            .execute(&pool)
-            .await
-            .unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
 
     let config = ReplicationConfig::new(

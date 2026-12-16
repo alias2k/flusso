@@ -40,7 +40,7 @@ use kernel::{ColumnName, GenericValue, IndexName, IndexSchema};
 use source::document::{Document, DocumentBuilder, DocumentId};
 use source::{RowKey, SourceSpec};
 use source_postgres::PgDocumentBuilder;
-use sqlx::postgres::PgPoolOptions;
+use test_postgres::sql::{self, PoolOptions};
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 
 /// `(filter, matches)`: a root filter on the one row of `sized`, and whether
@@ -143,7 +143,7 @@ async fn a_filter_value_that_does_not_fit_its_column_is_compared_as_written() {
     let container = test_postgres::image().start().await.unwrap();
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE DOMAIN short_text AS varchar(5)",
         "CREATE DOMAIN money2 AS numeric(10,2)",
@@ -169,7 +169,7 @@ async fn a_filter_value_that_does_not_fit_its_column_is_compared_as_written() {
         "INSERT INTO tags VALUES (1, 'archi', 1.01)",
         "INSERT INTO owner_tags VALUES (1, 1, 'archi', 1.01)",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
 
     let mut indexes = BTreeMap::new();
@@ -239,7 +239,7 @@ async fn a_role_that_may_not_probe_schema_privileges_compares_a_domain_filter_as
     let container = test_postgres::image().start().await.unwrap();
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "REVOKE EXECUTE ON FUNCTION has_schema_privilege(oid, text) FROM PUBLIC",
         "CREATE DOMAIN short_text AS varchar(5)",
@@ -249,7 +249,7 @@ async fn a_role_that_may_not_probe_schema_privileges_compares_a_domain_filter_as
         "CREATE ROLE reader LOGIN PASSWORD 'reader'",
         "GRANT SELECT ON domains TO reader",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
     let cases = [
         ("{ column: dv, op: eq, value: 'archived' }", false),

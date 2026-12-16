@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use live::{Connections, Flusso, PgProxy, Project};
 use serde_json::Value;
-use sqlx::PgPool;
+use test_postgres::sql::{self, Pool, PoolTransaction};
 
 /// How soon flusso must say its source went silent: it notices within 30 s,
 /// and the rest is the runner's.
@@ -36,7 +36,7 @@ const RECOVERED: Duration = Duration::from_secs(120);
 struct Deployment {
     flusso: Flusso,
     proxy: PgProxy,
-    pool: PgPool,
+    pool: Pool,
     os_url: String,
     _containers: Box<dyn std::any::Any>,
 }
@@ -64,7 +64,7 @@ impl Deployment {
         let (pg, pg_url) = live::postgres(&[]).await;
         let (os, os_url) = common::start_opensearch().await;
         let pool = live::pool(&pg_url).await;
-        sqlx::query("CREATE TABLE u (id int PRIMARY KEY, t_id int)")
+        sql::query("CREATE TABLE u (id int PRIMARY KEY, t_id int)")
             .execute(&pool)
             .await
             .unwrap();
@@ -89,7 +89,7 @@ impl Deployment {
     }
 
     async fn rename(&self, id: i32, name: &str) {
-        sqlx::query("UPDATE t SET name = $2 WHERE id = $1")
+        sql::query("UPDATE t SET name = $2 WHERE id = $1")
             .bind(id)
             .bind(name)
             .execute(&self.pool)
@@ -117,15 +117,12 @@ impl Deployment {
     }
 
     async fn signal_walsender(&self, signal: &str) {
-        let pid: i32 = sqlx::query_scalar("SELECT active_pid FROM pg_replication_slots")
+        let pid: i32 = sql::query_scalar("SELECT active_pid FROM pg_replication_slots")
             .fetch_one(&self.pool)
             .await
             .unwrap();
         let kill = format!("COPY (SELECT 1) TO PROGRAM 'kill -{signal} {pid}'");
-        sqlx::query(sqlx::AssertSqlSafe(kill))
-            .execute(&self.pool)
-            .await
-            .unwrap();
+        sql::query(kill).execute(&self.pool).await.unwrap();
     }
 
     /// What `/readyz` answers.
@@ -291,21 +288,21 @@ async fn a_slow_query_is_reported_and_left_running() {
 }
 
 /// A transaction that makes every read of `u` wait until it ends.
-async fn locked_u(pool: &PgPool) -> sqlx::Transaction<'static, sqlx::Postgres> {
-    let mut lock = pool.begin().await.unwrap();
-    sqlx::query("LOCK TABLE u IN ACCESS EXCLUSIVE MODE")
-        .execute(&mut *lock)
+async fn locked_u(pool: &Pool) -> PoolTransaction {
+    let lock = pool.begin().await.unwrap();
+    sql::query("LOCK TABLE u IN ACCESS EXCLUSIVE MODE")
+        .execute(&lock)
         .await
         .unwrap();
     lock
 }
 
-async fn until_a_query_waits_on_u(pool: &PgPool) {
+async fn until_a_query_waits_on_u(pool: &Pool) {
     live::eventually(
         "a document query waits on the lock",
         Duration::from_secs(30),
         || async {
-            let waiting: i64 = sqlx::query_scalar(
+            let waiting: i64 = sql::query_scalar(
                 "SELECT count(*) FROM pg_locks WHERE relation = 'u'::regclass AND NOT granted",
             )
             .fetch_one(pool)

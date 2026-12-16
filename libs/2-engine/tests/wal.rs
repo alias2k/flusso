@@ -43,7 +43,6 @@ use source::cdc::ChangeCapture;
 use source::document::{Document, DocumentBuilder, DocumentId};
 use source::{RowKey, SourceSpec};
 use source_postgres::{PgDocumentBuilder, ReplicationConfig, WalChangeCapture};
-use sqlx::postgres::PgPoolOptions;
 use stream::Stream;
 use stream_channel::ChannelStream;
 use testcontainers_modules::testcontainers::ImageExt;
@@ -51,6 +50,7 @@ use testcontainers_modules::testcontainers::runners::AsyncRunner;
 
 mod common;
 use common::{column, column_field, field, index_name, table, users_spec};
+use test_postgres::sql::{self, Pool, PoolOptions};
 
 /// What a [`RecordingSink`] has written: each operation as `"<op> <index>
 /// <id>"`, read as a list through `lock()`, plus the stream position each
@@ -158,14 +158,14 @@ async fn wal_changes_flow_through_the_engine() {
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
 
     // Schema, publication, and a logical slot using the pgoutput plugin.
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE TABLE users (id int PRIMARY KEY, email text)",
         "CREATE PUBLICATION flusso FOR TABLE users",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
-    sqlx::query("SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')")
+    sql::query("SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')")
         .execute(&pool)
         .await
         .unwrap();
@@ -194,13 +194,13 @@ async fn wal_changes_flow_through_the_engine() {
     ));
 
     // Changes after slot creation are captured and replayed through the engine.
-    sqlx::query("INSERT INTO users (id, email) VALUES (1, 'ada@x.io')")
+    sql::query("INSERT INTO users (id, email) VALUES (1, 'ada@x.io')")
         .execute(&pool)
         .await
         .unwrap();
     expect_op(&mut engine, &recorded, "upsert users 1").await;
 
-    sqlx::query("DELETE FROM users WHERE id = 1")
+    sql::query("DELETE FROM users WHERE id = 1")
         .execute(&pool)
         .await
         .unwrap();
@@ -228,7 +228,7 @@ async fn backfill_seeds_preexisting_rows() {
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
 
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE TABLE users (id int PRIMARY KEY, email text)",
         "CREATE PUBLICATION flusso FOR TABLE users",
@@ -236,9 +236,9 @@ async fn backfill_seeds_preexisting_rows() {
         // since they are behind the slot's confirmed position in the WAL.
         "INSERT INTO users (id, email) VALUES (1, 'ada@x.io'), (2, 'grace@x.io')",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
-    sqlx::query("SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')")
+    sql::query("SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')")
         .execute(&pool)
         .await
         .unwrap();
@@ -291,7 +291,7 @@ async fn an_update_of_unread_columns_rebuilds_nothing() {
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
 
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE TABLE users (id int PRIMARY KEY, email text, last_seen int)",
         "CREATE TABLE orders (id int PRIMARY KEY, user_id int, total int, status text, \
@@ -310,9 +310,9 @@ async fn an_update_of_unread_columns_rebuilds_nothing() {
         "INSERT INTO payments VALUES (20, 1, 7, '')",
         "INSERT INTO visits VALUES (30, 1, '/', 0)",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
-    sqlx::query("SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')")
+    sql::query("SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')")
         .execute(&pool)
         .await
         .unwrap();
@@ -341,7 +341,7 @@ async fn an_update_of_unread_columns_rebuilds_nothing() {
 
     let exec = |sql: &'static str| {
         let pool = pool.clone();
-        async move { sqlx::raw_sql(sql).execute(&pool).await.unwrap() }
+        async move { sql::raw_sql(sql).execute(&pool).await.unwrap() }
     };
     expect_op(&mut engine, &recorded, "upsert users 1").await;
     expect_op(&mut engine, &recorded, "upsert users 2").await;
@@ -355,7 +355,7 @@ async fn an_update_of_unread_columns_rebuilds_nothing() {
     ] {
         recorded.lock().unwrap().clear();
         exec(sql).await;
-        sqlx::query("INSERT INTO users VALUES ($1, 'marker', 0)")
+        sql::query("INSERT INTO users VALUES ($1, 'marker', 0)")
             .bind(marker)
             .execute(&pool)
             .await
@@ -421,7 +421,7 @@ async fn managed_replica_identity_skips_unread_columns_on_the_root_and_a_belongs
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
 
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE TABLE teams (id int PRIMARY KEY, name text, motto text)",
         "CREATE TABLE users (id int PRIMARY KEY, email text, last_seen int, team_id int)",
@@ -429,7 +429,7 @@ async fn managed_replica_identity_skips_unread_columns_on_the_root_and_a_belongs
         "INSERT INTO teams VALUES (1, 'core', '')",
         "INSERT INTO users VALUES (1, 'ada@x.io', 0, 1)",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
 
     let spec = users_with_team_spec();
@@ -454,7 +454,7 @@ async fn managed_replica_identity_skips_unread_columns_on_the_root_and_a_belongs
     let (mut engine, progress) = deploy(Arc::new(capture), documents, sink);
     expect_op(&mut engine, &recorded, "upsert users 1").await;
 
-    let identities: Vec<(String, String)> = sqlx::query_as(
+    let identities: Vec<(String, String)> = sql::query_as(
         "SELECT relname::text, relreplident::text FROM pg_class \
          WHERE relname IN ('teams', 'users') ORDER BY relname",
     )
@@ -532,7 +532,7 @@ async fn a_kept_identity_index_still_traces_deleted_and_reparented_rows() {
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
 
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE TABLE users (id int PRIMARY KEY, email text, last_seen int NOT NULL DEFAULT 0)",
         "CREATE UNIQUE INDEX users_identity ON users (last_seen, id)",
@@ -547,7 +547,7 @@ async fn a_kept_identity_index_still_traces_deleted_and_reparented_rows() {
         "INSERT INTO users VALUES (1, 'ada@x.io', 0), (2, 'grace@x.io', 0)",
         "INSERT INTO orders VALUES (10, 1, 5, 'open', 1, ''), (11, 1, 6, 'open', 2, '')",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
 
     let spec = users_with_relations_spec();
@@ -573,7 +573,7 @@ async fn a_kept_identity_index_still_traces_deleted_and_reparented_rows() {
     expect_op(&mut engine, &recorded, "upsert users 1").await;
     expect_op(&mut engine, &recorded, "upsert users 2").await;
 
-    let identities: Vec<(String, String)> = sqlx::query_as(
+    let identities: Vec<(String, String)> = sql::query_as(
         "SELECT relname::text, relreplident::text FROM pg_class \
          WHERE relname IN ('users', 'orders', 'payments', 'visits') ORDER BY relname",
     )
@@ -660,7 +660,7 @@ async fn a_raw_filter_reading_the_root_row_rebuilds_on_that_column() {
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
 
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE TABLE users (id int PRIMARY KEY, email text, trial_start int)",
         "CREATE TABLE orders (id int PRIMARY KEY, user_id int, total int, placed_at int)",
@@ -670,9 +670,9 @@ async fn a_raw_filter_reading_the_root_row_rebuilds_on_that_column() {
         "INSERT INTO users VALUES (1, 'ada@x.io', 0)",
         "INSERT INTO orders VALUES (10, 1, 5, 3)",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
-    sqlx::query("SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')")
+    sql::query("SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')")
         .execute(&pool)
         .await
         .unwrap();
@@ -701,11 +701,11 @@ async fn a_raw_filter_reading_the_root_row_rebuilds_on_that_column() {
     expect_op(&mut engine, &recorded, "upsert users 1").await;
 
     recorded.lock().unwrap().clear();
-    sqlx::query("UPDATE users SET trial_start = 5 WHERE id = 1")
+    sql::query("UPDATE users SET trial_start = 5 WHERE id = 1")
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO users VALUES (100, 'marker', 0)")
+    sql::query("INSERT INTO users VALUES (100, 'marker', 0)")
         .execute(&pool)
         .await
         .unwrap();
@@ -744,7 +744,7 @@ async fn an_aggregate_via_hops_rebuilds_its_parent_from_every_hop() {
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
 
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE TABLE users (id int PRIMARY KEY, email text)",
         "CREATE TABLE teams (id int PRIMARY KEY, owner_id int, archived boolean, name text)",
@@ -765,9 +765,9 @@ async fn an_aggregate_via_hops_rebuilds_its_parent_from_every_hop() {
         "INSERT INTO tags VALUES (1, 'urgent'), (2, 'later')",
         "INSERT INTO task_tags VALUES (2, 1000, 2)",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
-    sqlx::query("SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')")
+    sql::query("SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')")
         .execute(&pool)
         .await
         .unwrap();
@@ -821,7 +821,7 @@ async fn an_aggregate_via_hops_rebuilds_its_parent_from_every_hop() {
 
     let exec = |sql: &'static str| {
         let pool = pool.clone();
-        async move { sqlx::raw_sql(sql).execute(&pool).await.unwrap() }
+        async move { sql::raw_sql(sql).execute(&pool).await.unwrap() }
     };
 
     // An unread column on every hop rebuilds nothing.
@@ -833,7 +833,7 @@ async fn an_aggregate_via_hops_rebuilds_its_parent_from_every_hop() {
     ] {
         recorded.lock().unwrap().clear();
         exec(sql).await;
-        sqlx::query("INSERT INTO users VALUES ($1, 'marker')")
+        sql::query("INSERT INTO users VALUES ($1, 'marker')")
             .bind(marker)
             .execute(&pool)
             .await
@@ -962,7 +962,7 @@ async fn a_self_reaching_via_rebuilds_every_ancestor_it_reaches() {
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
 
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE TABLE categories (id int PRIMARY KEY, parent_id int, hidden boolean NOT NULL DEFAULT false, name text)",
         "ALTER TABLE categories REPLICA IDENTITY FULL",
@@ -970,9 +970,9 @@ async fn a_self_reaching_via_rebuilds_every_ancestor_it_reaches() {
         "INSERT INTO categories VALUES (1, NULL, false, ''), (2, NULL, false, ''), \
          (10, 1, false, ''), (20, 2, false, ''), (100, 10, false, '')",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
-    sqlx::query("SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')")
+    sql::query("SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')")
         .execute(&pool)
         .await
         .unwrap();
@@ -1139,7 +1139,7 @@ async fn a_via_under_a_nested_relation_rebuilds_the_root_from_every_hop() {
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
 
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE TABLE users (id int PRIMARY KEY, email text)",
         "CREATE TABLE orgs (id int PRIMARY KEY, user_id int, name text)",
@@ -1154,9 +1154,9 @@ async fn a_via_under_a_nested_relation_rebuilds_the_root_from_every_hop() {
         "INSERT INTO projects VALUES (100, 10, ''), (200, 20, '')",
         "INSERT INTO tasks VALUES (1000, 100, '')",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
-    sqlx::query("SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')")
+    sql::query("SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')")
         .execute(&pool)
         .await
         .unwrap();
@@ -1343,7 +1343,7 @@ async fn on_pairs_rebuild_the_parent_from_either_side() {
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
 
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE TABLE orders (id int PRIMARY KEY, tenant_id text, customer_id int, note text)",
         "CREATE TABLE customers (id int PRIMARY KEY, tenant_id text, name text, bio text)",
@@ -1362,9 +1362,9 @@ async fn on_pairs_rebuild_the_parent_from_either_side() {
         "INSERT INTO shipments VALUES (1000, 1, 't1', '')",
         "INSERT INTO parcels VALUES (5000, 1000, 't1', ''), (5001, 1000, 't2', '')",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
-    sqlx::query("SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')")
+    sql::query("SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')")
         .execute(&pool)
         .await
         .unwrap();
@@ -1433,8 +1433,8 @@ async fn on_pairs_rebuild_the_parent_from_either_side() {
         (904, "UPDATE parcels SET memo = 'dented' WHERE id = 5000"),
     ] {
         recorded.lock().unwrap().clear();
-        sqlx::raw_sql(sql).execute(&pool).await.unwrap();
-        sqlx::query("INSERT INTO orders VALUES ($1, 't9', NULL, 'marker')")
+        sql::raw_sql(sql).execute(&pool).await.unwrap();
+        sql::query("INSERT INTO orders VALUES ($1, 't9', NULL, 'marker')")
             .bind(marker)
             .execute(&pool)
             .await
@@ -1511,7 +1511,7 @@ async fn on_pairs_rebuild_the_parent_from_either_side() {
     ];
     for (sql, rebuilt) in steps {
         recorded.lock().unwrap().clear();
-        sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+        sql::raw_sql(sql).execute(&pool).await.unwrap();
         for (order, expected) in rebuilt {
             expect_op(&mut engine, &recorded, &format!("upsert orders {order}")).await;
             assert_eq!(
@@ -1550,7 +1550,7 @@ async fn an_aggregate_expression_rebuilds_from_each_operand() {
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
 
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE TABLE customers (id int PRIMARY KEY, name text)",
         "CREATE TABLE orders (id int PRIMARY KEY, customer_id int, note text)",
@@ -1564,9 +1564,9 @@ async fn an_aggregate_expression_rebuilds_from_each_operand() {
         "INSERT INTO order_lines VALUES (1, 1, 2, 1.5, 3, ''), (2, 1, 5, 2, 2, ''), \
          (3, 1, 4, NULL, 2, '')",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
-    sqlx::query("SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')")
+    sql::query("SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')")
         .execute(&pool)
         .await
         .unwrap();
@@ -1734,7 +1734,7 @@ fn replication(port: u16) -> ReplicationConfig {
 #[ignore = "requires docker"]
 async fn a_keyless_junction_rebuilds_every_parent_its_rows_link() {
     let (_container, port, url) = start_logical_postgres().await;
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE TABLE users (id int PRIMARY KEY, email text)",
         "CREATE TABLE tags (id int PRIMARY KEY, name text)",
@@ -1745,9 +1745,9 @@ async fn a_keyless_junction_rebuilds_every_parent_its_rows_link() {
         "INSERT INTO tags VALUES (10, 'red'), (11, 'blue')",
         "INSERT INTO user_tags VALUES (1, 10, NULL)",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
-    sqlx::query("SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')")
+    sql::query("SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')")
         .execute(&pool)
         .await
         .unwrap();
@@ -1846,16 +1846,16 @@ async fn a_keyless_junction_rebuilds_every_parent_its_rows_link() {
 #[ignore = "requires docker"]
 async fn a_change_on_a_keyless_counted_table_stops_the_engine() {
     let (_container, port, url) = start_logical_postgres().await;
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE TABLE users (id int PRIMARY KEY, email text)",
         "CREATE TABLE events (user_id int, kind text, note text)",
         "ALTER TABLE events REPLICA IDENTITY FULL",
         "CREATE PUBLICATION flusso FOR TABLE users, events",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
-    sqlx::query("SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')")
+    sql::query("SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')")
         .execute(&pool)
         .await
         .unwrap();
@@ -1869,7 +1869,7 @@ async fn a_change_on_a_keyless_counted_table_stops_the_engine() {
         Arc::new(documents),
         Arc::new(RecordingSink::new(&recorded)),
     ));
-    sqlx::query("INSERT INTO events VALUES (1, 'click', NULL)")
+    sql::query("INSERT INTO events VALUES (1, 'click', NULL)")
         .execute(&pool)
         .await
         .unwrap();
@@ -2043,18 +2043,15 @@ async fn rebuilt_by(
     engine: &mut tokio::task::JoinHandle<engine::Result<()>>,
     progress: &engine::Progress,
     recorded: &Arc<Recorded>,
-    pool: &sqlx::PgPool,
+    pool: &Pool,
     sql: &str,
     marker_sql: &'static str,
     marker: i32,
     marker_op: &str,
 ) -> Vec<String> {
     recorded.lock().unwrap().clear();
-    sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
-        .execute(pool)
-        .await
-        .unwrap();
-    sqlx::query(marker_sql)
+    sql::raw_sql(sql).execute(pool).await.unwrap();
+    sql::query(marker_sql)
         .bind(marker)
         .execute(pool)
         .await
@@ -2731,7 +2728,7 @@ fn aggregate_field(name: &str, aggregate: Aggregate) -> Field {
 #[ignore = "requires docker"]
 async fn a_root_primary_key_other_than_the_tables_writes_no_document() {
     let (_container, port, url) = start_logical_postgres().await;
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE TABLE users (id int PRIMARY KEY, code text UNIQUE NOT NULL, email text)",
         "CREATE TABLE orders (id int PRIMARY KEY, user_code text, total text)",
@@ -2739,9 +2736,9 @@ async fn a_root_primary_key_other_than_the_tables_writes_no_document() {
         "INSERT INTO users VALUES (1, 'u1', 'a@x'), (2, 'u2', 'b@x')",
         "INSERT INTO orders VALUES (10, 'u1', '5')",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
-    sqlx::query("SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')")
+    sql::query("SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')")
         .execute(&pool)
         .await
         .unwrap();
@@ -2803,7 +2800,7 @@ async fn a_root_primary_key_other_than_the_tables_writes_no_document() {
         ),
     ] {
         recorded.lock().unwrap().clear();
-        sqlx::query(sql).execute(&pool).await.unwrap();
+        sql::query(sql).execute(&pool).await.unwrap();
         expect_op(&mut engine, &recorded, op).await;
     }
     assert!(
@@ -2827,7 +2824,7 @@ async fn a_root_primary_key_other_than_the_tables_writes_no_document() {
         ),
     ] {
         recorded.lock().unwrap().clear();
-        sqlx::query(sql).execute(&pool).await.unwrap();
+        sql::query(sql).execute(&pool).await.unwrap();
         expect_op(&mut engine, &recorded, op).await;
     }
     engine.abort();
@@ -2849,12 +2846,9 @@ async fn every_relation_position_keyed_by(
     [id_a, id_b]: [&str; 2],
 ) {
     let (_container, port, url) = start_logical_postgres().await;
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in setup {
-        sqlx::raw_sql(sqlx::AssertSqlSafe(*statement))
-            .execute(&pool)
-            .await
-            .unwrap();
+        sql::raw_sql(*statement).execute(&pool).await.unwrap();
     }
     for statement in [
         format!("CREATE TABLE parents (id {sql_type} PRIMARY KEY, name text)"),
@@ -2874,12 +2868,9 @@ async fn every_relation_position_keyed_by(
         format!("INSERT INTO fars VALUES ({a}, 'fa')"),
         format!("INSERT INTO links VALUES ({a}, {a})"),
     ] {
-        sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
-            .execute(&pool)
-            .await
-            .unwrap();
+        sql::raw_sql(statement).execute(&pool).await.unwrap();
     }
-    sqlx::query("SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')")
+    sql::query("SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')")
         .execute(&pool)
         .await
         .unwrap();
@@ -3157,12 +3148,9 @@ async fn a_link_spelled_differently_resolves_to_the_roots_own_key(
     id: &str,
 ) {
     let (_container, port, url) = start_logical_postgres().await;
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in setup {
-        sqlx::raw_sql(sqlx::AssertSqlSafe(*statement))
-            .execute(&pool)
-            .await
-            .unwrap();
+        sql::raw_sql(*statement).execute(&pool).await.unwrap();
     }
     for statement in [
         format!("CREATE TABLE parents (id {sql_type} PRIMARY KEY, name text)"),
@@ -3179,12 +3167,9 @@ async fn a_link_spelled_differently_resolves_to_the_roots_own_key(
         format!("INSERT INTO parents VALUES ({root}, 'pa')"),
         format!("INSERT INTO fars VALUES ({root}, 'fa')"),
     ] {
-        sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
-            .execute(&pool)
-            .await
-            .unwrap();
+        sql::raw_sql(statement).execute(&pool).await.unwrap();
     }
-    sqlx::query("SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')")
+    sql::query("SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')")
         .execute(&pool)
         .await
         .unwrap();
@@ -3318,7 +3303,7 @@ async fn a_link_no_key_can_equal_matches_no_parent(
     id: &str,
 ) {
     let (_container, port, url) = start_logical_postgres().await;
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         format!("CREATE TABLE parents (id {sql_type} PRIMARY KEY, name text)"),
         format!("CREATE TABLE kids (id int PRIMARY KEY, parent {link_type}, name text)"),
@@ -3337,12 +3322,9 @@ async fn a_link_no_key_can_equal_matches_no_parent(
         "INSERT INTO grandkids VALUES (100, 2, NULL)".to_owned(),
         format!("INSERT INTO links VALUES ({link}, {link}), ({bad}, {bad})"),
     ] {
-        sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
-            .execute(&pool)
-            .await
-            .unwrap();
+        sql::raw_sql(statement).execute(&pool).await.unwrap();
     }
-    sqlx::query("SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')")
+    sql::query("SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')")
         .execute(&pool)
         .await
         .unwrap();
@@ -3506,7 +3488,7 @@ async fn the_pipeline_runs_through_pgbouncer(pool_mode: &str) {
     use testcontainers_modules::testcontainers::core::IntoContainerPort;
 
     let (postgres, _port, url) = start_logical_postgres().await;
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "ALTER DATABASE postgres SET bytea_output = 'escape'",
         "CREATE TABLE users (id bytea PRIMARY KEY, email text)",
@@ -3514,9 +3496,9 @@ async fn the_pipeline_runs_through_pgbouncer(pool_mode: &str) {
         "INSERT INTO users VALUES ('\\x01', 'a@x')",
         "INSERT INTO users SELECT int4send(n), 'u' || n FROM generate_series(1, 2500) n",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
-    sqlx::query("SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')")
+    sql::query("SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')")
         .execute(&pool)
         .await
         .unwrap();
@@ -3537,7 +3519,7 @@ async fn the_pipeline_runs_through_pgbouncer(pool_mode: &str) {
     let port = bouncer.get_host_port_ipv4(5432.tcp()).await.unwrap();
     let bounced = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
     let deadline = Instant::now() + Duration::from_secs(30);
-    while PgPoolOptions::new().connect(&bounced).await.is_err() {
+    while PoolOptions::new().connect(&bounced).await.is_err() {
         assert!(
             Instant::now() < deadline,
             "PgBouncer never accepted a connection"
@@ -3579,7 +3561,7 @@ async fn the_pipeline_runs_through_pgbouncer(pool_mode: &str) {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    sqlx::query("INSERT INTO users VALUES ('\\x02', 'b@x')")
+    sql::query("INSERT INTO users VALUES ('\\x02', 'b@x')")
         .execute(&pool)
         .await
         .unwrap();
@@ -3608,7 +3590,7 @@ async fn root_key_lookups_for_a_burst(sql_type: &str, root: &str, link: &str, id
         .unwrap();
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE EXTENSION pg_stat_statements".to_owned(),
         format!("CREATE TABLE parents (id {sql_type} PRIMARY KEY, name text)"),
@@ -3617,12 +3599,9 @@ async fn root_key_lookups_for_a_burst(sql_type: &str, root: &str, link: &str, id
         "CREATE PUBLICATION flusso FOR TABLE parents, kids".to_owned(),
         format!("INSERT INTO parents VALUES ({root}, 'pa')"),
     ] {
-        sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
-            .execute(&pool)
-            .await
-            .unwrap();
+        sql::raw_sql(statement).execute(&pool).await.unwrap();
     }
-    sqlx::query("SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')")
+    sql::query("SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')")
         .execute(&pool)
         .await
         .unwrap();
@@ -3665,22 +3644,22 @@ async fn root_key_lookups_for_a_burst(sql_type: &str, root: &str, link: &str, id
         Arc::new(RecordingSink::new(&recorded)),
     );
     expect_op(&mut engine, &recorded, &format!("upsert parents {id}")).await;
-    sqlx::query("SELECT pg_stat_statements_reset()")
+    sql::query("SELECT pg_stat_statements_reset()")
         .execute(&pool)
         .await
         .unwrap();
 
     recorded.lock().unwrap().clear();
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+    sql::raw_sql(format!(
         "INSERT INTO kids SELECT n, {link}, 'k' FROM generate_series(1, 1000) n; \
          UPDATE parents SET name = 'marker' WHERE id = {root}"
-    )))
+    ))
     .execute(&pool)
     .await
     .unwrap();
     // Committed after the burst: once every change through it has landed,
     // every document the burst caused is recorded.
-    sqlx::query("INSERT INTO parents VALUES (99, 'marker')")
+    sql::query("INSERT INTO parents VALUES (99, 'marker')")
         .execute(&pool)
         .await
         .unwrap();
@@ -3695,7 +3674,7 @@ async fn root_key_lookups_for_a_burst(sql_type: &str, root: &str, link: &str, id
     );
     engine.abort();
 
-    sqlx::query_scalar(
+    sql::query_scalar(
         "SELECT coalesce(sum(calls), 0)::int8 FROM pg_stat_statements \
          WHERE query LIKE '%FROM \"public\".\"parents\" WHERE \"id\" IN (%'",
     )

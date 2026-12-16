@@ -33,13 +33,12 @@ use source::cdc::ChangeCapture;
 use source::document::{Document, DocumentBuilder, DocumentId};
 use source::{RowKey, SourceSpec};
 use source_postgres::{PgDocumentBuilder, WalChangeCapture};
-use sqlx::PgPool;
-use sqlx::postgres::PgPoolOptions;
 use stream::Stream;
 use stream_channel::ChannelStream;
 
 mod common;
 use common::{column, column_field, field, index_name, replication, start_postgres_with, table};
+use test_postgres::sql::{self, Pool, PoolOptions};
 
 const INDEXES: [&str; 4] = ["users", "accounts", "orders", "categories"];
 
@@ -224,10 +223,10 @@ fn spec() -> SourceSpec {
 /// A Postgres with `pg_stat_statements`, the four tables filled, a
 /// publication and a slot. Twenty users (3 soft-deleted, 4 inactive), three
 /// orders each plus two orphans, and a three-level category tree.
-async fn database() -> (test_postgres::Container, u16, String, PgPool) {
+async fn database() -> (test_postgres::Container, u16, String, Pool) {
     let (container, port, url) =
         start_postgres_with(&["-c", "shared_preload_libraries=pg_stat_statements"]).await;
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE EXTENSION pg_stat_statements",
         "CREATE TABLE users (id int PRIMARY KEY, email text, \
@@ -245,14 +244,14 @@ async fn database() -> (test_postgres::Container, u16, String, PgPool) {
         "CREATE PUBLICATION flusso FOR TABLE users, orders, categories",
         "SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
     (container, port, url, pool)
 }
 
 /// What a `build` of every root row gives, in the sink's recorded form, for
 /// each of `indexes`.
-async fn expected(url: &str, pool: &PgPool, indexes: &[&str]) -> Vec<String> {
+async fn expected(url: &str, pool: &Pool, indexes: &[&str]) -> Vec<String> {
     let documents = PgDocumentBuilder::connect(url, Arc::new(spec()))
         .await
         .unwrap();
@@ -260,13 +259,11 @@ async fn expected(url: &str, pool: &PgPool, indexes: &[&str]) -> Vec<String> {
     for name in indexes {
         let spec = spec();
         let schema = spec.schema(&index_name(name)).unwrap();
-        let ids: Vec<i32> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT id FROM {} ORDER BY id",
-            schema.table
-        )))
-        .fetch_all(pool)
-        .await
-        .unwrap();
+        let ids: Vec<i32> =
+            sql::query_scalar(format!("SELECT id FROM {} ORDER BY id", schema.table))
+                .fetch_all(pool)
+                .await
+                .unwrap();
         for id in ids {
             let document = documents
                 .build(&DocumentId {
@@ -292,8 +289,8 @@ async fn expected(url: &str, pool: &PgPool, indexes: &[&str]) -> Vec<String> {
 /// watched table that builds no document. Every document query selects
 /// `"document"`, and a backfill's key pages and its bound order `USING` the
 /// key's own operator.
-async fn reverse_lookups(pool: &PgPool) -> i64 {
-    sqlx::query_scalar(
+async fn reverse_lookups(pool: &Pool) -> i64 {
+    sql::query_scalar(
         "SELECT coalesce(sum(calls), 0)::int8 FROM pg_stat_statements \
          WHERE query LIKE 'SELECT %' \
            AND query ~ 'FROM \"public\"\\.\"(users|orders|categories)\"' \
@@ -383,7 +380,7 @@ fn assert_once(applied: &[String]) {
 async fn a_backfill_of_related_indexes_reads_each_root_row_once_and_resolves_nothing() {
     let (_container, port, url, pool) = database().await;
     let want = expected(&url, &pool, &INDEXES).await;
-    sqlx::query("SELECT pg_stat_statements_reset()")
+    sql::query("SELECT pg_stat_statements_reset()")
         .execute(&pool)
         .await
         .unwrap();
@@ -408,7 +405,7 @@ async fn a_backfill_of_related_indexes_reads_each_root_row_once_and_resolves_not
 async fn a_backfill_beside_seeded_related_indexes_writes_only_its_own() {
     let (_container, port, url, pool) = database().await;
     let want = expected(&url, &pool, &["orders"]).await;
-    sqlx::query("SELECT pg_stat_statements_reset()")
+    sql::query("SELECT pg_stat_statements_reset()")
         .execute(&pool)
         .await
         .unwrap();

@@ -21,6 +21,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use live::{Flusso, Project};
+use test_postgres::sql;
 
 const DEEP: &str = "(repeat('[', 200) || repeat(']', 200))::jsonb";
 const LIMIT: Duration = Duration::from_secs(90);
@@ -116,10 +117,7 @@ async fn a_document_flusso_cannot_read_is_decided_by_on_error() {
         format!("INSERT INTO t VALUES (1, 'a', NULL), (2, 'deep', {DEEP}), (3, 'c', NULL)"),
         format!("INSERT INTO u VALUES (1, 'a', NULL), (2, 'deep', {DEEP})"),
     ] {
-        sqlx::query(sqlx::AssertSqlSafe(statement))
-            .execute(&pool)
-            .await
-            .unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
     let project = project(&pg_url, &os_url);
 

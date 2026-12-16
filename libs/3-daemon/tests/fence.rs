@@ -51,10 +51,9 @@ use sink::{Sink, SinkOptions, WriteReport};
 use sink_opensearch::OpensearchSink;
 use source::SourceSpec;
 use source_postgres::{PgDocumentBuilder, ReplicationConfig, WalChangeCapture};
-use sqlx::postgres::{PgPool, PgPoolOptions};
-use sqlx::{AssertSqlSafe, Row};
 use stream::Stream;
 use stream_channel::ChannelStream;
+use test_postgres::sql::{self, Pool, PoolOptions};
 use testcontainers_modules::testcontainers::core::wait::HttpWaitStrategy;
 use testcontainers_modules::testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
@@ -81,7 +80,7 @@ async fn a_read_after_a_fence_sees_the_commit() {
         .unwrap();
     let pg_port = postgres.get_host_port_ipv4(5432).await.unwrap();
     let pg_url = format!("postgres://postgres:postgres@127.0.0.1:{pg_port}/postgres");
-    let pool = PgPoolOptions::new()
+    let pool = PoolOptions::new()
         .max_connections(16)
         .connect(&pg_url)
         .await
@@ -352,7 +351,7 @@ async fn a_read_after_a_fence_sees_the_commit() {
 #[ignore = "needs Docker (starts Postgres and OpenSearch containers)"]
 async fn a_fence_never_covers_a_commit_read_before_it_was_visible() {
     let (_postgres, pg_port, pg_url) = start_postgres().await;
-    let pool = PgPoolOptions::new()
+    let pool = PoolOptions::new()
         .max_connections(8)
         .connect(&pg_url)
         .await
@@ -449,7 +448,7 @@ const MARKER_BOUND: Duration = Duration::from_millis(500);
 #[ignore = "needs Docker (starts Postgres and OpenSearch containers)"]
 async fn a_fence_on_a_marker_passes_past_wal_flusso_is_never_sent() {
     let (_postgres, pg_port, pg_url) = start_postgres().await;
-    let pool = PgPoolOptions::new()
+    let pool = PoolOptions::new()
         .max_connections(8)
         .connect(&pg_url)
         .await
@@ -463,7 +462,7 @@ async fn a_fence_on_a_marker_passes_past_wal_flusso_is_never_sent() {
     .await;
     exec(&pool, "CREATE PUBLICATION flusso FOR TABLE things").await;
     exec(&pool, "CREATE DATABASE elsewhere").await;
-    let elsewhere = PgPoolOptions::new()
+    let elsewhere = PoolOptions::new()
         .max_connections(2)
         .connect(&format!(
             "{}/elsewhere",
@@ -531,7 +530,7 @@ async fn a_fence_on_a_marker_passes_past_wal_flusso_is_never_sent() {
             "INSERT INTO noise (v) VALUES ('after the commit')",
         )
         .await;
-        let marker: String = sqlx::query_scalar(AssertSqlSafe(marker_sql))
+        let marker: String = sql::query_scalar(marker_sql)
             .fetch_one(&pool)
             .await
             .unwrap();
@@ -560,26 +559,24 @@ async fn a_fence_on_a_marker_passes_past_wal_flusso_is_never_sent() {
 #[ignore = "needs Docker (starts a Postgres container)"]
 async fn a_role_with_only_login_writes_a_fence_marker() {
     let (_postgres, _, pg_url) = start_postgres().await;
-    let pool = PgPoolOptions::new()
+    let pool = PoolOptions::new()
         .max_connections(2)
         .connect(&pg_url)
         .await
         .unwrap();
     exec(&pool, "CREATE ROLE fencer LOGIN PASSWORD 'fencer'").await;
-    let version: String = sqlx::query_scalar("SHOW server_version")
+    let version: String = sql::query_scalar("SHOW server_version")
         .fetch_one(&pool)
         .await
         .unwrap();
     let marker_sql = marker_sql(&pool).await;
-    let fencer = PgPoolOptions::new()
+    let fencer = PoolOptions::new()
         .max_connections(1)
         .connect(&pg_url.replace("postgres:postgres@", "fencer:fencer@"))
         .await
         .unwrap();
     for sql in [flusso_query::position::MARKER_SQL, marker_sql] {
-        let written = sqlx::query_scalar::<_, String>(AssertSqlSafe(sql))
-            .fetch_one(&fencer)
-            .await;
+        let written = sql::query_scalar::<String>(sql).fetch_one(&fencer).await;
         assert!(
             written.is_ok(),
             "Postgres {version} refused {sql} to a LOGIN role: {written:?}"
@@ -588,8 +585,8 @@ async fn a_role_with_only_login_writes_a_fence_marker() {
 }
 
 /// The marker statement for this server: flushed on Postgres 17 and later.
-async fn marker_sql(pool: &PgPool) -> &'static str {
-    let version: i32 = sqlx::query_scalar("SELECT current_setting('server_version_num')::int")
+async fn marker_sql(pool: &Pool) -> &'static str {
+    let version: i32 = sql::query_scalar("SELECT current_setting('server_version_num')::int")
         .fetch_one(pool)
         .await
         .unwrap();
@@ -603,8 +600,8 @@ async fn marker_sql(pool: &PgPool) -> &'static str {
 /// The LSN of the last fence marker the `probe` slot's walsender would send,
 /// read off `pgoutput`'s `Message` (`M`, flags, LSN, prefix). Moves the probe
 /// past it.
-async fn sent_marker(pool: &PgPool) -> Option<u64> {
-    let rows: Vec<Vec<u8>> = sqlx::query_scalar(
+async fn sent_marker(pool: &Pool) -> Option<u64> {
+    let rows: Vec<Vec<u8>> = sql::query_scalar(
         "SELECT data FROM pg_logical_slot_get_binary_changes('probe', NULL, NULL, \
          'proto_version', '1', 'publication_names', 'flusso', 'messages', 'true')",
     )
@@ -694,12 +691,12 @@ const PRIMARY: Option<&str> = Some("primary");
 /// It changes server settings with `ALTER SYSTEM`. Each test starts its own
 /// container, so they never reach another test.
 struct SyncRep {
-    pool: sqlx::PgPool,
+    pool: Pool,
 }
 
 impl SyncRep {
     /// Name the standby that never answers.
-    async fn configure(pool: &sqlx::PgPool) -> Self {
+    async fn configure(pool: &Pool) -> Self {
         configure(
             pool,
             &[
@@ -721,31 +718,28 @@ impl SyncRep {
     /// Run `statement` as written (a `COMMIT PREPARED`, say) and return once it
     /// waits on the standby.
     async fn hold_statement(&self, statement: String) -> Held {
-        let mut connection = self.pool.acquire().await.unwrap().detach();
-        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-            .fetch_one(&mut connection)
+        let connection = self.pool.lease().await.unwrap().detach();
+        let pid: i32 = sql::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&connection)
             .await
             .unwrap();
         eventually("the reloaded standby names", async || {
-            let names: String = sqlx::query_scalar("SHOW synchronous_standby_names")
-                .fetch_one(&mut connection)
+            let names: String = sql::query_scalar("SHOW synchronous_standby_names")
+                .fetch_one(&connection)
                 .await
                 .unwrap();
             names == "nobody"
         })
         .await;
-        sqlx::raw_sql("SET synchronous_commit = on")
-            .execute(&mut connection)
+        sql::raw_sql("SET synchronous_commit = on")
+            .execute(&connection)
             .await
             .unwrap();
         let commit = tokio::spawn(async move {
-            sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
-                .execute(&mut connection)
-                .await
-                .unwrap();
+            sql::raw_sql(statement).execute(&connection).await.unwrap();
         });
         eventually("the commit waiting on its standby", async || {
-            sqlx::query_scalar::<_, bool>(
+            sql::query_scalar::<bool>(
                 "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
                  WHERE pid = $1 AND wait_event = 'SyncRep')",
             )
@@ -765,7 +759,7 @@ impl SyncRep {
 
 /// One held commit.
 struct Held {
-    pool: sqlx::PgPool,
+    pool: Pool,
     pid: i32,
     commit: tokio::task::JoinHandle<()>,
 }
@@ -774,7 +768,7 @@ impl Held {
     /// Cancel this commit's standby wait alone: its transaction leaves the proc
     /// array and becomes visible, and its session returns.
     async fn release(self) {
-        let cancelled: bool = sqlx::query_scalar("SELECT pg_cancel_backend($1)")
+        let cancelled: bool = sql::query_scalar("SELECT pg_cancel_backend($1)")
             .bind(self.pid)
             .fetch_one(&self.pool)
             .await
@@ -789,13 +783,13 @@ impl Held {
 
 /// Wait until the replication client named `application_name` was sent every
 /// WAL byte written so far.
-async fn sent_to(pool: &sqlx::PgPool, application_name: &str) {
-    let flushed: String = sqlx::query_scalar("SELECT pg_current_wal_flush_lsn()::text")
+async fn sent_to(pool: &Pool, application_name: &str) {
+    let flushed: String = sql::query_scalar("SELECT pg_current_wal_flush_lsn()::text")
         .fetch_one(pool)
         .await
         .unwrap();
     eventually("the WAL sent to the replication client", async || {
-        sqlx::query_scalar::<_, bool>(
+        sql::query_scalar::<bool>(
             "SELECT EXISTS (SELECT 1 FROM pg_stat_replication \
              WHERE application_name = $1 AND sent_lsn >= $2::pg_lsn)",
         )
@@ -818,10 +812,10 @@ async fn sent_to(pool: &sqlx::PgPool, application_name: &str) {
 /// unpublished probe table until one is seen waiting, then cancel its wait.
 /// The reload signal also reaches each session a little later, so every write
 /// the helper doesn't mean to hold sets its commit level itself.
-async fn standbys_in_force(pool: &sqlx::PgPool) {
+async fn standbys_in_force(pool: &Pool) {
     // Locally: a session the reload signal hasn't reached yet still has
     // `synchronous_commit = on`, and its commit would wait forever.
-    sqlx::raw_sql(
+    sql::raw_sql(
         "BEGIN; SET LOCAL synchronous_commit = local; \
          CREATE TABLE IF NOT EXISTS flusso_syncrep_probe (x int); COMMIT;",
     )
@@ -830,22 +824,22 @@ async fn standbys_in_force(pool: &sqlx::PgPool) {
     .unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     loop {
-        let mut connection = pool.acquire().await.unwrap().detach();
-        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-            .fetch_one(&mut connection)
+        let connection = pool.lease().await.unwrap().detach();
+        let pid: i32 = sql::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&connection)
             .await
             .unwrap();
-        sqlx::raw_sql("SET synchronous_commit = on")
-            .execute(&mut connection)
+        sql::raw_sql("SET synchronous_commit = on")
+            .execute(&connection)
             .await
             .unwrap();
         let probe = tokio::spawn(async move {
-            let _ = sqlx::raw_sql("INSERT INTO flusso_syncrep_probe VALUES (1)")
-                .execute(&mut connection)
+            let _ = sql::raw_sql("INSERT INTO flusso_syncrep_probe VALUES (1)")
+                .execute(&connection)
                 .await;
         });
         loop {
-            let waiting: bool = sqlx::query_scalar(
+            let waiting: bool = sql::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
                  WHERE pid = $1 AND wait_event = 'SyncRep')",
             )
@@ -854,7 +848,7 @@ async fn standbys_in_force(pool: &sqlx::PgPool) {
             .await
             .unwrap();
             if waiting {
-                sqlx::query("SELECT pg_cancel_backend($1)")
+                sql::query("SELECT pg_cancel_backend($1)")
                     .bind(pid)
                     .execute(pool)
                     .await
@@ -877,12 +871,9 @@ async fn standbys_in_force(pool: &sqlx::PgPool) {
 
 /// `ALTER SYSTEM` each statement (one per call: it refuses a transaction
 /// block), then reload the configuration.
-async fn configure(pool: &sqlx::PgPool, statements: &[&str]) {
+async fn configure(pool: &Pool, statements: &[&str]) {
     for statement in statements.iter().chain(&["SELECT pg_reload_conf()"]) {
-        sqlx::query(sqlx::AssertSqlSafe(*statement))
-            .execute(pool)
-            .await
-            .unwrap();
+        sql::query(*statement).execute(pool).await.unwrap();
     }
 }
 
@@ -911,7 +902,7 @@ fn assert_prompt(what: &str, waited: Duration) {
 /// What an application does: write, read the position, fence, read once.
 #[derive(Clone)]
 struct Client {
-    pool: PgPool,
+    pool: Pool,
     fence: Fence,
     http: reqwest::Client,
     os_url: String,
@@ -921,7 +912,7 @@ impl Client {
     /// Commit a new name for `id`, then read the position on another
     /// connection: after the commit, outside the transaction.
     async fn rename(&self, id: i32, name: &str) -> String {
-        sqlx::query("UPDATE things SET name = $1 WHERE id = $2")
+        sql::query("UPDATE things SET name = $1 WHERE id = $2")
             .bind(name)
             .bind(id)
             .execute(&self.pool)
@@ -931,7 +922,7 @@ impl Client {
     }
 
     async fn position(&self) -> String {
-        sqlx::query("SELECT pg_current_wal_lsn()::text AS lsn")
+        sql::query("SELECT pg_current_wal_lsn()::text AS lsn")
             .fetch_one(&self.pool)
             .await
             .unwrap()
@@ -1006,11 +997,8 @@ async fn await_live(status: &Status) {
     }
 }
 
-async fn exec(pool: &PgPool, sql: &str) {
-    sqlx::query(AssertSqlSafe(sql.to_owned()))
-        .execute(pool)
-        .await
-        .unwrap();
+async fn exec(pool: &Pool, sql: &str) {
+    sql::query(sql.to_owned()).execute(pool).await.unwrap();
 }
 
 fn things() -> IndexName {
@@ -1459,7 +1447,7 @@ impl Running {
 #[ignore = "needs Docker (starts Postgres and OpenSearch containers)"]
 async fn a_fence_holds_while_the_index_is_seeded_or_rebuilt() {
     let (_postgres, pg_port, pg_url) = start_postgres().await;
-    let pool = PgPoolOptions::new()
+    let pool = PoolOptions::new()
         .max_connections(8)
         .connect(&pg_url)
         .await
@@ -1630,7 +1618,7 @@ async fn generations(http: &reqwest::Client, os_url: &str) -> (Vec<String>, Vec<
 async fn stopped_mid_reindex(backends: &Arc<RealBackends>, seeds: &watch::Sender<bool>) {
     let running = Running::start(backends).await;
     let client = Client {
-        pool: PgPoolOptions::new()
+        pool: PoolOptions::new()
             .max_connections(2)
             .connect(&backends.pg_url)
             .await
@@ -1665,7 +1653,7 @@ async fn stopped_mid_reindex(backends: &Arc<RealBackends>, seeds: &watch::Sender
 #[ignore = "needs Docker (starts Postgres and OpenSearch containers)"]
 async fn a_start_mid_reindex_that_asks_no_backfill_vouches_for_nothing_reads_miss() {
     let (_postgres, pg_port, pg_url) = start_postgres().await;
-    let pool = PgPoolOptions::new()
+    let pool = PoolOptions::new()
         .max_connections(8)
         .connect(&pg_url)
         .await

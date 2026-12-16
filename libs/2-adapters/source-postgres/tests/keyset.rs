@@ -30,7 +30,7 @@ use kernel::{
 use source::document::{Document, DocumentBuilder, DocumentId};
 use source::{RowKey, SourceSpec};
 use source_postgres::PgDocumentBuilder;
-use sqlx::postgres::PgPoolOptions;
+use test_postgres::sql::{self, Pool, PoolOptions};
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 
 /// Page sizes every walk is taken at: one key, a few, and the engine's page.
@@ -119,7 +119,7 @@ const STORED: &[&str] = &[
 async fn every_key_type_is_paged_once_in_key_order() {
     let container = test_postgres::image().start().await.unwrap();
     let url = url(&container).await;
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "ALTER DATABASE postgres SET timezone = 'Asia/Tokyo'",
         "CREATE EXTENSION citext",
@@ -158,12 +158,11 @@ async fn every_key_type_is_paged_once_in_key_order() {
         .await
         .unwrap();
     for table in &names {
-        let expected: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT name FROM {table} ORDER BY id"
-        )))
-        .fetch_all(&pool)
-        .await
-        .unwrap();
+        let expected: Vec<String> =
+            sql::query_scalar(format!("SELECT name FROM {table} ORDER BY id"))
+                .fetch_all(&pool)
+                .await
+                .unwrap();
         assert!(expected.len() > 1, "`{table}` kept {} rows", expected.len());
         for &limit in PAGES {
             let keys = walk(&builder, table, limit).await;
@@ -186,7 +185,7 @@ async fn every_key_type_is_paged_once_in_key_order() {
 async fn a_key_whose_operators_are_off_the_search_path_is_paged_once() {
     let container = test_postgres::image().start().await.unwrap();
     let url = url(&container).await;
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE SCHEMA ext",
         "CREATE EXTENSION citext SCHEMA ext",
@@ -224,11 +223,10 @@ async fn a_key_whose_operators_are_off_the_search_path_is_paged_once() {
             .await
             .unwrap();
         for &table in tables {
-            let mut expected: Vec<String> =
-                sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT name FROM {table}")))
-                    .fetch_all(&pool)
-                    .await
-                    .unwrap();
+            let mut expected: Vec<String> = sql::query_scalar(format!("SELECT name FROM {table}"))
+                .fetch_all(&pool)
+                .await
+                .unwrap();
             expected.sort();
             for &limit in PAGES {
                 let keys = walk(&builder, table, limit).await;
@@ -296,7 +294,7 @@ async fn every_review_root_is_paged_as_the_cursor_read_it() {
 async fn a_migration_between_two_pages_waits_for_nothing() {
     let container = test_postgres::image().start().await.unwrap();
     let url = url(&container).await;
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     execute(
         &pool,
         "CREATE TABLE migrated (id int8 PRIMARY KEY, name text)",
@@ -417,7 +415,7 @@ async fn names_of(builder: &PgDocumentBuilder, table: &str, keys: &[RowKey]) -> 
         .collect()
 }
 
-async fn create_keyed_table(pool: &sqlx::PgPool, table: &str, ty: &str, partition: &str) {
+async fn create_keyed_table(pool: &Pool, table: &str, ty: &str, partition: &str) {
     let create = format!("CREATE TABLE {table} (id {ty} PRIMARY KEY, name text)");
     match partition {
         "hash" => {
@@ -467,11 +465,8 @@ async fn url(container: &test_postgres::Container) -> String {
     format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres")
 }
 
-async fn execute(pool: &sqlx::PgPool, sql: &str) -> Result<(), sqlx::Error> {
-    sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()))
-        .execute(pool)
-        .await
-        .map(|_| ())
+async fn execute(pool: &Pool, sql: &str) -> Result<(), sql::Error> {
+    sql::raw_sql(sql.to_owned()).execute(pool).await
 }
 
 /// One index per table, keyed by `id`, holding `name`.
@@ -528,7 +523,7 @@ fn index_name(name: &str) -> IndexName {
 async fn a_walk_ends_at_the_greatest_key_it_found_when_it_started() {
     let container = test_postgres::image().start().await.unwrap();
     let url = url(&container).await;
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for table in ["grows", "shrinks"] {
         execute(
             &pool,
@@ -593,7 +588,7 @@ const REPORT_INTERVAL: Duration = Duration::from_millis(750);
 async fn a_key_whose_operators_are_off_the_search_path_is_walked_through_its_index() {
     let container = test_postgres::image().start().await.unwrap();
     let url = url(&container).await;
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE SCHEMA ext",
         "CREATE EXTENSION citext SCHEMA ext",
@@ -609,7 +604,7 @@ async fn a_key_whose_operators_are_off_the_search_path_is_walked_through_its_ind
             .await
             .unwrap();
     let scans = async || -> (i64, i64) {
-        sqlx::query_as(
+        sql::query_as(
             "SELECT coalesce(seq_scan, 0), coalesce(idx_scan, 0) FROM pg_stat_user_tables \
              WHERE relname = 'scanned'",
         )
@@ -621,7 +616,7 @@ async fn a_key_whose_operators_are_off_the_search_path_is_walked_through_its_ind
     // once) arrive when its session reports them: wait for its inserts.
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     loop {
-        let inserted: i64 = sqlx::query_scalar(
+        let inserted: i64 = sql::query_scalar(
             "SELECT coalesce(n_tup_ins, 0) FROM pg_stat_user_tables WHERE relname = 'scanned'",
         )
         .fetch_one(&pool)
@@ -679,7 +674,7 @@ async fn a_key_whose_operators_are_off_the_search_path_is_walked_through_its_ind
 async fn a_walk_resumed_after_its_mark_misses_no_row_and_repeats_none() {
     let container = test_postgres::image().start().await.unwrap();
     let url = url(&container).await;
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE EXTENSION citext",
         "CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)",
@@ -778,7 +773,7 @@ async fn a_walk_resumed_after_its_mark_misses_no_row_and_repeats_none() {
 async fn a_mark_from_another_order_is_never_resumed() {
     let container = test_postgres::image().start().await.unwrap();
     let url = url(&container).await;
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     execute(&pool, "CREATE EXTENSION citext").await.unwrap();
     for (table, ty) in [
         ("m_int", "int8"),
@@ -877,7 +872,7 @@ async fn a_mark_from_another_order_is_never_resumed() {
 async fn a_mark_taken_under_other_comparison_operators_is_never_resumed() {
     let container = test_postgres::image().start().await.unwrap();
     let url = url(&container).await;
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE SCHEMA ext",
         "CREATE EXTENSION citext SCHEMA ext",
