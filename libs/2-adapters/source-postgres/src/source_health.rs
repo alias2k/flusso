@@ -2,8 +2,8 @@
 //!
 //! A connection a middlebox dropped reports nothing: a query on it waits for
 //! an answer that never comes, exactly like a query that is only slow.
-//! [`SourceHealth`] tells the two apart for every pool that shares it, a
-//! [`SqlPool`](crate::sql_pool::SqlPool) or an [`sql::Pool`]:
+//! [`SourceHealth`] tells the two apart for every [`sql::Pool`] that shares
+//! it:
 //!
 //! - **Silent**: the [`Heartbeat`] asks `SELECT 1` on a connection of its own.
 //!   When that goes unanswered and a fresh connection shows that the fault is
@@ -12,8 +12,8 @@
 //! - **Slow**: a query that runs past [`SLOW_QUERY`] on connections not found
 //!   silent is reported, and left running.
 //!
-//! A silence also closes every connection a pool of the [`sql`]
-//! layer holds ([`CutOnSilence`]), so none waits on a dead path again.
+//! A silence also closes every connection a pool holds ([`CutOnSilence`]), so
+//! none waits on a dead path again.
 //!
 //! The replication stream is not judged here: `cdc::attentive` listens for the
 //! server's own pings.
@@ -26,13 +26,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use kernel::{IndexName, TableName};
+use source::Result;
 use source::cdc::SlowQuery;
-use source::{Result, SourceError};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 
-use crate::sql::{self, ConnectSpec, Ending, Found, Ignored, Session, SqlError};
+use crate::sql::{self, ConnectSpec, Ending, Session, SqlError};
 
 /// How long a query runs before it is reported as slow. A document query
 /// answers in milliseconds, so one this far past that names a missing index or
@@ -46,8 +46,9 @@ const SLOW_QUERY_REPEAT: Duration = Duration::from_secs(60);
 /// [`FRESH_WITHIN`], silent connections are noticed within thirty seconds.
 const BEAT_EVERY: Duration = Duration::from_secs(10);
 
-/// How long a heartbeat waits before it suspects its connection.
-const ANSWER_WITHIN: Duration = Duration::from_secs(10);
+/// How long a heartbeat waits before it suspects its connection, and how long
+/// [`SourceHealth::answer_soon`] waits for a small question's answer.
+pub(crate) const ANSWER_WITHIN: Duration = Duration::from_secs(10);
 
 /// How long a fresh connection then has to show where the fault is.
 const FRESH_WITHIN: Duration = Duration::from_secs(10);
@@ -59,15 +60,6 @@ const _: () =
 
 /// How often the warning that the heartbeat cannot log in repeats.
 const LOGIN_WARNING_REPEAT: Duration = Duration::from_secs(60);
-
-/// An error type a query can fail with once the source is judged silent.
-pub(crate) trait FromSilence {
-    /// The connections went silent while the query ran.
-    fn went_silent() -> Self;
-
-    /// A small question got no answer `within`.
-    fn no_answer(within: Duration) -> Self;
-}
 
 /// Something holding SQL connections that a silence must close.
 pub(crate) trait CutOnSilence: Send + Sync + fmt::Debug {
@@ -173,11 +165,11 @@ impl SourceHealth {
     /// The answer of `query`, or an error once the connections are found
     /// silent while it runs. One that is only slow is reported and left to
     /// finish.
-    pub(crate) async fn attend<T, E: FromSilence>(
+    pub(crate) async fn attend<T>(
         &self,
         purpose: Purpose,
-        query: impl Future<Output = std::result::Result<T, E>>,
-    ) -> std::result::Result<T, E> {
+        query: impl Future<Output = std::result::Result<T, SqlError>>,
+    ) -> std::result::Result<T, SqlError> {
         let mut silences = self.0.silences.subscribe();
         let running = self.enter(purpose);
         let mut report_at = running.since + SLOW_QUERY;
@@ -189,11 +181,11 @@ impl SourceHealth {
                 // cut connection fails with "connection closed" in the same poll.
                 // An answer that arrived is kept.
                 answer = &mut query => return match answer {
-                    Err(_) if silences.has_changed().unwrap_or(false) => Err(E::went_silent()),
+                    Err(_) if silences.has_changed().unwrap_or(false) => Err(SqlError::WentSilent),
                     answer => answer,
                 },
                 // The sender lives in `self`, so this resolves only on a silence.
-                _ = silences.changed() => return Err(E::went_silent()),
+                _ = silences.changed() => return Err(SqlError::WentSilent),
                 () = sleep_until(report_at) => {
                     tracing::warn!(
                         purpose = %running.purpose,
@@ -210,17 +202,19 @@ impl SourceHealth {
     /// The answer of `query`, or an error once it has waited [`ANSWER_WITHIN`]
     /// while the server has capacity to answer. For a question so small that
     /// nothing else explains the wait.
-    pub(crate) async fn answer_soon<T, E: FromSilence>(
+    pub(crate) async fn answer_soon<T>(
         &self,
-        query: impl Future<Output = std::result::Result<T, E>>,
-    ) -> std::result::Result<T, E> {
+        query: impl Future<Output = std::result::Result<T, SqlError>>,
+    ) -> std::result::Result<T, SqlError> {
         tokio::pin!(query);
         loop {
             if let Ok(answer) = timeout(ANSWER_WITHIN, &mut query).await {
                 return answer;
             }
             if !self.0.busy.load(Ordering::Relaxed) {
-                return Err(E::no_answer(ANSWER_WITHIN));
+                return Err(SqlError::NoAnswer {
+                    within: ANSWER_WITHIN,
+                });
             }
         }
     }
@@ -241,8 +235,7 @@ impl SourceHealth {
     ///
     /// # Errors
     ///
-    /// `SourceError::Setup` for a URL flusso cannot read, or an environment
-    /// that would send the heartbeat elsewhere than the other connections.
+    /// `SourceError::Setup` for a URL flusso cannot read.
     pub(crate) fn watch(&self, connection_url: &str) -> Result<()> {
         let mut heartbeat = self
             .0
@@ -254,9 +247,6 @@ impl SourceHealth {
         }
         // Parsed here, so a URL flusso cannot read fails the caller, not the task.
         let spec = ConnectSpec::parse(connection_url)?;
-        let var = |name: &str| std::env::var(name).ok();
-        refuse_mixed_environment(&spec.ignored_environment(var, sql::default_password_file()))?;
-        refuse_environment_options(var)?;
         let shared = Arc::downgrade(&self.0);
         let on_pulse = move |pulse| {
             if let Some(shared) = shared.upgrade() {
@@ -340,67 +330,6 @@ impl Shared {
     fn lock_cut(&self) -> MutexGuard<'_, Vec<Weak<dyn CutOnSilence>>> {
         self.cut.lock().unwrap_or_else(PoisonError::into_inner)
     }
-}
-
-/// Refuses an environment that sends the heartbeat, the walsender check and
-/// the document builder elsewhere than the capture's sqlx pools, which still
-/// read these variables: one refused a login, or on another server, would
-/// judge nothing. `PGOPTIONS` is [`refuse_environment_options`]'s.
-// TODO(#614): delete with the last sqlx pool on the SQL side, which reads these; the warning
-// `ConnectSpec::parse` logs stays, reworded to cover every SQL connection.
-fn refuse_mixed_environment(ignored: &[Ignored]) -> Result<()> {
-    const ELSEWHERE: &[&str] = &[
-        "PGHOST",
-        "PGPORT",
-        "PGUSER",
-        "PGPASSWORD",
-        "PGPASSFILE",
-        "PGDATABASE",
-        "PGSSLMODE",
-        "PGSSLROOTCERT",
-        "PGSSLCERT",
-        "PGSSLKEY",
-    ];
-    const DIFFERENTLY: &str = "flusso's heartbeat, replication-stream check and document builder \
-                               would connect differently from the capture's SQL connections";
-    let refused = ignored
-        .iter()
-        .find(|ignored| ignored.found == Found::Exists || ELSEWHERE.contains(&ignored.variable));
-    let Some(&Ignored {
-        variable,
-        url_key,
-        found,
-    }) = refused
-    else {
-        return Ok(());
-    };
-    Err(SourceError::Setup(match found {
-        Found::Set => format!(
-            "{variable} is set and the connection URL leaves out `{url_key}`: {DIFFERENTLY}. \
-             Put `{url_key}` in the URL, or unset {variable}"
-        ),
-        Found::Exists => format!(
-            "the password file {variable} exists and the connection URL has no password: \
-             {DIFFERENTLY}. Put the password in the URL, or move {variable}"
-        ),
-    }))
-}
-
-/// Refuses a set `PGOPTIONS`, whether or not the connection URL has `options`:
-/// the capture's sqlx pools add the URL's `options` to it rather than replace
-/// it, so their sessions would run other settings than the builder's.
-// TODO(#614): delete with `refuse_mixed_environment`.
-fn refuse_environment_options(var: impl Fn(&str) -> Option<String>) -> Result<()> {
-    if !var("PGOPTIONS").is_some_and(|value| !value.is_empty()) {
-        return Ok(());
-    }
-    Err(SourceError::Setup(
-        "PGOPTIONS is set: the capture's SQL connections add it to the connection URL's \
-         `options`, while flusso's heartbeat, replication-stream check and document builder \
-         read the URL alone, so their sessions would run with other settings. Unset PGOPTIONS \
-         and put the settings in the URL's `options`"
-            .to_owned(),
-    ))
 }
 
 /// A query's entry in [`Shared::running`], removed when the query ends or is

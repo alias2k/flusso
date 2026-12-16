@@ -35,8 +35,9 @@ use std::future::Future;
 use std::time::Duration;
 
 use crate::source_health::Purpose;
-use crate::sql_pool::SqlPool;
+use crate::sql::{self, Pool, SqlError, Type};
 use source::{Result, SourceError};
+use tokio_postgres::Row;
 
 /// A snapshot as `pg_current_snapshot()` prints it: `xmin:xmax:xip,…`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -236,53 +237,69 @@ pub(crate) trait Visibility: Clone + Send + Sync + 'static {
     fn stall(&self, xid: u32) -> impl Future<Output = Result<Stall>> + Send;
 }
 
-/// A session waiting on synchronous replication: pid, user, application, xid,
-/// seconds waited (`NULL`s where the role may not see another's session).
-type WaitingSession = (
-    i32,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<f64>,
-);
+/// A session waiting on synchronous replication, with the seconds it waited;
+/// `None` where the role may not see another's session.
+struct WaitingSession {
+    pid: i32,
+    user: Option<String>,
+    application: Option<String>,
+    backend_xid: Option<String>,
+    seconds: Option<f64>,
+}
+
+impl WaitingSession {
+    fn read(row: &Row) -> std::result::Result<Self, SqlError> {
+        Ok(Self {
+            pid: sql::get(row, 0)?,
+            user: sql::get(row, 1)?,
+            application: sql::get(row, 2)?,
+            backend_xid: sql::get(row, 3)?,
+            seconds: sql::get(row, 4)?,
+        })
+    }
+}
 
 const INSPECTING_A_HOLD: Purpose = Purpose::Other("inspecting a held commit");
 
 /// The source's own visibility, read through the capture's SQL pool.
 #[derive(Debug, Clone)]
 pub(crate) struct PgVisibility {
-    pub(crate) pool: SqlPool,
+    pub(crate) pool: Pool,
     pub(crate) application_name: String,
     pub(crate) slot: String,
 }
 
 impl Visibility for PgVisibility {
     async fn snapshot(&self) -> Result<Snapshot> {
-        let text: String = self
+        let failed = |e: SqlError| SourceError::Query(format!("reading a snapshot: {e}"));
+        let row = self
             .pool
-            .run(Purpose::Other("reading a snapshot"), |pool| {
-                sqlx::query_scalar("SELECT pg_current_snapshot()::text").fetch_one(pool)
-            })
+            .query_one(
+                Purpose::Other("reading a snapshot"),
+                "SELECT pg_current_snapshot()::text",
+                &[],
+            )
             .await
-            .map_err(|e| SourceError::Query(format!("reading a snapshot: {e}")))?;
+            .map_err(failed)?;
+        let text: String = sql::get(&row, 0).map_err(failed)?;
         Snapshot::parse(&text)
     }
 
     async fn stall(&self, xid: u32) -> Result<Stall> {
-        let query = |e: sqlx::Error| SourceError::Query(format!("inspecting a held commit: {e}"));
-        let (names, sync_state): (String, Option<String>) = self
+        let query = |e: SqlError| SourceError::Query(format!("inspecting a held commit: {e}"));
+        let row = self
             .pool
-            .run(INSPECTING_A_HOLD, |pool| {
-                sqlx::query_as(
-                    "SELECT current_setting('synchronous_standby_names'), \
+            .query_one(
+                INSPECTING_A_HOLD,
+                "SELECT current_setting('synchronous_standby_names'), \
              (SELECT r.sync_state FROM pg_replication_slots s \
               JOIN pg_stat_replication r ON r.pid = s.active_pid WHERE s.slot_name = $1)",
-                )
-                .bind(&self.slot)
-                .fetch_one(pool)
-            })
+                &[(&self.slot, Type::TEXT)],
+            )
             .await
             .map_err(query)?;
+        let names: String = sql::get(&row, 0).map_err(query)?;
+        let sync_state: Option<String> = sql::get(&row, 1).map_err(query)?;
         // The setting decides it for any role. The walsender's row is a
         // cross-check: without `pg_read_all_stats` its `sync_state` is NULL.
         let refusal = refuse_standby(&names, &self.application_name).or_else(|| {
@@ -296,35 +313,47 @@ impl Visibility for PgVisibility {
                 ))
             })
         });
-        let rows: Vec<WaitingSession> = self
+        let rows = self
             .pool
-            .run(INSPECTING_A_HOLD, |pool| {
-                sqlx::query_as(
-                    "SELECT pid, usename::text, application_name, backend_xid::text, \
+            .query(
+                INSPECTING_A_HOLD,
+                "SELECT pid, usename::text, application_name, backend_xid::text, \
                  extract(epoch FROM clock_timestamp() - state_change)::float8 \
                  FROM pg_stat_activity WHERE wait_event = 'SyncRep' ORDER BY pid",
-                )
-                .fetch_all(pool)
-            })
+                &[],
+            )
             .await
             .map_err(query)?;
+        let sessions = rows
+            .iter()
+            .map(WaitingSession::read)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(query)?;
         let held = xid.to_string();
-        let waiting = rows
+        let waiting = sessions
             .into_iter()
-            .map(|(pid, user, application, backend_xid, seconds)| {
-                let holds = if backend_xid.as_deref() == Some(held.as_str()) {
-                    ", the transaction flusso waits for"
-                } else {
-                    ""
-                };
-                format!(
-                    "pid {pid} (user {}, application '{}', xid {}, waiting {:.0} s{holds})",
-                    user.as_deref().unwrap_or("?"),
-                    application.as_deref().unwrap_or(""),
-                    backend_xid.as_deref().unwrap_or("?"),
-                    seconds.unwrap_or_default(),
-                )
-            })
+            .map(
+                |WaitingSession {
+                     pid,
+                     user,
+                     application,
+                     backend_xid,
+                     seconds,
+                 }| {
+                    let holds = if backend_xid.as_deref() == Some(held.as_str()) {
+                        ", the transaction flusso waits for"
+                    } else {
+                        ""
+                    };
+                    format!(
+                        "pid {pid} (user {}, application '{}', xid {}, waiting {:.0} s{holds})",
+                        user.as_deref().unwrap_or("?"),
+                        application.as_deref().unwrap_or(""),
+                        backend_xid.as_deref().unwrap_or("?"),
+                        seconds.unwrap_or_default(),
+                    )
+                },
+            )
             .collect();
         Ok(Stall { refusal, waiting })
     }

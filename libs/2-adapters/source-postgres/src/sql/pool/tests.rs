@@ -131,6 +131,27 @@ async fn a_lend_waiting_for_a_slot_another_lend_holds_is_a_pool_timeout() {
     holder.abort();
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_lend_within_a_shorter_bound_gives_up_by_it_while_the_pool_waits_longer() {
+    let pool = unanswered_pool(unanswering().await, PoolOptions::new(1, Session::Plain));
+    let opening = pool.clone();
+    let holder = tokio::spawn(async move { opening.shared.pool.get().await.map(drop) });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let within = Duration::from_millis(100);
+
+    let started = Instant::now();
+    let lent = pool.lending_within(within).lend().await;
+
+    assert!(
+        matches!(lent, Err(SqlError::PoolTimedOut { waited }) if waited == within),
+        "{lent:?}"
+    );
+    assert_eq!(started.elapsed(), within);
+    assert_eq!(pool.wait, DEFAULT_WAIT);
+    assert_eq!(pool.lending_within(DEFAULT_WAIT * 2).wait, DEFAULT_WAIT);
+    holder.abort();
+}
+
 /// How a [`scripted`] server answers one startup.
 #[derive(Clone, Copy)]
 enum Answer {

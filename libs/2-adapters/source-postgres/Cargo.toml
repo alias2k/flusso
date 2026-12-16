@@ -36,7 +36,6 @@ pgwire-replication.workspace = true
 async-trait.workspace = true
 futures.workspace = true
 tracing.workspace = true
-sqlx.workspace = true
 tokio = { workspace = true, features = ["sync", "macros", "time", "net", "rt", "fs", "io-util"] }
 # No `runtime` feature: flusso opens every socket itself.
 tokio-postgres = { workspace = true, features = ["with-chrono-0_4", "with-uuid-1"] }

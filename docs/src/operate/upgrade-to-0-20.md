@@ -6,7 +6,6 @@
 
 - **Index states in `/status` say what each sink found** (breaking for tooling that reads them): four new states, `unseeded`, `live_only`, `detached` and `disabled`; `pending` only while the sink hasn't said; and a sink's phase follows them in two more cases: [Index states say what each sink found](#index-states-say-what-each-sink-found).
 - **`flusso design` is now `flusso-design`** (breaking), a program you install on its own: [The designer is its own program](#the-designer-is-its-own-program).
-- **`PGHOSTADDR` naming another address than the connection URL's host is refused** (breaking for whoever sets it): `run` doesn't start and `check` fails: [PGHOSTADDR is refused](#pghostaddr-is-refused).
 - **Script time zones follow IANA 2026f**: Cuba's offset changes from 2026-11-01 on, and some Brazilian zones' in 1965 and 1966; values already indexed stay as they are: [Time zones follow IANA 2026f](#time-zones-follow-iana-2026f).
 - **The image is on Debian 13**, which matters to an image built on top of one: [The image is on Debian 13](#the-image-is-on-debian-13).
 
@@ -72,18 +71,6 @@ The same change is in 0.19 from 0.19.4 on; this section applies when you come fr
 - **start it in a folder that doesn't exist yet**: create the folder first. Only a missing `flusso.toml` still opens an empty project;
 - **collect its traces**: it no longer exports any;
 - **use the `flusso-design` crate**: `DesignOptions` has a new field, `login`.
-
-## PGHOSTADDR is refused
-
-**What changed.** With the environment variable `PGHOSTADDR` set to an IP address that isn't the connection URL's host, `flusso run` doesn't start and `flusso check` fails, naming the variable. Earlier releases ignored it. The library flusso queries Postgres with now follows it over the URL, while the replication stream doesn't read it, so flusso could have read two different servers. The exact rule: [PGHOSTADDR](../reference/source-postgres.md#pghostaddr).
-
-**Who is affected.** Whoever runs flusso with `PGHOSTADDR` in its environment, for example one shared with `psql` or another libpq program.
-
-**What to do.** Unset it for flusso. To connect to that address, make it the host in `connection_url`.
-
-```sh
-env -u PGHOSTADDR flusso run
-```
 
 ## Time zones follow IANA 2026f
 

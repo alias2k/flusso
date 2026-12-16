@@ -163,6 +163,7 @@ fn batch_execute_refuses_transaction_control() {
         "DO $$ BEGIN RAISE NOTICE 'x'; END $$",
         "DO $body$ BEGIN PERFORM 1; COMMIT; END $body$; SELECT 1",
         "SELECT 'a;begin'; SELECT \"x;commit\" FROM t",
+        "ALTER TABLE \"x; commit\" REPLICA IDENTITY FULL",
         "",
     ];
     for sql in allowed {

@@ -15,9 +15,13 @@
 
 use std::time::Duration;
 
+use std::sync::Arc;
+
 use anyhow::{Context, Result};
-use sqlx::PgPool;
-use sqlx::postgres::PgPoolOptions;
+use test_postgres::sql::tokio_postgres::Client;
+use test_postgres::sql::tokio_postgres::types::Type;
+
+use crate::writer::Writers;
 
 /// How long each commit waits before the canceller releases it.
 pub(crate) const ROUND_TRIP: Duration = Duration::from_millis(2);
@@ -30,7 +34,7 @@ const SETTINGS: [&str; 2] = ["synchronous_commit", "synchronous_standby_names"];
 #[derive(Debug)]
 pub(crate) struct Standby {
     canceller: tokio::task::JoinHandle<()>,
-    admin: PgPool,
+    admin: Arc<Client>,
     /// Each setting's earlier `ALTER SYSTEM` value; `None`: there was none.
     before: Vec<(&'static str, Option<String>)>,
 }
@@ -38,7 +42,7 @@ pub(crate) struct Standby {
 impl Drop for Standby {
     fn drop(&mut self) {
         self.canceller.abort();
-        let admin = self.admin.clone();
+        let admin = Arc::clone(&self.admin);
         let before = std::mem::take(&mut self.before);
         let restored = tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(restore(&admin, &before))
@@ -54,77 +58,76 @@ impl Drop for Standby {
 }
 
 /// Each setting's value in `postgresql.auto.conf`, where `ALTER SYSTEM` writes.
-async fn altered(admin: &PgPool) -> Result<Vec<(&'static str, Option<String>)>> {
+async fn altered(admin: &Client) -> Result<Vec<(&'static str, Option<String>)>> {
     let mut before = Vec::new();
     for name in SETTINGS {
-        let value: Option<String> = sqlx::query_scalar(
-            "SELECT setting FROM pg_file_settings \
-             WHERE name = $1 AND sourcefile LIKE '%postgresql.auto.conf' AND applied",
-        )
-        .bind(name)
-        .fetch_optional(admin)
-        .await
-        .context("reading the settings ALTER SYSTEM had set")?;
+        let rows = admin
+            .query_typed(
+                "SELECT setting FROM pg_file_settings \
+                 WHERE name = $1 AND sourcefile LIKE '%postgresql.auto.conf' AND applied",
+                &[(&name, Type::TEXT)],
+            )
+            .await
+            .context("reading the settings ALTER SYSTEM had set")?;
+        let value = match rows.first() {
+            Some(row) => row
+                .try_get::<_, Option<String>>(0)
+                .context("reading a setting ALTER SYSTEM had set")?,
+            None => None,
+        };
         before.push((name, value));
     }
     Ok(before)
 }
 
-async fn restore(admin: &PgPool, before: &[(&'static str, Option<String>)]) -> Result<()> {
+async fn restore(admin: &Client, before: &[(&'static str, Option<String>)]) -> Result<()> {
     for (name, value) in before {
         let statement = match value {
             Some(value) => format!("ALTER SYSTEM SET {name} = '{}'", value.replace('\'', "''")),
             None => format!("ALTER SYSTEM RESET {name}"),
         };
-        sqlx::query(sqlx::AssertSqlSafe(statement))
-            .execute(admin)
-            .await?;
+        admin.batch_execute(&statement).await?;
     }
-    sqlx::query("SELECT pg_reload_conf()")
-        .execute(admin)
-        .await?;
+    admin.batch_execute("SELECT pg_reload_conf()").await?;
     Ok(())
 }
 
 /// Name the standby, start releasing commits after [`ROUND_TRIP`], and return
-/// a pool of writer sessions that wait for it.
-pub(crate) async fn start(admin: &PgPool, url: &str, writers: u32) -> Result<(Standby, PgPool)> {
+/// `writers` sessions that wait for it.
+pub(crate) async fn start(
+    admin: &Arc<Client>,
+    url: &str,
+    writers: usize,
+) -> Result<(Standby, Writers)> {
     let before = altered(admin).await?;
     for statement in [
         "ALTER SYSTEM SET synchronous_commit = 'local'",
         "ALTER SYSTEM SET synchronous_standby_names = 'bench_standby_never_answers'",
         "SELECT pg_reload_conf()",
     ] {
-        sqlx::query(statement)
-            .execute(admin)
+        admin
+            .batch_execute(statement)
             .await
             .with_context(|| format!("emulating a synchronous standby: {statement}"))?;
     }
-    let pool = PgPoolOptions::new()
-        .max_connections(writers)
-        .after_connect(|connection, _| {
-            Box::pin(async move {
-                sqlx::raw_sql("SET synchronous_commit = on")
-                    .execute(connection)
-                    .await
-                    .map(|_| ())
-            })
-        })
-        .connect(url)
+    let sessions = Writers::connect(url, writers, Some("SET synchronous_commit = on"))
         .await
         .context("connecting the synchronous writers")?;
-    let releaser = admin.clone();
+    let release = admin
+        .prepare_typed(
+            "SELECT pg_cancel_backend(pid) FROM pg_stat_activity \
+             WHERE wait_event = 'SyncRep' \
+             AND clock_timestamp() - query_start > make_interval(secs => $1)",
+            &[Type::FLOAT8],
+        )
+        .await
+        .context("preparing the commit release")?;
+    let releaser = Arc::clone(admin);
+    let seconds = ROUND_TRIP.as_secs_f64();
     let canceller = tokio::spawn(async move {
         let admin = releaser;
         loop {
-            let released = sqlx::query(
-                "SELECT pg_cancel_backend(pid) FROM pg_stat_activity \
-                 WHERE wait_event = 'SyncRep' \
-                 AND clock_timestamp() - query_start > make_interval(secs => $1)",
-            )
-            .bind(ROUND_TRIP.as_secs_f64())
-            .execute(&admin)
-            .await;
+            let released = admin.execute(&release, &[&seconds]).await;
             if let Err(error) = released {
                 tracing::warn!(%error, "releasing synchronous commits");
             }
@@ -134,9 +137,9 @@ pub(crate) async fn start(admin: &PgPool, url: &str, writers: u32) -> Result<(St
     Ok((
         Standby {
             canceller,
-            admin: admin.clone(),
+            admin: Arc::clone(admin),
             before,
         },
-        pool,
+        sessions,
     ))
 }

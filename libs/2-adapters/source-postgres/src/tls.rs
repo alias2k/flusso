@@ -3,8 +3,7 @@
 //!
 //! One resolved connection URL drives two kinds of connections — the
 //! logical-replication stream (`pgwire-replication`) and the SQL connections
-//! (the `sql` layer and, until the capture moves onto it, the capture's sqlx
-//! pools) — and both must agree on TLS. The effective settings come from two
+//! (the `sql` layer) — and both must agree on TLS. The effective settings come from two
 //! places, merged here in one spot:
 //!
 //! - the URL's own libpq-style query parameters — `sslmode`, `sslrootcert`,
@@ -75,10 +74,9 @@ pub fn replication_config(
     )
 }
 
-/// The connection URL to hand to every SQL connection (the `sql` layer and,
-/// until the capture moves onto it, the capture's sqlx pools): the
+/// The connection URL to hand to every SQL connection (the `sql` layer): the
 /// deployment's config-declared TLS settings written onto the query string as
-/// the libpq parameters both read (`sslmode`, `sslrootcert`, `sslcert`,
+/// the libpq parameters it reads (`sslmode`, `sslrootcert`, `sslcert`,
 /// `sslkey`), overriding any the URL already carries. With no config key set
 /// the URL is returned unchanged — its own parameters (or the `prefer`
 /// default) already say everything. The SNI override is not representable here; it

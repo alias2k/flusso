@@ -354,6 +354,9 @@ exit 0
 """
 
 
+SETUP_CLIENT = "dev/test-postgres/src/sql.rs"
+
+
 class Modes(unittest.TestCase):
     """review-ab.sh --digest / --plans end to end, over fakes in a throwaway repository."""
 
@@ -402,6 +405,7 @@ class Modes(unittest.TestCase):
             "libs/2-adapters/source-postgres/benches/postgres.rs",
             "libs/2-adapters/source-postgres/benches/cases.rs",
             "libs/2-engine/benches/pipeline.rs",
+            SETUP_CLIENT,
         ):
             path = self.repo / rel
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -467,6 +471,25 @@ class Modes(unittest.TestCase):
         self.assertIn("needs `fn connect_with_max_connections`", result.stderr)
         self.assertIn(f"which base {self.old} ({self.old[:12]}) predates", result.stderr)
         self.assertEqual(self.log_lines("build "), [])
+
+    def test_a_base_without_the_benches_setup_client_gets_the_heads_with_the_harness(self) -> None:
+        (self.repo / "Cargo.toml").write_text("[workspace.dependencies]\n")
+        (self.repo / "dev/test-postgres/Cargo.toml").write_text('[package]\nname = "tp"\n\n[dependencies]\n')
+        (self.repo / "dev/test-postgres/src/lib.rs").write_text("pub mod standby;\n")
+        (self.repo / SETUP_CLIENT).unlink()
+        self.git("add", "-A")
+        self.git("commit", "-qm", "a base older than the setup client")
+        older = self.git("rev-parse", "HEAD")
+        (self.repo / SETUP_CLIENT).write_text(WITH_URL)
+        (self.repo / "dev/test-postgres/src/lib.rs").write_text("pub mod sql;\npub mod standby;\n")
+
+        result = self.review("--digest", older)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        tree = self.home / "tree"
+        self.assertEqual((tree / SETUP_CLIENT).read_text(), WITH_URL)
+        self.assertEqual((tree / "dev/test-postgres/src/lib.rs").read_text(), "pub mod standby;\n\npub mod sql;\n")
+        self.assertTrue((tree / REVIEW_RS).is_file())
 
     def test_own_review_runs_the_bases_own_harness_and_skips_what_the_head_requires(self) -> None:
         own = "// the base's own harness\n" + WITH_URL

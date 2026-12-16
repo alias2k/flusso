@@ -53,8 +53,8 @@ use kernel::{
 use source::document::{Document, DocumentBuilder, DocumentId};
 use source::{RowKey, SourceSpec};
 use source_postgres::PgDocumentBuilder;
-use sqlx::postgres::PgPoolOptions;
-use sqlx::{AssertSqlSafe, Row};
+use test_postgres::sql::tokio_postgres::Client;
+use test_postgres::sql::tokio_postgres::types::Type;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tokio::runtime::Runtime;
 
@@ -318,18 +318,17 @@ async fn connect() -> (Option<test_postgres::Container>, String) {
     )
 }
 
-pub(crate) async fn seed(pool: &sqlx::PgPool, roots: &[Root]) {
-    sqlx::query("CREATE EXTENSION IF NOT EXISTS citext")
-        .execute(pool)
+pub(crate) async fn seed(client: &Client, roots: &[Root]) {
+    client
+        .batch_execute("CREATE EXTENSION IF NOT EXISTS citext")
         .await
         .unwrap();
     for root in roots {
         for ddl in root.ddl() {
-            sqlx::query(AssertSqlSafe(ddl)).execute(pool).await.unwrap();
+            client.batch_execute(&ddl).await.unwrap();
         }
-        sqlx::query(AssertSqlSafe(root.insert()))
-            .bind(root.rows)
-            .execute(pool)
+        client
+            .execute_typed(&root.insert(), &[(&root.rows, Type::INT4)])
             .await
             .unwrap();
         let (table, items, options) = (root.table, format!("{}_items", root.table), root.options());
@@ -345,12 +344,12 @@ pub(crate) async fn seed(pool: &sqlx::PgPool, roots: &[Root]) {
                  SELECT id, 'item ' || n FROM {table}, generate_series(1, 2) n"
             ),
         ] {
-            sqlx::query(AssertSqlSafe(sql)).execute(pool).await.unwrap();
+            client.batch_execute(&sql).await.unwrap();
         }
         if root.shape != Shape::NeverAnalysed {
             for table in [table, &items] {
-                sqlx::query(AssertSqlSafe(format!("VACUUM ANALYZE {table}")))
-                    .execute(pool)
+                client
+                    .batch_execute(&format!("VACUUM ANALYZE {table}"))
                     .await
                     .unwrap();
             }
@@ -359,7 +358,7 @@ pub(crate) async fn seed(pool: &sqlx::PgPool, roots: &[Root]) {
 }
 
 /// Every root's change keys, in key order, as the WAL decoder would read them.
-pub(crate) async fn wal_keys(pool: &sqlx::PgPool, root: &Root) -> Vec<RowKey> {
+pub(crate) async fn wal_keys(client: &Client, root: &Root) -> Vec<RowKey> {
     let columns = root
         .wal_key()
         .iter()
@@ -367,10 +366,7 @@ pub(crate) async fn wal_keys(pool: &sqlx::PgPool, root: &Root) -> Vec<RowKey> {
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!("SELECT {columns} FROM {} ORDER BY id", root.table);
-    let rows = sqlx::query(AssertSqlSafe(sql))
-        .fetch_all(pool)
-        .await
-        .unwrap();
+    let rows = client.query(&sql, &[]).await.unwrap();
     rows.iter()
         .map(|row| {
             RowKey(
@@ -458,16 +454,16 @@ async fn setup() -> (
     Vec<Case>,
 ) {
     let (container, url) = connect().await;
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let client = test_postgres::sql::connect(&url).await.unwrap();
     let roots = roots();
-    seed(&pool, &roots).await;
+    seed(&client, &roots).await;
     let builder = PgDocumentBuilder::connect(&url, Arc::new(spec(&roots)))
         .await
         .unwrap();
 
     let mut keys = BTreeMap::new();
     for root in &roots {
-        keys.insert(root.table, wal_keys(&pool, root).await);
+        keys.insert(root.table, wal_keys(&client, root).await);
     }
     let mut planned: Vec<(Case, usize)> = Vec::new();
     let plain = keys.get("plain").unwrap();

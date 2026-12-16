@@ -351,13 +351,6 @@ impl Connection {
     /// `SqlError::Setup` when the connection is not idle: in a transaction
     /// already, or broken, which a transaction must not make lendable again.
     /// What the server or the connection answered to `BEGIN` otherwise.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the capture's slot creation runs a transaction once it moves onto this layer"
-        )
-    )]
     pub(crate) async fn transaction(&mut self) -> Result<Transaction<'_>, SqlError> {
         if self.state != State::Idle {
             return Err(SqlError::Setup(format!(
@@ -617,26 +610,13 @@ impl Drop for Connection {
 /// come. Dropped unfinished, it leaves the connection in the transaction, so
 /// it is never lent again.
 #[derive(Debug)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the capture's slot creation runs a transaction once it moves onto this layer"
-    )
-)]
 pub(crate) struct Transaction<'c> {
     connection: &'c mut Connection,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the capture's slot creation runs a transaction once it moves onto this layer"
-    )
-)]
 impl Transaction<'_> {
     /// As [`Connection::query`], with no retry of a stale statement.
+    #[cfg(test)]
     pub(crate) async fn query(
         &mut self,
         sql: &str,
@@ -646,6 +626,7 @@ impl Transaction<'_> {
     }
 
     /// As [`Connection::query_first`], with no retry of a stale statement.
+    #[cfg(test)]
     pub(crate) async fn query_first(
         &mut self,
         sql: &str,
@@ -655,6 +636,7 @@ impl Transaction<'_> {
     }
 
     /// As [`Connection::query_one`], with no retry of a stale statement.
+    #[cfg(test)]
     pub(crate) async fn query_one(
         &mut self,
         sql: &str,
@@ -664,6 +646,7 @@ impl Transaction<'_> {
     }
 
     /// As [`Connection::execute`], with no retry of a stale statement.
+    #[cfg(test)]
     pub(crate) async fn execute(&mut self, sql: &str, binds: &[Bind<'_>]) -> Result<u64, SqlError> {
         self.connection.execute(sql, binds).await
     }
@@ -698,6 +681,31 @@ impl Transaction<'_> {
     /// What the server or the connection answered to `ROLLBACK`.
     pub(crate) async fn rollback(self) -> Result<(), SqlError> {
         self.finish("ROLLBACK").await
+    }
+
+    /// Commit when `ran` succeeded; else roll back and return `ran`'s error.
+    /// A `COMMIT` or `ROLLBACK` that fails leaves the connection in the
+    /// transaction, so it is discarded as it comes back; one rolled back
+    /// serves again.
+    ///
+    /// # Errors
+    ///
+    /// `ran`'s error; what the server or the connection answered to `COMMIT`.
+    pub(crate) async fn settle<T>(self, ran: Result<T, SqlError>) -> Result<T, SqlError> {
+        let error = match ran {
+            Ok(value) => {
+                self.commit().await?;
+                return Ok(value);
+            }
+            Err(error) => error,
+        };
+        if let Err(rollback) = self.rollback().await {
+            tracing::debug!(
+                %rollback,
+                "could not roll back a failed transaction; its connection is discarded",
+            );
+        }
+        Err(error)
     }
 
     async fn finish(self, sql: &str) -> Result<(), SqlError> {

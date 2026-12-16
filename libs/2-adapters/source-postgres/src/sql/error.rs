@@ -13,7 +13,6 @@ use tokio_postgres::error::{DbError, SqlState};
 
 use super::connection::Ending;
 use super::statements::{self, Stale};
-use crate::source_health::FromSilence;
 
 /// A SQL operation on the source failed.
 #[derive(Debug)]
@@ -184,16 +183,6 @@ impl fmt::Display for SqlError {
 // HAZARD: no `source()`. `Display` already holds every cause; a report walking
 // the chain would print each one twice.
 impl std::error::Error for SqlError {}
-
-impl FromSilence for SqlError {
-    fn went_silent() -> Self {
-        Self::WentSilent
-    }
-
-    fn no_answer(within: Duration) -> Self {
-        Self::NoAnswer { within }
-    }
-}
 
 /// `error`'s text, then the text of every cause, joined by `": "`.
 pub(super) fn chain(error: &dyn std::error::Error) -> String {

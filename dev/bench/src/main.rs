@@ -54,7 +54,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use sqlx::postgres::PgPoolOptions;
 
 use crate::attribution::{Attribution, Scrape};
 use crate::report::{Failure, Images, Report};
@@ -100,8 +99,9 @@ struct Args {
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,sqlx=warn,testcontainers=warn,bollard=warn".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                "info,tokio_postgres=warn,testcontainers=warn,bollard=warn".into()
+            }),
         )
         .with_writer(std::io::stderr)
         .init();
@@ -205,18 +205,18 @@ async fn run(
 
     // ── 1. seed ──────────────────────────────────────────────────────────────
     let services = services::start().await?;
-    let pool = PgPoolOptions::new()
-        .max_connections((scale.writers + 4) as u32)
-        .connect(&services.pg_url)
-        .await
-        .context("connecting to Postgres")?;
+    let admin = Arc::new(
+        test_postgres::sql::connect(&services.pg_url)
+            .await
+            .context("connecting to Postgres")?,
+    );
     let seed_started = Instant::now();
-    sqlx::raw_sql(scenario.schema_sql())
-        .execute(&pool)
+    admin
+        .batch_execute(scenario.schema_sql())
         .await
         .context("creating the scenario's tables")?;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(scenario.seed_sql(scale)))
-        .execute(&pool)
+    admin
+        .batch_execute(&scenario.seed_sql(scale))
         .await
         .context("seeding the scenario")?;
     let seed_seconds = seed_started.elapsed().as_secs_f64();
@@ -254,20 +254,21 @@ async fn run(
 
     // ── 3. latency ───────────────────────────────────────────────────────────
     *phase = "latency".to_owned();
-    let (_standby, pool) = if scenario.name == ScenarioName::SyncStandby {
-        let (standby, writers) =
-            standby::start(&pool, &services.pg_url, (scale.writers + 4) as u32).await?;
+    let writer_count = usize::try_from(scale.writers.max(1))?;
+    let (_standby, writers) = if scenario.name == ScenarioName::SyncStandby {
+        let (standby, writers) = standby::start(&admin, &services.pg_url, writer_count).await?;
         tracing::info!(round_trip = ?standby::ROUND_TRIP, "emulating a synchronous standby");
         (Some(standby), writers)
     } else {
-        (None, pool)
+        let writers = writer::Writers::connect(&services.pg_url, writer_count, None).await?;
+        (None, writers)
     };
     let ids = Arc::new(scenario.id_counters(scale));
     let probe_cap = Duration::from_secs(60).min(remaining("latency")?);
     let trickle_before = Scrape::parse(&child.metrics().await?);
     let trickle_started = Instant::now();
     let latencies = writer::probed_trickle(
-        &pool,
+        &writers,
         scenario,
         scale,
         &ids,
@@ -311,7 +312,7 @@ async fn run(
         report::histogram_count(&burst_before, "flusso_flush_duration_seconds", "primary");
     let burst_before = Scrape::parse(&burst_before);
     let burst = writer::burst(
-        &pool,
+        &writers,
         Arc::clone(scenario),
         Arc::new(scale.clone()),
         Arc::clone(&ids),

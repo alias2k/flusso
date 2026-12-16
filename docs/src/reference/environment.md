@@ -32,7 +32,7 @@ Every secret-valued option also has an **override variable**, so one file runs u
 3. The literal in the file.
 4. Otherwise, an error for anything required.
 
-**`PGHOSTADDR` must be unset**, or be the connection URL's host. Otherwise flusso refuses to connect: see [PGHOSTADDR](source-postgres.md#pghostaddr).
+**No libpq variable is read on its own**: `PGHOSTADDR`, `PGHOST` and the rest change nothing unless a `{ env = "…" }` reference names one, see [PGHOSTADDR](source-postgres.md#pghostaddr).
 
 ## CLI flags
 

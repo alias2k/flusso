@@ -83,9 +83,10 @@ use source::cdc::{ChangeCapture, ChangeEvent, Continuity, LiveChange};
 use source::document::{Document, DocumentBuilder};
 use source::{Result as SourceResult, RowKey, SourceSpec};
 use source_postgres::PgDocumentBuilder;
-use sqlx::postgres::PgPoolOptions;
 use stream::Stream;
 use stream_channel::ChannelStream;
+use test_postgres::sql::tokio_postgres::types::Type;
+use test_postgres::sql::tokio_postgres::{Client, Statement};
 use testcontainers_modules::testcontainers::core::wait::HttpWaitStrategy;
 use testcontainers_modules::testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
@@ -231,8 +232,10 @@ struct Services {
     _opensearch: Option<ContainerAsync<GenericImage>>,
     documents: Arc<dyn DocumentBuilder>,
     sink: Arc<dyn Sink>,
-    /// Raw pool to the same Postgres, for the round-trip baseline.
-    pool: sqlx::PgPool,
+    /// Raw client to the same Postgres, for the round-trip baseline.
+    client: Client,
+    /// `SELECT 1`, prepared once on `client`, as sqlx's statement cache kept it.
+    select_1: Statement,
 }
 
 fn runtime() -> Runtime {
@@ -266,7 +269,7 @@ async fn start_opensearch() -> (ContainerAsync<GenericImage>, String) {
 
 /// The e-commerce schema + a sizeable dataset, seeded server-side with
 /// `generate_series` so setup stays fast even at thousands of rows.
-async fn seed(pool: &sqlx::PgPool) {
+async fn seed(client: &Client) {
     for ddl in [
         "CREATE TABLE users (
             id int PRIMARY KEY, name text, email text, status text NOT NULL,
@@ -286,7 +289,7 @@ async fn seed(pool: &sqlx::PgPool) {
         "CREATE INDEX order_items_order_id_idx ON order_items (order_id)",
         "CREATE INDEX user_tags_tag_id_idx ON user_tags (tag_id)",
     ] {
-        sqlx::query(ddl).execute(pool).await.unwrap();
+        client.batch_execute(ddl).await.unwrap();
     }
 
     let (users, orders, items, tags, tags_per_user) = (
@@ -297,74 +300,78 @@ async fn seed(pool: &sqlx::PgPool) {
         TAGS_PER_USER as i32,
     );
 
-    // Static SQL with bound counts (sqlx 0.9 rejects dynamic strings).
-    sqlx::query(
-        "INSERT INTO users (id, name, email, status, bio, archived)
+    client
+        .execute_typed(
+            "INSERT INTO users (id, name, email, status, bio, archived)
          SELECT g, 'Customer ' || g, '  USER' || g || '@EXAMPLE.IO  ',
                 CASE WHEN g % 3 = 0 THEN 'banned' ELSE 'active' END,
                 CASE WHEN g % 2 = 0 THEN NULL ELSE 'bio ' || g END,
                 false
          FROM generate_series(1, $1) g",
-    )
-    .bind(users)
-    .execute(pool)
-    .await
-    .unwrap();
+            &[(&users, Type::INT4)],
+        )
+        .await
+        .unwrap();
 
-    sqlx::query(
-        "INSERT INTO profiles (id, user_id, headline)
+    client
+        .execute_typed(
+            "INSERT INTO profiles (id, user_id, headline)
          SELECT g, g, 'Headline for ' || g FROM generate_series(1, $1) g",
-    )
-    .bind(users)
-    .execute(pool)
-    .await
-    .unwrap();
+            &[(&users, Type::INT4)],
+        )
+        .await
+        .unwrap();
 
-    sqlx::query(
-        "INSERT INTO orders (id, user_id, total, status, placed_at)
+    client
+        .execute_typed(
+            "INSERT INTO orders (id, user_id, total, status, placed_at)
          SELECT u * 1000 + n, u, (n + 1) * 10.50,
                 CASE WHEN n % 2 = 0 THEN 'fulfilled' ELSE 'pending' END,
                 TIMESTAMPTZ '2021-01-01' + (u * $2 + n) * INTERVAL '1 hour'
          FROM generate_series(1, $1) u, generate_series(0, $2 - 1) n",
-    )
-    .bind(users)
-    .bind(orders)
-    .execute(pool)
-    .await
-    .unwrap();
+            &[(&users, Type::INT4), (&orders, Type::INT4)],
+        )
+        .await
+        .unwrap();
 
-    sqlx::query(
-        "INSERT INTO order_items (id, order_id, sku, qty, price)
+    client
+        .execute_typed(
+            "INSERT INTO order_items (id, order_id, sku, qty, price)
          SELECT (u * 1000 + n) * 100 + k, u * 1000 + n, 'sku-' || k, k + 1, (k + 1) * 2.25
          FROM generate_series(1, $1) u,
               generate_series(0, $2 - 1) n,
               generate_series(0, $3 - 1) k",
-    )
-    .bind(users)
-    .bind(orders)
-    .bind(items)
-    .execute(pool)
-    .await
-    .unwrap();
-
-    sqlx::query("INSERT INTO tags (id, label) SELECT g, 'tag-' || g FROM generate_series(1, $1) g")
-        .bind(tags)
-        .execute(pool)
+            &[
+                (&users, Type::INT4),
+                (&orders, Type::INT4),
+                (&items, Type::INT4),
+            ],
+        )
         .await
         .unwrap();
 
-    sqlx::query(
-        "INSERT INTO user_tags (user_id, tag_id)
+    client
+        .execute_typed(
+            "INSERT INTO tags (id, label) SELECT g, 'tag-' || g FROM generate_series(1, $1) g",
+            &[(&tags, Type::INT4)],
+        )
+        .await
+        .unwrap();
+
+    client
+        .execute_typed(
+            "INSERT INTO user_tags (user_id, tag_id)
          SELECT u, ((u + k) % $1) + 1
          FROM generate_series(1, $2) u, generate_series(0, $3 - 1) k
          ON CONFLICT DO NOTHING",
-    )
-    .bind(tags)
-    .bind(users)
-    .bind(tags_per_user)
-    .execute(pool)
-    .await
-    .unwrap();
+            &[
+                (&tags, Type::INT4),
+                (&users, Type::INT4),
+                (&tags_per_user, Type::INT4),
+            ],
+        )
+        .await
+        .unwrap();
 }
 
 /// Bring up both services, seed Postgres, and create the OpenSearch index from
@@ -383,8 +390,9 @@ async fn setup() -> Services {
         }
     };
 
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
-    seed(&pool).await;
+    let client = test_postgres::sql::connect(&url).await.unwrap();
+    seed(&client).await;
+    let select_1 = client.prepare("SELECT 1").await.unwrap();
 
     let builder = PgDocumentBuilder::connect(&url, Arc::new(spec()))
         .await
@@ -434,7 +442,8 @@ async fn setup() -> Services {
         _opensearch: opensearch,
         documents,
         sink,
-        pool,
+        client,
+        select_1,
     }
 }
 
@@ -494,10 +503,14 @@ fn bench(c: &mut Criterion) {
 
     let mut group = c.benchmark_group("baseline");
     group.measurement_time(Duration::from_secs(10));
+    // A pooled query's round trips: the ping a sqlx pool sent before lending
+    // a connection, then the prepared statement.
     group.bench_function("pg_select_1", |b| {
         b.to_async(&rt).iter(|| async {
-            sqlx::query("SELECT 1")
-                .fetch_one(&services.pool)
+            test_postgres::sql::ping(&services.client).await.unwrap();
+            services
+                .client
+                .query_one(&services.select_1, &[])
                 .await
                 .unwrap();
         });

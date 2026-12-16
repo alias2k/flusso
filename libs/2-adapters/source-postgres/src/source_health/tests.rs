@@ -437,24 +437,6 @@ async fn an_answer_ready_in_the_same_poll_as_a_silence_is_kept() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn attend_serves_sqlx_and_sql_errors_alike() {
-    let health = SourceHealth::default();
-    let silence = async {
-        sleep(Duration::from_secs(1)).await;
-        health.declare_silent();
-    };
-    let (sqlx_query, sql_query, ()) = tokio::join!(
-        health.attend(documents(), pending::<sqlx::Result<()>>()),
-        health.attend(documents(), pending::<std::result::Result<(), SqlError>>()),
-        silence,
-    );
-    let sqlx_error = sqlx_query.unwrap_err().to_string();
-    let sql_error = sql_query.unwrap_err().to_string();
-    assert!(sqlx_error.contains("went silent"), "{sqlx_error}");
-    assert!(sql_error.contains("went silent"), "{sql_error}");
-}
-
-#[tokio::test(start_paused = true)]
 async fn a_heartbeat_that_cannot_log_in_says_so_once_a_minute() {
     let heartbeat = heartbeat(None, &[]);
     let refused = Does::RefuseLogin.act().await.unwrap_err();
@@ -469,79 +451,4 @@ async fn a_heartbeat_that_cannot_log_in_says_so_once_a_minute() {
     );
     assert!(!heartbeat.login_warning_due(now + LOGIN_WARNING_REPEAT - Duration::from_secs(1)));
     assert!(heartbeat.login_warning_due(now + LOGIN_WARNING_REPEAT));
-}
-
-#[test]
-fn the_mixed_environment_is_refused_while_sqlx_reads_it() {
-    let host = Ignored {
-        variable: "PGHOST",
-        url_key: "host",
-        found: Found::Set,
-    };
-    let error = refuse_mixed_environment(&[host]).unwrap_err().to_string();
-    assert!(
-        error.contains("PGHOST is set") && error.contains("unset PGHOST"),
-        "{error}"
-    );
-    let application = Ignored {
-        variable: "PGAPPNAME",
-        url_key: "application_name",
-        found: Found::Set,
-    };
-    assert!(refuse_mixed_environment(&[application]).is_ok());
-    assert!(refuse_mixed_environment(&[]).is_ok());
-}
-
-#[test]
-fn options_from_the_environment_are_refused_even_beside_options_in_the_url() {
-    let with_options =
-        ConnectSpec::parse("postgres://h/d?options=-c%20statement_timeout%3D0").unwrap();
-    let environment = |name: &str| (name == "PGOPTIONS").then(|| "-c search_path=app".to_owned());
-
-    let ignored = with_options.ignored_environment(environment, None);
-    let error = refuse_environment_options(environment)
-        .unwrap_err()
-        .to_string();
-
-    assert!(refuse_mixed_environment(&ignored).is_ok(), "{ignored:?}");
-    assert!(
-        error.contains("PGOPTIONS is set")
-            && error.contains("document builder")
-            && error.contains("Unset PGOPTIONS"),
-        "{error}"
-    );
-}
-
-#[test]
-fn options_left_out_of_the_url_are_refused_by_the_options_check_alone() {
-    let options = Ignored {
-        variable: "PGOPTIONS",
-        url_key: "options",
-        found: Found::Set,
-    };
-
-    let mixed = refuse_mixed_environment(&[options]);
-    let unset = refuse_environment_options(|_| None);
-    let empty = refuse_environment_options(|_| Some(String::new()));
-
-    assert!(mixed.is_ok() && unset.is_ok() && empty.is_ok());
-}
-
-#[test]
-fn a_password_file_is_named_as_a_file_that_exists() {
-    let file = Ignored {
-        variable: "~/.pgpass",
-        url_key: "password",
-        found: Found::Exists,
-    };
-
-    let error = refuse_mixed_environment(&[file]).unwrap_err().to_string();
-
-    assert!(
-        error.contains("password file ~/.pgpass exists")
-            && error.contains("has no password")
-            && error.contains("replication-stream check")
-            && error.contains("move ~/.pgpass"),
-        "{error}"
-    );
 }

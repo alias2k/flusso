@@ -10,17 +10,9 @@ use tokio_postgres::{Client, SimpleQueryMessage};
 /// What a connection sets up after its startup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Session {
-    /// Nothing: the heartbeat and the walsender check read no date, zone or
-    /// float.
+    /// Nothing: the heartbeat reads no date, zone or float.
     Bare,
     /// `DateStyle` and `TimeZone`, which a query reading dates needs.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the capture's admin pool runs this session once it moves onto this layer"
-        )
-    )]
     Plain,
     /// [`Plain`](Self::Plain), plus `extra_float_digits` and `bytea_output`,
     /// which a refusal fails the connection on, and `jit = off`, which a

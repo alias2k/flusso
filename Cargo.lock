@@ -1323,7 +1323,6 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
- "sqlx",
  "tempfile",
  "testcontainers-modules",
  "tokio",
@@ -1803,6 +1802,10 @@ name = "flusso-test-postgres"
 version = "0.0.0"
 dependencies = [
  "testcontainers-modules",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-postgres",
+ "tracing",
 ]
 
 [[package]]

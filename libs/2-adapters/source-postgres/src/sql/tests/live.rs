@@ -13,6 +13,7 @@ use tokio_postgres::error::SqlState;
 
 use crate::source_health::{Purpose, SourceHealth};
 use crate::sql::connection::{Returned, State, on_return};
+use crate::sql::pool::Lent;
 use crate::sql::row::raw;
 use crate::sql::{
     ConnectSpec, Connection, Ending, Pool, PoolOptions, Session, SqlError, Type, get, position,
@@ -920,6 +921,84 @@ async fn a_pool_and_a_transaction_serve_every_kind_of_statement() {
     transaction.commit().await.unwrap();
     assert_eq!(connection.freshness().state, State::Idle);
     assert_eq!(count(&mut connection, "SELECT count(*) FROM t").await, 0);
+}
+
+async fn backend_pid(lent: &mut Lent) -> Result<i32, SqlError> {
+    get(&lent.query_one("SELECT pg_backend_pid()", &[]).await?, 0)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn a_failed_transaction_is_rolled_back_and_its_connection_kept() {
+    let (_container, url) = postgres().await;
+    let pool = pool(&url, PoolOptions::new(1, Session::Plain)).await;
+
+    let (before, settled) = pool
+        .run(TEST, |lent| {
+            Box::pin(async move {
+                let pid = backend_pid(lent).await?;
+                let mut transaction = lent.transaction().await?;
+                let ran = transaction.batch_execute("SELECT 1; SELECT 1/0").await;
+                let settled = transaction.settle(ran).await;
+                Ok((pid, settled))
+            })
+        })
+        .await
+        .unwrap();
+    let after = pid(&pool).await;
+
+    let error = settled.unwrap_err();
+    assert_eq!(
+        error.sqlstate(),
+        Some(&SqlState::DIVISION_BY_ZERO),
+        "{error}"
+    );
+    assert_eq!(before, after);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn a_transaction_whose_commit_fails_is_not_lent_again() {
+    let (_container, url) = postgres().await;
+    let pool = pool(&url, PoolOptions::new(1, Session::Plain)).await;
+    pool.batch_execute(
+        TEST,
+        "CREATE TABLE once (v int UNIQUE DEFERRABLE INITIALLY DEFERRED)",
+    )
+    .await
+    .unwrap();
+
+    let committed = pool
+        .run(TEST, |lent| {
+            Box::pin(async move {
+                let pid = backend_pid(lent).await?;
+                let mut transaction = lent.transaction().await?;
+                let ran = transaction
+                    .batch_execute("INSERT INTO once VALUES (1); INSERT INTO once VALUES (1)")
+                    .await;
+                let settled = transaction.settle(ran).await;
+                let state = lent.freshness().state;
+                let open = !lent.is_closed();
+                Ok((pid, settled, state, open))
+            })
+        })
+        .await
+        .unwrap();
+    let (before, settled, state, open) = committed;
+    let after = pid(&pool).await;
+
+    let error = settled.unwrap_err();
+    assert_eq!(
+        error.sqlstate(),
+        Some(&SqlState::UNIQUE_VIOLATION),
+        "{error}"
+    );
+    assert_eq!(state, State::InTransaction);
+    assert!(
+        open,
+        "the connection must stay open for the state to decide"
+    );
+    assert_ne!(before, after);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

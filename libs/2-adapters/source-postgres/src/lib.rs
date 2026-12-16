@@ -10,7 +10,6 @@ mod connection_url;
 mod document;
 mod source_health;
 mod sql;
-mod sql_pool;
 mod text_value;
 mod tls;
 

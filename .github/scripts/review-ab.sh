@@ -29,7 +29,10 @@
 #    ran its own build. Only the benches asked for are built.
 # 3. The head's bench sources are laid over the base (same harness, each side's
 #    own code), unless --own-benches, which refuses a base whose benches would
-#    ignore the server this script starts. review-ab-stamp.py decides whether
+#    ignore the server this script starts. The head's benches connect through
+#    test-postgres's setup client (dev/test-postgres/src/sql.rs); a base that
+#    predates it gets the head's module and its dependencies laid over it too
+#    (review-ab-setup-client.py). review-ab-stamp.py decides whether
 #    the warm build is current; a current build is reused without cargo.
 # 4. One named Postgres container per version, plus one OpenSearch for
 #    `pipeline`. Each bench run gets a fresh database (REVIEW_AB_PG_URL) and an
@@ -219,8 +222,15 @@ done
 in_base() { git cat-file -e "$base_sha:$1" 2>/dev/null; }
 
 overlay=()
+# The head's bench sources open their sessions through test-postgres's setup
+# client; a base without it gets the head's laid over it with them.
+setup_client=dev/test-postgres/src/sql.rs
+setup_client_files=()
 if [ "$own_benches" -eq 0 ] && [ "$own_review" -eq 0 ]; then
   overlay=("${bench_file[postgres]}" "${bench_file[cases]}" "${bench_file[pipeline]}")
+  if ! in_base "$setup_client"; then
+    setup_client_files=("$setup_client" dev/test-postgres/Cargo.toml Cargo.toml)
+  fi
 fi
 if [ "$own_review" -eq 1 ]; then
   if ! in_base "$review_file"; then
@@ -256,7 +266,7 @@ for bench in "${selected[@]}"; do
 done
 
 stamp_args=(--commit "$base_sha" --target "$base_target" --root "$head_tree")
-for rel in "${overlay[@]}"; do
+for rel in "${overlay[@]}" "${setup_client_files[@]}"; do
   stamp_args+=(--file "$rel")
 done
 build_env() {
@@ -289,6 +299,17 @@ checkout_base() {
   for rel in "${overlay[@]}"; do
     cp "$head_tree/$rel" "$base_tree/$rel"
   done
+  # read-tree keeps a file whose entry didn't change, edits included: undo an
+  # earlier run's setup client before laying it over again.
+  if ! in_base "$setup_client"; then
+    rm -f "$base_tree/$setup_client"
+    for rel in dev/test-postgres/src/lib.rs dev/test-postgres/Cargo.toml; do
+      ! in_base "$rel" || git cat-file -p "$base_sha:$rel" >"$base_tree/$rel"
+    done
+  fi
+  if [ "${#setup_client_files[@]}" -gt 0 ]; then
+    python3 "$scripts/review-ab-setup-client.py" "$head_tree" "$base_tree"
+  fi
   local manifest=$base_tree/libs/2-adapters/source-postgres/Cargo.toml
   if [ "${#overlay[@]}" -gt 0 ] && ! grep -q '^name = "cases"' "$manifest"; then
     printf '\n[[bench]]\nname = "cases"\nharness = false\n' >>"$manifest"

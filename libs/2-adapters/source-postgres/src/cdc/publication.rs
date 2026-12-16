@@ -26,16 +26,15 @@
 use std::collections::BTreeSet;
 
 use crate::source_health::Purpose;
-use crate::sql_pool::SqlPool;
+use crate::sql::{self, Pool, SqlError, Transaction, Type};
 use source::{CoverageReport, QualifiedTable, Result, SourceError};
 
 use super::quote_ident;
-use sqlx::{AssertSqlSafe, Row};
 
 /// What the inspection is reported as while it runs.
 const INSPECTING: Purpose = Purpose::Other("inspecting the publication");
 
-fn query_err(e: sqlx::Error) -> SourceError {
+fn query_err(e: SqlError) -> SourceError {
     SourceError::Query(e.to_string())
 }
 
@@ -134,39 +133,40 @@ fn table_sql(schemas: bool) -> String {
 /// (partitioned, under a publication that streams their partitions' names),
 /// whether the current role could fix both, and the SQL that would.
 pub(crate) async fn inspect_publication(
-    pool: &SqlPool,
+    pool: &Pool,
     name: &str,
     required: &BTreeSet<QualifiedTable>,
 ) -> Result<CoverageReport> {
     // A row iff the publication exists; owning it is what ALTER needs.
     let publication = pool
-        .run(INSPECTING, |pool| {
-            sqlx::query(
-                "SELECT pg_has_role(current_user, p.pubowner, 'USAGE') AS owned, \
+        .query_first(
+            INSPECTING,
+            "SELECT pg_has_role(current_user, p.pubowner, 'USAGE') AS owned, \
                 p.pubviaroot AS via_root \
          FROM pg_publication p WHERE p.pubname = $1",
-            )
-            .bind(name)
-            .fetch_optional(pool)
-        })
+            &[(&name, Type::TEXT)],
+        )
         .await
         .map_err(query_err)?;
     let (exists, owns_pub, via_root) = match publication {
         Some(row) => (
             true,
-            row.try_get::<bool, _>("owned").map_err(query_err)?,
-            row.try_get::<bool, _>("via_root").map_err(query_err)?,
+            sql::get::<bool>(&row, "owned").map_err(query_err)?,
+            sql::get::<bool>(&row, "via_root").map_err(query_err)?,
         ),
         // A publication flusso creates publishes via the root.
         None => (false, false, true),
     };
 
-    let version: i32 = pool
-        .run(INSPECTING, |pool| {
-            sqlx::query_scalar("SELECT current_setting('server_version_num')::int").fetch_one(pool)
-        })
+    let version_row = pool
+        .query_one(
+            INSPECTING,
+            "SELECT current_setting('server_version_num')::int",
+            &[],
+        )
         .await
         .map_err(query_err)?;
+    let version: i32 = sql::get(&version_row, 0).map_err(query_err)?;
     let table_sql = table_sql(version >= 150_000);
     let names: BTreeSet<String> = required.iter().map(ToString::to_string).collect();
 
@@ -178,14 +178,18 @@ pub(crate) async fn inspect_publication(
     let mut blockers = Vec::new();
     let mut owns_all_missing = true;
     for table in required {
+        let schema: &str = table.schema.as_ref();
+        let relation: &str = table.table.as_ref();
         let row = pool
-            .run(INSPECTING, |pool| {
-                sqlx::query(AssertSqlSafe(table_sql.clone()))
-                    .bind(table.schema.as_ref())
-                    .bind(table.table.as_ref())
-                    .bind(name)
-                    .fetch_optional(pool)
-            })
+            .query_first(
+                INSPECTING,
+                &table_sql,
+                &[
+                    (&schema, Type::TEXT),
+                    (&relation, Type::TEXT),
+                    (&name, Type::TEXT),
+                ],
+            )
             .await
             .map_err(query_err)?;
         let Some(row) = row else {
@@ -194,10 +198,10 @@ pub(crate) async fn inspect_publication(
             blockers.push(format!("table {table} does not exist"));
             continue;
         };
-        let owned: bool = row.try_get("owned").map_err(query_err)?;
-        let partitioned: bool = row.try_get("partitioned").map_err(query_err)?;
-        let published: bool = row.try_get("published").map_err(query_err)?;
-        let ancestors: Vec<String> = row.try_get("ancestors").map_err(query_err)?;
+        let owned: bool = sql::get(&row, "owned").map_err(query_err)?;
+        let partitioned: bool = sql::get(&row, "partitioned").map_err(query_err)?;
+        let published: bool = sql::get(&row, "published").map_err(query_err)?;
+        let ancestors: Vec<String> = sql::get(&row, "ancestors").map_err(query_err)?;
         if let Some(ancestor) = ancestors.iter().find(|a| names.contains(*a)) {
             tracing::warn!(
                 table = %table,
@@ -222,25 +226,27 @@ pub(crate) async fn inspect_publication(
     }
     let satisfied = missing.is_empty() && misrouted.is_empty();
 
-    let is_super: bool = pool
-        .run(INSPECTING, |pool| {
-            sqlx::query_scalar(
-                "SELECT COALESCE(rolsuper, false) FROM pg_roles WHERE rolname = current_user",
-            )
-            .fetch_optional(pool)
-        })
+    let is_super = match pool
+        .query_first(
+            INSPECTING,
+            "SELECT COALESCE(rolsuper, false) FROM pg_roles WHERE rolname = current_user",
+            &[],
+        )
         .await
         .map_err(query_err)?
-        .unwrap_or(false);
-    let can_create_db: bool = pool
-        .run(INSPECTING, |pool| {
-            sqlx::query_scalar(
-                "SELECT has_database_privilege(current_user, current_database(), 'CREATE')",
-            )
-            .fetch_one(pool)
-        })
+    {
+        Some(row) => sql::get::<bool>(&row, 0).map_err(query_err)?,
+        None => false,
+    };
+    let can_create_row = pool
+        .query_one(
+            INSPECTING,
+            "SELECT has_database_privilege(current_user, current_database(), 'CREATE')",
+            &[],
+        )
         .await
         .map_err(query_err)?;
+    let can_create_db: bool = sql::get(&can_create_row, 0).map_err(query_err)?;
 
     let manageable = if satisfied || is_super {
         true
@@ -283,7 +289,7 @@ pub(crate) async fn inspect_publication(
 /// do. The caller is responsible for having checked privilege (a denied grant
 /// surfaces here as a [`SourceError::Setup`]).
 pub(crate) async fn apply_publication(
-    pool: &SqlPool,
+    pool: &Pool,
     name: &str,
     missing: &[QualifiedTable],
     reroute: bool,
@@ -291,37 +297,45 @@ pub(crate) async fn apply_publication(
     if missing.is_empty() && !reroute {
         return Ok(());
     }
-    let exists: bool = pool
-        .run(INSPECTING, |pool| {
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_publication WHERE pubname = $1)")
-                .bind(name)
-                .fetch_one(pool)
-        })
+    let exists_row = pool
+        .query_one(
+            INSPECTING,
+            "SELECT EXISTS(SELECT 1 FROM pg_publication WHERE pubname = $1)",
+            &[(&name, Type::TEXT)],
+        )
         .await
         .map_err(query_err)?;
-    let setup = |e: sqlx::Error| {
+    let exists: bool = sql::get(&exists_row, 0).map_err(query_err)?;
+    let setup = |e: SqlError| {
         SourceError::Setup(format!(
             "failed to {} publication '{name}': {e}",
             if exists { "alter" } else { "create" },
         ))
     };
-    pool.run(
-        Purpose::Other("setting up the publication"),
-        |pool| async move {
-            let mut tx = pool.begin().await?;
-            // The SQL is assembled from `nutype`-validated, double-quoted
-            // identifiers (no user free-text reaches it), so it is safe to run
-            // as a dynamic string.
-            for statement in publication_sql(exists, name, missing, reroute) {
-                sqlx::query(AssertSqlSafe(statement))
-                    .execute(&mut *tx)
-                    .await?;
-            }
-            tx.commit().await
-        },
-    )
+    // The SQL is assembled from `nutype`-validated, double-quoted identifiers
+    // (no user free-text reaches it).
+    let statements = publication_sql(exists, name, missing, reroute);
+    pool.run(Purpose::Other("setting up the publication"), |lent| {
+        Box::pin(async move {
+            let mut transaction = lent.transaction().await?;
+            let ran = run_each(&mut transaction, &statements).await;
+            transaction.settle(ran).await
+        })
+    })
     .await
     .map_err(setup)
+}
+
+/// Run `statements` in order inside `transaction`, stopping at the first that
+/// fails.
+async fn run_each(
+    transaction: &mut Transaction<'_>,
+    statements: &[String],
+) -> std::result::Result<(), SqlError> {
+    for statement in statements {
+        transaction.batch_execute(statement).await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

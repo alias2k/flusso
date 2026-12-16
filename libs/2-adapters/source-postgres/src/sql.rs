@@ -44,7 +44,7 @@ mod statements;
 mod tls;
 mod url;
 
-pub(crate) use connection::{Connection, Ending};
+pub(crate) use connection::{Connection, Ending, Transaction};
 #[cfg(test)]
 pub(crate) use error::ServerError;
 pub(crate) use error::SqlError;
@@ -54,7 +54,7 @@ pub(crate) use session::Session;
 pub(crate) use socket::USER_TIMEOUT;
 pub(crate) use statements::Stale;
 pub(crate) use tokio_postgres::types::Type;
-pub(crate) use url::{ConnectSpec, Found, Ignored, default_password_file};
+pub(crate) use url::ConnectSpec;
 
 /// The `RUST_LOG` directive a binary adds unless a directive of `RUST_LOG`
 /// names `tokio_postgres` itself: the driver logs every bound parameter at

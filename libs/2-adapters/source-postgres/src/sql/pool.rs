@@ -80,13 +80,15 @@ const NOWHERE: &str = "postgres://flusso@127.0.0.1:1/flusso?sslmode=disable";
 #[derive(Debug, Clone)]
 pub(crate) struct Pool {
     shared: Arc<Shared>,
+    /// How long a lend through this handle waits: the pool's own, or shorter
+    /// ([`lending_within`](Self::lending_within)).
+    wait: Duration,
 }
 
 #[derive(Debug)]
 struct Shared {
     pool: managed::Pool<Manager>,
     health: SourceHealth,
-    wait: Duration,
     /// Held for its `Drop`: the reaper stops with the pool.
     _reaper: Option<AbortOnDrop>,
 }
@@ -113,13 +115,6 @@ impl PoolOptions {
 
     /// A lend waits at most `within`.
     #[must_use]
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the capture's snapshot reads bound their lend once they move onto this layer"
-        )
-    )]
     pub(crate) fn wait(self, within: Duration) -> Self {
         Self {
             wait: within,
@@ -182,12 +177,14 @@ impl Pool {
         let shared = Arc::new(Shared {
             pool,
             health,
-            wait: options.wait,
             _reaper: reaper,
         });
         let holder: Weak<dyn CutOnSilence> = Arc::downgrade(&shared) as Weak<dyn CutOnSilence>;
         shared.health.cut_on_silence(holder);
-        Ok(Self { shared })
+        Ok(Self {
+            shared,
+            wait: options.wait,
+        })
     }
 
     /// A pool that never connects (port 1 refuses), with no heartbeat and no
@@ -203,8 +200,15 @@ impl Pool {
 
     /// A pool on `connection_url` with no heartbeat and no reaper, so only
     /// its lends open connections.
+    ///
+    /// # Errors
+    ///
+    /// `SourceError::Setup` for a URL that cannot be read.
     #[cfg(any(test, feature = "bench"))]
-    fn unwatched(connection_url: &str, options: PoolOptions) -> Result<Self, SourceError> {
+    pub(crate) fn unwatched(
+        connection_url: &str,
+        options: PoolOptions,
+    ) -> Result<Self, SourceError> {
         let spec = Arc::new(ConnectSpec::parse(connection_url)?);
         let manager = Manager {
             spec,
@@ -223,10 +227,20 @@ impl Pool {
             shared: Arc::new(Shared {
                 pool,
                 health: SourceHealth::default(),
-                wait: options.wait,
                 _reaper: None,
             }),
+            wait: options.wait,
         })
+    }
+
+    /// The same pool, its lends bounded by `within` instead of the pool's own
+    /// wait, and never longer than it. Shares every connection and the cut.
+    #[must_use]
+    pub(crate) fn lending_within(&self, within: Duration) -> Self {
+        Self {
+            shared: Arc::clone(&self.shared),
+            wait: within.min(self.wait),
+        }
     }
 
     /// The health every pool of this source shares.
@@ -285,13 +299,6 @@ impl Pool {
     /// # Errors
     ///
     /// As [`query`](Self::query).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the capture's provisioning writes this way once it moves onto this layer"
-        )
-    )]
     pub(crate) async fn execute(
         &self,
         purpose: Purpose,
@@ -318,13 +325,6 @@ impl Pool {
     /// # Errors
     ///
     /// What `work` returns; as [`query`](Self::query).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the capture's slot creation runs this way once it moves onto this layer"
-        )
-    )]
     pub(crate) async fn run<T>(
         &self,
         purpose: Purpose,
@@ -359,7 +359,7 @@ impl Pool {
         self.shared.health.attend(purpose, Box::pin(ran)).await
     }
 
-    /// One connection, the whole lend bounded by the pool's wait: deadpool's
+    /// One connection, the whole lend bounded by this handle's wait: deadpool's
     /// own wait covers only the free slot, not the tests and the new
     /// connection after it. Time that ran out while a connection was being
     /// opened is the last refusal a retry was paused on, else
@@ -369,27 +369,22 @@ impl Pool {
     pub(super) async fn lend(&self) -> Result<Lent, SqlError> {
         let started = Instant::now();
         let clock = Arc::new(LendClock {
-            deadline: started + self.shared.wait,
+            deadline: started + self.wait,
             opening: OnceLock::new(),
             refused: Mutex::new(None),
         });
         let got = LEND.scope(Arc::clone(&clock), self.shared.pool.get());
-        match timeout(self.shared.wait, got).await {
+        match timeout(self.wait, got).await {
             Err(_) => Err(match (clock.take_refusal(), clock.opening.get()) {
                 (Some(refused), _) => refused,
                 (None, Some(since)) => SqlError::ConnectTimedOut {
-                    within: self
-                        .shared
-                        .wait
-                        .saturating_sub(since.duration_since(started)),
+                    within: self.wait.saturating_sub(since.duration_since(started)),
                 },
-                (None, None) => SqlError::PoolTimedOut {
-                    waited: self.shared.wait,
-                },
+                (None, None) => SqlError::PoolTimedOut { waited: self.wait },
             }),
             Ok(got) => got
                 .map(Lent::new)
-                .map_err(|error| from_pool(error, self.shared.wait)),
+                .map_err(|error| from_pool(error, self.wait)),
         }
     }
 

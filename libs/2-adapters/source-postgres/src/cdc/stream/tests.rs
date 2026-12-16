@@ -6,6 +6,13 @@ use std::collections::HashSet;
 
 use super::*;
 use crate::cdc::hold_clock::STALL_WARNING;
+use crate::sql::{PoolOptions, Session};
+
+/// A catalog pool that never connects: no test sends a `Relation` through
+/// the stream, so none looks anything up.
+fn unconnected_catalog() -> Pool {
+    Pool::unconnected(PoolOptions::new(1, Session::Plain))
+}
 
 fn state() -> (DecodeState, Arc<Positions>) {
     let ack = Arc::new(Positions::new(0, 0, Default::default()));
@@ -701,10 +708,7 @@ async fn a_confirmation_reaches_the_client_without_a_replication_event() {
     let client = SilentClient {
         applied: Arc::clone(&applied),
     };
-    let catalog: SqlPool = sqlx::postgres::PgPoolOptions::new()
-        .connect_lazy("postgres://unused@127.0.0.1/unused")
-        .unwrap()
-        .into();
+    let catalog = unconnected_catalog();
     let mut stream = build(
         client,
         catalog,
@@ -777,10 +781,7 @@ async fn a_close_hands_over_the_confirmed_position_then_ends_the_stream_without_
         log: Arc::clone(&log),
         sent: true,
     };
-    let catalog: SqlPool = sqlx::postgres::PgPoolOptions::new()
-        .connect_lazy("postgres://unused@127.0.0.1/unused")
-        .unwrap()
-        .into();
+    let catalog = unconnected_catalog();
     let mut stream = build(
         client,
         catalog,
@@ -823,10 +824,7 @@ async fn a_close_with_nothing_confirmed_since_the_start_waits_for_no_report() {
         log: Arc::clone(&log),
         sent: true,
     };
-    let catalog: SqlPool = sqlx::postgres::PgPoolOptions::new()
-        .connect_lazy("postgres://unused@127.0.0.1/unused")
-        .unwrap()
-        .into();
+    let catalog = unconnected_catalog();
     let mut stream = build(
         client,
         catalog,
@@ -866,10 +864,7 @@ async fn a_close_whose_final_position_never_reaches_the_server_ends_the_stream_w
         log: Arc::clone(&log),
         sent: false,
     };
-    let catalog: SqlPool = sqlx::postgres::PgPoolOptions::new()
-        .connect_lazy("postgres://unused@127.0.0.1/unused")
-        .unwrap()
-        .into();
+    let catalog = unconnected_catalog();
     let mut stream = build(
         client,
         catalog,
@@ -1204,10 +1199,7 @@ fn holding_stream(
 ) -> BoxStream<'static, Result<LiveChange>> {
     into_stream(State {
         client,
-        catalog: sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgres://unused@127.0.0.1/unused")
-            .unwrap()
-            .into(),
+        catalog: unconnected_catalog(),
         visibility: snapshots,
         decode,
         read_ahead,
@@ -1500,10 +1492,7 @@ async fn a_commit_arriving_as_the_snapshot_task_stops_is_still_checked() {
     let visibility = UpTo::default();
     let mut stream = into_stream(State {
         client: Fed(rx),
-        catalog: sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgres://unused@127.0.0.1/unused")
-            .unwrap()
-            .into(),
+        catalog: unconnected_catalog(),
         visibility: visibility.clone(),
         decode,
         read_ahead: 64,

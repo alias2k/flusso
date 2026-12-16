@@ -60,8 +60,8 @@ use regex::Regex;
 use source::RowKey;
 use source::document::{Document, DocumentBuilder, DocumentId};
 use source_postgres::PgDocumentBuilder;
-use sqlx::postgres::PgPoolOptions;
-use sqlx::{AssertSqlSafe, PgPool, Row};
+use test_postgres::sql::tokio_postgres::Client;
+use test_postgres::sql::tokio_postgres::types::Type;
 
 use cases::{KeyType, Root, Shape, column, roots, runtime, seed, spec, wal_keys};
 
@@ -124,8 +124,8 @@ fn missing(root: &Root, n: usize) -> GenericValue {
     root.key_type.value(&text)
 }
 
-async fn ids(builder: &PgDocumentBuilder, pool: &PgPool, root: &Root) -> Vec<DocumentId> {
-    let keys = wal_keys(pool, root).await;
+async fn ids(builder: &PgDocumentBuilder, client: &Client, root: &Root) -> Vec<DocumentId> {
+    let keys = wal_keys(client, root).await;
     cases::resolve(builder, root.table, &keys)
         .await
         .unwrap_or_else(|| panic!("resolving `{}` failed", root.table))
@@ -153,9 +153,9 @@ fn with_missing(root: &Root, present: &[DocumentId], count: usize) -> Vec<Docume
 }
 
 async fn digest(settings: &Settings) -> String {
-    let pool = PgPoolOptions::new().connect(&settings.url).await.unwrap();
+    let client = test_postgres::sql::connect(&settings.url).await.unwrap();
     let roots = roots();
-    seed(&pool, &roots).await;
+    seed(&client, &roots).await;
     let builder = PgDocumentBuilder::connect(&settings.url, Arc::new(spec(&roots)))
         .await
         .unwrap();
@@ -174,7 +174,7 @@ async fn digest(settings: &Settings) -> String {
             )
             .unwrap();
         }
-        let present = ids(&builder, &pool, root).await;
+        let present = ids(&builder, &client, root).await;
         let mut forms: Vec<(&str, Vec<Document>)> = Vec::new();
         let mut single = Vec::new();
         for id in with_missing(root, present.get(..20).unwrap(), 2) {
@@ -296,31 +296,28 @@ fn root_relations(root: &Root) -> Vec<String> {
 /// Statements, calls and plans of every statement naming `table` in this
 /// database, summed: Postgres 18 merges `ARRAY[…]` lists of different
 /// lengths into one entry, so one entry is not one statement text.
-async fn statements(pool: &PgPool, table: &str) -> (i64, i64, i64) {
-    let row = sqlx::query(
-        "SELECT count(*)::bigint, coalesce(sum(calls), 0)::bigint, \
+async fn statements(client: &Client, table: &str) -> (i64, i64, i64) {
+    let rows = client
+        .query_typed(
+            "SELECT count(*)::bigint, coalesce(sum(calls), 0)::bigint, \
          coalesce(sum(plans), 0)::bigint FROM pg_stat_statements \
          WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) \
          AND query LIKE '%' || $1 || '%' AND query NOT LIKE '%pg_stat_statements%' \
          AND query NOT LIKE '%flusso-review-case%'",
-    )
-    .bind(table)
-    .fetch_one(pool)
-    .await
-    .unwrap();
+            &[(&table, Type::TEXT)],
+        )
+        .await
+        .unwrap();
+    let row = rows.first().unwrap();
     (row.get(0), row.get(1), row.get(2))
 }
 
 async fn plans(settings: &Settings) -> String {
-    let pool = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&settings.url)
-        .await
-        .unwrap();
+    let client = test_postgres::sql::connect(&settings.url).await.unwrap();
     let roots = roots();
-    seed(&pool, &roots).await;
-    sqlx::query("CREATE EXTENSION IF NOT EXISTS pg_stat_statements")
-        .execute(&pool)
+    seed(&client, &roots).await;
+    client
+        .batch_execute("CREATE EXTENSION IF NOT EXISTS pg_stat_statements")
         .await
         .unwrap();
     let spec = Arc::new(spec(&roots));
@@ -329,7 +326,7 @@ async fn plans(settings: &Settings) -> String {
         .unwrap();
     let mut out = String::new();
     for root in &roots {
-        let all = ids(&lookup, &pool, root).await;
+        let all = ids(&lookup, &client, root).await;
         for &size in PLAN_BATCHES {
             let case = format!("{}/{size}", case_name(root));
             if !settings.filter.is_match(&case) {
@@ -343,29 +340,23 @@ async fn plans(settings: &Settings) -> String {
                     .await
                     .unwrap();
             let marker = format!("SELECT 'flusso-review-case {} {case}'", settings.run);
-            sqlx::query(AssertSqlSafe(marker))
-                .execute(&pool)
-                .await
-                .unwrap();
-            sqlx::query("SELECT pg_stat_statements_reset()")
-                .execute(&pool)
+            client.batch_execute(&marker).await.unwrap();
+            client
+                .batch_execute("SELECT pg_stat_statements_reset()")
                 .await
                 .unwrap();
             for _ in 0..PLAN_CALLS {
                 builder.build_many(batch).await.unwrap();
             }
-            let first = statements(&pool, root.table).await;
+            let first = statements(&client, root.table).await;
             for _ in 0..PLAN_CALLS {
                 builder.build_many(batch).await.unwrap();
             }
-            let (count, calls, plans) = statements(&pool, root.table).await;
+            let (count, calls, plans) = statements(&client, root.table).await;
             // Closes the case: what the server logs next (the next
             // run's seeding) belongs to no case.
             let closing = format!("SELECT 'flusso-review-case {} -'", settings.run);
-            sqlx::query(AssertSqlSafe(closing))
-                .execute(&pool)
-                .await
-                .unwrap();
+            client.batch_execute(&closing).await.unwrap();
             writeln!(
                 out,
                 "{case}\t{}\t{}\t{count}\t{calls}\t{plans}\t{}\t{}",

@@ -85,12 +85,15 @@ fn sqlstate_is_only_a_servers() {
 #[test]
 fn a_silence_reads_as_before() {
     assert_eq!(
-        <SqlError as FromSilence>::went_silent().to_string(),
+        SqlError::WentSilent.to_string(),
         "the connections to the source went silent: Postgres stopped answering on them without \
          closing them"
     );
     assert_eq!(
-        <SqlError as FromSilence>::no_answer(Duration::from_secs(5)).to_string(),
+        SqlError::NoAnswer {
+            within: Duration::from_secs(5)
+        }
+        .to_string(),
         "no answer within 5s"
     );
 }

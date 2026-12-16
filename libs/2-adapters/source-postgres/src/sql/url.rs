@@ -5,9 +5,7 @@
 //! honour keys flusso leaves alone (`keepalives=0`, `target_session_attrs`),
 //! so a URL could turn keepalive off or reach another server than the
 //! replication stream. No libpq environment variable is read either; the first parse of a
-//! process names the ones that are set and would have mattered. Until the last sqlx pool
-//! goes, the heartbeat, the replication-stream check and the document builder connect
-//! through this layer: the capture's queries still read those variables.
+//! process names the ones that are set and would have mattered.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -428,13 +426,10 @@ impl ConnectSpec {
             .map(|ignored| format!("{} → {}", ignored.variable, ignored.url_key))
             .collect::<Vec<_>>()
             .join(", ");
-        // TODO(#614): once the last sqlx pool goes, say that no SQL connection of flusso
-        // reads these.
         tracing::warn!(
             variables,
             url_keys,
-            "flusso's heartbeat, replication-stream check and document builder do not read these \
-             libpq variables (the capture's SQL connections still do). Put each setting in the \
+            "flusso's SQL connections do not read these libpq variables. Put each setting in the \
              connection URL",
         );
     }

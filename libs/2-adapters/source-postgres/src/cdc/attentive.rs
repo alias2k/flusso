@@ -32,7 +32,7 @@ use pgwire_replication::{Lsn, PgWireError, ReplicationEvent};
 use tokio::time::{Instant, sleep_until};
 
 use super::stream::Replication;
-use crate::source_health::Purpose;
+use crate::source_health::{ANSWER_WITHIN, Purpose};
 use crate::sql::{self, SqlError, Type};
 
 /// How long a connection stays quiet before it is suspected: the server's
@@ -43,6 +43,15 @@ pub(super) const SILENT_AFTER: Duration = Duration::from_secs(30);
 
 /// The pause before a walsender found at work is asked about again.
 const ASK_AGAIN: Duration = Duration::from_secs(5);
+
+/// How long the question waits for a connection of the admin pool. Past it
+/// the pool answers with the server's last refusal, or that it is full, both
+/// refusals, before [`ANSWER_WITHIN`] would call the server silent.
+pub(super) const QUESTION_LEND: Duration = Duration::from_secs(7);
+
+// The lend's last refusal must come back with room left for the question's
+// round trip.
+const _: () = assert!(QUESTION_LEND.as_secs() + 2 <= ANSWER_WITHIN.as_secs());
 
 /// How often the warning that the server refused the question repeats.
 const REFUSAL_WARNING_REPEAT: Duration = Duration::from_secs(60);
@@ -79,9 +88,22 @@ pub(super) trait Walsender: Clone + Send + Sync + 'static {
 /// The walsender `pid`, streaming `slot`.
 #[derive(Debug, Clone)]
 pub(super) struct SlotWalsender {
-    pub(super) pool: sql::Pool,
-    pub(super) slot: String,
-    pub(super) pid: i32,
+    /// The admin pool, its lends bounded by [`QUESTION_LEND`].
+    pool: sql::Pool,
+    slot: String,
+    pid: i32,
+}
+
+impl SlotWalsender {
+    /// The walsender `pid`, asked about on `admin`'s connections, each lend
+    /// bounded by [`QUESTION_LEND`].
+    pub(super) fn new(admin: &sql::Pool, slot: String, pid: i32) -> Self {
+        Self {
+            pool: admin.lending_within(QUESTION_LEND),
+            slot,
+            pid,
+        }
+    }
 }
 
 impl Walsender for SlotWalsender {
@@ -96,7 +118,9 @@ impl Walsender for SlotWalsender {
         match self.pool.health().answer_soon(asked).await {
             Ok(row) if sql::get::<bool>(&row, 0)? => Ok(Asked::Serves),
             Ok(_) => Ok(Asked::Gone),
-            Err(error @ SqlError::Server(_)) => Ok(Asked::Refused(error.to_string())),
+            Err(error @ (SqlError::Server(_) | SqlError::PoolTimedOut { .. })) => {
+                Ok(Asked::Refused(error.to_string()))
+            }
             Err(error) => Err(error),
         }
     }
@@ -405,5 +429,85 @@ mod tests {
     #[test]
     fn the_server_is_asked_to_ping_twice_within_the_silence() {
         assert_eq!(ping_setting(), "SET wal_sender_timeout = '30s'");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_admin_pool_with_no_connection_free_is_a_refusal_not_silence() {
+        use tokio::net::TcpListener;
+
+        use crate::source_health::SourceHealth;
+        use crate::sql::{Pool, PoolOptions, Session};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut unanswered = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                unanswered.push(socket);
+            }
+        });
+        let admin = Pool::connect_lazy(
+            &format!("postgres://u@127.0.0.1:{port}/d?sslmode=disable"),
+            PoolOptions::new(1, Session::Plain),
+            SourceHealth::default(),
+        )
+        .unwrap();
+        let busy = admin.clone();
+        let holder = tokio::spawn(async move {
+            busy.query_one(Purpose::Other("a test"), "SELECT 1", &[])
+                .await
+                .map(drop)
+        });
+        tokio::time::sleep(seconds(1)).await;
+        let walsender = SlotWalsender::new(&admin, "flusso".to_owned(), 1);
+
+        let started = Instant::now();
+        let asked = walsender.serves().await;
+
+        assert!(matches!(asked, Ok(Asked::Refused(_))), "{asked:?}");
+        assert_eq!(started.elapsed(), QUESTION_LEND);
+        holder.abort();
+    }
+
+    mod live {
+        use testcontainers_modules::testcontainers::runners::AsyncRunner;
+
+        use crate::sql::{Pool, PoolOptions, Session};
+
+        use super::*;
+
+        // Regression: #614.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[ignore = "requires docker"]
+        async fn a_refused_connection_is_a_refusal_not_silence() {
+            let container = test_postgres::image().start().await.unwrap();
+            let port = container.get_host_port_ipv4(5432).await.unwrap();
+            let admin =
+                format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres?sslmode=disable");
+            let setup = Pool::unwatched(&admin, PoolOptions::new(1, Session::Plain)).unwrap();
+            setup
+                .batch_execute(
+                    Purpose::Other("a test"),
+                    "CREATE ROLE flusso_limited LOGIN PASSWORD 'limited' CONNECTION LIMIT 0",
+                )
+                .await
+                .unwrap();
+            let limited = format!(
+                "postgres://flusso_limited:limited@127.0.0.1:{port}/postgres?sslmode=disable"
+            );
+            let admin = Pool::unwatched(&limited, PoolOptions::new(2, Session::Plain)).unwrap();
+            let walsender = SlotWalsender::new(&admin, "flusso".to_owned(), 1);
+
+            let started = Instant::now();
+            let asked = walsender.serves().await;
+
+            assert!(started.elapsed() < ANSWER_WITHIN, "{:?}", started.elapsed());
+            match asked {
+                Ok(Asked::Refused(why)) => {
+                    assert!(why.contains("too many connections"), "{why}");
+                }
+                other => panic!("expected a refusal, got {other:?}"),
+            }
+        }
     }
 }

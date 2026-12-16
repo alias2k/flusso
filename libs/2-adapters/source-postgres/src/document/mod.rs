@@ -510,9 +510,8 @@ impl PgDocumentBuilder {
     ///
     /// # Errors
     ///
-    /// `SourceError::Setup` for a URL flusso cannot read or a `PGHOSTADDR`
-    /// that would send SQL elsewhere, `SourceError::Connection` when the first
-    /// connection fails.
+    /// `SourceError::Setup` for a URL flusso cannot read,
+    /// `SourceError::Connection` when the first connection fails.
     #[tracing::instrument(name = "pg.connect", skip_all, err)]
     pub async fn connect(connection_url: &str, spec: Arc<SourceSpec>) -> Result<Self> {
         Self::connect_pool(connection_url, spec, DEFAULT_CONNECTIONS).await
@@ -573,10 +572,6 @@ impl PgDocumentBuilder {
         max_connections: usize,
         health: SourceHealth,
     ) -> Result<Pool> {
-        // TODO(#614): drop this refusal with the last sqlx pool, with
-        // `apps/cli/tests/host_address.rs`; the capture's sqlx pools still read
-        // `PGHOSTADDR`, and `run` and `check` connect the builder first.
-        crate::sql_pool::refuse_host_address(connection_url)?;
         Pool::connect(
             connection_url,
             PoolOptions::new(max_connections, Session::Builder),
@@ -1840,7 +1835,8 @@ pub(crate) const IS_PARTITIONED_SQL: &str =
     "SELECT relkind = 'p' FROM pg_class WHERE oid = $1::regclass";
 
 /// Fetch the raw primary-key column-name strings for the table `qualified`
-/// names (`schema.table`, unquoted, as the builder holds it). Callers apply
+/// names: `schema.table` as the builder holds it, or `"schema"."table"` as
+/// the replication stream quotes it, both read by `::regclass`. Callers apply
 /// their own policy for an invalid name, a missing key, or a composite key.
 pub(crate) async fn primary_key_column_names(pool: &Pool, qualified: &str) -> Result<Vec<String>> {
     let rows = pool
@@ -1858,8 +1854,8 @@ pub(crate) async fn primary_key_column_names(pool: &Pool, qualified: &str) -> Re
     Ok(names)
 }
 
-/// Whether `qualified` (`schema.table`, unquoted, as the builder holds it)
-/// names a partitioned table.
+/// Whether `qualified` names a partitioned table, in either form
+/// [`primary_key_column_names`] reads.
 pub(crate) async fn is_partitioned(pool: &Pool, qualified: &str) -> Result<bool> {
     let row = pool
         .query_one(

@@ -254,15 +254,15 @@ async fn a_key_whose_operators_are_off_the_search_path_is_paged_once() {
 async fn every_review_root_is_paged_as_the_cursor_read_it() {
     let container = test_postgres::image().start().await.unwrap();
     let url = url(&container).await;
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let client = test_postgres::sql::connect(&url).await.unwrap();
     let roots = cases::roots();
-    cases::seed(&pool, &roots).await;
+    cases::seed(&client, &roots).await;
     let builder = PgDocumentBuilder::connect(&url, Arc::new(cases::spec(&roots)))
         .await
         .unwrap();
     for root in &roots {
         let expected = if root.wal_key() == ["id"] {
-            cases::wal_keys(&pool, root).await
+            cases::wal_keys(&client, root).await
         } else {
             Vec::new()
         };

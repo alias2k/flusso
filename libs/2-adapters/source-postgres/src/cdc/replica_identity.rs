@@ -57,10 +57,9 @@
 //! deletes once it is published, and are set too.
 
 use crate::source_health::Purpose;
-use crate::sql_pool::SqlPool;
+use crate::sql::{self, Pool, SqlError, Type};
 use kernel::ColumnName;
 use source::{PreImageColumns, PreImageGap, PreImageReport, QualifiedTable, Result, SourceError};
-use sqlx::Row;
 
 use super::quote_ident;
 
@@ -171,26 +170,30 @@ impl Member {
 const INSPECTING: Purpose = Purpose::Other("inspecting the replica identities");
 
 /// `table` and, when it is partitioned, every partition beneath it.
-async fn members<'e>(
-    executor: impl sqlx::PgExecutor<'e>,
+async fn members(
+    pool: &Pool,
     table: &QualifiedTable,
-) -> std::result::Result<Vec<Member>, sqlx::Error> {
-    let rows = sqlx::query(MEMBERS_SQL)
-        .bind(table.schema.as_ref())
-        .bind(table.table.as_ref())
-        .fetch_all(executor)
+) -> std::result::Result<Vec<Member>, SqlError> {
+    let schema: &str = table.schema.as_ref();
+    let name: &str = table.table.as_ref();
+    let rows = pool
+        .query(
+            INSPECTING,
+            MEMBERS_SQL,
+            &[(&schema, Type::TEXT), (&name, Type::TEXT)],
+        )
         .await?;
     rows.iter()
         .map(|row| {
             Ok(Member {
-                schema: row.try_get("schema")?,
-                name: row.try_get("name")?,
-                identity: ReplicaIdentity::from_code(&row.try_get::<String, _>("identity")?),
-                partitioned: row.try_get("partitioned")?,
-                level: row.try_get("level")?,
-                carried: row.try_get("columns")?,
-                primary_key: row.try_get("primary_key")?,
-                owned: row.try_get("owned")?,
+                schema: sql::get(row, "schema")?,
+                name: sql::get(row, "name")?,
+                identity: ReplicaIdentity::from_code(&sql::get::<String>(row, "identity")?),
+                partitioned: sql::get(row, "partitioned")?,
+                level: sql::get(row, "level")?,
+                carried: sql::get(row, "columns")?,
+                primary_key: sql::get(row, "primary_key")?,
+                owned: sql::get(row, "owned")?,
             })
         })
         .collect()
@@ -203,11 +206,10 @@ async fn members<'e>(
 /// partitioned table is checked across its whole tree: the parent's identity
 /// flags the columns of the relation pgoutput announces, while each
 /// partition's decides what its WAL actually logs.
-pub(crate) async fn inspect(pool: &SqlPool, required: &PreImageColumns) -> Result<PreImageReport> {
+pub(crate) async fn inspect(pool: &Pool, required: &PreImageColumns) -> Result<PreImageReport> {
     let mut report = PreImageReport::default();
     for (table, columns) in required {
-        let members = pool
-            .run(INSPECTING, |pool| members(pool, table))
+        let members = members(pool, table)
             .await
             .map_err(|e| SourceError::Query(e.to_string()))?;
         let Some(gap) = shortfall(table, columns, &members) else {
@@ -358,26 +360,20 @@ const LOCK_TIMEOUT: &str = "5s";
 /// blockers. A gap that is [`kept`](PreImageGap::kept) alters
 /// nothing. Each relation gets its own transaction under [`LOCK_TIMEOUT`], so a
 /// busy partition neither holds the parent's lock while it waits nor undoes its
-/// siblings. A timeout or a denied grant is a [`SourceError::Setup`] naming the
-/// table; the rest still run.
-pub(crate) async fn apply(
-    pool: &SqlPool,
-    gap: &PreImageGap,
-    required: &[ColumnName],
-) -> Result<()> {
+/// siblings. A timeout, a denied grant or a lost connection is a
+/// [`SourceError::Setup`] naming the table; the rest still run, a lost
+/// connection's on a fresh one.
+pub(crate) async fn apply(pool: &Pool, gap: &PreImageGap, required: &[ColumnName]) -> Result<()> {
     if gap.kept.is_some() {
         return Ok(());
     }
-    let setup = |e: sqlx::Error| {
+    let setup = |e: SqlError| {
         SourceError::Setup(format!(
             "failed to set REPLICA IDENTITY FULL on {}: {e}",
             gap.table
         ))
     };
-    let members = pool
-        .run(INSPECTING, |pool| members(pool, &gap.table))
-        .await
-        .map_err(setup)?;
+    let members = members(pool, &gap.table).await.map_err(setup)?;
     let Some(plan) = plan(required, &members) else {
         return Ok(());
     };
@@ -394,24 +390,22 @@ pub(crate) async fn apply(
 }
 
 /// `REPLICA IDENTITY FULL` on one relation, in its own transaction.
-async fn alter(pool: &SqlPool, member: &Member) -> std::result::Result<(), sqlx::Error> {
-    pool.run(
-        Purpose::Other("setting a replica identity"),
-        |pool| async move {
-            let mut tx = pool.begin().await?;
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'"
-            )))
-            .execute(&mut *tx)
-            .await?;
-            // Built from catalog names via `quote_ident` (no user free-text
-            // reaches it), so it is safe to run as a dynamic string.
-            sqlx::query(sqlx::AssertSqlSafe(member.alter_sql()))
-                .execute(&mut *tx)
-                .await?;
-            tx.commit().await
-        },
-    )
+async fn alter(pool: &Pool, member: &Member) -> std::result::Result<(), SqlError> {
+    // Built from catalog names via `quote_ident` (no user free-text reaches it).
+    let alter = member.alter_sql();
+    pool.run(Purpose::Other("setting a replica identity"), |lent| {
+        Box::pin(async move {
+            let mut transaction = lent.transaction().await?;
+            let ran = async {
+                transaction
+                    .batch_execute(&format!("SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'"))
+                    .await?;
+                transaction.batch_execute(&alter).await
+            }
+            .await;
+            transaction.settle(ran).await
+        })
+    })
     .await
 }
 

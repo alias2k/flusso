@@ -41,7 +41,8 @@ use kernel::{
 use source::document::{DocumentBuilder, DocumentId};
 use source::{RowKey, SourceSpec};
 use source_postgres::PgDocumentBuilder;
-use sqlx::postgres::PgPoolOptions;
+use test_postgres::sql::tokio_postgres::types::Type;
+use test_postgres::sql::tokio_postgres::{Client, Statement};
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tokio::runtime::Runtime;
 
@@ -59,12 +60,14 @@ fn runtime() -> Runtime {
 
 /// Start Postgres, create the `users`/`orders` schema, and seed one user per
 /// entry in [`USERS`] with that many orders. Returns the running container, a
-/// connected, ready-to-query [`PgDocumentBuilder`], and a raw pool (used by the
-/// round-trip baseline).
+/// connected, ready-to-query [`PgDocumentBuilder`], and a raw client with
+/// `SELECT 1` prepared on it (the round-trip baseline, which prepares nothing
+/// per query, as sqlx's statement cache didn't).
 async fn setup() -> (
     Option<test_postgres::Container>,
     PgDocumentBuilder,
-    sqlx::PgPool,
+    Client,
+    Statement,
 ) {
     let (container, url) = match std::env::var("REVIEW_AB_PG_URL")
         .ok()
@@ -79,42 +82,51 @@ async fn setup() -> (
         }
     };
 
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let client = test_postgres::sql::connect(&url).await.unwrap();
     for statement in [
         "CREATE TABLE users (id int PRIMARY KEY, email text, name text, deleted boolean NOT NULL DEFAULT false)",
         "CREATE TABLE orders (id int PRIMARY KEY, user_id int NOT NULL, total numeric(10,2) NOT NULL, status text NOT NULL DEFAULT 'pending')",
         "CREATE INDEX orders_user_id_idx ON orders (user_id)",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        client.batch_execute(statement).await.unwrap();
     }
 
     for &(user_id, order_count) in USERS {
-        sqlx::query("INSERT INTO users (id, email, name) VALUES ($1, $2, $3)")
-            .bind(user_id as i32)
-            .bind(format!("user{user_id}@example.com"))
-            .bind(format!("Customer {user_id}"))
-            .execute(&pool)
+        let id = user_id as i32;
+        let email = format!("user{user_id}@example.com");
+        let name = format!("Customer {user_id}");
+        client
+            .execute_typed(
+                "INSERT INTO users (id, email, name) VALUES ($1, $2, $3)",
+                &[(&id, Type::INT4), (&email, Type::TEXT), (&name, Type::TEXT)],
+            )
             .await
             .unwrap();
         // Order ids are partitioned by user (user_id * 1000 + n) so ranges
         // never overlap across the seeded users.
         for n in 0..order_count {
             let order_id = (user_id as i32) * 1000 + n as i32;
-            sqlx::query("INSERT INTO orders (id, user_id, total, status) VALUES ($1, $2, $3, $4)")
-                .bind(order_id)
-                .bind(user_id as i32)
-                .bind(rust_decimal::Decimal::new(1999, 2))
-                .bind("paid")
-                .execute(&pool)
+            // The total is written in the statement: a base this file is laid
+            // over by review-ab may build no `ToSql` for a decimal.
+            client
+                .execute_typed(
+                    "INSERT INTO orders (id, user_id, total, status) VALUES ($1, $2, 19.99, $3)",
+                    &[
+                        (&order_id, Type::INT4),
+                        (&id, Type::INT4),
+                        (&"paid", Type::TEXT),
+                    ],
+                )
                 .await
                 .unwrap();
         }
     }
 
+    let select_1 = client.prepare("SELECT 1").await.unwrap();
     let builder = PgDocumentBuilder::connect(&url, Arc::new(spec()))
         .await
         .unwrap();
-    (container, builder, pool)
+    (container, builder, client, select_1)
 }
 
 fn bench(c: &mut Criterion) {
@@ -122,7 +134,7 @@ fn bench(c: &mut Criterion) {
     // Keep the runtime entered for the whole scope so the container's async
     // teardown (testcontainers drops it via the reactor) has one to run on.
     let _guard = rt.enter();
-    let (_container, builder, pool) = rt.block_on(setup());
+    let (_container, builder, client, select_1) = rt.block_on(setup());
 
     // Warm the catalog caches (primary keys, column types) so the first sample
     // doesn't pay a one-off cost the rest don't — we measure steady-state SQL.
@@ -138,11 +150,13 @@ fn bench(c: &mut Criterion) {
     // marginal cost of flusso's work is readable rather than buried.
     let mut group = c.benchmark_group("baseline");
     group.measurement_time(Duration::from_secs(10));
-    // The Postgres round-trip floor: parse/plan/execute of the cheapest possible
-    // query. `build`/`resolve` cannot beat this — subtract it to see real work.
+    // The Postgres round-trip floor of a pooled query: the ping a sqlx pool
+    // sent before lending a connection, then the cheapest prepared statement.
+    // `build`/`resolve` cannot beat this — subtract it to see real work.
     group.bench_function("select_1", |b| {
         b.to_async(&rt).iter(|| async {
-            sqlx::query("SELECT 1").fetch_one(&pool).await.unwrap();
+            test_postgres::sql::ping(&client).await.unwrap();
+            client.query_one(&select_1, &[]).await.unwrap();
         });
     });
     // A change on a table no index references: pure in-memory dispatch, zero

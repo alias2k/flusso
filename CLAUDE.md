@@ -98,7 +98,9 @@ cargo +nightly fuzz run pgoutput_decode    # fuzz the WAL decoder (from libs/2-a
   refused and left untouched); the base in a warm
   tree checked out with a private index (no `git worktree`), reset to the base commit before each build,
   with its own target dir; the head's bench sources laid over it (`--own-benches` opts out and refuses a
-  base whose benches predate `REVIEW_AB_PG_URL`); reused without cargo when `review-ab-stamp.py check`
+  base whose benches predate `REVIEW_AB_PG_URL`; the head's benches connect through `test_postgres::sql`, so a
+  base without `dev/test-postgres/src/sql.rs` gets the head's module, its `pub mod` and its dependencies laid over
+  too, `review-ab-setup-client.py`); reused without cargo when `review-ab-stamp.py check`
   says it is current (commit, toolchain, `RUSTFLAGS`/`CARGO_PROFILE_*` + `bench-in-process.sh`'s hash + `CARGO_TARGET_<TRIPLE>_{RUSTFLAGS,LINKER}` + cargo config files,
   overlaid files, the executables' sha256, the benches asked for); `bench-in-process.sh` builds only those
   (`BENCH_SET=docker BENCH_ONLY=… BENCH_BUILD_ONLY=1`); named `flusso-review-<pid>-*` containers
@@ -117,7 +119,7 @@ cargo +nightly fuzz run pgoutput_decode    # fuzz the WAL decoder (from libs/2-a
   not a benchmark), which includes `cases.rs` as a `#[path]` module for its roots, laid over the base with it and
   built, stamped and provenance-checked like any bench. Only a mode builds or overlays it (`bench-in-process.sh`'s
   docker set lists it; review-ab passes it in `BENCH_ONLY` only in a mode), so `cases.rs` must use nothing old
-  bases lack and plain `review-ab` keeps building any base it built before (guard: `test_review_modes.py`'s
+  bases lack (the setup client aside, which is laid over with it) and plain `review-ab` keeps building any base it built before (guard: `test_review_modes.py`'s
   `HarnessSplit`, a proxy that checks names, not a compile of `cases.rs` against an old base); what `review.rs` needs is one `// review-ab requires: <text>` line each, looked up with
   `git grep` in the base's `source-postgres/src`, and a base without it is refused by name (from #357 on today).
   A mode refuses `--bench`, `--rounds`, `--limit`, `--own-benches`; `--own-review` lays nothing over the base,
@@ -423,7 +425,12 @@ Postgres wrote: a mapped number field is an item-level rejection `on_error` deci
   (`publish` on the request, then `Standby::start`; `stop`/`resume`/`promote`, never an immediate
   stop: the primary reaps the standby's postmaster and would restart). `test_postgres::route` silences one route to a
   container at packet level (`Route::open`/`silence`; Linux only, gate on `cfg(target_os = "linux")`), so a
-  test sees keepalive and `TCP_USER_TIMEOUT` end a connection: a proxy would answer the probes. `review-ab.sh` reads its default `--pg` from the crate's `DEFAULT_TAG`.
+  test sees keepalive and `TCP_USER_TIMEOUT` end a connection: a proxy would answer the probes.
+  `test_postgres::sql::connect` is the setup client for tests and benches (DDL, seeds, reading back:
+  one tokio-postgres session over TCP, no TLS, `DateStyle`/`TimeZone`/`extra_float_digits` set as
+  sqlx set them; `sslmode=require` refused); `test_postgres::sql::ping` is the round trip a sqlx pool sent
+  before each lend, kept in the `select_1` baselines and the scenario writers so their series stay comparable;
+  flusso's own connections stay on the `sql` layer. `review-ab.sh` reads its default `--pg` from the crate's `DEFAULT_TAG`.
   `testcontainers-modules`' own `Postgres::default()` is `11-alpine`. Guard:
   `.github/scripts/check-postgres-image.py` (via `test_check_postgres_image.py`, CI's `scripts` job)
   rejects any import of `testcontainers_modules::postgres` outside that crate (nested, glob, renamed),
@@ -1629,35 +1636,31 @@ is the one concrete piece.
   The question in flight is kept on `Attentive`, since a hold drops `recv` many times a second.
   Opening the stream is bounded too (`OPEN_WITHIN`).
   (2) **SQL** (`source_health.rs`'s `SourceHealth`, the builder's, handed to the capture by
-  `with_source_health`): opening any `SqlPool` or `sql::Pool` (`SourceHealth::watch`) starts its one
+  `with_source_health`): opening any `sql::Pool` (`SourceHealth::watch`) starts its one
   `Heartbeat`, `SELECT 1` every 10 s on its own `sql::Connection`; unanswered for 10 s, a fresh connection decides within 10 more: its query hangs
   too, or the server turns it away out loud (too many connections) = busy, nothing is cut and the
   same connection is judged again by the next beat; anything else = silent, and every query running
   at that moment fails (`attend`) and is retried as a failed query.
-  Every query is attended (`SourceHealth::attend`): on the capture's sqlx pools through
-  `SqlPool::run(Purpose, …)`, on the `sql` layer through every `sql::Pool` method (the document
-  builder's queries, the walsender check's `query_one`). A silence also cuts every `sql::Pool` (`CutOnSilence`): idle connections
-  dropped, lent ones' driving tasks aborted. The walsender check runs on `sql::Pool`
-  (`WalChangeCapture::walsender_pool`); a check the server turns away out loud is `Asked::Refused`:
-  warned once a minute, asked again every 5 s, never silence. Until the last sqlx pool goes (#614),
-  `watch` refuses to start while a PG* variable or a password file the sqlx
-  pools read and the `sql` layer doesn't would make the two connect differently
-  (`refuse_mixed_environment`, the file found
-  as libpq clients find it: `url.rs`'s `default_password_file`), and while `PGOPTIONS` is set at all,
-  since sqlx adds the URL's `options` to it (`refuse_environment_options`). (3) **Pools** (`sql_pool.rs`'s
-  `tested`): sqlx's own tests of a pooled connection have no time limit and hold its place, so
-  `before_acquire`/`after_release` ping within 3 s; a connection tested under a second ago is lent
-  untested, which keeps the round trips per query as they were. `sql/pool.rs` does the same on
-  deadpool: a lend test skipped within `JUST_TESTED` (1 s), a return test off the caller's path, both
-  within `TEST_WITHIN` (3 s); a connection abandoned mid-query is dropped and its query cancelled;
+  Every query is attended (`SourceHealth::attend`) through every `sql::Pool` method (the document
+  builder's queries, the capture's admin, visibility and catalog queries, the walsender check). A
+  silence also cuts every `sql::Pool` (`CutOnSilence`): idle connections dropped, lent ones' driving
+  tasks aborted. The walsender check borrows the capture's admin pool with a shorter wait
+  (`Pool::lending_within(QUESTION_LEND)`, 7 s, asserted at compile time to leave the question 2 s of
+  `ANSWER_WITHIN`); a check the server turns away out loud, or one that finds no connection to borrow
+  in time, is `Asked::Refused`: warned once a minute, asked again every 5 s, never silence (guards:
+  `attentive::tests`' `an_admin_pool_with_no_connection_free_is_a_refusal_not_silence`, the pool full,
+  production constructor, paused time; `attentive::tests::live`'s
+  `a_refused_connection_is_a_refusal_not_silence`, the server's refusal). (3) **Pools**
+  (`sql/pool.rs`, deadpool): a lend test skipped within `JUST_TESTED` (1 s), a return test off the
+  caller's path, both within `TEST_WITHIN` (3 s); a connection abandoned mid-query is dropped and its query cancelled;
   a lend is bounded as a whole by its wait, time run out while opening is `ConnectTimedOut`; idle
   10 min, lifetime 30 min. Every `sql` socket carries TCP keepalive (10 s idle, 5 s, 3 probes) and,
   on Linux, `TCP_USER_TIMEOUT`, so a lone dead connection fails within 30 s. A query past `SLOW_QUERY`
   (30 s) is **never cut** for being slow: a warning (repeated each minute), `ChangeCapture::slow_query`
   → `Status::slow_query` → `/status` `slow_query`, the `flusso.source.slow_query` gauge, the
   `FlussoSlowQuery` alert (over a 2 m window: the gauge is 0 for a query's first 30 s), the
-  dashboard's amber problem; `/readyz` stays 200. Left open until every query is on the `sql` layer:
-  one sqlx connection dying alone mid-query reads as slow (issue #609). Guards: `flusso-cli`'s `silent_source` e2e (a proxy that goes silent
+  dashboard's amber problem; `/readyz` stays 200. A lone connection dying mid-query fails within 30 s
+  (keepalive and `TCP_USER_TIMEOUT`, issue #609). Guards: `flusso-cli`'s `silent_source` e2e (a proxy that goes silent
   without closing, `common::live`'s `PgProxy::silence`; `a_walsender_busy_past_the_silence_keeps_its_stream`
   freezes the walsender), `attentive::tests`, `source_health::tests`
   (`a_beat_on_an_open_connection_tells_silent_from_busy`,
@@ -4267,7 +4270,7 @@ Two CI guards in the `designer-frontend` job enforce this and will fail the buil
 | Per-index ingest state an operator reads (slice 7: exemption, holds, walk, working) | engine `libs/2-engine/src/index_states.rs` (`IndexStates`); daemon `status.rs` (`ingest.indexes.<name>`, `index_ingest`), `stall.rs` (`backlog`); CLI `http/mod.rs` (`/indexes/{name}/status`), `telemetry/metrics.rs` (`register_index_gauges`), `telemetry/observer.rs` (`flusso.reader.waits`); alert `FlussoIndexBacklog` in `dev/prometheus/rules/` and `deploy/helm/flusso/templates/prometheusrule.yaml` |
 | Script fields (Rhai): compile, run, strip input-only fields, the `DocumentBuilder` decorator, the sandbox, value conversion, typed dates | `libs/2-script/src/` — `scripts.rs` (`Scripts`: plan + apply), `builder.rs` (`ScriptedBuilder`), `sandbox.rs`, `value.rs`, `dates.rs` + `dates/library.rs` (the date types + their Rhai registration), `view.rs` (a `map` of dates typed for scripts), `input.rs` (JSON typed by the schema); `benches/scripted.rs`; CLI `commands/script.rs` (`flusso script run`), `telemetry/script_log.rs` |
 | Daemon (domain): supervisor, `DaemonControl`, per-sink `Status`, `StatusObserver`, lag poll, the fence | `libs/3-daemon/src/` — `lib.rs` (`Daemon`/`RunningDaemon`/`DaemonOptions`), `supervise.rs` (stage → spawn → restart with backoff; `DaemonControl::reindex`, `detached` for a transport's tests), `backends.rs` (`Backends` trait + `SourceParts`/`SinkParts` seam), `observer.rs`, `status.rs` (incl. `ingest.indexes.<name>`, slice 7), `lag.rs`, `stall.rs` (stall age, WAL behind, `pinned_by`, an index's backlog age), `fence.rs` (`Fence`/`FenceRequest`/`FenceOutcome`/`FenceObserver`) |
-| Silent connections and slow source queries (issue #376) | `libs/2-adapters/source-postgres/src/source_health.rs` (`SourceHealth`: heartbeat, running queries, `CutOnSilence`), `sql_pool.rs` (`SqlPool::run`, bounded connection tests), `sql/` (the tokio-postgres layer: `pool.rs` lend/return tests and the cut, `connection.rs`, `socket.rs` keepalive, `tls.rs`, `statements.rs`, `url.rs`, `error.rs`; live tests in `sql/tests/live.rs`), `cdc/attentive.rs` (silence on the stream), `cdc/capture.rs` (`open_client`); `libs/3-daemon/src/status.rs` (`slow_query`); CLI `telemetry/metrics.rs` (`register_slow_query_gauge`); e2e `apps/cli/tests/silent_source.rs` |
+| Silent connections and slow source queries (issue #376) | `libs/2-adapters/source-postgres/src/source_health.rs` (`SourceHealth`: heartbeat, running queries, `CutOnSilence`), `sql/` (the tokio-postgres layer, every SQL connection of the source: `pool.rs` lend/return tests and the cut, `connection.rs`, `socket.rs` keepalive, `tls.rs`, `statements.rs`, `url.rs`, `error.rs`; live tests in `sql/tests/live.rs`), `cdc/attentive.rs` (silence on the stream), `cdc/capture.rs` (`open_client`); `libs/3-daemon/src/status.rs` (`slow_query`); CLI `telemetry/metrics.rs` (`register_slow_query_gauge`); e2e `apps/cli/tests/silent_source.rs` |
 | Read-after-visible (issue #343): holding a change until its transaction is visible, the stall warning, the synchronous-standby refusal | `libs/2-adapters/source-postgres/src/cdc/stream.rs` (the hold in `pending`, the snapshot read on its own task), `cdc/visibility.rs` (`Snapshot`, `widen`, `poll_delay`, `refuse_standby`, `standby_listing`, `PgVisibility`), `cdc/capture.rs` (`check_server`, `with_read_ahead`, `readable_wait`); `libs/3-daemon/src/status.rs` (`with_source`); CLI `telemetry/metrics.rs` (`register_visibility_wait_gauge`); e2e `libs/2-engine/tests/visibility.rs`; scenario `dev/bench/src/standby.rs` (`sync-standby`) |
 | Read-your-writes (fences), end to end | source: `libs/1-ports/source/src/cdc/capture.rs` (`SourcePosition`, `reached`, `on_advance`), `libs/2-adapters/source-postgres/src/cdc/ack.rs` (`Positions`: stamps + horizon, no map) and `stream.rs` (who moves the horizon); sink: `libs/1-ports/sink/src/sink.rs` (`Visibility`), `libs/2-adapters/sink-opensearch/src/sink_impl.rs` (`settle_visibility`); engine: `libs/2-engine/src/progress.rs` (`Progress`: what each lane landed), `sink_engine/writes.rs` (`write_returned` reports to it), `sink_engine/fences.rs` (the searchable queue); daemon: `libs/3-daemon/src/fence.rs`; CLI: `apps/cli/src/http/mod.rs` (`wait`); client: `sdk/query/src/fence.rs`, `position.rs`; e2e: `libs/3-daemon/tests/fence.rs` |
 | Adapter registry (the one place that names adapters): `type` → config struct, `validate`, descriptions | `libs/3-adapters/src/lib.rs` (`flusso-adapters`); the CLI's flag overrides: `apps/cli/src/overrides.rs`; two sinks on one cluster: `apps/cli/src/clusters.rs` |
@@ -4295,7 +4298,7 @@ Two CI guards in the `designer-frontend` job enforce this and will fail the buil
 | `#[derive(FlussoRoot)]` / `#[derive(FlussoFragment)]` proc-macros | `sdk/query-derive/src/` — `lib.rs` (entry points + `Attrs`), `doc.rs` (field parsing/validation + the recursive handle tree + `embed_checks`), `read_time.rs` (what `context`/`rules`/`computed` generate, and which stored fields get a rule handle), `fragment.rs` (the location-free shape check), `spec.rs` (baking a level into `&[FieldSpec]`), `resolve.rs` (finding `flusso.toml`); the const-check vocabulary is `sdk/query/src/check.rs`. Plus the `flusso-query-derive` memory note |
 | Runnable example (stack, seed, consumer) | `dev/` (`flusso.toml`, `postgres/init/`, `search-api/`) |
 | The query manual's Rust examples (compiled) + the guard that pages include them | `dev/query-manual/` (`flusso.toml` + schemas: the manual's example store; `tests/manual/<page>.rs`; `tests/manual/pages.rs`) |
-| The Postgres image tests and benches start (default tag, `FLUSSO_TEST_PG_TAG`, `Pinned` exceptions, `Container`, `standby`, `route`: a route that goes silent) + its guard | `dev/test-postgres/` (`flusso-test-postgres`, `publish = false`, path-only dev-dependency), `.github/scripts/check-postgres-image.py` + `test_check_postgres_image.py`, `docs/src/contribute/testing.md` ("Which Postgres") |
+| The Postgres image tests and benches start (default tag, `FLUSSO_TEST_PG_TAG`, `Pinned` exceptions, `Container`, `standby`, `route`: a route that goes silent, `sql`: the setup client) + its guard | `dev/test-postgres/` (`flusso-test-postgres`, `publish = false`, path-only dev-dependency), `.github/scripts/check-postgres-image.py` + `test_check_postgres_image.py`, `docs/src/contribute/testing.md` ("Which Postgres") |
 | Benchmarks: scenario harness, in-process + Docker benches, CI gate + history | `dev/bench/` (`flusso-bench`: `src/main.rs` phases, `scenario.rs` mixes, `scale.rs` presets, `startup.rs` time to `live`, `flusso.rs` child process, `scenarios/`), `libs/2-engine/benches/{engine,pipeline}.rs`, `libs/2-adapters/source-postgres/benches/{pgoutput,resolve,postgres,cases,review}.rs` + `tests/record_pgoutput.rs`, `libs/2-adapters/sink-opensearch/benches/{render,opensearch}.rs`, `.github/workflows/bench.yml`, `.github/scripts/bench-*.{py,sh}`, `.github/scripts/review-ab*.{sh,py}` (`just review-ab`, `review-digest`, `review-plans`; the two review modes' harness is `benches/review.rs`, over `cases.rs`'s roots), `docs/src/contribute/benchmarks.md`, ADR 0006 |
 | Releasing: groups, version rules, the "Release a line" and "Cut a release line" buttons, publish on a group tag, the bump PR, nightly/candidates, "latest" | `release-groups.toml`, `.github/scripts/release_groups.py` (+ `release_history.py`, `check-release-trains.py`, `release-bump.py`, `workflow_text.py`, PyYAML, for the guard tests), `.github/workflows/{release-line,cut-line,publish-groups,publish,release-pr,prerelease,docker,docker-image,release}.yml`, `docs/src/contribute/releasing.md`, `RELEASING.md` (one-time setup) |
 | Registry image / containerized demo | `Dockerfile` (`runtime` target, the last stage = config-less registry image; `demo` target = + baked dev lock; `dashboard` target = the dashboard image, distroless, page built in a Node stage; `design` target = the designer image, distroless), `.github/workflows/docker.yml` + `docker-image.yml` (the three images on `flusso-cli-v*`; `prerelease.yml` for nightly/rc), `docker-compose.yml`'s `dashboard` service (profile `dashboard`, `dev/dashboard/dashboard.toml`), `docker-compose.demo.yml` (override adding the `flusso` service, built from the `demo` target), `.dockerignore`; user-facing shipping recipes in `docs/src/deploy/docker.md` |
@@ -4379,13 +4382,17 @@ Two CI guards in the `designer-frontend` job enforce this and will fail the buil
   fails the start). The sink's bulk retry skips a refused certificate (`transport::is_certificate_error`,
   typed: the `rustls::Error` inside nested `io::Error`s, opened with `get_ref`). The
   OTLP exporter builds its own client and reads the OS store.
-- **The source's SQL connections are on two layers while #614 moves them**: the sqlx `SqlPool`
-  (`source-postgres`'s `src/sql_pool.rs`; the capture side) and the `sql` layer (`src/sql/`:
-  tokio-postgres + deadpool; the heartbeat, the walsender check and the document builder, whose
+- **The source's SQL connections are one layer**, `source-postgres`'s `sql` (`src/sql/`:
+  tokio-postgres + deadpool; the heartbeat, the capture's admin, visibility and catalog pools, the
+  walsender check, publication and replica identity management, and the document builder, whose
   parameters are bound by `document/query/params.rs`'s `Param`, each declared as the type
   `query::sql::bound_type` names (an array as `sql::array_of` of it), the type its `$n::<bound>::`
   cast spells). Every query
-  on either is attended (the #376 invariant). The `sql` layer reads the connection URL itself
+  is attended (the #376 invariant). A statement run for a side effect in a transaction goes through
+  `Transaction::batch_execute` (simple protocol; refuses transaction control outside quotes) and
+  ends with `Transaction::settle` (commit on success, else rollback; a connection whose commit or
+  rollback fails is not lent again). Replica identity is set relation by relation: a failure on
+  one (a refusal, a lock timeout, a lost connection) is that table's reason in its warning, and the rest still run. The `sql` layer reads the connection URL itself
   (`ConnectSpec`, never `Config::from_str`, no PG* variable or `~/.pgpass`), opens the socket
   (keepalive, `TCP_USER_TIMEOUT`), does TLS for every `sslmode` (`tls.rs`: ring, Mozilla roots plus
   the URL's CA, the files read again per connection), sets the session on every connection
@@ -4393,13 +4400,10 @@ Two CI guards in the `designer-frontend` job enforce this and will fail the buil
   `26000` outside a transaction) and renders one `SqlError`. tokio-postgres logs bound values at
   `debug`, so both binaries add `source_postgres::QUIET_DRIVER_LOGS` (`tokio_postgres=info`) unless
   `RUST_LOG` names the driver (`names_the_driver`); server notices log under `NOTICE_TARGET` at their
-  severity (guard: `sql::tests::live`'s `notices_keep_their_severity`). sqlx keeps
-  the first TLS setup it reads for a pool's life, so `SqlPool::run`, which every sqlx query goes through,
-  makes a new connection read the certificate files again (guard: the `tls` e2e's
-  `a_rotated_certificate_is_read_by_the_next_connection`); and it refuses to open while `PGHOSTADDR`
-  names another address than the URL's host, which sqlx would prefer and the replication stream
-  doesn't read (guard: the CLI's `host_address` binary). The document builder's constructors refuse it
-  too (`sql_pool::refuse_host_address`) until the capture moves. A `sql::Pool` lend retries opening a
+  severity (guard: `sql::tests::live`'s `notices_keep_their_severity`). A new connection reads the
+  certificate files again (guard: the `tls` e2e's `a_rotated_certificate_is_read_by_the_next_connection`).
+  No PG* variable is read, `PGHOSTADDR` included: the host is the URL's, as the replication stream's.
+  A `sql::Pool` lend retries opening a
   connection the server refuses for a moment (refused socket, `53300`, `57P03`, a session setup cut)
   within its wait, and a connection lent across a silence's cut is discarded without a
   `CancelRequest`.

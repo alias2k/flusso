@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
-use sqlx::PgPool;
+use test_postgres::sql::tokio_postgres::{Client, SimpleQueryMessage};
 use tokio::task::JoinSet;
 
 use crate::probe;
@@ -34,18 +34,63 @@ impl Latencies {
     }
 }
 
-async fn execute(pool: &PgPool, sql: String) -> Result<u64> {
-    let result = sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
-        .execute(pool)
+/// One session per writer, opened before the phase starts.
+#[derive(Debug)]
+pub(crate) struct Writers(Vec<Arc<Client>>);
+
+impl Writers {
+    /// `count` sessions to `url`, each running `setup` first when given.
+    pub(crate) async fn connect(url: &str, count: usize, setup: Option<&str>) -> Result<Self> {
+        let mut sessions = Vec::with_capacity(count);
+        for _ in 0..count.max(1) {
+            let client = test_postgres::sql::connect(url)
+                .await
+                .context("connecting a writer")?;
+            if let Some(setup) = setup {
+                client
+                    .batch_execute(setup)
+                    .await
+                    .with_context(|| format!("setting a writer up: {setup}"))?;
+            }
+            sessions.push(Arc::new(client));
+        }
+        Ok(Self(sessions))
+    }
+
+    fn session(&self, writer: usize) -> Result<Arc<Client>> {
+        self.0
+            .get(writer)
+            .map(Arc::clone)
+            .with_context(|| format!("no session for writer {writer}"))
+    }
+}
+
+/// Run `sql` on the simple protocol, as one or more statements; the rows they
+/// touched.
+async fn execute(client: &Client, sql: String) -> Result<u64> {
+    // A change costs the round trip a sqlx pool's acquire ping did, so the
+    // writers commit at the rate the stored scenario series were measured at.
+    test_postgres::sql::ping(client)
+        .await
+        .context("pinging before a change")?;
+    let messages = client
+        .simple_query(&sql)
         .await
         .context("committing a change")?;
-    Ok(result.rows_affected())
+    let rows = messages
+        .iter()
+        .map(|message| match message {
+            SimpleQueryMessage::CommandComplete(rows) => *rows,
+            _ => 0,
+        })
+        .sum();
+    Ok(rows)
 }
 
 /// Commit changes at `probe_rate_per_s` until `probes` of them were root-row
 /// updates timed to visibility.
 pub(crate) async fn probed_trickle(
-    pool: &PgPool,
+    writers: &Writers,
     scenario: &Scenario,
     scale: &Scale,
     ids: &IdCounters,
@@ -53,6 +98,7 @@ pub(crate) async fn probed_trickle(
     seed: u64,
     probe_cap: Duration,
 ) -> Result<Latencies> {
+    let session = writers.session(0)?;
     let client = reqwest::Client::new();
     let mut rng = StdRng::seed_from_u64(seed);
     let mut tasks: JoinSet<Result<Duration>> = JoinSet::new();
@@ -63,7 +109,7 @@ pub(crate) async fn probed_trickle(
     while issued < scale.probes {
         ticker.tick().await;
         let change = scenario.change(&mut rng, scale, ids);
-        execute(pool, change.sql).await?;
+        execute(&session, change.sql).await?;
         let committed = Instant::now();
         changes += 1;
         if let Some(probe) = change.probe {
@@ -95,7 +141,7 @@ pub(crate) struct Burst {
 /// `scale.writers` sessions commit `scale.burst` changes between them as fast
 /// as Postgres accepts.
 pub(crate) async fn burst(
-    pool: &PgPool,
+    sessions: &Writers,
     scenario: Arc<Scenario>,
     scale: Arc<Scale>,
     ids: Arc<IdCounters>,
@@ -109,7 +155,7 @@ pub(crate) async fn burst(
     let started = Instant::now();
     let mut tasks: JoinSet<Result<u64>> = JoinSet::new();
     for w in 0..writers {
-        let pool = pool.clone();
+        let session = sessions.session(usize::try_from(w)?)?;
         let scenario = Arc::clone(&scenario);
         let scale = Arc::clone(&scale);
         let ids = Arc::clone(&ids);
@@ -118,7 +164,7 @@ pub(crate) async fn burst(
             let mut rows = 0u64;
             for _ in 0..per_writer {
                 let change = scenario.change(&mut rng, &scale, &ids);
-                rows += execute(&pool, change.sql).await?;
+                rows += execute(&session, change.sql).await?;
             }
             Ok(rows)
         });

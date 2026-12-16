@@ -33,7 +33,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
-use sqlx::postgres::PgPoolOptions;
+use test_postgres::sql::tokio_postgres::Client;
+use test_postgres::sql::tokio_postgres::error::SqlState;
 
 use crate::flusso::Flusso;
 use crate::scenario::Scenario;
@@ -86,15 +87,12 @@ pub(crate) async fn run(
         bail!("--startup and --runs take at least 1");
     }
     let services = services::start().await?;
-    let pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&services.pg_url)
+    let admin = test_postgres::sql::connect(&services.pg_url)
         .await
         .context("connecting to Postgres")?;
     // An earlier `--startup` run against the same store left the tables.
-    if let Err(error) = sqlx::raw_sql(scenario.schema_sql()).execute(&pool).await {
-        let existing =
-            matches!(&error, sqlx::Error::Database(db) if db.code().as_deref() == Some("42P07"));
+    if let Err(error) = admin.batch_execute(scenario.schema_sql()).await {
+        let existing = error.code() == Some(&SqlState::DUPLICATE_TABLE);
         if !existing {
             return Err(error).context("creating the scenario's tables");
         }
@@ -108,7 +106,7 @@ pub(crate) async fn run(
 
     let mut starts = Vec::new();
     for round in 1..=runs {
-        reset(&pool, &client, &services.os_url).await?;
+        reset(&admin, &client, &services.os_url).await?;
         for kind in ["fresh", "restart"] {
             let load_average = load_average();
             let (seconds, steps) = time_to_live(bin, &config, workdir.path(), &services).await?;
@@ -199,14 +197,14 @@ async fn time_to_live(
 }
 
 /// No index, slot or publication: what a first start on a fresh cluster finds.
-async fn reset(pool: &sqlx::PgPool, client: &reqwest::Client, os_url: &str) -> Result<()> {
-    sqlx::raw_sql(
-        "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots \
-         WHERE slot_name = 'flusso'; DROP PUBLICATION IF EXISTS flusso",
-    )
-    .execute(pool)
-    .await
-    .context("dropping the slot and the publication")?;
+async fn reset(admin: &Client, client: &reqwest::Client, os_url: &str) -> Result<()> {
+    admin
+        .batch_execute(
+            "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots \
+             WHERE slot_name = 'flusso'; DROP PUBLICATION IF EXISTS flusso",
+        )
+        .await
+        .context("dropping the slot and the publication")?;
     let rows: serde_json::Value = client
         .get(format!("{os_url}/_cat/indices?format=json&h=index"))
         .send()

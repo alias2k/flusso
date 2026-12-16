@@ -4,8 +4,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::source_health::{Purpose, SourceHealth};
-use crate::sql::{self, PoolOptions, Session};
-use crate::sql_pool::SqlPool;
+use crate::sql::{self, Pool, PoolOptions, Session, SqlError, Type};
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use pgwire_replication::{Lsn, ReplicationClient, ReplicationConfig};
@@ -16,8 +15,9 @@ use source::{
     CaptureProvisioning, CoverageReport, PreImageColumns, PreImageReport, QualifiedTable, Result,
     SourceError,
 };
-use sqlx::Row;
 use tokio::sync::OnceCell;
+use tokio_postgres::Row;
+use tokio_postgres::types::FromSql;
 
 use super::ack::{Listeners, Positions};
 use super::attentive::{Attentive, SILENT_AFTER, SlotWalsender, ping_setting};
@@ -91,11 +91,12 @@ pub struct WalChangeCapture {
     /// Ordinary SQL connection URL, for the admin pool and the visibility
     /// reads.
     connection_url: String,
-    /// A small, lazily-opened SQL pool shared by the slot check and the
-    /// out-of-band [`lag`](Self::lag) polling, so periodic status probes reuse
-    /// connections instead of opening and tearing one down each time. Shared
-    /// across clones (an `Arc`), opened on first use.
-    admin_pool: Arc<OnceCell<SqlPool>>,
+    /// A small SQL pool shared by the slot, the publication, the replica
+    /// identities, the catalog lookups, the server check, the walsender check
+    /// and the out-of-band [`lag`](Self::lag) polling, so periodic probes
+    /// reuse connections instead of opening and tearing one down each time.
+    /// Shared across clones (an `Arc`), opened on first use.
+    admin_pool: Arc<OnceCell<Pool>>,
     /// Every table the enabled indexes read — the set the publication must
     /// cover. Empty unless set via [`with_publication_management`](Self::with_publication_management).
     required_tables: BTreeSet<QualifiedTable>,
@@ -128,10 +129,7 @@ pub struct WalChangeCapture {
     hold_clock: HoldClock,
     /// The snapshot reads' own connection, opened on first use: a read never
     /// queues behind a catalog lookup or a lag probe on the admin pool.
-    visibility_pool: Arc<OnceCell<SqlPool>>,
-    /// The walsender check's own connection, opened only once a stream has
-    /// been quiet long enough to be asked about.
-    walsender_pool: Arc<OnceCell<sql::Pool>>,
+    visibility_pool: Arc<OnceCell<Pool>>,
     /// The document builder's column types, dropped per table as each
     /// stream reads its `Relation`; set via
     /// [`with_column_types`](Self::with_column_types).
@@ -216,7 +214,6 @@ impl WalChangeCapture {
             read_ahead: READ_AHEAD,
             hold_clock: HoldClock::default(),
             visibility_pool: Arc::new(OnceCell::new()),
-            walsender_pool: Arc::new(OnceCell::new()),
             column_types: None,
             health: SourceHealth::default(),
             reported: ReportedGaps::default(),
@@ -247,17 +244,19 @@ impl WalChangeCapture {
     /// become visible). Run before anything writes, and again by every
     /// [`live`](ChangeCapture::live).
     pub async fn check_server(&self) -> Result<()> {
-        let (in_recovery, names): (bool, String) = self
+        let failed = |e: SqlError| SourceError::Query(format!("checking the source server: {e}"));
+        let row = self
             .admin_pool()
             .await?
-            .run(Purpose::Other("checking the source server"), |pool| {
-                sqlx::query_as(
-                    "SELECT pg_is_in_recovery(), current_setting('synchronous_standby_names')",
-                )
-                .fetch_one(pool)
-            })
+            .query_one(
+                Purpose::Other("checking the source server"),
+                "SELECT pg_is_in_recovery(), current_setting('synchronous_standby_names')",
+                &[],
+            )
             .await
-            .map_err(|e| SourceError::Query(format!("checking the source server: {e}")))?;
+            .map_err(failed)?;
+        let in_recovery: bool = sql::get(&row, 0).map_err(failed)?;
+        let names: String = sql::get(&row, 1).map_err(failed)?;
         self.judge_server(in_recovery, &names)
     }
 
@@ -330,11 +329,11 @@ impl WalChangeCapture {
                  connection that died without closing: {e}"
             ))
         })?;
-        let walsender = SlotWalsender {
-            pool: self.walsender_pool().await?.clone(),
-            slot: self.config.slot.clone(),
-            pid: self.check_replication_session(&mut client).await?,
-        };
+        let walsender = SlotWalsender::new(
+            self.admin_pool().await?,
+            self.config.slot.clone(),
+            self.check_replication_session(&mut client).await?,
+        );
         client
             .start()
             .await
@@ -415,25 +414,12 @@ impl WalChangeCapture {
 
     /// The snapshot reads' own pool of one connection, its acquire bounded by
     /// the read timeout.
-    async fn visibility_pool(&self) -> Result<&SqlPool> {
+    async fn visibility_pool(&self) -> Result<&Pool> {
         self.visibility_pool
             .get_or_try_init(|| async {
-                let options = sqlx::postgres::PgPoolOptions::new()
-                    .max_connections(1)
-                    .acquire_timeout(stream::READ_TIMEOUT);
-                SqlPool::connect_lazy(&self.connection_url, options, self.health.clone())
-            })
-            .await
-    }
-
-    /// The walsender check's pool of one connection, which opens it on the
-    /// first check.
-    async fn walsender_pool(&self) -> Result<&sql::Pool> {
-        self.walsender_pool
-            .get_or_try_init(|| async {
-                sql::Pool::connect_lazy(
+                Pool::connect_lazy(
                     &self.connection_url,
-                    PoolOptions::new(1, Session::Bare),
+                    PoolOptions::new(1, Session::Plain).wait(stream::READ_TIMEOUT),
                     self.health.clone(),
                 )
             })
@@ -441,13 +427,17 @@ impl WalChangeCapture {
     }
 
     /// The shared admin pool, opened on first call and reused thereafter. Kept
-    /// deliberately small — it serves only the slot check, lag probes, and
-    /// catalog introspection, not the change or snapshot paths.
-    pub(super) async fn admin_pool(&self) -> Result<&SqlPool> {
+    /// deliberately small — it serves the slot, provisioning, catalog lookups,
+    /// lag probes and the walsender check, not the change or snapshot paths.
+    pub(super) async fn admin_pool(&self) -> Result<&Pool> {
         self.admin_pool
             .get_or_try_init(|| async {
-                let options = sqlx::postgres::PgPoolOptions::new().max_connections(2);
-                SqlPool::connect(&self.connection_url, options, self.health.clone()).await
+                Pool::connect(
+                    &self.connection_url,
+                    PoolOptions::new(2, Session::Plain),
+                    self.health.clone(),
+                )
+                .await
             })
             .await
     }
@@ -458,19 +448,18 @@ impl WalChangeCapture {
     async fn slot_continuity(&self) -> Result<Continuity> {
         let pool = self.admin_pool().await?;
         let row = pool
-            .run(READING_THE_SLOT, |pool| {
-                sqlx::query("SELECT plugin FROM pg_replication_slots WHERE slot_name = $1")
-                    .bind(&self.config.slot)
-                    .fetch_optional(pool)
-            })
+            .query_first(
+                READING_THE_SLOT,
+                "SELECT plugin FROM pg_replication_slots WHERE slot_name = $1",
+                &[(&self.config.slot, Type::TEXT)],
+            )
             .await
             .map_err(|e| SourceError::Query(e.to_string()))?;
         let Some(row) = row else {
             return Ok(Continuity::Fresh);
         };
-        let plugin: String = row
-            .try_get("plugin")
-            .map_err(|e| SourceError::Query(e.to_string()))?;
+        let plugin: String =
+            sql::get(&row, "plugin").map_err(|e| SourceError::Query(e.to_string()))?;
         if plugin != "pgoutput" {
             return Err(SourceError::Connection(format!(
                 "replication slot '{}' exists but uses plugin '{}', expected 'pgoutput'",
@@ -487,29 +476,27 @@ impl WalChangeCapture {
     async fn ensure_slot_free(&self) -> Result<()> {
         let pool = self.admin_pool().await?;
         let row = pool
-            .run(READING_THE_SLOT, |pool| {
-                sqlx::query(
-                    "SELECT s.active_pid, a.application_name, host(a.client_addr) AS client_addr, \
+            .query_first(
+                READING_THE_SLOT,
+                "SELECT s.active_pid, a.application_name, host(a.client_addr) AS client_addr, \
                     a.client_port, \
                     to_char(a.backend_start AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') \
                         AS backend_start \
              FROM pg_replication_slots s \
              LEFT JOIN pg_stat_activity a ON a.pid = s.active_pid \
              WHERE s.slot_name = $1 AND s.active",
-                )
-                .bind(&self.config.slot)
-                .fetch_optional(pool)
-            })
+                &[(&self.config.slot, Type::TEXT)],
+            )
             .await;
         let Ok(Some(row)) = row else {
             return Ok(());
         };
         let holder = SlotHolder {
-            backend_pid: row.try_get("active_pid").ok(),
-            application_name: row.try_get("application_name").ok(),
-            client_addr: row.try_get("client_addr").ok(),
-            client_port: row.try_get("client_port").ok(),
-            since: row.try_get("backend_start").ok(),
+            backend_pid: holder_field(&row, "active_pid"),
+            application_name: holder_field(&row, "application_name"),
+            client_addr: holder_field(&row, "client_addr"),
+            client_port: holder_field(&row, "client_port"),
+            since: holder_field(&row, "backend_start"),
         };
         Err(SourceError::Connection(holder.refusal(&self.config.slot)))
     }
@@ -527,20 +514,18 @@ impl WalChangeCapture {
         let confirmed = async {
             let pool = self.admin_pool().await?;
             let row = pool
-                .run(READING_THE_SLOT, |pool| {
-                    sqlx::query(
-                        "SELECT confirmed_flush_lsn::text AS lsn FROM pg_replication_slots \
+                .query_first(
+                    READING_THE_SLOT,
+                    "SELECT confirmed_flush_lsn::text AS lsn FROM pg_replication_slots \
                  WHERE slot_name = $1",
-                    )
-                    .bind(&self.config.slot)
-                    .fetch_optional(pool)
-                })
+                    &[(&self.config.slot, Type::TEXT)],
+                )
                 .await
                 .map_err(|e| SourceError::Query(e.to_string()))?;
             let text: Option<String> = match row {
-                Some(row) => row
-                    .try_get("lsn")
-                    .map_err(|e| SourceError::Query(e.to_string()))?,
+                Some(row) => {
+                    sql::get(&row, "lsn").map_err(|e| SourceError::Query(e.to_string()))?
+                }
                 None => None,
             };
             Ok::<_, SourceError>(text.and_then(|text| Lsn::parse(&text).ok()))
@@ -571,11 +556,11 @@ impl WalChangeCapture {
             return Ok(());
         }
         let pool = self.admin_pool().await?;
-        pool.run(Purpose::Other("creating the replication slot"), |pool| {
-            sqlx::query("SELECT pg_create_logical_replication_slot($1, 'pgoutput')")
-                .bind(&self.config.slot)
-                .execute(pool)
-        })
+        pool.execute(
+            Purpose::Other("creating the replication slot"),
+            "SELECT pg_create_logical_replication_slot($1, 'pgoutput')",
+            &[(&self.config.slot, Type::TEXT)],
+        )
         .await
         .map_err(|e| {
             SourceError::Connection(format!(
@@ -739,22 +724,19 @@ impl ChangeCapture for WalChangeCapture {
         // decodes as an integer. A slot whose consumer is fully caught up reads
         // zero; a never-connected slot has no row, hence `Option`.
         let row = pool
-            .run(Purpose::Other("measuring the replication lag"), |pool| {
-                sqlx::query(
-                    "SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)::bigint \
+            .query_first(
+                Purpose::Other("measuring the replication lag"),
+                "SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)::bigint \
                      AS lag FROM pg_replication_slots WHERE slot_name = $1",
-                )
-                .bind(&self.config.slot)
-                .fetch_optional(pool)
-            })
+                &[(&self.config.slot, Type::TEXT)],
+            )
             .await
             .map_err(|e| SourceError::Query(e.to_string()))?;
 
         let lag = match row {
             Some(row) => {
-                let bytes: i64 = row
-                    .try_get("lag")
-                    .map_err(|e| SourceError::Query(e.to_string()))?;
+                let bytes: i64 =
+                    sql::get(&row, "lag").map_err(|e| SourceError::Query(e.to_string()))?;
                 // A negative diff (slot momentarily ahead of the read LSN) clamps
                 // to zero — there is no meaningful "negative lag".
                 Some(bytes.max(0) as u64)
@@ -941,6 +923,18 @@ impl CaptureProvisioning for WalChangeCapture {
             );
         }
         Ok(report)
+    }
+}
+
+/// Column `column` of the slot holder's row; `None` for a `NULL`, and for a
+/// value that cannot be read as `T`, which is logged.
+fn holder_field<'r, T: FromSql<'r>>(row: &'r Row, column: &str) -> Option<T> {
+    match sql::get::<Option<T>>(row, column) {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::warn!(column, %error, "could not read a column of the slot's holder");
+            None
+        }
     }
 }
 

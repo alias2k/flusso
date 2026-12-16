@@ -1,7 +1,8 @@
 //! Postgres and OpenSearch for a run: containers by default, or an existing
 //! pair through `BENCH_PG_URL` / `BENCH_OS_URL` (the Postgres must have
-//! `wal_level = logical` and both must be empty — the harness creates the
-//! scenario's tables and flusso creates its indexes).
+//! `wal_level = logical` and accept plain-text connections, which the
+//! harness's own sessions open, and both must be empty — the harness creates
+//! the scenario's tables and flusso creates its indexes).
 
 use std::time::Duration;
 

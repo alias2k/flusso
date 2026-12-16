@@ -660,6 +660,16 @@ async fn every_table_an_index_reads_is_set_to_full() {
         .await
         .unwrap();
     cap.ensure_pre_image(&required, true).await.unwrap();
+    let rolled_back: Vec<i32> = sqlx::query_scalar(
+        "SELECT pid FROM pg_stat_activity \
+         WHERE query = 'ROLLBACK' AND state = 'idle' AND pid <> pg_backend_pid()",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let [rolled_back] = rolled_back[..] else {
+        panic!("one connection rolled the timed-out table back: {rolled_back:?}");
+    };
     assert_eq!(
         identities(&pool).await,
         pairs(&[("orders", "f"), ("teams", "f"), ("users", "d")])
@@ -673,6 +683,21 @@ async fn every_table_an_index_reads_is_set_to_full() {
         pairs(&[("orders", "f"), ("teams", "f"), ("users", "f")])
     );
     assert!(cap.inspect_pre_image(&required).await.unwrap().complete());
+    // A discarded connection's backend exits within moments; a kept one stays.
+    let watched_until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    while std::time::Instant::now() < watched_until {
+        let connected: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1)")
+                .bind(rolled_back)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(
+            connected,
+            "the connection that rolled back is kept, not discarded"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
 }
 
 /// `relreplident` of the relation named `name`.

@@ -41,15 +41,7 @@ Whichever shape is written, the override variable `SOURCE_POSTGRES_CONNECTION_UR
 
 ### PGHOSTADDR
 
-flusso refuses to connect while `PGHOSTADDR` is set to an IP address other than the URL's host: `run` doesn't start, and `check` fails (`check --offline`, which doesn't connect, still works).
-
-```text
-PGHOSTADDR is set to 10.0.0.2: SQL queries would go there, while the replication stream goes to the connection URL's host, db.internal. Unset PGHOSTADDR, or use the address as the connection URL's host
-```
-
-- **Why.** The SQL connections follow the variable over the URL, and the replication stream doesn't read it. flusso could then follow the changes of one server and build documents from another.
-- **A host name always differs.** `db.internal` is refused even when it resolves to that address. Write the address as the URL's host, or unset the variable.
-- **No effect** when the variable is empty or isn't an IP address, or when the URL names a Unix socket.
+flusso reads no libpq variable on its own, `PGHOSTADDR` included, and no `~/.pgpass`: every connection, SQL and replication alike, goes to the connection URL's host. To connect to an address, write it as the URL's host.
 
 ## TLS
 
@@ -75,8 +67,7 @@ TLS settings come from two surfaces, merged: the URL's libpq parameters (`sslmod
 flusso connects through PgBouncer in session and in transaction mode alike, the replication connection included, once PgBouncer is set up for it:
 
 - **PgBouncer 1.23 or newer.** Older versions refuse the replication connection. flusso then logs `unsupported startup parameter: replication` on each retry and indexes nothing.
-- **`ignore_startup_parameters = extra_float_digits`.** flusso's SQL connections send that startup parameter and stock PgBouncer refuses it: `unsupported startup parameter: extra_float_digits`. Many PgBouncer images already set it.
-- **`max_prepared_statements` above `0` in transaction mode.** flusso uses prepared statements. With `0` the start fails with `prepared statement "sqlx_s_1" already exists`.
+- **`max_prepared_statements` above `0` in transaction mode.** flusso uses prepared statements. With `0` the start fails with an error naming a prepared statement.
 
 No key depends on a setting a pooled connection could drop. Nor does a `bytea` column a document reads as a value: queries render it in a form no session setting changes. That covers any field type, a domain over `bytea`, [`array: true`](field-types.md#array) over `bytea[]`, over an array of such a domain or over a domain of either, joins, and `ids`, `min` and `max` aggregates.
 
@@ -90,16 +81,15 @@ The connections that build documents and read the backfill also set `jit = off`;
 
 ## Connections flusso holds
 
-Room to leave in the server's `max_connections`, the role's `CONNECTION LIMIT` and a pooler's pool. The default [`builds`](config-toml.md#concurrency) of 4 comes to at most 11 SQL connections beside the replication stream.
+Room to leave in the server's `max_connections`, the role's `CONNECTION LIMIT` and a pooler's pool. The default [`builds`](config-toml.md#concurrency) of 4 comes to at most 10 SQL connections beside the replication stream.
 
 | For | Connections |
 | --- | --- |
 | Building documents and reading a backfill's keys | up to `[concurrency] builds` + 1 |
 | Finding the documents a change reaches | 1 |
-| The slot, the publication and the slot lag | up to 2 |
+| The slot, the publication, catalog lookups, the slot lag and the question whether Postgres still serves a [quiet replication stream](#silent-connections-and-slow-queries) | up to 2 |
 | Checking that a commit [is visible](#behind-a-synchronous-standby) | 1 |
 | The [heartbeat](#silent-connections-and-slow-queries) | 1, and a second for up to 10 s while the first doesn't answer |
-| Asking whether Postgres still serves a [quiet replication stream](#silent-connections-and-slow-queries) | 1, opened when the stream says nothing for 30 s, closed after 10 minutes unused |
 | The replication stream | 1, counted in `max_wal_senders`, not in `max_connections` |
 
 ## Silent connections and slow queries
@@ -118,7 +108,7 @@ These limits are fixed; no option changes them. Nothing is lost either way: a ch
 
 - **`wal_sender_timeout` is 30 s on flusso's replication session**, whatever the server or the role sets. It makes Postgres ping a quiet stream, and it ends the walsender of a flusso that vanished without closing its connection, so the slot is free again within 30 s.
 - **A busy server isn't a silent one.** When a fresh connection's query gets no answer either, or the connection is turned away (`too many clients`), the server, or the pooler in front of it, has no capacity left. flusso logs `the source is reachable and answers no query: …` and cuts nothing.
-- **A refused question isn't silence either.** When the server turns away the check on a quiet replication stream (`too many clients`, a pooler with no free slot), flusso logs `could not ask the source whether the replication stream is alive; asking again` once a minute and asks again every 5 s. The stream is never ended for it.
+- **A refused question isn't silence either.** The check on a quiet replication stream borrows one of the two connections flusso keeps for the slot, the publication and the slot lag. When the server turns it away (`too many clients`, a pooler with no free slot), or neither connection is free within 7 s, flusso logs `could not ask the source whether the replication stream is alive; asking again` once a minute and asks again every 5 s. The stream is never ended for it.
 - **A stream at work isn't a silent one.** Postgres can decode a large transaction for minutes and send nothing, such as one that rewrote a table. flusso asks it every 5 s whether it still serves the stream, and waits as long as it does.
 - **One connection dying alone reads as a slow query.** When a single SQL connection dies in the middle of a query while the others answer, the heartbeat answers too, so the query is reported as slow and waits until the operating system gives up on the connection: about two hours with Linux's defaults ([#609](https://github.com/alias2k/flusso/issues/609)). [How to tell, and what to do](../operate/watch-it-run.md#postgres-isnt-running-the-query).
 

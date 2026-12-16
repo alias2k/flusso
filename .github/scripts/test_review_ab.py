@@ -491,6 +491,7 @@ exec "$@"
 """
 
 WITH_URL = "// reads REVIEW_AB_PG_URL\n"
+SETUP_CLIENT = "dev/test-postgres/src/sql.rs"
 
 
 class Script(unittest.TestCase):
@@ -531,6 +532,7 @@ class Script(unittest.TestCase):
             "libs/2-adapters/source-postgres/Cargo.toml": "[package]\n",
             "libs/2-adapters/source-postgres/benches/postgres.rs": WITH_URL,
             "libs/2-engine/benches/pipeline.rs": WITH_URL,
+            SETUP_CLIENT: "",
         })
         self.without_cases = self.commit("base without cases")
         self.write_files({"libs/2-adapters/source-postgres/benches/cases.rs": WITH_URL})
@@ -731,6 +733,49 @@ class Script(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn("predates", result.stderr)
         self.assertEqual(self.log_lines("run "), [])
+
+    def test_a_base_without_the_benches_setup_client_gets_the_heads_laid_over_it(self) -> None:
+        self.write_files({
+            "Cargo.toml": '[workspace.dependencies]\ntokio = { version = "1.*", default-features = false }\n',
+            "dev/test-postgres/Cargo.toml": "[package]\nname = \"tp\"\n\n[dependencies]\n",
+            "dev/test-postgres/src/lib.rs": "pub mod standby;\n",
+        })
+        self.git("rm", "-q", SETUP_CLIENT)
+        older = self.commit("a base older than the setup client")
+        self.write_files({
+            "Cargo.toml": (
+                "[workspace.dependencies]\n"
+                'tokio = { version = "1.*", default-features = false }\n'
+                'tokio-postgres = { version = "0.7.19", default-features = false }\n'
+            ),
+            "dev/test-postgres/Cargo.toml": (
+                '[package]\nname = "tp"\n\n[dependencies]\n'
+                'tokio-postgres.workspace = true\ntokio = { workspace = true, features = ["net"] }\n'
+            ),
+            "dev/test-postgres/src/lib.rs": "pub mod sql;\npub mod standby;\n",
+        })
+
+        for client in ("// the head's setup client\n", "// the head's setup client, edited\n"):
+            self.write_files({SETUP_CLIENT: client})
+            self.commit("head")
+            result = self.review(older, "--bench", "cases")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("warm base build is stale", result.stdout)
+            tree = self.home / "tree"
+            self.assertEqual((tree / SETUP_CLIENT).read_text(), client)
+            self.assertEqual((tree / "dev/test-postgres/src/lib.rs").read_text(), "pub mod standby;\n\npub mod sql;\n")
+            self.assertEqual(
+                (tree / "dev/test-postgres/Cargo.toml").read_text(),
+                '[package]\nname = "tp"\n\n[dependencies]\n\n'
+                '[dependencies.tokio-postgres]\nversion = "0.7.19"\ndefault-features = false\n\n'
+                '[dependencies.tokio]\nworkspace = true\nfeatures = ["net"]\n',
+            )
+
+        result = self.review(older, "--bench", "cases", "--own-benches")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        tree = self.home / "tree"
+        self.assertFalse((tree / SETUP_CLIENT).exists())
+        self.assertEqual((tree / "dev/test-postgres/src/lib.rs").read_text(), "pub mod standby;\n")
 
     def owner(self) -> str:
         ns = os.readlink("/proc/self/ns/pid")
