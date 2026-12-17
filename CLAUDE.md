@@ -346,7 +346,20 @@ Postgres wrote: a mapped number field is an item-level rejection `on_error` deci
   resolved value is compared as the join compares its column** (`resolve.rs`'s `cast_types`): every
   reverse query casts a bound value to the type of the column it was read from (the hop's origin: a
   `belongs_to` target key, a junction's far key, the previous hop's link), so a `char(5)` link against
-  a `text` key resolves what the build joins. Guards: `wal`'s
+  a `text` key resolves what the build joins. **A hop looks all its keys up in one request**
+  (issue #623, `resolve.rs`'s `look_up`): past a reversed `belongs_to` or `many_to_many` a change fans
+  out, and a hop's keys go as `column = ANY(…)` (`query::reverse_many_query`) per `LOOKUP_KEYS`
+  (1,024), grouped by bound kind as `KeyForm`'s `key_arrays` groups them (a key carried as text in
+  its own group, each element cast to the type its single lookup casts to, so the rows found are the
+  same); one array parameter per kind, or on a partitioned table (`ColumnMeta.in_partitioned_table`)
+  padded placeholders, which Postgres prunes by. A hop of one key (the first hop always, where the
+  pre-image's old parent is added) sends the single-key `reverse_query` as before. Plans checked on
+  Postgres 16 under `auto` and `force_generic_plan`: the array keeps the column's index scan from 1 to
+  1,000 keys (Postgres takes it for 10 elements). The #617 memo keys on the batched request. Guards:
+  `integration`'s `a_hop_fanned_out_by_a_belongs_to_looks_its_keys_up_together` (plain and
+  partitioned, `pg_stat_statements`), `a_hop_over_keys_of_several_kinds_finds_what_each_alone_finds`,
+  `wal`'s `a_change_fanned_out_by_a_belongs_to_looks_each_hop_up_once`, `query::tests`'
+  `a_reverse_lookup_*`. Guards of the casts: `wal`'s
   `every_relation_position_keyed_by_*` (root, `has_many` + `on`, `belongs_to`, `many_to_many`,
   `via`, pre-image, backfill, ids equal to the backfill's; also under non-ISO `DateStyle`s,
   `bytea_output = escape`, `extra_float_digits = 0`, `±infinity`, BC and numeric `NaN` keys) and
