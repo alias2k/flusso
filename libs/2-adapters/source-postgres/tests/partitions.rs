@@ -835,6 +835,82 @@ async fn a_batch_is_pruned_to_its_keys_partitions_under_a_generic_plan() {
     }
 }
 
+/// Ids keyed by several columns over a root partitioned on one of them, in
+/// batches of 16 and more, run only plans that prune to the partitions their
+/// keys name under a generic plan: never one scanning every partition.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn ids_of_several_columns_on_a_partitioned_root_are_pruned_under_a_generic_plan() {
+    let container = test_postgres::image().start().await.unwrap();
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
+    for statement in [
+        "CREATE TABLE tenanted (tenant int, id int, name text, PRIMARY KEY (tenant, id)) \
+         PARTITION BY HASH (tenant)",
+        "DO $$ BEGIN FOR i IN 0..63 LOOP EXECUTE format('CREATE TABLE tenanted_%s PARTITION OF \
+         tenanted FOR VALUES WITH (MODULUS 64, REMAINDER %s)', i, i); END LOOP; END $$",
+        "INSERT INTO tenanted SELECT g % 500, g, 'n' || g FROM generate_series(0, 49999) g",
+        "ANALYZE",
+        "ALTER DATABASE postgres SET plan_cache_mode = force_generic_plan",
+        "ALTER DATABASE postgres SET session_preload_libraries = 'auto_explain'",
+        "ALTER DATABASE postgres SET auto_explain.log_min_duration = 0",
+        "ALTER DATABASE postgres SET auto_explain.log_analyze = on",
+        "ALTER DATABASE postgres SET auto_explain.log_format = 'json'",
+    ] {
+        sql::query(statement).execute(&pool).await.unwrap();
+    }
+    let schema = IndexSchema::try_from(
+        SchemaYaml::try_parse(
+            "version: 1\ntable: tenanted\nprimary_key: id\nfields:\n  - keyword: name\n    required: false\n",
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let index = index_name("tenanted");
+    let spec = SourceSpec::new(BTreeMap::from([(index.clone(), schema)]));
+    let builder = PgDocumentBuilder::connect(&url, Arc::new(spec))
+        .await
+        .unwrap();
+    let mut documents = 0;
+    for count in [16, 40] {
+        let ids: Vec<DocumentId> = (0..count)
+            .map(|g| DocumentId {
+                index: index.clone(),
+                key: RowKey(vec![
+                    (column("tenant"), GenericValue::Int(g % 500)),
+                    (column("id"), GenericValue::Int(g)),
+                ]),
+            })
+            .collect();
+        let built = builder.build_many(&ids).await.unwrap();
+        assert_eq!(built.len(), ids.len());
+        documents += ids.len();
+    }
+
+    let plans = logged_plans(&container, documents, |text| {
+        text.contains("tenanted") && text.contains("json_build_object")
+    })
+    .await;
+    assert!(!plans.is_empty(), "no document plan logged");
+    fn removed(plan: &serde_json::Value) -> i64 {
+        plan["Subplans Removed"].as_i64().unwrap_or(0)
+            + plan["Plans"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(removed)
+                .sum::<i64>()
+    }
+    for plan in &plans {
+        assert!(
+            removed(&plan["Plan"]) > 0,
+            "no partition pruned: {:#}",
+            plan["Plan"]
+        );
+    }
+}
+
 /// The executed plans `auto_explain` wrote to the server's log for statements
 /// whose text `matches`, read until `expected` are there: the server writes an
 /// entry after the statement's result has reached the client.

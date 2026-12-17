@@ -989,9 +989,10 @@ async fn document_statements(
 }
 
 /// Ids keyed by several columns are batched: a statement per chunk of 512 on
-/// a table keyed by `(a, b)` and on one with no primary key, keyed by its
-/// whole row. On a partitioned root a batch under sixteen ids builds each
-/// alone, a larger one in one statement.
+/// a table keyed by `(a, b)` and on ones with no primary key, keyed by their
+/// whole row (of `int4` columns, and of `numeric`, `uuid` and `timestamptz`
+/// ones). On a partitioned root every id builds alone: a batch there can't
+/// be pruned to the partitions its keys name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires docker"]
 async fn a_batch_of_ids_keyed_by_several_columns_takes_a_statement_per_chunk() {
@@ -1018,6 +1019,9 @@ async fn a_batch_of_ids_keyed_by_several_columns_takes_a_statement_per_chunk() {
         "INSERT INTO bulk_c SELECT g, g % 7, 'n' || g FROM generate_series(1, 1000) g",
         "INSERT INTO bulk_l SELECT g, g % 7, 'n' || g FROM generate_series(1, 1000) g",
         "INSERT INTO bulk_p SELECT g, g % 7, 'n' || g FROM generate_series(1, 100) g",
+        "CREATE TABLE bulk_t (a numeric, b uuid, c timestamptz, name text)",
+        "INSERT INTO bulk_t SELECT g, ('00000000-0000-0000-0000-' || lpad(to_hex(g), 12, '0'))::uuid, \
+         to_timestamp(g), 'n' || g FROM generate_series(1, 1000) g",
     ] {
         execute(&pool, statement).await.unwrap();
     }
@@ -1031,6 +1035,10 @@ async fn a_batch_of_ids_keyed_by_several_columns_takes_a_statement_per_chunk() {
         table("bulk_c", false),
         table("bulk_l", true),
         table("bulk_p", false),
+        SeveralTable {
+            key_type: "numeric",
+            ..table("bulk_t", true)
+        },
     ];
     let schemas = tables
         .iter()
@@ -1062,7 +1070,7 @@ async fn a_batch_of_ids_keyed_by_several_columns_takes_a_statement_per_chunk() {
             "1,000 ids keyed by the whole row",
         ),
         (&tables[2], 10, false, 10, "10 ids on a partitioned root"),
-        (&tables[2], 100, false, 1, "100 ids on a partitioned root"),
+        (&tables[2], 100, false, 100, "100 ids on a partitioned root"),
     ];
     for (table, rows, whole_row, statements, case) in cases {
         let ids = ids(table, rows, whole_row);
@@ -1071,4 +1079,106 @@ async fn a_batch_of_ids_keyed_by_several_columns_takes_a_statement_per_chunk() {
 
         assert_eq!(ran, statements, "{case}");
     }
+
+    let index = several_index(&tables[3], true);
+    let ids: Vec<DocumentId> = (1..=1000_u32)
+        .map(|g| {
+            keyed(
+                &index,
+                vec![
+                    ("a", GenericValue::Decimal(Decimal::from(g))),
+                    (
+                        "b",
+                        GenericValue::Uuid(uuid::Uuid::from_u128(u128::from(g))),
+                    ),
+                    (
+                        "c",
+                        GenericValue::TimestampTz(
+                            Utc.timestamp_opt(i64::from(g), 0).single().unwrap(),
+                        ),
+                    ),
+                    ("name", GenericValue::String(format!("n{g}"))),
+                ],
+            )
+        })
+        .collect();
+
+    let ran = document_statements(&pool, &builder, "bulk_t", &ids).await;
+
+    assert_eq!(
+        ran, 2,
+        "1,000 ids keyed by numeric, uuid and timestamptz columns"
+    );
+}
+
+/// A keyless root whose declared key names no column looks that column up
+/// once: the next builds read no catalog for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn a_declared_key_naming_no_column_is_looked_up_once() {
+    let container = test_postgres::image()
+        .with_cmd([
+            "postgres",
+            "-c",
+            "shared_preload_libraries=pg_stat_statements",
+        ])
+        .start()
+        .await
+        .unwrap();
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
+    for statement in [
+        "CREATE EXTENSION pg_stat_statements",
+        "CREATE TABLE nokey (a int4, b int4, name text)",
+        "INSERT INTO nokey SELECT g, g % 7, 'n' || g FROM generate_series(1, 10) g",
+    ] {
+        execute(&pool, statement).await.unwrap();
+    }
+    let table = SeveralTable {
+        name: "nokey".to_owned(),
+        key_type: "int4",
+        keyless: true,
+        partition_on: None,
+    };
+    let index = several_index(&table, true);
+    let schema = IndexSchema {
+        primary_key: Some(column("id")),
+        ..several_schema(&table, true)
+    };
+    let builder = PgDocumentBuilder::connect(
+        &url,
+        Arc::new(SourceSpec::new(BTreeMap::from([(index.clone(), schema)]))),
+    )
+    .await
+    .unwrap();
+    let id = |g: i32| {
+        keyed(
+            &index,
+            vec![
+                ("a", GenericValue::Int(g)),
+                ("b", GenericValue::Int(g % 7)),
+                ("name", GenericValue::String(format!("n{g}"))),
+            ],
+        )
+    };
+    let first = builder.build(&id(1)).await.unwrap();
+    assert!(matches!(first, Document::Upsert { .. }), "{first:?}");
+    execute(&pool, "SELECT pg_stat_statements_reset()")
+        .await
+        .unwrap();
+
+    for g in 2..=4 {
+        let built = builder.build(&id(g)).await.unwrap();
+        assert!(matches!(built, Document::Upsert { .. }), "{built:?}");
+    }
+
+    let catalog: i64 = sql::query_scalar(
+        "SELECT coalesce(sum(calls), 0)::int8 FROM pg_stat_statements \
+         WHERE query LIKE '%to_regclass%' OR query LIKE '%pg_attribute%'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(catalog, 0, "catalog statements after the first build");
 }

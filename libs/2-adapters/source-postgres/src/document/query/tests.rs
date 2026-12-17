@@ -2112,7 +2112,7 @@ fn a_batch_of_several_columns_paired_by_key_selects_each_key_column() {
     assert_eq!(doc_key_alias(2), "doc_key_3");
 }
 
-/// A key of several columns builds one id alone, and fewer than sixteen on a
+/// A key of several columns builds one id alone, and every id on a
 /// partitioned root; otherwise a constructor under sixteen ids and
 /// parameters from there on.
 #[test]
@@ -2123,25 +2123,30 @@ fn a_batch_of_several_columns_builds_alone_where_a_single_build_plans_better() {
     assert_eq!(pair(false, 15), Some(KeyForm::Constructor));
     assert_eq!(pair(false, 16), Some(KeyForm::Parameters));
     assert_eq!(pair(true, 15), None);
-    assert_eq!(pair(true, 16), Some(KeyForm::Parameters));
-    assert_eq!(pair(true, 512), Some(KeyForm::Parameters));
+    assert_eq!(pair(true, 16), None);
+    assert_eq!(pair(true, 512), None);
 }
 
 /// A chunk is the largest power of two whose keys fit in a statement's
-/// parameters in either form, beside what the document binds.
+/// parameters in the form a chunk of its size takes, and in the constructor
+/// a remainder under sixteen takes, beside what the document binds.
 #[test]
 fn a_chunk_is_as_large_as_its_parameters_allow() {
-    assert_eq!(chunk_len(512, 1, 0), 512);
-    assert_eq!(chunk_len(512, 63, 0), 512);
-    assert_eq!(chunk_len(512, 64, 0), 256);
-    assert_eq!(chunk_len(512, 1_600, 0), 16);
-    assert_eq!(chunk_len(512, 2, 65_000), 128);
-    assert_eq!(chunk_len(500, 1, 0), 256);
-    assert_eq!(chunk_len(512, 1, MAX_PARAMS), 1);
+    assert_eq!(chunk_len(512, false, 1, 0), 512);
+    assert_eq!(chunk_len(512, true, 1, 0), 512);
+    assert_eq!(chunk_len(512, false, 63, 0), 512);
+    assert_eq!(chunk_len(512, false, 64, 0), 512);
+    assert_eq!(chunk_len(512, false, 200, 0), 256);
+    assert_eq!(chunk_len(512, false, 1_600, 0), 32);
+    assert_eq!(chunk_len(512, false, 2, 65_000), 128);
+    assert_eq!(chunk_len(500, false, 1, 0), 256);
+    assert_eq!(chunk_len(512, false, 1, MAX_PARAMS), 1);
+    assert_eq!(chunk_len(512, true, 1, 64_600), 256);
 }
 
-/// A batch of 1,600 columns at its chunk's size binds no more parameters
-/// than a statement takes, in either form, keys of two kinds padded apart.
+/// A batch of 1,600 columns binds no more parameters than a statement takes
+/// in either form at the most ids it is used for: parameters at its chunk's
+/// size, a constructor at fifteen; keys of two kinds padded apart.
 #[test]
 fn the_widest_batch_stays_within_a_statements_parameters() {
     let columns: Vec<ColumnName> = (0..1_600).map(|n| c(&format!("c{n}"))).collect();
@@ -2155,18 +2160,19 @@ fn the_widest_batch_stays_within_a_statements_parameters() {
         })
         .collect();
     let schema = index(None, None, vec![col_field("c0", "c0")]);
-    let ids = chunk_len(512, columns.len(), 0);
-    let keys: Vec<GenericValue> = (0..ids)
-        .flat_map(|id| {
-            let value = if id % 2 == 0 {
-                GenericValue::Int(1)
-            } else {
-                GenericValue::BigInt(1)
-            };
-            std::iter::repeat_n(value, 1_600)
-        })
-        .collect();
-    for form in [KeyForm::Constructor, KeyForm::Parameters] {
+    let chunk = chunk_len(512, false, columns.len(), 0);
+    for (form, ids) in [(KeyForm::Constructor, 15), (KeyForm::Parameters, chunk)] {
+        assert_eq!(KeyForm::for_batch(false, ids, columns.len()), Some(form));
+        let keys: Vec<GenericValue> = (0..ids)
+            .flat_map(|id| {
+                let value = if id % 2 == 0 {
+                    GenericValue::Int(1)
+                } else {
+                    GenericValue::BigInt(1)
+                };
+                std::iter::repeat_n(value, 1_600)
+            })
+            .collect();
         let shape = Shape {
             root_key: &RootKey::Unique,
             form,

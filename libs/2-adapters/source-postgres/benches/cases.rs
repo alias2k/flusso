@@ -109,9 +109,11 @@ pub(crate) enum Shape {
     Wide,
     /// [`Shape::Wide`] with [`Shape::Composite`]'s key.
     WideComposite,
-    /// [`Shape::Composite`]'s key, hash-partitioned on `tenant`.
+    /// [`Shape::Composite`]'s key, hash-partitioned on `tenant`. Its ids,
+    /// keyed by two columns, build one at a time.
     HashComposite,
-    /// [`Shape::Composite`]'s key, range-partitioned on `id`.
+    /// [`Shape::Composite`]'s key, range-partitioned on `id`, built as
+    /// [`Shape::HashComposite`] is.
     RangeComposite,
     /// Autovacuum off on the root and its child and never vacuumed or
     /// analysed: the planner has no statistics for either.

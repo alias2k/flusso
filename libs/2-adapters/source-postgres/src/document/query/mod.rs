@@ -89,10 +89,11 @@ pub(super) enum KeyForm {
     /// length, so a generic plan of a small batch is cached, and it prunes
     /// a root partitioned by its key under a generic plan too.
     Constructor,
-    /// One array parameter per kind ([`key_arrays`]): a short statement
-    /// bound in one go, which costs a large batch less than placeholders do.
-    /// Postgres takes such an array for ten elements and can't prune
-    /// partitions by it at run time.
+    /// One array parameter per kind group and key column ([`key_arrays`]):
+    /// a short statement bound in one go, which costs a large batch less
+    /// than placeholders do. Postgres takes such an array for ten elements
+    /// and can't prune partitions by it at run time, so a partitioned root
+    /// never gets it.
     Parameters,
 }
 
@@ -112,11 +113,13 @@ impl KeyForm {
     /// - One column: a constructor for a partitioned root (its run-time
     ///   pruning reads keys one by one) and for fewer than [`SMALL_BATCH`]
     ///   keys; parameters otherwise.
-    /// - Several columns: one id alone, and fewer than [`SMALL_BATCH`] on a
-    ///   partitioned root, build alone: a single build's plan is found by
-    ///   the key's own index (and pruned), where a small batch's row-value
-    ///   `IN` costs more to plan than it saves. A constructor under
-    ///   [`SMALL_BATCH`] keys, parameters from there on, partitioned or not.
+    /// - Several columns: one id alone, and every id on a partitioned root,
+    ///   build alone. A single build's plan is found by the key's own index
+    ///   and pruned to one partition; a row-value `IN` over a partitioned
+    ///   root is pruned by nothing in a parameters form, and even with its
+    ///   partition keys written as a constructor it scans each partition it
+    ///   keeps in full, so its cost grows with the table. Elsewhere a
+    ///   constructor under [`SMALL_BATCH`] keys, parameters from there on.
     pub(super) fn for_batch(partitioned: bool, keys: usize, columns: usize) -> Option<Self> {
         if columns <= 1 {
             return Some(if partitioned || keys < SMALL_BATCH {
@@ -125,7 +128,7 @@ impl KeyForm {
                 Self::Parameters
             });
         }
-        if keys < 2 || (partitioned && keys < SMALL_BATCH) {
+        if keys < 2 || partitioned {
             return None;
         }
         Some(if keys < SMALL_BATCH {
@@ -134,16 +137,33 @@ impl KeyForm {
             Self::Parameters
         })
     }
+
+    /// The most parameters a batch of `keys` ids of `columns` key columns
+    /// binds for its keys in this form. A constructor binds at most two
+    /// placeholders per key and column (each kind group padded to a power of
+    /// two) and one array of positions; parameters bind one array per kind
+    /// group and column, and one of positions per group when there are
+    /// several, so at worst a group per key.
+    fn key_params(self, keys: usize, columns: usize) -> usize {
+        let columns = columns.max(1);
+        match self {
+            Self::Constructor => 2 * keys * columns + 1,
+            Self::Parameters => keys * (columns + 1),
+        }
+    }
 }
 
-/// The most ids of `columns` key columns one batched statement takes, given
-/// the `fixed` parameters its document and filters bind: the largest power
-/// of two up to `most` whose keys fit in [`MAX_PARAMS`] in either form. A
-/// constructor binds at most two placeholders per key and column (each kind
-/// padded to a power of two) and one array of positions; parameters bind
-/// fewer.
-pub(super) fn chunk_len(most: usize, columns: usize, fixed: usize) -> usize {
-    let fits = |keys: usize| 2 * keys * columns.max(1) + 1 + fixed <= MAX_PARAMS;
+/// The most ids of `columns` key columns one batched statement takes on a
+/// root that is `partitioned` or not, given the `fixed` parameters its
+/// document and filters bind: the largest power of two up to `most` whose
+/// keys fit in [`MAX_PARAMS`] in the form a chunk of that many takes, and in
+/// the constructor a remainder under [`SMALL_BATCH`] takes.
+pub(super) fn chunk_len(most: usize, partitioned: bool, columns: usize, fixed: usize) -> usize {
+    let within = |keys: usize| {
+        KeyForm::for_batch(partitioned, keys, columns)
+            .is_none_or(|form| form.key_params(keys, columns) + fixed <= MAX_PARAMS)
+    };
+    let fits = |keys: usize| within(keys) && within(keys.min(SMALL_BATCH) - 1);
     let mut keys = most.max(1).next_power_of_two();
     if keys > most {
         keys /= 2;

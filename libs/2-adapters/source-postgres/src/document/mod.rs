@@ -419,6 +419,10 @@ pub struct PgDocumentBuilder {
     pk_cache: Arc<Mutex<HashMap<(String, String), ColumnName>>>,
     /// Cache of each root table's primary key and whether it is partitioned.
     root_key_cache: Arc<Mutex<RootKeys>>,
+    /// Root columns found missing, each with the column-type cache's
+    /// generation it was found at: a missing column is never cached as a
+    /// type, and is current only while no table's types were forgotten.
+    missing_root_columns: Arc<Mutex<MissingColumns>>,
     /// Cache of each `(schema, table, column)`'s SQL type, used to cast filter
     /// operands to the column's real type rather than comparing as text.
     col_type_cache: ColumnTypes,
@@ -449,6 +453,10 @@ pub struct PgDocumentBuilder {
 
 /// Each root `(schema, table)`'s catalog facts.
 type RootKeys = HashMap<(String, String), RootTable>;
+
+/// Each `(schema, table, column)` found missing, with the column-type cache's
+/// generation then.
+type MissingColumns = HashMap<(String, String, String), u64>;
 
 /// What the catalog says of a root table that shapes its batched build.
 #[derive(Debug, Clone)]
@@ -496,6 +504,7 @@ impl PgDocumentBuilder {
             spec,
             pk_cache: Arc::new(Mutex::new(HashMap::new())),
             root_key_cache: Arc::new(Mutex::new(HashMap::new())),
+            missing_root_columns: Arc::new(Mutex::new(HashMap::new())),
             col_type_cache: ColumnTypes::default(),
             comparison_cache: Arc::new(Mutex::new(HashMap::new())),
             privilege_probe_refused: Arc::new(AtomicBool::new(false)),
@@ -934,7 +943,12 @@ impl PgDocumentBuilder {
             );
             return self.build_each(ids, out).await;
         }
-        let chunk_len = query::chunk_len(BUILD_CHUNK, columns.len(), catalog.fixed_params);
+        let chunk_len = query::chunk_len(
+            BUILD_CHUNK,
+            catalog.partitioned,
+            columns.len(),
+            catalog.fixed_params,
+        );
         for ids in ids.chunks(chunk_len) {
             let Some(form) =
                 query::KeyForm::for_batch(catalog.partitioned, ids.len(), columns.len())
@@ -1085,14 +1099,36 @@ impl PgDocumentBuilder {
         )))
     }
 
-    /// Whether the root table has `column` (its type cached).
+    /// Whether the root table has `column`: its type cached when it does,
+    /// its absence when it doesn't, until a table's types are forgotten.
     async fn root_has_column(&self, schema: &IndexSchema, column: &ColumnName) -> Result<bool> {
+        let key = (
+            schema.db_schema.to_string(),
+            schema.table.to_string(),
+            column.to_string(),
+        );
+        let generation = self.col_type_cache.generation();
+        let known_missing = self
+            .missing_root_columns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            == Some(&generation);
+        if known_missing {
+            return Ok(false);
+        }
         match self
             .column_meta(&schema.db_schema, &schema.table, column)
             .await
         {
             Ok(_) => Ok(true),
-            Err(SourceError::UnknownColumn(_)) => Ok(false),
+            Err(SourceError::UnknownColumn(_)) => {
+                self.missing_root_columns
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(key, generation);
+                Ok(false)
+            }
             Err(error) => Err(error),
         }
     }
