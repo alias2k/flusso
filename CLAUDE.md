@@ -3635,7 +3635,23 @@ query error typed (`resolve::LookupError`, the `sql::SqlError` boxed) up to `res
 `read_root_links`, whose loops hold the index, so `resolve`'s happy path is main's and no argument is
 threaded through the hops (its no-query paths are `just bench`'s `resolve_no_io`). The cache entry
 compares `(type OID, typmod)` with the `Relation` message's, so a resize (`varchar(5)` →
-`varchar(10)`) refreshes it. **Statement texts carry every type a prepared statement depends on**
+`varchar(10)`) refreshes it. **A miss reads the whole table** (issue #624, `read_table`): one catalog
+query answers every column of the table, cached as complete, so its other columns cost no query and
+`Catalog::has_table` reads the cache; a column it lacks reads the table again (as `main` asked the
+catalog each time), so a column dropped then added back is found with no `Relation` replayed; an empty
+answer asks `to_regclass` once (a table may have no columns) and is `UnknownTable` when there is none.
+A read is cached whole only if no definition change (`forget_table`, or a `Relation` for a table with
+no entry: `ColumnTypes::definitions`) happened while it was out. A column cached alone (tests, the
+bench) leaves its table unread. A `Relation` naming a column a wholly cached table lacks (`ADD COLUMN`)
+forgets the table too (`stream::tests`' `a_relation_message_with_a_column_more_forgets_a_wholly_cached_table`),
+as does one naming another table OID than the one each column was read from (#623's `relation_oid`, read by
+the same query).
+Concurrent misses on one table are not merged. Guards: `integration`'s
+`a_tables_columns_are_read_from_the_catalog_in_one_query` (`pg_stat_statements`: one read for a
+30-column table through validation and a build), `a_column_dropped_then_added_back_is_found_again`,
+`a_table_with_no_columns_exists_and_a_missing_one_does_not`, `document::tests`'
+`a_table_read_whole_answers_every_column_from_the_cache` and
+`a_table_read_across_a_definition_change_is_not_cached_whole`. **Statement texts carry every type a prepared statement depends on**
 (issue #335): the `sql` layer keys its prepared statements per connection by text and declared
 parameter types, and Postgres refuses one whose result type changed. So a bound key is spelled
 `$n::<bound>::<key type>` (`sql::key_cast`, as `root_keys_query` does), and a selected key's typed

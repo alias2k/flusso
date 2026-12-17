@@ -311,6 +311,20 @@ fn a_relation_message_that_omits_a_cached_column_keeps_the_cached_types() {
     assert!(column_types.caches("public", "child"));
 }
 
+/// A table whose columns were all cached answers a column it lacks as
+/// missing, so a `Relation` naming a column more (`ADD COLUMN`) forgets it.
+#[test]
+fn a_relation_message_with_a_column_more_forgets_a_wholly_cached_table() {
+    let (mut decode, _ack) = state();
+    let column_types = crate::ColumnTypes::default();
+    column_types.cache_whole("public", "child", &[("id", 23)]);
+    decode.column_types = Some(column_types.clone());
+
+    handle_xlog(&mut decode, &child_relation(b'd')).unwrap();
+
+    assert!(!column_types.caches("public", "child"));
+}
+
 fn text(value: &str) -> Vec<u8> {
     let mut c = vec![b't'];
     c.extend_from_slice(&(value.len() as i32).to_be_bytes());
