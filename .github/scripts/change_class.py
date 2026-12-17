@@ -303,6 +303,7 @@ UNGATED_WORKFLOWS = (
     "release.yml",
     "audit.yml",
     "review-ab.yml",
+    "review-latency.yml",
 )
 
 # What each gated job leaves out when it is skipped, for its summary.

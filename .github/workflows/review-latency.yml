@@ -1,0 +1,116 @@
+name: review-latency
+
+# The reviewer's A/B with Postgres a network round trip away
+# (docs/src/contribute/benchmarks.md, "Postgres a round trip away"), for a pull
+# request carrying the `review-latency` label. One runner runs
+# .github/scripts/review-latency.sh, the PR's merge commit against its first
+# parent, at a round trip of 0, 1 and 5 ms added by Toxiproxy:
+#
+#   - the reference scenario (flusso-bench --pg-delay-ms), 3 rounds, the side
+#     going first alternating; only flusso's sessions go through the proxy;
+#   - the Docker benches postgres, cases and pipeline
+#     (review-ab.sh --pg-delay-ms), 2 rounds, a subset of the cases.
+#
+# The tables go to the job summary; the results directory is an artifact.
+# Advisory: not a required check, and it judges nothing: read the tables.
+
+on:
+  pull_request:
+    types: [labeled, synchronize, reopened]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  review-latency:
+    name: review-latency (scenario + Docker benches at RTT 0, 1, 5 ms)
+    # Runs while the label is on the PR; of the `labeled` events, only the
+    # one adding `review-latency`.
+    if: >-
+      contains(github.event.pull_request.labels.*.name, 'review-latency') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'review-latency')
+    runs-on: ubuntu-latest
+    timeout-minutes: 270
+    # On the job, not the workflow: a skipped run (another label added) must
+    # not cancel a running A/B.
+    concurrency:
+      group: review-latency-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    env:
+      # bench.yml's value: rust-cache keys on CARGO_* variables, and this job
+      # restores the `bench` cache that the `scenarios` job saves from main.
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      # No new scenario round or component level starts after 210 minutes,
+      # leaving time to write the summary before the job's timeout.
+      - name: Note the deadline
+        run: echo "REVIEW_LATENCY_DEADLINE=$(( $(date +%s) + 210 * 60 ))" >>"$GITHUB_ENV"
+
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      # Three release target dirs (the scenario's base, review-ab's base, the
+      # head) and four images.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h "$GITHUB_WORKSPACE"
+
+      # bench.yml's toolchain step, so the `bench` cache key matches.
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      # Restores the `bench` cache from main; never saves (the 10 GB quota).
+      - name: Cache build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: bench
+          save-if: "false"
+
+      # The checkout is the PR's merge commit; its first parent is the base it
+      # merges into, so the A/B measures the PR's change and nothing else.
+      - name: Pick the base
+        run: |
+          set -euo pipefail
+          base=$(git rev-parse HEAD^1)
+          echo "REVIEW_LATENCY_BASE=$base" >>"$GITHUB_ENV"
+          echo "REVIEW_LATENCY_OUT=$RUNNER_TEMP/review-latency-out" >>"$GITHUB_ENV"
+          {
+            echo "# review-latency"
+            echo
+            echo "Base: \`$base\` (the merge commit's first parent); head: the merge commit \`$(git rev-parse HEAD)\`."
+            echo "Runner: $(nproc) cores, $(lscpu | sed -n 's/^Model name: *//p')."
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Pull images
+        run: |
+          docker pull -q ghcr.io/shopify/toxiproxy:2.9.0 &
+          docker pull -q opensearchproject/opensearch:2 &
+          wait
+
+      - name: Build base and head
+        run: STEP=build .github/scripts/review-latency.sh "$REVIEW_LATENCY_BASE" "$REVIEW_LATENCY_OUT"
+
+      - name: Measure
+        run: STEP=measure .github/scripts/review-latency.sh "$REVIEW_LATENCY_BASE" "$REVIEW_LATENCY_OUT"
+
+      - name: Summary
+        if: ${{ !cancelled() }}
+        run: |
+          set -uo pipefail
+          python3 .github/scripts/review-latency-table.py "$REVIEW_LATENCY_OUT" >"$REVIEW_LATENCY_OUT/summary.md"
+          cat "$REVIEW_LATENCY_OUT/summary.md" >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: review-latency
+          path: ${{ runner.temp }}/review-latency-out/**
+          if-no-files-found: ignore
+          # A re-run of failed jobs is the same run; replace its earlier upload.
+          overwrite: true
