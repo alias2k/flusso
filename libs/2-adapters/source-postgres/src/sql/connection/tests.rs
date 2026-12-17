@@ -121,14 +121,55 @@ fn a_closed_or_expired_one_is_discarded() {
 }
 
 #[test]
-fn any_other_is_tested() {
+fn a_connection_whose_statement_just_succeeded_is_returned_untested() {
+    let answered = Freshness {
+        untested: Duration::ZERO,
+        ..fresh()
+    };
+    let answered_a_second_ago = Freshness {
+        untested: JUST_TESTED,
+        ..fresh()
+    };
+    assert_eq!(on_return(&answered), Returned::Keep);
+    assert_eq!(on_return(&answered_a_second_ago), Returned::Keep);
+}
+
+#[test]
+fn one_not_answered_within_a_second_is_tested() {
     let tested_long_ago = Freshness {
         untested: Duration::from_secs(600),
         idle: Duration::from_secs(600),
         ..fresh()
     };
+    let failed = Freshness {
+        untested: Duration::MAX,
+        ..fresh()
+    };
     assert_eq!(on_return(&fresh()), Returned::Test);
     assert_eq!(on_return(&tested_long_ago), Returned::Test);
+    assert_eq!(on_return(&failed), Returned::Test);
+}
+
+#[test]
+fn a_connection_just_answered_but_mid_query_or_in_a_transaction_is_not_kept() {
+    let in_query = Freshness {
+        state: State::InQuery,
+        untested: Duration::ZERO,
+        ..fresh()
+    };
+    let in_transaction = Freshness {
+        state: State::InTransaction,
+        untested: Duration::ZERO,
+        ..fresh()
+    };
+    let closed = Freshness {
+        closed: true,
+        untested: Duration::ZERO,
+        ..fresh()
+    };
+    assert_eq!(on_return(&in_query), Returned::Cancel);
+    assert!(matches!(on_return(&in_transaction), Returned::Discard(_)));
+    assert!(matches!(on_return(&closed), Returned::Discard(_)));
 }
 
 #[test]

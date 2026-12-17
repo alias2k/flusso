@@ -108,23 +108,28 @@ async fn a_connection_silenced_alone_mid_query_fails_within_thirty_seconds() {
         elapsed > Duration::from_secs(10) && elapsed < Duration::from_secs(30),
         "{elapsed:?} {text}"
     );
-    assert!(
-        matches!(
-            &error,
-            SqlError::Closed {
-                ending: Some(Ending::Io {
-                    kind: std::io::ErrorKind::TimedOut,
-                    ..
-                })
-            }
-        ),
-        "{error:?}"
-    );
-    assert!(
-        text.contains("connection closed: ") && text.contains("timed out"),
-        "{text}"
-    );
+    assert!(silence_class(&error), "{error:?}");
+    assert!(text.contains("connection closed: "), "{text}");
     assert!(slow.is_none(), "{slow:?}");
+}
+
+/// Whether `error` is a connection the socket declared dead because the peer
+/// stopped answering. When keepalive or `TCP_USER_TIMEOUT` ends it, Linux
+/// reports the last soft error the socket recorded (`EHOSTUNREACH` once
+/// resolving the next hop for a probe or retransmission failed, as on a
+/// detached Docker network), else `ETIMEDOUT`.
+fn silence_class(error: &SqlError) -> bool {
+    use std::io::ErrorKind::{HostUnreachable, NetworkUnreachable, TimedOut};
+
+    matches!(
+        error,
+        SqlError::Closed {
+            ending: Some(Ending::Io {
+                kind: TimedOut | HostUnreachable | NetworkUnreachable,
+                ..
+            })
+        }
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -667,7 +672,7 @@ async fn all_returned(pool: &Pool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires docker"]
-async fn a_connection_is_returned_tested_and_lent_without_another_test() {
+async fn a_connection_that_just_answered_is_returned_and_lent_without_a_test() {
     let (_container, url) = postgres().await;
     let pool = pool(&url, PoolOptions::new(1, Session::Plain)).await;
     sleep(Duration::from_millis(500)).await;
@@ -681,8 +686,8 @@ async fn a_connection_is_returned_tested_and_lent_without_another_test() {
 
     assert_eq!(
         again.tests_run(),
-        tested_on_lend + 1,
-        "tested once on return only"
+        tested_on_lend,
+        "no test on return or lend"
     );
     let freshness = again.freshness();
     assert!(
@@ -695,10 +700,27 @@ async fn a_connection_is_returned_tested_and_lent_without_another_test() {
 
     let later = pool.lend().await.unwrap();
 
+    assert_eq!(later.tests_run(), tested_on_lend + 1, "tested on lend");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn a_connection_whose_last_statement_failed_is_tested_on_return() {
+    let (_container, url) = postgres().await;
+    let pool = pool(&url, PoolOptions::new(1, Session::Plain)).await;
+    let mut lent = pool.lend().await.unwrap();
+    lent.query("SELECT 1", &[]).await.unwrap();
+    lent.query("SELECT 1/0", &[]).await.unwrap_err();
+    let tested_before = lent.tests_run();
+    drop(lent);
+    all_returned(&pool).await;
+
+    let again = pool.lend().await.unwrap();
+
     assert_eq!(
-        later.tests_run(),
-        tested_on_lend + 3,
-        "tested on return and on lend"
+        again.tests_run(),
+        tested_before + 1,
+        "tested once, on return"
     );
 }
 

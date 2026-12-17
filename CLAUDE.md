@@ -1658,8 +1658,11 @@ is the one concrete piece.
   `attentive::tests`' `an_admin_pool_with_no_connection_free_is_a_refusal_not_silence`, the pool full,
   production constructor, paused time; `attentive::tests::live`'s
   `a_refused_connection_is_a_refusal_not_silence`, the server's refusal). (3) **Pools**
-  (`sql/pool.rs`, deadpool): a lend test skipped within `JUST_TESTED` (1 s), a return test off the
-  caller's path, both within `TEST_WITHIN` (3 s); a connection abandoned mid-query is dropped and its query cancelled;
+  (`sql/pool.rs`, deadpool): a connection proves it answers by a passed test or a statement answered
+  in full (`Connection::answered`; a failed statement clears it); within `JUST_TESTED` (1 s) of that it is
+  lent and taken back with no test (`Returned::Keep`: a return test per query cost the shared-key
+  roots ~10% in the `cases` bench), else tested, on return off the caller's path, within
+  `TEST_WITHIN` (3 s); a connection abandoned mid-query is dropped and its query cancelled;
   a lend is bounded as a whole by its wait, time run out while opening is `ConnectTimedOut`; idle
   10 min, lifetime 30 min. Every `sql` socket carries TCP keepalive (10 s idle, 5 s, 3 probes) and,
   on Linux, `TCP_USER_TIMEOUT`, so a lone dead connection fails within 30 s. A query past `SLOW_QUERY`
@@ -1667,7 +1670,9 @@ is the one concrete piece.
   → `Status::slow_query` → `/status` `slow_query`, the `flusso.source.slow_query` gauge, the
   `FlussoSlowQuery` alert (over a 2 m window: the gauge is 0 for a query's first 30 s), the
   dashboard's amber problem; `/readyz` stays 200. A lone connection dying mid-query fails within 30 s
-  (keepalive and `TCP_USER_TIMEOUT`, issue #609). Guards: `flusso-cli`'s `silent_source` e2e (a proxy that goes silent
+  (keepalive and `TCP_USER_TIMEOUT`, issue #609), as `Ending::Io`: Linux reports the last soft error the socket
+  recorded, `HostUnreachable` once neighbour resolution for a probe or retransmission failed (a detached
+  Docker network does), else `TimedOut`; the #609 test accepts either. Guards: `flusso-cli`'s `silent_source` e2e (a proxy that goes silent
   without closing, `common::live`'s `PgProxy::silence`; `a_walsender_busy_past_the_silence_keeps_its_stream`
   freezes the walsender), `attentive::tests`, `source_health::tests`
   (`a_beat_on_an_open_connection_tells_silent_from_busy`,
@@ -1679,7 +1684,8 @@ is the one concrete piece.
   `a_connection_silenced_alone_mid_query_fails_within_thirty_seconds` (#609 on the `sql` layer),
   `an_idle_connection_on_a_silenced_route_is_not_lent`,
   `a_silence_closes_the_lent_connections_and_drops_the_idle_ones`,
-  `a_connection_is_returned_tested_and_lent_without_another_test`.
+  `a_connection_that_just_answered_is_returned_and_lent_without_a_test`,
+  `a_connection_whose_last_statement_failed_is_tested_on_return`.
 - **Built once; grant order is delivery order.** A batch buffers `(Position, ChangeEvent)`s,
   resolves each to `DocumentId`s, dedups, then `build_many` assembles each touched document
   **once** for all sinks. A backfill (a *snapshot*) goes through the same build but is **never

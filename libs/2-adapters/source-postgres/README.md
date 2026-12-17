@@ -102,7 +102,8 @@ the [Postgres source reference](https://alias2k.github.io/flusso/reference/sourc
   connection URL read by flusso, sockets with TCP keepalive and
   `TCP_USER_TIMEOUT`, TLS for every `sslmode`, the session settings, a
   per-connection statement cache, one error type, and a pool that tests a
-  connection as it lends it and as it comes back. Every SQL connection of the
+  connection as it lends it or as it comes back, unless its last statement,
+  or a test, was answered in full within a second. Every SQL connection of the
   source runs on it: the heartbeat, the capture's queries and the document
   builder.
 - `document/` — document assembly. Resolves a changed row back to the document

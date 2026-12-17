@@ -69,7 +69,10 @@ pub const NOTICE_TARGET: &str = "flusso::postgres::notice";
 /// How long a connection has to answer a test before it is replaced.
 pub(crate) const TEST_WITHIN: Duration = Duration::from_secs(3);
 
-/// How recently a connection was tested to be lent again without another test.
+/// How recently a connection proved it answers, by a test or by a statement
+/// answered in full, to be returned and lent again without a test. A peer that
+/// goes silent after that answer is found by the socket's keepalive and
+/// `TCP_USER_TIMEOUT` on the next query, and by the source's heartbeat.
 pub(crate) const JUST_TESTED: Duration = Duration::from_secs(1);
 
 /// Whether a `RUST_LOG` value has a directive whose target is the driver

@@ -5,11 +5,14 @@
 //!
 //! - A lend is bounded as a whole by the pool's wait ([`PoolOptions::wait`]):
 //!   the wait for a free slot, every lend test and a new connection all count.
-//! - An idle connection tested over [`JUST_TESTED`](super::JUST_TESTED) ago is
-//!   tested again before it is lent; one past [`IDLE_TIMEOUT`] or
-//!   [`MAX_LIFETIME`] is closed instead.
-//! - A connection coming back is tested off the caller's path; one whose
-//!   query was abandoned is dropped, and the server asked to cancel its query.
+//! - A connection that last proved it answers (a test passed, or a statement
+//!   was answered in full) over [`JUST_TESTED`](super::JUST_TESTED) ago is
+//!   tested before it is lent; one past [`IDLE_TIMEOUT`] or [`MAX_LIFETIME`]
+//!   is closed instead.
+//! - A connection coming back within [`JUST_TESTED`](super::JUST_TESTED) of
+//!   its last answer is kept at once; any other is tested off the caller's
+//!   path. One whose query was abandoned is dropped, and the server asked to
+//!   cancel its query; one left in a transaction or broken is dropped.
 //! - Every query goes through [`SourceHealth::attend`], and a silence the
 //!   heartbeat finds closes every connection the pool holds, lent or idle.
 //! - A connection the server refuses for a moment (a refused socket, too many
@@ -457,8 +460,8 @@ impl CutOnSilence for Shared {
     }
 }
 
-/// A connection lent by the pool. Dropped, it goes back through the return
-/// test.
+/// A connection lent by the pool. Dropped, it goes back as [`on_return`]
+/// decides: kept, tested, or discarded.
 pub(crate) struct Lent {
     object: Option<Object<Manager>>,
 }
@@ -512,7 +515,7 @@ impl DerefMut for Lent {
 
 impl Drop for Lent {
     fn drop(&mut self) {
-        let Some(object) = self.object.take() else {
+        let Some(mut object) = self.object.take() else {
             return;
         };
         let returned = if object.was_cut() {
@@ -540,6 +543,7 @@ impl Drop for Lent {
                     runtime.spawn(cancel);
                 }
             }
+            Returned::Keep => object.mark_returned(),
             Returned::Test => match Handle::try_current() {
                 Ok(runtime) => {
                     runtime.spawn(test_returned(object));

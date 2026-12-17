@@ -116,7 +116,7 @@ The lines flusso logs about its connections to Postgres, and what each asks of y
 
 | Line | Level | Means | Do |
 | --- | --- | --- | --- |
-| `a source connection failed` | `warn` | The operating system ended a connection: a reset, or keepalive found the path dead (`kind=TimedOut`). Its query runs again. | Nothing for one. Many: look at the network path. |
+| `a source connection failed` | `warn` | The operating system ended a connection: a reset, or keepalive found the path dead (`kind=TimedOut`, or `kind=HostUnreachable` when the route to the server is gone). Its query runs again. | Nothing for one. Many: look at the network path. |
 | `the source closed a connection` | `info` | Postgres ended a session (`reason` holds its message): `pg_terminate_backend`, a restart, `idle_session_timeout`. | Nothing; a new one opens when needed. |
 | `a source connection closed` | `info` | The socket closed with no message from Postgres (`reason`): a pooler or proxy restart, a server crash. Its query runs again. | Nothing for one. Many: look at the pooler or proxy. |
 | `closed the source connections after a silence` | `info` | Follows [Postgres goes silent](#postgres-goes-silent): every connection open then is dropped. | Nothing. |

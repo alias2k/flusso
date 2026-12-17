@@ -60,7 +60,10 @@ pub(crate) struct Connection {
     backend_pid: Option<i32>,
     statements: StatementCache<Statement>,
     opened_at: Instant,
-    tested_at: Instant,
+    /// When the connection last proved it answers: a test passed, or a
+    /// statement was answered in full. `None` after a statement failed, until
+    /// a test passes.
+    tested_at: Option<Instant>,
     returned_at: Instant,
     state: State,
     /// Whether dropping it aborts its task, whatever its state.
@@ -89,8 +92,10 @@ pub(crate) enum Ending {
     /// The server sent an error while no query waited: a `FATAL` such as
     /// `idle_session_timeout`, `pg_terminate_backend` or a shutdown.
     Server(ServerError),
-    /// The socket failed. `TimedOut` is keepalive or `TCP_USER_TIMEOUT`
-    /// declaring the path dead.
+    /// The socket failed. When keepalive or `TCP_USER_TIMEOUT` declares the
+    /// path dead, Linux reports the last soft error the socket recorded:
+    /// `HostUnreachable` / `NetworkUnreachable` once resolving the next hop
+    /// for a probe or retransmission failed, else `TimedOut`.
     Io { kind: io::ErrorKind, text: String },
     /// The server closed the socket without a word, or the task ended on a
     /// protocol error.
@@ -117,6 +122,9 @@ pub(super) enum Returned {
     /// mid-flight.
     Cancel,
     Test,
+    /// Back to the pool with no test: its last statement, or a test, was
+    /// answered in full within [`JUST_TESTED`].
+    Keep,
 }
 
 /// Whether an idle connection may be lent.
@@ -134,6 +142,8 @@ pub(super) struct Freshness {
     pub(super) closed: bool,
     pub(super) age: Duration,
     pub(super) idle: Duration,
+    /// Since the connection last proved it answers; [`Duration::MAX`] after
+    /// a statement failed.
     pub(super) untested: Duration,
 }
 
@@ -188,7 +198,7 @@ impl Connection {
             backend_pid: None,
             statements: StatementCache::new(spec.statement_capacity()),
             opened_at: now,
-            tested_at: now,
+            tested_at: Some(now),
             returned_at: now,
             state: State::InQuery,
             cut: false,
@@ -252,9 +262,9 @@ impl Connection {
             }),
         };
         self.state = State::Idle;
-        match tested {
-            Ok(()) => self.tested_at = Instant::now(),
-            Err(_) => self.cut = true,
+        self.answered(&tested);
+        if tested.is_err() {
+            self.cut = true;
         }
         tested
     }
@@ -378,6 +388,7 @@ impl Connection {
         let marked = self.mark_in_query();
         let fetched = self.fetch_retrying(sql, binds, keep, retry).await;
         self.unmark(marked);
+        self.answered(&fetched);
         fetched
     }
 
@@ -460,10 +471,19 @@ impl Connection {
             Ok(client) => client.batch_execute(sql).await,
             Err(error) => return Err(error),
         };
-        match ran {
+        let ran = match ran {
             Ok(()) => Ok(()),
             Err(error) => Err(self.failure(error).await),
-        }
+        };
+        self.answered(&ran);
+        ran
+    }
+
+    /// Record how an exchange ended. A full answer, `ReadyForQuery` included,
+    /// proves the connection as a test would; a failure leaves it to be
+    /// tested before it serves again.
+    fn answered<T>(&mut self, outcome: &Result<T, SqlError>) {
+        self.tested_at = outcome.is_ok().then(Instant::now);
     }
 
     /// Mark the connection running a statement; the state to go back to, if
@@ -517,7 +537,9 @@ impl Connection {
             closed: self.is_closed(),
             age: self.opened_at.elapsed(),
             idle: self.returned_at.elapsed(),
-            untested: self.tested_at.elapsed(),
+            untested: self
+                .tested_at
+                .map_or(Duration::MAX, |tested_at| tested_at.elapsed()),
         }
     }
 
@@ -752,6 +774,9 @@ pub(super) fn on_return(connection: &Freshness) -> Returned {
     }
     if connection.age > MAX_LIFETIME {
         return Returned::Discard("the connection reached its lifetime");
+    }
+    if connection.untested <= JUST_TESTED {
+        return Returned::Keep;
     }
     Returned::Test
 }
