@@ -2837,3 +2837,298 @@ async fn keys_and_documents_read_through_a_transaction_pooler_equal_a_direct_bui
         }
     }
 }
+
+/// A Postgres with `pg_stat_statements` and `statements` run.
+async fn counting_postgres(statements: &[&str]) -> (impl Drop, String, Pool) {
+    let container = test_postgres::image()
+        .with_cmd([
+            "postgres",
+            "-c",
+            "shared_preload_libraries=pg_stat_statements",
+        ])
+        .start()
+        .await
+        .unwrap();
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
+    sql::query("CREATE EXTENSION pg_stat_statements")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for statement in statements {
+        sql::raw_sql(*statement).execute(&pool).await.unwrap();
+    }
+    (container, url, pool)
+}
+
+/// The calls of each statement reading a `public` table since the last
+/// reset: the reverse lookups and root-key read-backs, as nothing else
+/// these tests run reads one.
+async fn lookup_calls(pool: &Pool) -> BTreeMap<String, i64> {
+    let calls: Vec<(String, i64)> = sql::query_as(
+        "SELECT query, calls FROM pg_stat_statements \
+         WHERE query LIKE '%FROM \"public\".%' AND query NOT LIKE '%pg_stat_statements%'",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    calls.into_iter().collect()
+}
+
+async fn reset_calls(pool: &Pool) {
+    sql::query("SELECT pg_stat_statements_reset()")
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+fn ids_of(index: &str, keys: &[i32]) -> Vec<DocumentId> {
+    let mut ids = int_ids(index, keys.iter().copied());
+    ids.sort_by_key(|id| format!("{id:?}"));
+    ids
+}
+
+fn sorted(mut ids: Vec<DocumentId>) -> Vec<DocumentId> {
+    ids.sort_by_key(|id| format!("{id:?}"));
+    ids
+}
+
+/// A change reaching a table by several paths, of one index and of two,
+/// sends each lookup once (issue #617): `orders` is reached four ways from
+/// `users` (a `has_many`, a `count`, a `max`, the `via` hop of a `count`),
+/// `order_items` two ways from `users` (nested under the `has_many`, that
+/// `count`) and once from `orders`. Before the memo that was 4 lookups for
+/// an order and 5 for an item; now one per distinct request. Through `resolve` and
+/// through its two scopes alike, the documents unchanged, the old parent
+/// of a deleted item included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn a_change_reaching_a_table_by_several_paths_looks_it_up_once() {
+    use source::document::ResolveScope;
+
+    let (_container, url, pool) = counting_postgres(&[
+        "CREATE TABLE users (id int PRIMARY KEY)",
+        "CREATE TABLE orders (id int PRIMARY KEY, user_id int NOT NULL)",
+        "CREATE TABLE order_items (id int PRIMARY KEY, order_id int NOT NULL, qty int)",
+        "INSERT INTO users VALUES (1), (2)",
+        "INSERT INTO orders VALUES (10, 1), (11, 2)",
+        "INSERT INTO order_items VALUES (100, 10, 1)",
+    ])
+    .await;
+    let users = "
+version: 1
+table: users
+primary_key: id
+fields:
+  - integer: id
+    required: true
+  - has_many: orders
+    table: orders
+    foreign_key: user_id
+    primary_key: id
+    fields:
+      - integer: id
+        required: false
+      - has_many: items
+        table: order_items
+        foreign_key: order_id
+        primary_key: id
+        fields:
+          - integer: qty
+            required: false
+  - count: orderCount
+    table: orders
+    foreign_key: user_id
+  - max: lastOrder
+    table: orders
+    column: id
+    value_type: integer
+    foreign_key: user_id
+  - count: itemCount
+    table: order_items
+    foreign_key: order_id
+    via:
+      - table: orders
+        foreign_key: user_id
+";
+    let orders = "
+version: 1
+table: orders
+primary_key: id
+fields:
+  - integer: id
+    required: true
+  - has_many: items
+    table: order_items
+    foreign_key: order_id
+    primary_key: id
+    fields:
+      - integer: qty
+        required: false
+";
+    let spec = SourceSpec::new(BTreeMap::from([
+        (index_name("users"), schema_from(users)),
+        (index_name("orders"), schema_from(orders)),
+    ]));
+    let builder = PgDocumentBuilder::connect(&url, Arc::new(spec))
+        .await
+        .unwrap();
+
+    let int_key = |id: i32| RowKey(vec![(column("id"), GenericValue::Int(id))]);
+    let item_100 = RowImage(vec![
+        (column("id"), GenericValue::Int(100)),
+        (column("order_id"), GenericValue::Int(10)),
+        (column("qty"), GenericValue::Int(1)),
+    ]);
+    sql::raw_sql(
+        "INSERT INTO orders VALUES (12, 1); \
+         INSERT INTO order_items VALUES (101, 11, 2); \
+         DELETE FROM order_items WHERE id = 100",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let changes = [
+        (
+            "an order inserted",
+            table("orders"),
+            int_key(12),
+            None,
+            [ids_of("orders", &[12]), ids_of("users", &[1])].concat(),
+            1,
+        ),
+        (
+            "an item inserted",
+            table("order_items"),
+            int_key(101),
+            None,
+            [ids_of("orders", &[11]), ids_of("users", &[2])].concat(),
+            2,
+        ),
+        (
+            "an item deleted",
+            table("order_items"),
+            int_key(100),
+            Some(item_100),
+            [ids_of("orders", &[10]), ids_of("users", &[1])].concat(),
+            2,
+        ),
+    ];
+    // Warm the column-type cache, so only the lookups reach the counts.
+    for (_, changed, key, before, _, _) in &changes {
+        builder
+            .resolve(changed, key, before.as_ref(), None)
+            .await
+            .unwrap();
+    }
+
+    for (change, changed, key, before, expected, requests) in &changes {
+        reset_calls(&pool).await;
+        let resolved = builder
+            .resolve(changed, key, before.as_ref(), None)
+            .await
+            .unwrap();
+        let calls = lookup_calls(&pool).await;
+        assert_eq!(sorted(resolved), sorted(expected.clone()), "{change}");
+        assert_eq!(calls.len(), *requests, "{change}: {calls:#?}");
+        assert!(
+            calls.values().all(|calls| *calls == 1),
+            "{change}: {calls:#?}"
+        );
+
+        reset_calls(&pool).await;
+        let mut scoped = Vec::new();
+        for scope in [ResolveScope::Roots, ResolveScope::Rest] {
+            scoped.extend(
+                builder
+                    .resolve_scope(scope, changed, key, before.as_ref(), None)
+                    .await
+                    .unwrap(),
+            );
+        }
+        let calls = lookup_calls(&pool).await;
+        assert_eq!(sorted(scoped), sorted(expected.clone()), "{change}, scoped");
+        assert_eq!(calls.len(), *requests, "{change}, scoped: {calls:#?}");
+        assert!(
+            calls.values().all(|calls| *calls == 1),
+            "{change}, scoped: {calls:#?}"
+        );
+    }
+}
+
+/// Two indexes on one `numeric`-keyed root, each reaching `kids` through
+/// its `parent` link, read the root key back once per change (issue #617):
+/// the read-back is one request, sent for the first index and answered from
+/// the memo for the second.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn indexes_sharing_a_root_and_a_link_read_its_key_back_once() {
+    let (_container, url, pool) = counting_postgres(&[
+        "CREATE TABLE parents (id numeric PRIMARY KEY)",
+        "CREATE TABLE kids (id int PRIMARY KEY, parent numeric NOT NULL)",
+        "INSERT INTO parents VALUES (1.5)",
+        "INSERT INTO kids VALUES (1, 1.50)",
+    ])
+    .await;
+    let listed = "
+version: 1
+table: parents
+primary_key: id
+fields:
+  - has_many: kids
+    table: kids
+    foreign_key: parent
+    primary_key: id
+    fields:
+      - integer: id
+        required: false
+";
+    let counted = "
+version: 1
+table: parents
+primary_key: id
+fields:
+  - count: kidCount
+    table: kids
+    foreign_key: parent
+";
+    let spec = SourceSpec::new(BTreeMap::from([
+        (index_name("listed"), schema_from(listed)),
+        (index_name("counted"), schema_from(counted)),
+    ]));
+    let builder = PgDocumentBuilder::connect(&url, Arc::new(spec))
+        .await
+        .unwrap();
+    let kid = RowKey(vec![(column("id"), GenericValue::Int(1))]);
+    builder
+        .resolve(&table("kids"), &kid, None, None)
+        .await
+        .unwrap();
+
+    reset_calls(&pool).await;
+    let resolved = builder
+        .resolve(&table("kids"), &kid, None, None)
+        .await
+        .unwrap();
+    let calls = lookup_calls(&pool).await;
+
+    let mut indexes: Vec<&str> = resolved.iter().map(|id| id.index.as_ref()).collect();
+    indexes.sort_unstable();
+    assert_eq!(indexes, ["counted", "listed"], "{resolved:?}");
+    assert!(
+        resolved.iter().all(|id| id.key == resolved[0].key),
+        "one root row: {resolved:?}"
+    );
+    let read_back: Vec<_> = calls
+        .iter()
+        .filter(|(text, _)| text.contains("FROM \"public\".\"parents\""))
+        .collect();
+    assert_eq!(read_back.len(), 1, "{calls:#?}");
+    assert_eq!(
+        calls.len(),
+        2,
+        "the link lookup and the read-back: {calls:#?}"
+    );
+    assert!(calls.values().all(|calls| *calls == 1), "{calls:#?}");
+}
