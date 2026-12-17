@@ -64,6 +64,9 @@ const NUMBERED: &str = "flusso_numbered";
 const KEYS: &str = "flusso_requested";
 const KEY: &str = "flusso_key";
 const POSITION: &str = "flusso_position";
+/// The alias of the requested keys a root key of several columns is looked
+/// up in.
+const MEMBERS: &str = "flusso_keys";
 
 /// Whether the declared root key is the root table's whole primary key, so a
 /// key matches at most one row. A root without one (no primary key, a
@@ -98,17 +101,57 @@ pub(super) enum KeyForm {
 /// planned afresh every call.
 const SMALL_BATCH: usize = 16;
 
+/// The most parameters one statement binds: the protocol counts them in an
+/// unsigned 16-bit field.
+pub(super) const MAX_PARAMS: usize = 65_535;
+
 impl KeyForm {
-    /// A constructor for a partitioned root (its run-time pruning reads keys
-    /// one by one) and for fewer than [`SMALL_BATCH`] keys; parameters
-    /// otherwise.
-    pub(super) fn for_batch(partitioned: bool, keys: usize) -> Self {
-        if partitioned || keys < SMALL_BATCH {
+    /// How a batch of `keys` ids keyed by `columns` columns writes them, or
+    /// `None` where each id builds alone, as cheaply as the batch would plan.
+    ///
+    /// - One column: a constructor for a partitioned root (its run-time
+    ///   pruning reads keys one by one) and for fewer than [`SMALL_BATCH`]
+    ///   keys; parameters otherwise.
+    /// - Several columns: one id alone, and fewer than [`SMALL_BATCH`] on a
+    ///   partitioned root, build alone: a single build's plan is found by
+    ///   the key's own index (and pruned), where a small batch's row-value
+    ///   `IN` costs more to plan than it saves. A constructor under
+    ///   [`SMALL_BATCH`] keys, parameters from there on, partitioned or not.
+    pub(super) fn for_batch(partitioned: bool, keys: usize, columns: usize) -> Option<Self> {
+        if columns <= 1 {
+            return Some(if partitioned || keys < SMALL_BATCH {
+                Self::Constructor
+            } else {
+                Self::Parameters
+            });
+        }
+        if keys < 2 || (partitioned && keys < SMALL_BATCH) {
+            return None;
+        }
+        Some(if keys < SMALL_BATCH {
             Self::Constructor
         } else {
             Self::Parameters
-        }
+        })
     }
+}
+
+/// The most ids of `columns` key columns one batched statement takes, given
+/// the `fixed` parameters its document and filters bind: the largest power
+/// of two up to `most` whose keys fit in [`MAX_PARAMS`] in either form. A
+/// constructor binds at most two placeholders per key and column (each kind
+/// padded to a power of two) and one array of positions; parameters bind
+/// fewer.
+pub(super) fn chunk_len(most: usize, columns: usize, fixed: usize) -> usize {
+    let fits = |keys: usize| 2 * keys * columns.max(1) + 1 + fixed <= MAX_PARAMS;
+    let mut keys = most.max(1).next_power_of_two();
+    if keys > most {
+        keys /= 2;
+    }
+    while keys > 1 && !fits(keys) {
+        keys /= 2;
+    }
+    keys.max(1)
 }
 
 /// What a batched statement is built for: whether its root key is unique,
@@ -126,8 +169,9 @@ pub(super) struct Shape<'a> {
 /// - [`primary_key`](Self::primary_key): the table's own primary key, which is
 ///   unique, so the order is total.
 /// - [`read_columns`](Self::read_columns), for a root without one (a keyless
-///   table, a view): the text of every root column the document reads. Rows
-///   that tie there build the same document.
+///   table, a view): the text of every root column the document reads, the
+///   declared key included (rows sharing it may spell it differently).
+///   Rows that tie there build the same document.
 /// - [`whole_row`](Self::whole_row): the whole row's text, only where the
 ///   columns read are unknown (a raw filter).
 ///
@@ -142,18 +186,21 @@ impl TieBreak {
         Self::of(columns.iter().map(|column| qcol(ROOT, column)))
     }
 
+    /// Each text is compared under `"C"`: a text column keeps its own
+    /// collation through the cast, and a nondeterministic one (`Ab` and `ab`
+    /// equal) would leave rows that differ tied.
     pub(super) fn read_columns<'a>(columns: impl IntoIterator<Item = &'a ColumnName>) -> Self {
         let mut columns: Vec<&ColumnName> = columns.into_iter().collect();
         columns.sort_by(|a, b| a.as_ref().cmp(b.as_ref()));
         Self::of(
             columns
                 .into_iter()
-                .map(|column| format!("{}::text", qcol(ROOT, column))),
+                .map(|column| format!("{}::text COLLATE \"C\"", qcol(ROOT, column))),
         )
     }
 
     pub(super) fn whole_row() -> Self {
-        Self(Some(format!("ROW({}.*)::text", qident(ROOT))))
+        Self(Some(format!("ROW({}.*)::text COLLATE \"C\"", qident(ROOT))))
     }
 
     /// The terms in order; none (the document reads no root column but the
@@ -427,23 +474,27 @@ pub(super) fn document_query(
 }
 
 /// Build a single query that assembles every document whose root key is one
-/// of `keys`, for an index with a single-column root key (`pk_column`). Each
-/// row carries, under [`DOC_POSITION`], the 1-based position in `keys` of the
-/// key it matched; a key no root row matches simply doesn't come back, which
-/// the caller reads as a tombstone.
+/// of `keys`. `keys` holds `columns.len()` values per requested id, in the
+/// order of `columns` (the id's own key columns), one id after the other.
+/// Each row carries, under [`DOC_POSITION`], the 1-based position of the id
+/// it matched; an id no root row matches simply doesn't come back, which the
+/// caller reads as a tombstone.
 ///
 /// Two levels:
 ///
-/// - **Inside**, the root rows are read as [`document_query`] reads one:
-///   `root.pk = ANY(ARRAY[$n::<bound>::<key type>, …])` with soft delete and
-///   root filters, one scan of the primary key index, rows in key order. The
-///   document is built here, where the root table is the only relation in
-///   scope, so a raw filter's unqualified name resolves as in a single build.
-/// - **One level out**, the same keys, unnested `WITH ORDINALITY` for their
-///   positions, are joined to the built rows on the same `=`. Postgres
-///   decides which row answers which key, with no Rust mirror of its casts,
-///   and a row answering several positions (the same key read as `int4` and
-///   as `int8`) comes back once per position. The root is scanned once.
+/// - **Inside**, the root rows are read as [`document_query`] reads one,
+///   with soft delete and root filters: one column is
+///   `root.pk = ANY(ARRAY[$n::<bound>::<key type>, …])`, one scan of the
+///   primary key index, rows in key order; several are
+///   `(root.a, root.b) IN (SELECT * FROM unnest(<one array per column>))`,
+///   each value cast as a single build casts it. The document is built here,
+///   where the root table is the only relation in scope, so a raw filter's
+///   unqualified name resolves as in a single build.
+/// - **One level out**, the same keys, unnested beside their positions, are
+///   joined to the built rows on the same `=` per column. Postgres decides
+///   which row answers which id, with no Rust mirror of its casts, and a row
+///   answering several positions (the same key read as `int4` and as `int8`)
+///   comes back once per position. The root is scanned once.
 ///
 /// The join is a `FULL JOIN`, which Postgres runs only as a hash or merge
 /// join. As an inner or left join the planner may pick a nested loop: over a
@@ -462,47 +513,62 @@ pub(super) fn document_query(
 /// The pairing costs a light document about a quarter of its build, so a
 /// batch whose keys pair by value (`matching::pairs_by_key`) runs the inner
 /// level alone instead: [`documents_by_key_query`].
+///
+/// One column renders under the names it always had (`flusso_key`,
+/// `doc_key`); the second and later are numbered (`flusso_key_2`).
 pub(super) fn documents_query(
     schema: &IndexSchema,
-    pk_column: &ColumnName,
+    columns: &[ColumnName],
     keys: &[GenericValue],
     pks: &HashMap<String, ColumnName>,
     col_types: &HashMap<(String, String), String>,
     values: &ValueColumns,
     shape: Shape<'_>,
 ) -> Result<(SqlString, Vec<GenericValue>)> {
-    batched(
-        schema,
-        pk_column,
-        keys,
-        (pks, col_types, values),
-        shape,
-        None,
-    )
+    batched(schema, columns, keys, (pks, col_types, values), shape, None)
 }
 
+/// How a key column a batch pairs by value is read back: its key type and
+/// its base type's name ([`key_select`](super::value::key_select)).
+pub(super) type ReadBack<'a> = (&'a str, &'a str);
+
 /// The batched build of [`documents_query`] when every requested key pairs
-/// with its row by value: the key's `=` is identity (`key_type`'s base
-/// `base_name`, a deterministic collation) and every key is of the kind the
-/// column reads back as. Main's own query: the inner level alone, selecting
-/// the row's key under [`DOC_KEY`] beside its document, with no join.
+/// with its row by value: each column's `=` is identity (`key_type`'s base
+/// `base_name`, a deterministic collation) and every value is of the kind
+/// its column reads back as. Main's own query: the inner level alone,
+/// selecting each key column under [`doc_key_alias`] beside the document,
+/// with no join.
 pub(super) fn documents_by_key_query(
     schema: &IndexSchema,
-    pk_column: &ColumnName,
+    columns: &[ColumnName],
     keys: &[GenericValue],
     pks: &HashMap<String, ColumnName>,
     col_types: &HashMap<(String, String), String>,
     values: &ValueColumns,
-    (shape, key_type, base_name): (Shape<'_>, &str, &str),
+    (shape, read_back): (Shape<'_>, &[ReadBack<'_>]),
 ) -> Result<(SqlString, Vec<GenericValue>)> {
     batched(
         schema,
-        pk_column,
+        columns,
         keys,
         (pks, col_types, values),
         shape,
-        Some((key_type, base_name)),
+        Some(read_back),
     )
+}
+
+/// The alias a batch paired by key selects its `at`th key column under:
+/// [`DOC_KEY`], then `doc_key_2`, `doc_key_3`, ….
+pub(super) fn doc_key_alias(at: usize) -> std::borrow::Cow<'static, str> {
+    numbered(DOC_KEY, at)
+}
+
+/// `name` for the first column, `name_<n>` (1-based) for the others.
+fn numbered(name: &'static str, at: usize) -> std::borrow::Cow<'static, str> {
+    match at {
+        0 => std::borrow::Cow::Borrowed(name),
+        _ => std::borrow::Cow::Owned(format!("{name}_{}", at + 1)),
+    }
 }
 
 /// What the catalog says that a document query needs: relation keys, column
@@ -516,12 +582,17 @@ type Catalog<'a> = (
 /// [`documents_query`] (`by_key` `None`) or [`documents_by_key_query`].
 fn batched(
     schema: &IndexSchema,
-    pk_column: &ColumnName,
+    columns: &[ColumnName],
     keys: &[GenericValue],
     (pks, col_types, values): Catalog<'_>,
     Shape { root_key, form }: Shape<'_>,
-    by_key: Option<(&str, &str)>,
+    by_key: Option<&[ReadBack<'_>]>,
 ) -> Result<(SqlString, Vec<GenericValue>)> {
+    if columns.is_empty() || keys.is_empty() || !keys.len().is_multiple_of(columns.len()) {
+        return Err(SourceError::Query(
+            "internal: a batch's keys don't fill its key columns".into(),
+        ));
+    }
     let mut builder = Builder {
         db: &schema.db_schema,
         pks,
@@ -536,16 +607,21 @@ fn batched(
     let object = builder.document(schema)?;
 
     let with_positions = by_key.is_none();
+    let groups = KindGroup::of(keys, columns.len())?;
     let requested = match form {
         KeyForm::Constructor => {
-            key_constructor(&mut builder, keys, &schema.table, pk_column, with_positions)?
+            key_constructor(&mut builder, groups, &schema.table, columns, with_positions)?
         }
         KeyForm::Parameters => {
-            key_arrays(&mut builder, keys, &schema.table, pk_column, with_positions)?
+            key_arrays(&mut builder, groups, &schema.table, columns, with_positions)?
         }
     };
-    let root_pk = qcol(ROOT, pk_column);
-    let mut predicate = format!("{root_pk} = ANY({})", requested.any);
+    let root_columns: Vec<String> = columns.iter().map(|column| qcol(ROOT, column)).collect();
+    let root_key_list = root_columns.join(", ");
+    let mut predicate = match root_columns.as_slice() {
+        [root_pk] => format!("{root_pk} = ANY({})", requested.member),
+        _ => format!("({root_key_list}) IN ({})", requested.member),
+    };
     if let Some(soft_delete) = builder.soft_delete_predicate(schema)? {
         predicate = format!("{predicate} AND NOT ({soft_delete})");
     }
@@ -556,10 +632,28 @@ fn batched(
 
     let table = qtable(&schema.db_schema, &schema.table);
     let key_out = match by_key {
-        Some((key_type, base_name)) => {
-            super::value::key_select(&root_pk, DOC_KEY, key_type, base_name)
+        Some(read_back) => {
+            if read_back.len() != columns.len() {
+                return Err(SourceError::Query(
+                    "internal: a key column without its read-back type".into(),
+                ));
+            }
+            root_columns
+                .iter()
+                .zip(read_back)
+                .enumerate()
+                .map(|(at, (root_column, (key_type, base_name)))| {
+                    super::value::key_select(root_column, &doc_key_alias(at), key_type, base_name)
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
         }
-        None => format!("{root_pk} AS \"{KEY}\""),
+        None => root_columns
+            .iter()
+            .enumerate()
+            .map(|(at, root_column)| format!("{root_column} AS \"{}\"", numbered(KEY, at)))
+            .collect::<Vec<_>>()
+            .join(", "),
     };
     let built = match (root_key, by_key) {
         (RootKey::Unique, Some(_)) => format!(
@@ -572,19 +666,34 @@ fn batched(
              FROM {table} AS \"{ROOT}\" WHERE {predicate} OFFSET 0"
         ),
         (RootKey::Shared(tie_break), _) => format!(
-            "SELECT DISTINCT ON ({root_pk}) {key_out}, {object} AS \"document\" \
-             FROM {table} AS \"{ROOT}\" WHERE {predicate} ORDER BY {root_pk}{}",
+            "SELECT DISTINCT ON ({root_key_list}) {key_out}, {object} AS \"document\" \
+             FROM {table} AS \"{ROOT}\" WHERE {predicate} ORDER BY {root_key_list}{}",
             tie_break.after_key()
         ),
     };
+    if builder.params.len() > MAX_PARAMS {
+        return Err(SourceError::Query(format!(
+            "internal: a batch binds {} parameters, past the {MAX_PARAMS} a statement takes",
+            builder.params.len()
+        )));
+    }
     if by_key.is_some() {
         return Ok((SqlString::new(built), builder.params));
     }
+    let key_names: Vec<String> = (0..columns.len())
+        .map(|at| format!("\"{}\"", numbered(KEY, at)))
+        .collect();
+    let matched = key_names
+        .iter()
+        .map(|name| format!("\"{BUILT}\".{name} = \"{KEYS}\".{name}"))
+        .collect::<Vec<_>>()
+        .join(" AND ");
     let paired = format!(
         "SELECT \"{KEYS}\".\"{POSITION}\" AS \"{DOC_POSITION}\", \"{BUILT}\".\"document\" \
          FROM ({built}) AS \"{BUILT}\" \
-         FULL JOIN {rows} AS \"{KEYS}\"(\"{KEY}\", \"{POSITION}\") \
-         ON \"{BUILT}\".\"{KEY}\" = \"{KEYS}\".\"{KEY}\" OFFSET 0",
+         FULL JOIN {rows} AS \"{KEYS}\"({}, \"{POSITION}\") \
+         ON {matched} OFFSET 0",
+        key_names.join(", "),
         rows = requested
             .rows
             .ok_or_else(|| SourceError::Query("internal: positions not built".into()))?,
@@ -596,131 +705,190 @@ fn batched(
     Ok((SqlString::new(sql), builder.params))
 }
 
-/// A batch's requested keys as SQL: `any`, the array `= ANY(…)` reads, and
-/// `rows`, a `FROM` item of `(key, position)`.
+/// A batch's requested keys as SQL: `member`, what the root's key is looked
+/// up in (the array `= ANY(…)` reads for one column, the rows a row-value
+/// `IN (…)` reads for several), and `rows`, a `FROM` item of the key columns
+/// and the position.
 #[derive(Debug)]
 struct KeyList {
-    any: String,
+    member: String,
     rows: Option<String>,
 }
 
-/// The keys as an array constructor of placeholders, each cast from the type
-/// it is bound as to the key column's type (`$n::<bound>::<key type>`), so
-/// Postgres sees the list element by element: it knows how many keys a batch
-/// holds, so a generic plan costs what a custom one does and is cached, and it
-/// prunes the partitions of a root partitioned by its key under either plan.
+/// The ids of a batch whose key parts are all bound as the same types, in a
+/// fixed order of those types: each id's values (one per key column) and the
+/// 1-based position it was requested at.
+#[derive(Debug)]
+struct KindGroup<'k> {
+    kinds: Vec<Type>,
+    keys: Vec<&'k [GenericValue]>,
+    positions: Vec<i64>,
+}
+
+impl<'k> KindGroup<'k> {
+    /// `keys` (`columns` values per id) grouped by the types each id's values
+    /// are bound as, the groups ordered by those types' names.
+    fn of(keys: &'k [GenericValue], columns: usize) -> Result<Vec<Self>> {
+        let mut groups: Vec<Self> = Vec::new();
+        for (at, key) in keys.chunks_exact(columns).enumerate() {
+            let kinds = key
+                .iter()
+                .map(|value| {
+                    sql::bound_type(value).ok_or_else(|| {
+                        SourceError::Query("cannot bind null, array, or map as a key".into())
+                    })
+                })
+                .collect::<Result<Vec<Type>>>()?;
+            let position = i64::try_from(at + 1)
+                .map_err(|_| SourceError::Query("too many keys in one batch".into()))?;
+            match groups.iter_mut().find(|group| group.kinds == kinds) {
+                Some(group) => {
+                    group.keys.push(key);
+                    group.positions.push(position);
+                }
+                None => groups.push(Self {
+                    kinds,
+                    keys: vec![key],
+                    positions: vec![position],
+                }),
+            }
+        }
+        groups.sort_by(|a, b| {
+            a.kinds
+                .iter()
+                .map(Type::name)
+                .cmp(b.kinds.iter().map(Type::name))
+        });
+        Ok(groups)
+    }
+}
+
+/// The keys as one array constructor of placeholders per key column, each
+/// cast from the type it is bound as to the column's key type
+/// (`$n::<bound>::<key type>`), so Postgres sees the list element by
+/// element: it knows how many keys a batch holds, so a generic plan costs
+/// what a custom one does and is cached, and it prunes the partitions of a
+/// root partitioned by its key under either plan.
 ///
-/// The keys are grouped by the type they are bound as, in a fixed order of
-/// those types, and each group is padded to the next power of two by
-/// repeating its last key. A statement's text so depends on the kinds of keys
+/// The ids are grouped by the types their values are bound as
+/// ([`KindGroup`]), and each group is padded to the next power of two by
+/// repeating its last id. A statement's text so depends on the kinds of keys
 /// and on at most ten sizes per kind, never on the exact count, and every
-/// placeholder keeps its type from one batch to the next (a prepared statement
-/// keeps the types of its first use). A repeated key changes nothing an `= ANY`
-/// reads. The position form unnests the same constructor beside one `bigint[]`
-/// parameter of the position each key was requested at, `0` for a pad, and
-/// drops the pads before the join.
+/// placeholder keeps its type from one batch to the next (a prepared
+/// statement keeps the types of its first use). A repeated key changes
+/// nothing the lookup reads. The position form unnests the same constructors
+/// beside one `bigint[]` parameter of the position each id was requested at,
+/// `0` for a pad, and drops the pads before the join. Placeholders are
+/// numbered id by id, column by column.
 fn key_constructor(
     builder: &mut Builder<'_>,
-    keys: &[GenericValue],
+    groups: Vec<KindGroup<'_>>,
     table: &TableName,
-    column: &ColumnName,
+    columns: &[ColumnName],
     with_positions: bool,
 ) -> Result<KeyList> {
-    let mut kinds: Vec<(Type, Vec<(GenericValue, i64)>)> = Vec::new();
-    for (at, key) in keys.iter().enumerate() {
-        let bound = sql::bound_type(key)
-            .ok_or_else(|| SourceError::Query("cannot bind null, array, or map as a key".into()))?;
-        let position = i64::try_from(at + 1)
-            .map_err(|_| SourceError::Query("too many keys in one batch".into()))?;
-        match kinds.iter_mut().find(|(kind, _)| *kind == bound) {
-            Some((_, group)) => group.push((key.clone(), position)),
-            None => kinds.push((bound, vec![(key.clone(), position)])),
-        }
-    }
-    kinds.sort_by(|(a, _), (b, _)| a.name().cmp(b.name()));
-    let mut placeholders = Vec::new();
+    let mut placeholders: Vec<Vec<String>> = vec![Vec::new(); columns.len()];
     let mut positions = Vec::new();
-    for (_, group) in kinds {
-        let padded = group.len().next_power_of_two();
-        let last = group.last().map(|(key, _)| key.clone());
-        let pads = std::iter::repeat_with(|| last.clone()).take(padded - group.len());
-        for (key, position) in group
-            .into_iter()
-            .map(|(key, position)| (Some(key), position))
-            .chain(pads.map(|key| (key, 0)))
-        {
-            let key =
-                key.ok_or_else(|| SourceError::Query("internal: an empty key group".into()))?;
-            placeholders.push(builder.key_placeholder(key, table, column)?);
+    for group in groups {
+        let last = group
+            .keys
+            .last()
+            .copied()
+            .ok_or_else(|| SourceError::Query("internal: an empty key group".into()))?;
+        let padded = group.keys.len().next_power_of_two();
+        let pads = std::iter::repeat_n((last, 0), padded - group.keys.len());
+        for (key, position) in group.keys.into_iter().zip(group.positions).chain(pads) {
+            for ((value, column), column_placeholders) in
+                key.iter().zip(columns).zip(&mut placeholders)
+            {
+                column_placeholders.push(builder.key_placeholder(value.clone(), table, column)?);
+            }
             positions.push(position);
         }
     }
-    let array = format!("ARRAY[{}]", placeholders.join(", "));
+    let arrays: Vec<String> = placeholders
+        .iter()
+        .map(|column| format!("ARRAY[{}]", column.join(", ")))
+        .collect();
+    let arrays = arrays.join(", ");
+    let member = match columns {
+        [_] => arrays.clone(),
+        _ => format!("SELECT * FROM unnest({arrays}) AS \"{MEMBERS}\""),
+    };
     if !with_positions {
-        return Ok(KeyList {
-            any: array,
-            rows: None,
-        });
+        return Ok(KeyList { member, rows: None });
     }
     let positions = builder.positions(positions);
+    let names = key_columns(columns.len());
     Ok(KeyList {
+        member,
         rows: Some(format!(
-            "(SELECT * FROM unnest({array}, {positions}) AS \"{NUMBERED}\"(\"{KEY}\", \"{POSITION}\") \
+            "(SELECT * FROM unnest({arrays}, {positions}) AS \"{NUMBERED}\"({names}, \"{POSITION}\") \
              WHERE \"{NUMBERED}\".\"{POSITION}\" > 0)"
         )),
-        any: array,
     })
 }
 
-/// The keys as one array parameter per type they are bound as, each cast
-/// element by element to the key column's type ([`Builder::key_array`]), in a
-/// fixed order of those types: one statement text per kind, however many keys.
-/// Keys of one kind keep their order, so `unnest … WITH ORDINALITY` numbers
-/// them; keys of several kinds are unnested beside a `bigint[]` of their
-/// positions, one `unnest` per kind.
+/// The quoted names of the key columns of a list of requested keys.
+fn key_columns(columns: usize) -> String {
+    (0..columns)
+        .map(|at| format!("\"{}\"", numbered(KEY, at)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The keys as one array parameter per kind group ([`KindGroup`]) and key
+/// column, each cast element by element to the column's key type
+/// ([`Builder::key_array`]), in a fixed order of the groups: one statement
+/// text per mix of kinds, however many keys. The ids of one group keep their
+/// order, so `unnest … WITH ORDINALITY` numbers them; ids of several groups
+/// are unnested beside a `bigint[]` of their positions, one `unnest` per
+/// group.
 fn key_arrays(
     builder: &mut Builder<'_>,
-    keys: &[GenericValue],
+    groups: Vec<KindGroup<'_>>,
     table: &TableName,
-    column: &ColumnName,
+    columns: &[ColumnName],
     with_positions: bool,
 ) -> Result<KeyList> {
-    let mut kinds: Vec<(Type, Vec<GenericValue>, Vec<i64>)> = Vec::new();
-    for (at, key) in keys.iter().enumerate() {
-        let bound = sql::bound_type(key)
-            .ok_or_else(|| SourceError::Query("cannot bind null, array, or map as a key".into()))?;
-        let position = i64::try_from(at + 1)
-            .map_err(|_| SourceError::Query("too many keys in one batch".into()))?;
-        match kinds.iter_mut().find(|(kind, _, _)| *kind == bound) {
-            Some((_, values, positions)) => {
-                values.push(key.clone());
-                positions.push(position);
-            }
-            None => kinds.push((bound, vec![key.clone()], vec![position])),
+    let several_groups = groups.len() > 1;
+    let mut members = Vec::with_capacity(groups.len());
+    let mut unnests = Vec::with_capacity(groups.len());
+    let mut only_rows = None;
+    for group in groups {
+        let mut arrays = Vec::with_capacity(columns.len());
+        for (at, (column, bound)) in columns.iter().zip(&group.kinds).enumerate() {
+            let values = group
+                .keys
+                .iter()
+                .map(|key| key.get(at).cloned().unwrap_or(GenericValue::Null))
+                .collect();
+            arrays.push(builder.key_array(values, bound, table, column)?);
         }
-    }
-    kinds.sort_by(|(a, _, _), (b, _, _)| a.name().cmp(b.name()));
-    if let [(bound, values, _)] = kinds.as_mut_slice() {
-        let array = builder.key_array(std::mem::take(values), bound, table, column)?;
-        return Ok(KeyList {
-            rows: with_positions.then(|| format!("unnest({array}) WITH ORDINALITY")),
-            any: array,
+        let arrays = arrays.join(", ");
+        members.push(match columns {
+            [_] => arrays.clone(),
+            _ => format!("SELECT * FROM unnest({arrays}) AS \"{MEMBERS}\""),
         });
-    }
-    let mut arrays = Vec::with_capacity(kinds.len());
-    let mut unnests = Vec::with_capacity(kinds.len());
-    for (bound, values, positions) in kinds {
-        let array = builder.key_array(values, &bound, table, column)?;
-        if with_positions {
-            let positions = builder.positions(positions);
-            unnests.push(format!("SELECT * FROM unnest({array}, {positions})"));
+        if !with_positions {
+            continue;
         }
-        arrays.push(array);
+        if several_groups {
+            let positions = builder.positions(group.positions);
+            unnests.push(format!("SELECT * FROM unnest({arrays}, {positions})"));
+        } else {
+            only_rows = Some(format!("unnest({arrays}) WITH ORDINALITY"));
+        }
     }
-    Ok(KeyList {
-        any: arrays.join(" || "),
-        rows: with_positions.then(|| format!("({})", unnests.join(" UNION ALL "))),
-    })
+    let member = match columns {
+        [_] => members.join(" || "),
+        _ => members.join(" UNION ALL "),
+    };
+    let rows = match only_rows {
+        Some(rows) => Some(rows),
+        None => with_positions.then(|| format!("({})", unnests.join(" UNION ALL "))),
+    };
+    Ok(KeyList { member, rows })
 }
 
 /// Build the query that reads back the root rows whose key equals one of

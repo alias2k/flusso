@@ -51,6 +51,7 @@ use source::document::{Document, DocumentBuilder, DocumentId};
 use source::{RowKey, SourceSpec};
 use source_postgres::PgDocumentBuilder;
 use test_postgres::sql::{self, Pool, PoolOptions};
+use testcontainers_modules::testcontainers::ImageExt;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 
 /// The key column types, one table each.
@@ -957,4 +958,117 @@ async fn the_batched_build_serves_composite_and_keyless_ids_a_single_build_serve
         disagreements.len(),
         disagreements.join("\n")
     );
+}
+
+/// How many document statements `build_many` of `ids` runs on `table`, by
+/// `pg_stat_statements`.
+async fn document_statements(
+    pool: &Pool,
+    builder: &PgDocumentBuilder,
+    table: &str,
+    ids: &[DocumentId],
+) -> i64 {
+    execute(pool, "SELECT pg_stat_statements_reset()")
+        .await
+        .unwrap();
+    let built = builder.build_many(ids).await.unwrap();
+    assert_eq!(built.len(), ids.len());
+    assert!(
+        built
+            .iter()
+            .all(|document| matches!(document, Document::Upsert { .. })),
+        "every id of {table} builds its row"
+    );
+    sql::query_scalar(format!(
+        "SELECT coalesce(sum(calls), 0)::int8 FROM pg_stat_statements \
+         WHERE query LIKE '%\"public\".\"{table}\"%' AND query LIKE '%json_build_object%'"
+    ))
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// Ids keyed by several columns are batched: a statement per chunk of 512 on
+/// a table keyed by `(a, b)` and on one with no primary key, keyed by its
+/// whole row. On a partitioned root a batch under sixteen ids builds each
+/// alone, a larger one in one statement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn a_batch_of_ids_keyed_by_several_columns_takes_a_statement_per_chunk() {
+    let container = test_postgres::image()
+        .with_cmd([
+            "postgres",
+            "-c",
+            "shared_preload_libraries=pg_stat_statements",
+        ])
+        .start()
+        .await
+        .unwrap();
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
+    for statement in [
+        "CREATE EXTENSION pg_stat_statements",
+        "CREATE TABLE bulk_c (a int4, b int4, name text, PRIMARY KEY (a, b))",
+        "CREATE TABLE bulk_l (a int4, b int4, name text)",
+        "CREATE TABLE bulk_p (a int4, b int4, name text, PRIMARY KEY (a, b)) \
+         PARTITION BY HASH (a)",
+        "CREATE TABLE bulk_p_0 PARTITION OF bulk_p FOR VALUES WITH (MODULUS 2, REMAINDER 0)",
+        "CREATE TABLE bulk_p_1 PARTITION OF bulk_p FOR VALUES WITH (MODULUS 2, REMAINDER 1)",
+        "INSERT INTO bulk_c SELECT g, g % 7, 'n' || g FROM generate_series(1, 1000) g",
+        "INSERT INTO bulk_l SELECT g, g % 7, 'n' || g FROM generate_series(1, 1000) g",
+        "INSERT INTO bulk_p SELECT g, g % 7, 'n' || g FROM generate_series(1, 100) g",
+    ] {
+        execute(&pool, statement).await.unwrap();
+    }
+    let table = |name: &str, keyless| SeveralTable {
+        name: name.to_owned(),
+        key_type: "int4",
+        keyless,
+        partition_on: None,
+    };
+    let tables = [
+        table("bulk_c", false),
+        table("bulk_l", true),
+        table("bulk_p", false),
+    ];
+    let schemas = tables
+        .iter()
+        .map(|table| (several_index(table, true), several_schema(table, true)))
+        .collect();
+    let builder = PgDocumentBuilder::connect(&url, Arc::new(SourceSpec::new(schemas)))
+        .await
+        .unwrap();
+    let ids = |table: &SeveralTable, rows: i32, whole_row: bool| -> Vec<DocumentId> {
+        let index = several_index(table, true);
+        (1..=rows)
+            .map(|g| {
+                let mut parts = vec![("a", GenericValue::Int(g)), ("b", GenericValue::Int(g % 7))];
+                if whole_row {
+                    parts.push(("name", GenericValue::String(format!("n{g}"))));
+                }
+                keyed(&index, parts)
+            })
+            .collect()
+    };
+
+    let cases = [
+        (&tables[0], 1000, false, 2, "1,000 ids keyed by (a, b)"),
+        (
+            &tables[1],
+            1000,
+            true,
+            2,
+            "1,000 ids keyed by the whole row",
+        ),
+        (&tables[2], 10, false, 10, "10 ids on a partitioned root"),
+        (&tables[2], 100, false, 1, "100 ids on a partitioned root"),
+    ];
+    for (table, rows, whole_row, statements, case) in cases {
+        let ids = ids(table, rows, whole_row);
+
+        let ran = document_statements(&pool, &builder, &table.name, &ids).await;
+
+        assert_eq!(ran, statements, "{case}");
+    }
 }

@@ -430,7 +430,7 @@ proptest! {
     ) {
         let pk = ColumnName::try_new("id").unwrap();
         let shape = Shape { root_key: &RootKey::Unique, form };
-        let result = documents_query(&schema, &pk, &keys, &pk_map(), &col_type_map(), &ValueColumns::default(), shape);
+        let result = documents_query(&schema, std::slice::from_ref(&pk), &keys, &pk_map(), &col_type_map(), &ValueColumns::default(), shape);
         prop_assert!(result.is_ok(), "builder errored: {:?}", result.err());
         let (sql, params) = result.unwrap();
         assert_valid(sql.as_str(), params.len())?;

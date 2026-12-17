@@ -13,9 +13,11 @@
 //! instead and the rows pair by that value ([`match_by_key`]): both sides go
 //! through the one key parser, and equal values are the same key.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use kernel::GenericValue;
+use source::RowKey;
 use source::document::{BuildFailure, Document, DocumentId};
 
 /// A row's assembled body, or why it could not be finished.
@@ -25,7 +27,7 @@ pub(super) type Outcome = Result<GenericValue, BuildFailure>;
 /// the row reported at its 1-based position, or a tombstone when none was.
 pub(super) fn match_rows(
     rows: Vec<(i64, Outcome)>,
-    requested: &[(&GenericValue, &DocumentId)],
+    requested: &[&DocumentId],
     out: &mut Vec<Document>,
 ) {
     let mut answered: Vec<Option<Outcome>> = std::iter::repeat_with(|| None)
@@ -40,7 +42,7 @@ pub(super) fn match_rows(
             *slot = Some(outcome);
         }
     }
-    for ((_, id), outcome) in requested.iter().zip(answered) {
+    for (id, outcome) in requested.iter().zip(answered) {
         let id = (*id).clone();
         out.push(match outcome {
             Some(Ok(body)) => Document::Upsert { id, body },
@@ -86,8 +88,21 @@ pub(super) fn pairs_by_key<'a>(
     keys.all(reads_back_as)
 }
 
-/// A batch's rows by key, as [`match_by_key`] takes them: each row's outcome
-/// until an id takes it, then where in `out` its document went.
+/// The value a row's key is paired by: the key's one value, or an array of
+/// its values, column by column, for a key of several columns. A batch
+/// paired by key reads each row's key back the same way.
+pub(super) fn pairing_key(key: &RowKey) -> Cow<'_, GenericValue> {
+    match key.0.as_slice() {
+        [(_, value)] => Cow::Borrowed(value),
+        parts => Cow::Owned(GenericValue::Array(
+            parts.iter().map(|(_, value)| value.clone()).collect(),
+        )),
+    }
+}
+
+/// A batch's rows by key ([`pairing_key`]), as [`match_by_key`] takes them:
+/// each row's outcome until an id takes it, then where in `out` its document
+/// went.
 pub(super) type ByKey = HashMap<GenericValue, std::result::Result<Outcome, usize>>;
 
 /// Push one document per requested id onto `out`, in `requested`'s order:
@@ -99,13 +114,14 @@ pub(super) type ByKey = HashMap<GenericValue, std::result::Result<Outcome, usize
 /// read back as is stale, and the tombstones written are not to be trusted.
 pub(super) fn match_by_key(
     mut rows: ByKey,
-    requested: &[(&GenericValue, &DocumentId)],
+    requested: &[&DocumentId],
     out: &mut Vec<Document>,
 ) -> bool {
     let mut claimed = 0;
-    for (key, id) in requested {
+    for id in requested {
+        let found = rows.get_mut(&*pairing_key(&id.key));
         let id = (*id).clone();
-        let document = match rows.get_mut(*key) {
+        let document = match found {
             None => Document::Delete { id },
             Some(answer) => match std::mem::replace(answer, Err(out.len())) {
                 Ok(Ok(body)) => {

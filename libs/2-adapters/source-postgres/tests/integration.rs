@@ -1070,6 +1070,24 @@ fn bigint_ids(index: &str, keys: impl IntoIterator<Item = i64>) -> Vec<DocumentI
         .collect()
 }
 
+/// Ids keyed by `(id, sub)`, `sub` being `id % 2`, each part written by
+/// `kind`.
+fn pair_ids(
+    index: &str,
+    keys: impl IntoIterator<Item = i32>,
+    kind: impl Fn(i32) -> GenericValue,
+) -> Vec<DocumentId> {
+    keys.into_iter()
+        .map(|key| DocumentId {
+            index: index_name(index),
+            key: RowKey(vec![
+                (column("id"), kind(key)),
+                (column("sub"), kind(key % 2)),
+            ]),
+        })
+        .collect()
+}
+
 /// `build_many` over `ids` gives, id by id, what `build` gives.
 async fn assert_both_builds_agree(
     builder: &PgDocumentBuilder,
@@ -1121,11 +1139,12 @@ fields:
 /// batched build, whatever the batched query names its own relations and
 /// columns (issue #335). The names are read off the batched statements
 /// themselves, one pairing rows by key and one by position (`bigint` ids for
-/// an `int` key): a first root builds once each way and `pg_stat_statements`
-/// gives the statements, then a second root carries a column named after
-/// every quoted identifier in them. Raw filters on the root, a `has_many` and
-/// a `count` name all of them unqualified, and `build_many` must give what
-/// `build` gives, both ways.
+/// an `int` key), for a key of one column and of two: first roots build once
+/// each way and `pg_stat_statements` gives the statements, then a second
+/// root, keyed by two columns, carries a column named after every quoted
+/// identifier in them. Raw filters on the root, a `has_many` and a `count`
+/// name all of them unqualified, and `build_many` must give what `build`
+/// gives, both ways, by one key column and by both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires docker"]
 async fn a_raw_filter_names_the_root_rows_columns_whatever_the_batched_query_names() {
@@ -1144,17 +1163,25 @@ async fn a_raw_filter_names_the_root_rows_columns_whatever_the_batched_query_nam
     for statement in [
         "CREATE EXTENSION pg_stat_statements",
         "CREATE TABLE plain (id int PRIMARY KEY)",
+        "CREATE TABLE pair (id int, sub int, PRIMARY KEY (id, sub))",
         "CREATE TABLE notes (id int PRIMARY KEY, item_id int NOT NULL, rank int NOT NULL)",
         "INSERT INTO plain VALUES (1), (2)",
+        "INSERT INTO pair VALUES (1, 1), (2, 0)",
         "INSERT INTO notes SELECT g, g % 6 + 1, g % 5 FROM generate_series(1, 60) g",
     ] {
         sql::query(statement).execute(&pool).await.unwrap();
     }
 
-    let spec = SourceSpec::new(BTreeMap::from([(
-        index_name("plain"),
-        schema_from(&scoped_schema("plain", "true", "true", "true")),
-    )]));
+    let spec = SourceSpec::new(BTreeMap::from([
+        (
+            index_name("plain"),
+            schema_from(&scoped_schema("plain", "true", "true", "true")),
+        ),
+        (
+            index_name("pair"),
+            schema_from(&scoped_schema("pair", "true", "true", "true")),
+        ),
+    ]));
     let builder = PgDocumentBuilder::connect(&url, Arc::new(spec))
         .await
         .unwrap();
@@ -1163,8 +1190,19 @@ async fn a_raw_filter_names_the_root_rows_columns_whatever_the_batched_query_nam
         .build_many(&bigint_ids("plain", [1, 2]))
         .await
         .unwrap();
+    builder
+        .build_many(&pair_ids("pair", [1, 2], GenericValue::Int))
+        .await
+        .unwrap();
+    builder
+        .build_many(&pair_ids("pair", [1, 2], |key| {
+            GenericValue::BigInt(key.into())
+        }))
+        .await
+        .unwrap();
     let statements: Vec<(String,)> = sql::query_as(
-        "SELECT query FROM pg_stat_statements WHERE query LIKE '%\"plain\"%' \
+        "SELECT query FROM pg_stat_statements \
+         WHERE (query LIKE '%\"plain\"%' OR query LIKE '%\"pair\"%') \
          AND query NOT LIKE '%pg_stat_statements%'",
     )
     .fetch_all(&pool)
@@ -1173,18 +1211,24 @@ async fn a_raw_filter_names_the_root_rows_columns_whatever_the_batched_query_nam
     let mut names: Vec<String> = statements
         .iter()
         .flat_map(|(text,)| text.split('"').skip(1).step_by(2).map(str::to_owned))
-        .filter(|name| name != "id")
+        .filter(|name| name != "id" && name != "sub")
         .collect();
     names.sort();
     names.dedup();
     assert!(names.len() > 5, "the batched statement's names: {names:?}");
+    for name in ["flusso_key_2", "flusso_keys", "doc_key_2"] {
+        assert!(
+            names.iter().any(|named| named == name),
+            "{name} in {names:?}"
+        );
+    }
 
     let columns: Vec<String> = names
         .iter()
         .map(|name| format!("\"{name}\" int NOT NULL"))
         .collect();
     sql::raw_sql(format!(
-        "CREATE TABLE items (id int PRIMARY KEY, {})",
+        "CREATE TABLE items (id int, sub int, {}, PRIMARY KEY (id, sub))",
         columns.join(", ")
     ))
     .execute(&pool)
@@ -1195,7 +1239,7 @@ async fn a_raw_filter_names_the_root_rows_columns_whatever_the_batched_query_nam
             .map(|position| ((row * 7 + position * 3) % 11).to_string())
             .collect();
         sql::raw_sql(format!(
-            "INSERT INTO items VALUES ({row}, {})",
+            "INSERT INTO items VALUES ({row}, {row} % 2, {})",
             values.join(", ")
         ))
         .execute(&pool)
@@ -1222,7 +1266,14 @@ async fn a_raw_filter_names_the_root_rows_columns_whatever_the_batched_query_nam
         .await
         .unwrap();
     assert_both_builds_agree(&builder, &bigint_ids("items", 1..=6)).await;
-    let built = assert_both_builds_agree(&builder, &int_ids("items", 1..=6)).await;
+    assert_both_builds_agree(&builder, &int_ids("items", 1..=6)).await;
+    assert_both_builds_agree(
+        &builder,
+        &pair_ids("items", 1..=6, |key| GenericValue::BigInt(key.into())),
+    )
+    .await;
+    let built =
+        assert_both_builds_agree(&builder, &pair_ids("items", 1..=6, GenericValue::Int)).await;
     let upserts = built
         .iter()
         .filter(|document| matches!(document, Document::Upsert { .. }))
@@ -3130,4 +3181,69 @@ fields:
         "the link lookup and the read-back: {calls:#?}"
     );
     assert!(calls.values().all(|calls| *calls == 1), "{calls:#?}");
+}
+
+/// Rows sharing a key that is equal under `=` but spelled differently
+/// (`0.3`, `0.300`, `0.30000`) build the row whose key text sorts first,
+/// alone, by the declared key and by the whole row, single or batched: the
+/// declared key is part of the tie-break when the document reads it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn rows_sharing_a_key_spelled_differently_build_the_first_spelling() {
+    let container = test_postgres::image().start().await.unwrap();
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
+    for statement in [
+        "CREATE TABLE spelled (price numeric, name text)",
+        "INSERT INTO spelled VALUES (0.30000, 'a'), (0.300, 'a'), (0.3, 'a'), (2, 'b')",
+    ] {
+        sql::query(statement).execute(&pool).await.unwrap();
+    }
+    let schema = "
+version: 1
+table: spelled
+primary_key: price
+fields:
+  - decimal: price
+    required: false
+  - keyword: name
+    required: false
+";
+    let spec = SourceSpec::new(BTreeMap::from([(
+        index_name("spelled"),
+        schema_from(schema),
+    )]));
+    let builder = PgDocumentBuilder::connect(&url, Arc::new(spec))
+        .await
+        .unwrap();
+    let price = |text: &str| GenericValue::String(text.to_owned());
+    let by_price = |text: &str| DocumentId {
+        index: index_name("spelled"),
+        key: RowKey(vec![(column("price"), price(text))]),
+    };
+    let by_row = |text: &str, name: &str| DocumentId {
+        index: index_name("spelled"),
+        key: RowKey(vec![
+            (column("price"), price(text)),
+            (column("name"), GenericValue::String(name.to_owned())),
+        ]),
+    };
+    let ids = [
+        by_price("0.300"),
+        by_price("2"),
+        by_row("0.30000", "a"),
+        by_row("0.3", "a"),
+        by_row("2", "b"),
+    ];
+
+    let built = assert_both_builds_agree(&builder, &ids).await;
+
+    for document in [&built[0], &built[2], &built[3]] {
+        let Document::Upsert { body, .. } = document else {
+            panic!("{document:?} is no upsert");
+        };
+        let written = serde_json::to_string(&sink::Json(body)).unwrap();
+        assert!(written.contains(r#""price":0.3}"#), "{written}");
+    }
 }

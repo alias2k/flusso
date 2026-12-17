@@ -286,9 +286,10 @@ fn canonical(value: &serde_json::Value, out: &mut String) {
 /// The relations a root's rows live in: the table, or its partitions.
 fn root_relations(root: &Root) -> Vec<String> {
     match root.shape {
-        Shape::HashPartitioned | Shape::RangePartitioned => {
-            (0..4).map(|n| format!("{}_{n}", root.table)).collect()
-        }
+        Shape::HashPartitioned
+        | Shape::RangePartitioned
+        | Shape::HashComposite
+        | Shape::RangeComposite => (0..4).map(|n| format!("{}_{n}", root.table)).collect(),
         _ => vec![root.table.to_owned()],
     }
 }
@@ -362,7 +363,10 @@ async fn plans(settings: &Settings) -> String {
                 "{case}\t{}\t{}\t{count}\t{calls}\t{plans}\t{}\t{}",
                 root_relations(root).join(","),
                 match root.shape {
-                    Shape::HashPartitioned | Shape::RangePartitioned => 4,
+                    Shape::HashPartitioned
+                    | Shape::RangePartitioned
+                    | Shape::HashComposite
+                    | Shape::RangeComposite => 4,
                     _ => 0,
                 },
                 calls - first.1,

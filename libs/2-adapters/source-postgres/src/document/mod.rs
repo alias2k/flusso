@@ -253,35 +253,87 @@ impl ColumnMeta {
 }
 
 /// What a batched build reads from the catalog: relation keys, column types,
-/// the columns whose type shapes how they are read, whether the root key is unique, and the root
-/// key column itself.
+/// the columns whose type shapes how they are read, whether the root key is
+/// unique, and the key columns themselves.
 #[derive(Debug)]
 struct BatchCatalog {
     pks: HashMap<String, ColumnName>,
     col_types: HashMap<(String, String), String>,
     values: query::ValueColumns,
     root_key: query::RootKey,
-    key: Arc<ColumnMeta>,
+    /// Each key column's catalog facts, in the ids' column order.
+    keys: Vec<Arc<ColumnMeta>>,
     partitioned: bool,
+    /// The parameters the document query binds besides its keys.
+    fixed_params: usize,
 }
 
 impl BatchCatalog {
-    /// Whether `chunk`'s keys pair with their rows by value
+    /// Whether every key column reads back as a key
+    /// (`value::KEY_TYPES`), the types a batch is proven to pair as a
+    /// single build matches. Any other (an array, `json`, an enum, a range),
+    /// which only a keyless root keyed by its whole row has, builds per id:
+    /// a constructor of arrays would build an array of more dimensions.
+    fn batchable(&self) -> bool {
+        self.keys
+            .iter()
+            .all(|key| value::KEY_TYPES.contains(&key.base_name.as_str()))
+    }
+
+    /// Whether `chunk`'s keys pair with their rows by value, column by column
     /// ([`matching::pairs_by_key`]).
-    fn pairs_by_key(&self, chunk: &[(&kernel::GenericValue, &DocumentId)]) -> bool {
-        self.key.equal_is_identical()
-            && matching::pairs_by_key(&self.key.base_name, chunk.iter().map(|(key, _)| *key))
+    fn pairs_by_key(&self, chunk: &[&DocumentId]) -> bool {
+        self.keys.iter().enumerate().all(|(at, key)| {
+            key.equal_is_identical()
+                && matching::pairs_by_key(
+                    &key.base_name,
+                    chunk
+                        .iter()
+                        .filter_map(|id| id.key.0.get(at).map(|(_, value)| value)),
+                )
+        })
+    }
+
+    /// Each key column's key type and base type name, as a batch paired by
+    /// key reads it back.
+    fn read_back(&self) -> Vec<query::ReadBack<'_>> {
+        self.keys
+            .iter()
+            .map(|key| (key.key_type.as_str(), key.base_name.as_str()))
+            .collect()
     }
 }
 
-/// One chunk of a batched build: the index, its schema and root key column,
-/// and the keys with the ids they were requested under.
+/// One chunk of a batched build: the index, its schema, the key columns
+/// every id is keyed by, and the ids.
 #[derive(Debug)]
 struct Chunk<'a> {
     index_name: &'a IndexName,
     schema: &'a IndexSchema,
-    pk_column: &'a ColumnName,
-    keys: &'a [(&'a kernel::GenericValue, &'a DocumentId)],
+    columns: &'a [ColumnName],
+    ids: &'a [&'a DocumentId],
+}
+
+/// The ids of one `build_many` call, grouped by index and by the columns each
+/// id is keyed by, in order.
+type KeyedGroups<'a> = Vec<((&'a IndexName, &'a RowKey), Vec<&'a DocumentId>)>;
+
+/// `ids` grouped by index and key columns ([`KeyedGroups`]), each group in
+/// the order its ids were asked for.
+fn keyed_groups(ids: &[DocumentId]) -> KeyedGroups<'_> {
+    let mut groups: KeyedGroups<'_> = Vec::new();
+    for id in ids {
+        let same_columns = |(index, key): &(&IndexName, &RowKey)| {
+            **index == id.index
+                && key.0.len() == id.key.0.len()
+                && key.0.iter().zip(&id.key.0).all(|((a, _), (b, _))| a == b)
+        };
+        match groups.iter_mut().find(|(group, _)| same_columns(group)) {
+            Some((_, group)) => group.push(id),
+            None => groups.push(((&id.index, &id.key), vec![id])),
+        }
+    }
+    groups
 }
 
 /// How a build showed a cached column type stale.
@@ -692,30 +744,46 @@ impl PgDocumentBuilder {
         })
     }
 
-    /// What a batched build of `schema` needs from the catalog, read once per
-    /// [`build_many`](DocumentBuilder::build_many) call (cached).
+    /// What a batched build of `schema` by `columns` needs from the catalog,
+    /// read once per [`build_many`](DocumentBuilder::build_many) call
+    /// (cached).
     async fn batch_catalog(
         &self,
         schema: &kernel::IndexSchema,
-        pk_column: &ColumnName,
+        columns: &[ColumnName],
     ) -> Result<BatchCatalog> {
+        let column_refs: Vec<&ColumnName> = columns.iter().collect();
         let pks = self.relation_pks(schema).await?;
         let mut col_types = self.filter_column_types(schema).await?;
-        self.add_key_column_types(schema, &[pk_column], &mut col_types)
+        self.add_key_column_types(schema, &column_refs, &mut col_types)
             .await?;
         let values = self.value_columns(schema, &pks).await?;
-        let root_key = self.root_key(schema, &[pk_column]).await?;
-        let key = self
-            .column_meta(&schema.db_schema, &schema.table, pk_column)
-            .await?;
+        let root_key = self.root_key(schema, &column_refs).await?;
+        let mut keys = Vec::with_capacity(columns.len());
+        for column in columns {
+            keys.push(
+                self.column_meta(&schema.db_schema, &schema.table, column)
+                    .await?,
+            );
+        }
         let partitioned = self.root_table(schema).await?.partitioned;
+        // One column binds two parameters per key at most: a chunk of
+        // `BUILD_CHUNK` fits beside any document, so its query isn't built
+        // twice.
+        let fixed_params = match columns {
+            [_] => 0,
+            _ => query::document_query(schema, &[], &pks, &col_types, &values)?
+                .1
+                .len(),
+        };
         Ok(BatchCatalog {
             pks,
             col_types,
             values,
             root_key,
-            key,
+            keys,
             partitioned,
+            fixed_params,
         })
     }
 
@@ -728,39 +796,37 @@ impl PgDocumentBuilder {
         Chunk {
             index_name,
             schema,
-            pk_column,
-            keys: chunk,
+            columns,
+            ids,
         }: &Chunk<'_>,
         catalog: &BatchCatalog,
-        by_key: bool,
+        (form, by_key): (query::KeyForm, bool),
         out: &mut Vec<Document>,
     ) -> Result<Option<Stale>> {
-        let keys: Vec<kernel::GenericValue> =
-            chunk.iter().map(|(value, _)| (*value).clone()).collect();
+        let keys: Vec<kernel::GenericValue> = ids
+            .iter()
+            .flat_map(|id| id.key.0.iter().map(|(_, value)| value.clone()))
+            .collect();
         let BatchCatalog {
             pks,
             col_types,
             values,
             root_key,
-            key,
-            partitioned,
+            ..
         } = catalog;
-        let shape = query::Shape {
-            root_key,
-            form: query::KeyForm::for_batch(*partitioned, chunk.len()),
-        };
+        let shape = query::Shape { root_key, form };
         let (sql, params) = if by_key {
             query::documents_by_key_query(
                 schema,
-                pk_column,
+                columns,
                 &keys,
                 pks,
                 col_types,
                 values,
-                (shape, &key.key_type, &key.base_name),
+                (shape, &catalog.read_back()),
             )?
         } else {
-            query::documents_query(schema, pk_column, &keys, pks, col_types, values, shape)?
+            query::documents_query(schema, columns, &keys, pks, col_types, values, shape)?
         };
 
         let params = query::params(&params)?;
@@ -780,14 +846,24 @@ impl PgDocumentBuilder {
 
         let plan = self.plan(index_name)?;
         if by_key {
+            let aliases: Vec<_> = (0..columns.len()).map(query::doc_key_alias).collect();
             let mut found = matching::ByKey::with_capacity(rows.len());
             for row in &rows {
                 let Some(outcome) = value::read_document(row, &schema.fields, plan)? else {
                     return Ok(Some(Stale::NumberType));
                 };
-                found.insert(value::decode_key(row, query::DOC_KEY), Ok(outcome));
+                let key = match aliases.as_slice() {
+                    [alias] => value::decode_key(row, alias),
+                    _ => kernel::GenericValue::Array(
+                        aliases
+                            .iter()
+                            .map(|alias| value::decode_key(row, alias))
+                            .collect(),
+                    ),
+                };
+                found.insert(key, Ok(outcome));
             }
-            return Ok((!matching::match_by_key(found, chunk, out)).then_some(Stale::RowUnclaimed));
+            return Ok((!matching::match_by_key(found, ids, out)).then_some(Stale::RowUnclaimed));
         }
         let mut found = Vec::with_capacity(rows.len());
         for row in &rows {
@@ -802,8 +878,91 @@ impl PgDocumentBuilder {
             };
             found.push((position, outcome));
         }
-        matching::match_rows(found, chunk, out);
+        matching::match_rows(found, ids, out);
         Ok(None)
+    }
+
+    /// Build every id of `ids` alone onto `out`, as [`build`](DocumentBuilder::build) does.
+    async fn build_each(&self, ids: &[&DocumentId], out: &mut Vec<Document>) -> Result<()> {
+        for id in ids {
+            out.push(self.build(id).await?);
+        }
+        Ok(())
+    }
+
+    /// Build the ids of one index keyed by the same `columns` onto `out`, in
+    /// chunks of one statement each where a batch plans as well as single
+    /// builds do ([`query::KeyForm::for_batch`]), else one by one.
+    async fn build_keyed(
+        &self,
+        index_name: &IndexName,
+        schema: &IndexSchema,
+        columns: &[ColumnName],
+        ids: &[&DocumentId],
+        out: &mut Vec<Document>,
+    ) -> Result<()> {
+        if columns.is_empty() {
+            tracing::debug!(
+                index = %index_name,
+                reason = "an id carries no key",
+                "building each id alone",
+            );
+            return self.build_each(ids, out).await;
+        }
+        let mut catalog = self.batch_catalog(schema, columns).await?;
+        if !catalog.batchable() {
+            tracing::debug!(
+                index = %index_name,
+                reason = "a key column's type is not a key type",
+                "building each id alone",
+            );
+            return self.build_each(ids, out).await;
+        }
+        let chunk_len = query::chunk_len(BUILD_CHUNK, columns.len(), catalog.fixed_params);
+        for ids in ids.chunks(chunk_len) {
+            let Some(form) =
+                query::KeyForm::for_batch(catalog.partitioned, ids.len(), columns.len())
+            else {
+                self.build_each(ids, out).await?;
+                continue;
+            };
+            let start = out.len();
+            let by_key = catalog.pairs_by_key(ids);
+            let chunk = Chunk {
+                index_name,
+                schema,
+                columns,
+                ids,
+            };
+            let Some(stale) = self
+                .build_chunk(&chunk, &catalog, (form, by_key), out)
+                .await?
+            else {
+                continue;
+            };
+            // A cached column type is stale (the change stream's
+            // `Relation` message is still to come). Read the types afresh
+            // and let Postgres pair the chunk by position, once.
+            tracing::debug!(
+                index = %index_name,
+                reason = stale.reason(),
+                "rerunning a batch by position with the column types read again",
+            );
+            out.truncate(start);
+            self.forget_tables_of(schema);
+            catalog = self.batch_catalog(schema, columns).await?;
+            if let Some(stale) = self
+                .build_chunk(&chunk, &catalog, (form, false), out)
+                .await?
+            {
+                return Err(SourceError::Query(format!(
+                    "index `{index_name}`: a batch failed again after its column types \
+                     were read afresh: {}",
+                    stale.reason()
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// The single-column primary key of a table, from the Postgres catalog
@@ -883,21 +1042,43 @@ impl PgDocumentBuilder {
         if primary_key.iter().eq(key_columns.iter().copied()) {
             return Ok(query::RootKey::Unique);
         }
-        Ok(query::RootKey::Shared(if primary_key.is_empty() {
-            match source::root_columns(schema) {
-                // The rows competing for a key all share the declared key's
-                // value, so it orders nothing; and it may name no column (a
-                // keyless root keyed by its whole row starts with a warning).
-                source::ColumnUse::Columns(columns) => query::TieBreak::read_columns(
-                    columns
-                        .iter()
-                        .filter(|column| Some(*column) != schema.primary_key.as_ref()),
-                ),
-                source::ColumnUse::All => query::TieBreak::whole_row(),
+        if !primary_key.is_empty() {
+            return Ok(query::RootKey::Shared(query::TieBreak::primary_key(
+                &primary_key,
+            )));
+        }
+        let source::ColumnUse::Columns(columns) = source::root_columns(schema) else {
+            return Ok(query::RootKey::Shared(query::TieBreak::whole_row()));
+        };
+        // The declared key is ordered by too: rows sharing a key are equal
+        // under its `=` but may spell it differently (`1.5`, `1.50`), and a
+        // document reading it differs by that spelling. It may name no
+        // column (a keyless root keyed by its whole row starts with a
+        // warning), so it orders only when the root table has it.
+        let mut ordered = Vec::with_capacity(columns.len());
+        for column in &columns {
+            if Some(column) != schema.primary_key.as_ref()
+                || key_columns.contains(&column)
+                || self.root_has_column(schema, column).await?
+            {
+                ordered.push(column);
             }
-        } else {
-            query::TieBreak::primary_key(&primary_key)
-        }))
+        }
+        Ok(query::RootKey::Shared(query::TieBreak::read_columns(
+            ordered,
+        )))
+    }
+
+    /// Whether the root table has `column` (its type cached).
+    async fn root_has_column(&self, schema: &IndexSchema, column: &ColumnName) -> Result<bool> {
+        match self
+            .column_meta(&schema.db_schema, &schema.table, column)
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(SourceError::UnknownColumn(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     async fn fetch_primary_key(
@@ -1668,71 +1849,15 @@ impl DocumentBuilder for PgDocumentBuilder {
 
     #[tracing::instrument(name = "pg.build_many", level = "debug", skip_all, fields(ids = ids.len()))]
     async fn build_many(&self, ids: &[DocumentId]) -> Result<Vec<Document>> {
-        let mut by_index: HashMap<&IndexName, Vec<&DocumentId>> = HashMap::new();
-        for id in ids {
-            by_index.entry(&id.index).or_default().push(id);
-        }
-
         let mut out = Vec::with_capacity(ids.len());
-        for (index_name, group) in by_index {
+        for ((index_name, key), group) in keyed_groups(ids) {
             let schema = self
                 .spec
                 .schema(index_name)
                 .ok_or_else(|| SourceError::Query(format!("unknown index `{index_name}`")))?;
-
-            // The batched query probes the root by one key column per requested
-            // key, so it needs both a declared single-column primary key and ids
-            // that carry exactly that one key column. Pair each id with its lone key
-            // value; if any id is composite (or the index has no `primary_key`),
-            // fall back to per-document assembly for this group — correct, just
-            // not batched.
-            let keyed: Option<Vec<(&kernel::GenericValue, &DocumentId)>> = group
-                .iter()
-                .map(|id| match id.key.0.as_slice() {
-                    [(_, value)] => Some((value, *id)),
-                    _ => None,
-                })
-                .collect();
-            let (Some(pk_column), Some(keyed)) = (schema.primary_key.clone(), keyed) else {
-                for id in group {
-                    out.push(self.build(id).await?);
-                }
-                continue;
-            };
-
-            let mut catalog = self.batch_catalog(schema, &pk_column).await?;
-            for keys in keyed.chunks(BUILD_CHUNK) {
-                let start = out.len();
-                let by_key = catalog.pairs_by_key(keys);
-                let chunk = Chunk {
-                    index_name,
-                    schema,
-                    pk_column: &pk_column,
-                    keys,
-                };
-                let Some(stale) = self.build_chunk(&chunk, &catalog, by_key, &mut out).await?
-                else {
-                    continue;
-                };
-                // A cached column type is stale (the change stream's
-                // `Relation` message is still to come). Read the types afresh
-                // and let Postgres pair the chunk by position, once.
-                tracing::debug!(
-                    index = %index_name,
-                    reason = stale.reason(),
-                    "rerunning a batch by position with the column types read again",
-                );
-                out.truncate(start);
-                self.forget_tables_of(schema);
-                catalog = self.batch_catalog(schema, &pk_column).await?;
-                if let Some(stale) = self.build_chunk(&chunk, &catalog, false, &mut out).await? {
-                    return Err(SourceError::Query(format!(
-                        "index `{index_name}`: a batch failed again after its column types \
-                         were read afresh: {}",
-                        stale.reason()
-                    )));
-                }
-            }
+            let columns: Vec<ColumnName> = key.0.iter().map(|(column, _)| column.clone()).collect();
+            self.build_keyed(index_name, schema, &columns, &group, &mut out)
+                .await?;
         }
         Ok(out)
     }

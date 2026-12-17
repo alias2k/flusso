@@ -91,9 +91,13 @@ def nodes(plan: dict):
 
 
 def scan(plan: dict, relations: set[str], partitioned: bool) -> dict | None:
-    """The root scan and the partitions left of one logged plan, or None when it never scans the root."""
+    """The root scan and the partitions left of one logged plan, or None when it never scans the root.
+
+    A plan logged with `log_analyze` counts only the scans that ran (`Actual Loops` above 0): a
+    partition run-time pruning skipped below a join is never executed, and nothing marks it removed.
+    """
     every = list(nodes(plan.get("Plan", {})))
-    scans = [n for n in every if n.get("Relation Name") in relations]
+    scans = [n for n in every if n.get("Relation Name") in relations and n.get("Actual Loops", 1) > 0]
     if not scans:
         return None
     first = scans[0]
