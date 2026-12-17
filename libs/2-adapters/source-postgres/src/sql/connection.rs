@@ -431,9 +431,14 @@ impl Connection {
             return Err(error);
         }
         let again = self.fetch_once(sql, &types, binds, keep).await;
-        if let Err(error) = &again
-            && statements::stale(error) == Some(Stale::Missing)
-        {
+        let Err(error) = &again else {
+            return again;
+        };
+        let Some(stale) = statements::stale(error) else {
+            return again;
+        };
+        drop(self.statements.remove_stale(sql, &types, stale));
+        if stale == Stale::Missing {
             self.state = State::Broken;
         }
         again

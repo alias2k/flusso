@@ -126,8 +126,11 @@ impl<S: Clone> StatementCache<S> {
         Some(entry.statement)
     }
 
-    /// Forget the statement prepared for `sql` with `types`, which the server
-    /// reported `stale`.
+    /// Count a `stale` report from the server for `sql` with `types`, and
+    /// forget its statement if one is kept. Counted whether or not one was:
+    /// with no capacity, or behind a pooler that moved the session between
+    /// the prepare and the run, the statement was never kept, and the report
+    /// is what an operator needs to see.
     pub(crate) fn remove_stale(&mut self, sql: &str, types: &[Type], stale: Stale) -> Option<S> {
         let counter = match stale {
             Stale::Missing => &self.counters.stale_missing,

@@ -43,10 +43,13 @@ pub struct StatementCounts {
     pub prepares: u64,
     /// Statements dropped, least recently used first, to make room.
     pub evictions: u64,
-    /// Cached statements the server no longer had (a `DEALLOCATE`, a pooler
-    /// that moved the session), prepared again.
+    /// Times the server reported a statement it no longer had (a
+    /// `DEALLOCATE`, a pooler that moved the session), whether or not it was
+    /// cached. Outside a transaction the query is prepared and run once more;
+    /// inside one, or when the second run is refused too, it fails.
     pub stale_missing: u64,
-    /// Cached statements whose result type changed, prepared again.
+    /// Times the server reported a statement whose result type changed, under
+    /// the same rule as `stale_missing`.
     pub stale_result_type: u64,
 }
 

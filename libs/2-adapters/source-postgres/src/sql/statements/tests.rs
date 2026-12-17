@@ -146,6 +146,17 @@ fn a_stale_statement_counts_its_kind_and_is_forgotten() {
 }
 
 #[test]
+fn a_stale_report_counts_even_with_no_statement_kept() {
+    let counters = Arc::new(StatementCounters::default());
+    let mut cache: StatementCache<u32> = StatementCache::new(0, Arc::clone(&counters));
+
+    let forgotten = cache.remove_stale("a", &[], Stale::Missing);
+
+    assert_eq!(forgotten, None);
+    assert_eq!(counters.read().stale_missing, 1);
+}
+
+#[test]
 fn caches_sharing_counters_sum_into_them() {
     let counters = Arc::new(StatementCounters::default());
     let mut first = StatementCache::new(10, Arc::clone(&counters));

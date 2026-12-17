@@ -1575,9 +1575,9 @@ pub struct StatementsState {
     pub prepares: u64,
     /// Statements dropped to make room.
     pub evictions: u64,
-    /// Cached statements the server no longer had, prepared again.
+    /// Times the server reported a statement it no longer had.
     pub stale_missing: u64,
-    /// Cached statements whose result type changed, prepared again.
+    /// Times the server reported a statement whose result type changed.
     pub stale_result_type: u64,
 }
 
