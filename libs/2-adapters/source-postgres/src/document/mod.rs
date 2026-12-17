@@ -1860,7 +1860,7 @@ pub(crate) fn refused_for_privilege(error: &SqlError) -> bool {
     error.sqlstate() == Some(&SqlState::INSUFFICIENT_PRIVILEGE)
 }
 
-/// One table's column metadata, read from a row of [`column_meta_sql`].
+/// One table's column metadata, read from a row of `column_meta_sql!`.
 fn column_meta_of(row: &tokio_postgres::Row) -> Result<ColumnMeta> {
     let sql_type: String = sql::get(row, "sql_type").map_err(query_err)?;
     let type_oid: i64 = sql::get(row, "type_oid").map_err(query_err)?;
@@ -1938,11 +1938,11 @@ macro_rules! column_meta_sql {
     };
 }
 
-/// [`column_meta_sql`] probing the base type's schema with
+/// `column_meta_sql!` probing the base type's schema with
 /// `has_schema_privilege`.
 const COLUMN_META_SQL: &str = column_meta_sql!("has_schema_privilege(n.oid, 'USAGE')");
 
-/// [`column_meta_sql`] for a role that may not run `has_schema_privilege`
+/// `column_meta_sql!` for a role that may not run `has_schema_privilege`
 /// (EXECUTE revoked): a key or operand is cast to its declared type, as the
 /// cast before the base type was used could be, unless the base type is in
 /// `pg_catalog`, which every role may use. A domain over `varchar(5)` keeps
