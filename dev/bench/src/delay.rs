@@ -30,9 +30,6 @@ use serde::Serialize;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use testcontainers_modules::testcontainers::{ContainerAsync, GenericImage, ImageExt};
 
-/// The Toxiproxy image, recorded with the Postgres and OpenSearch images.
-pub(crate) const TOXIPROXY_IMAGE: (&str, &str) = ("ghcr.io/shopify/toxiproxy", "2.9.0");
-
 /// `SELECT 1`s timed after the warm-up, per side.
 const SAMPLES: u32 = 20;
 
@@ -57,9 +54,8 @@ pub(crate) async fn start(pg_url: &str, added_ms: u64) -> Result<Delay> {
     let target = Authority::of(pg_url)?;
     let api_port = free_port()?;
     let listen_port = free_port()?;
-    let (name, tag) = TOXIPROXY_IMAGE;
-    tracing::info!(image = %format!("{name}:{tag}"), added_ms, "starting Toxiproxy in front of Postgres");
-    let proxy = GenericImage::new(name, tag)
+    tracing::info!(added_ms, "starting Toxiproxy in front of Postgres");
+    let proxy = GenericImage::new("ghcr.io/shopify/toxiproxy", "2.9.0")
         .with_network("host")
         .with_cmd(["-host=127.0.0.1".to_owned(), format!("-port={api_port}")])
         .start()
