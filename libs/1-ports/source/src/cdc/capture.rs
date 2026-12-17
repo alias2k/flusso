@@ -33,6 +33,36 @@ pub struct SlowQuery {
     pub purpose: String,
 }
 
+/// What one pool's prepared-statement caches did since the process started
+/// ([`ChangeCapture::statements`]). Every count only grows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StatementCounts {
+    /// Statements found prepared.
+    pub hits: u64,
+    /// Statements prepared: each one a `Parse` round trip.
+    pub prepares: u64,
+    /// Statements dropped, least recently used first, to make room.
+    pub evictions: u64,
+    /// Times the server reported a statement it no longer had (a
+    /// `DEALLOCATE`, a pooler that moved the session), whether or not it was
+    /// cached. Outside a transaction the query is prepared and run once more;
+    /// inside one, or when the second run is refused too, it fails.
+    pub stale_missing: u64,
+    /// Times the server reported a statement whose result type changed, under
+    /// the same rule as `stale_missing`.
+    pub stale_result_type: u64,
+}
+
+/// A pool of the source's connections and what its statement caches did
+/// ([`ChangeCapture::statements`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolStatements {
+    /// The pool's stable name (`builder`, `resolver`, `admin`, …).
+    pub pool: String,
+    /// What its connections' caches did, summed.
+    pub counts: StatementCounts,
+}
+
 /// How far every lane that needs a change has landed it, in positions: what
 /// the engine hands [`ChangeCapture::confirm`] and [`ChangeCapture::reached`].
 ///
@@ -237,6 +267,13 @@ pub trait ChangeCapture: std::fmt::Debug + Send + Sync {
     /// non-blocking: sampled out of band, like [`lag`](Self::lag).
     fn slow_query(&self) -> Option<SlowQuery> {
         None
+    }
+
+    /// What each pool of this source's prepared-statement caches did, one
+    /// entry per pool; empty for a source that keeps no statements. Cheap and
+    /// non-blocking: sampled out of band, like [`lag`](Self::lag).
+    fn statements(&self) -> Vec<PoolStatements> {
+        Vec::new()
     }
 
     /// Parse a position a client read from the source (Postgres: an LSN's

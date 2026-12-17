@@ -4,19 +4,53 @@
 //! with, so one text bound with other types is another statement. Past the
 //! capacity the least recently used one is handed back to be dropped, which
 //! sends Postgres its `Close`.
+//!
+//! What a cache does is counted in [`StatementCounters`], which every
+//! connection of a pool shares: relaxed atomics, no lock on the query path.
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use source::cdc::StatementCounts;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::Type;
 
 use super::error::SqlError;
+
+/// What the statement caches of one pool did, summed over its connections.
+#[derive(Debug, Default)]
+pub(crate) struct StatementCounters {
+    hits: AtomicU64,
+    prepares: AtomicU64,
+    evictions: AtomicU64,
+    stale_missing: AtomicU64,
+    stale_result_type: AtomicU64,
+}
+
+impl StatementCounters {
+    /// The counts so far.
+    pub(crate) fn read(&self) -> StatementCounts {
+        StatementCounts {
+            hits: self.hits.load(Ordering::Relaxed),
+            prepares: self.prepares.load(Ordering::Relaxed),
+            evictions: self.evictions.load(Ordering::Relaxed),
+            stale_missing: self.stale_missing.load(Ordering::Relaxed),
+            stale_result_type: self.stale_result_type.load(Ordering::Relaxed),
+        }
+    }
+
+    fn count(counter: &AtomicU64) {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 /// A connection's prepared statements, the least recently used evicted past
 /// the capacity.
 #[derive(Debug)]
 pub(crate) struct StatementCache<S> {
     capacity: usize,
+    counters: Arc<StatementCounters>,
     /// Looked up by `&str`, so a hit allocates nothing.
     by_text: HashMap<Box<str>, Vec<Entry<S>>>,
     len: usize,
@@ -32,10 +66,12 @@ struct Entry<S> {
 }
 
 impl<S: Clone> StatementCache<S> {
-    /// An empty cache keeping at most `capacity` statements.
-    pub(crate) fn new(capacity: usize) -> Self {
+    /// An empty cache keeping at most `capacity` statements, counting into
+    /// `counters`.
+    pub(crate) fn new(capacity: usize, counters: Arc<StatementCounters>) -> Self {
         Self {
             capacity,
+            counters,
             by_text: HashMap::new(),
             len: 0,
             clock: 0,
@@ -53,12 +89,15 @@ impl<S: Clone> StatementCache<S> {
             .iter_mut()
             .find(|entry| *entry.types == *types)?;
         entry.used = clock;
+        StatementCounters::count(&self.counters.hits);
         Some(entry.statement.clone())
     }
 
-    /// Keep `statement` for `sql` with `types`; the statement evicted to make
-    /// room, for the caller to drop. With no capacity, `statement` itself.
+    /// Keep `statement`, just prepared for `sql` with `types`; the statement
+    /// evicted to make room, for the caller to drop. With no capacity,
+    /// `statement` itself.
     pub(crate) fn insert(&mut self, sql: &str, types: &[Type], statement: S) -> Option<S> {
+        StatementCounters::count(&self.counters.prepares);
         if self.capacity == 0 {
             return Some(statement);
         }
@@ -87,6 +126,20 @@ impl<S: Clone> StatementCache<S> {
         Some(entry.statement)
     }
 
+    /// Count a `stale` report from the server for `sql` with `types`, and
+    /// forget its statement if one is kept. Counted whether or not one was:
+    /// with no capacity, or behind a pooler that moved the session between
+    /// the prepare and the run, the statement was never kept, and the report
+    /// is what an operator needs to see.
+    pub(crate) fn remove_stale(&mut self, sql: &str, types: &[Type], stale: Stale) -> Option<S> {
+        let counter = match stale {
+            Stale::Missing => &self.counters.stale_missing,
+            Stale::ResultType => &self.counters.stale_result_type,
+        };
+        StatementCounters::count(counter);
+        self.remove(sql, types)
+    }
+
     /// How many statements are kept.
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
@@ -100,6 +153,7 @@ impl<S: Clone> StatementCache<S> {
             .flat_map(|(text, entries)| entries.iter().map(move |entry| (text, entry)))
             .min_by_key(|(_, entry)| entry.used)
             .map(|(text, entry)| (text.clone(), entry.types.clone()))?;
+        StatementCounters::count(&self.counters.evictions);
         self.remove(&text, &types)
     }
 }

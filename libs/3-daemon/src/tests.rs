@@ -14,7 +14,7 @@ use kernel::{
     TableName,
 };
 use sink::{Sink, SinkError, SinkOptions, WriteReport};
-use source::cdc::{ChangeEvent, LiveChange, SlowQuery};
+use source::cdc::{ChangeEvent, LiveChange, PoolStatements, SlowQuery, StatementCounts};
 use source::document::{Document, DocumentBuilder, DocumentId};
 use source::{RowImage, RowKey};
 use stream_channel::ChannelStream;
@@ -351,6 +351,67 @@ fn status_reports_the_sources_slow_query() {
         })
     );
     assert!(slow_query(None).is_null());
+}
+
+#[test]
+fn status_reports_each_source_pools_statement_counts() {
+    #[derive(Debug)]
+    struct Preparing(Vec<PoolStatements>);
+
+    #[async_trait]
+    impl ChangeCapture for Preparing {
+        async fn continuity(&self) -> source::Result<Continuity> {
+            Ok(Continuity::Resumed)
+        }
+
+        async fn prepare(&self) -> source::Result<()> {
+            Ok(())
+        }
+
+        async fn live(&self) -> source::Result<BoxStream<'static, source::Result<LiveChange>>> {
+            Ok(Box::pin(stream::empty()))
+        }
+
+        fn confirm(&self, _: source::cdc::Landed) {}
+
+        fn statements(&self) -> Vec<PoolStatements> {
+            self.0.clone()
+        }
+    }
+    let statements = |pools: Vec<PoolStatements>| {
+        let status = Status::new([users()], [primary()], Instant::now())
+            .with_source(Arc::new(Preparing(pools)))
+            .snapshot();
+        serde_json::to_value(status)
+            .unwrap()
+            .get("statements")
+            .cloned()
+    };
+
+    let reported = statements(vec![PoolStatements {
+        pool: "builder".to_owned(),
+        counts: StatementCounts {
+            hits: 40,
+            prepares: 6,
+            evictions: 2,
+            stale_missing: 1,
+            stale_result_type: 0,
+        },
+    }]);
+
+    assert_eq!(
+        reported,
+        Some(serde_json::json!({
+            "builder": {
+                "hits": 40,
+                "prepares": 6,
+                "evictions": 2,
+                "stale_missing": 1,
+                "stale_result_type": 0,
+            },
+        }))
+    );
+    assert_eq!(statements(Vec::new()), None);
 }
 
 /// A parked, blocked or restaging lane shows on `/status` under its sink's

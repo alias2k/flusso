@@ -452,3 +452,41 @@ async fn a_heartbeat_that_cannot_log_in_says_so_once_a_minute() {
     assert!(!heartbeat.login_warning_due(now + LOGIN_WARNING_REPEAT - Duration::from_secs(1)));
     assert!(heartbeat.login_warning_due(now + LOGIN_WARNING_REPEAT));
 }
+
+#[test]
+fn pools_given_one_name_share_their_statement_counters() {
+    let health = SourceHealth::default();
+
+    let builder = health.statement_counters("builder");
+    let again = health.statement_counters("builder");
+    let admin = health.statement_counters("admin");
+
+    assert!(Arc::ptr_eq(&builder, &again));
+    assert!(!Arc::ptr_eq(&builder, &admin));
+    let pools: Vec<String> = health
+        .statements()
+        .into_iter()
+        .map(|pool| pool.pool)
+        .collect();
+    assert_eq!(pools, ["admin", "builder"]);
+}
+
+#[test]
+fn the_summary_names_only_the_pools_whose_counts_moved() {
+    let pool = |name: &str, hits| PoolStatements {
+        pool: name.to_owned(),
+        counts: StatementCounts {
+            hits,
+            ..StatementCounts::default()
+        },
+    };
+    let mut logged = HashMap::new();
+
+    let first = moved(&mut logged, vec![pool("admin", 0), pool("builder", 1)]);
+    let second = moved(&mut logged, vec![pool("admin", 0), pool("builder", 1)]);
+    let third = moved(&mut logged, vec![pool("admin", 0), pool("builder", 2)]);
+
+    assert_eq!(first.len(), 2);
+    assert!(second.is_empty());
+    assert_eq!(third, [pool("builder", 2)]);
+}

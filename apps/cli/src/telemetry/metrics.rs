@@ -527,6 +527,47 @@ pub(crate) fn register_slow_query_gauge(status: Arc<Status>) -> ObservableGauge<
         .build()
 }
 
+/// Register `flusso.source.statements` as an observable counter read from the
+/// daemon's [`Status`] at collection: per pool of the source's connections,
+/// what its prepared-statement caches did, by `outcome` (`hit`, `prepare`,
+/// `eviction`, `stale_missing`, `stale_result_type`).
+pub(crate) fn register_statements_counter(status: Arc<Status>) -> ObservableCounter<u64> {
+    statements_counter(&global::meter("flusso"), status)
+}
+
+fn statements_counter(
+    meter: &opentelemetry::metrics::Meter,
+    status: Arc<Status>,
+) -> ObservableCounter<u64> {
+    meter
+        .u64_observable_counter("flusso.source.statements")
+        .with_description(
+            "Prepared-statement cache outcomes per pool of source connections: hit, prepare \
+             (a Parse round trip), eviction, stale_missing, stale_result_type",
+        )
+        .with_callback(move |observer| {
+            for pool in status.statements() {
+                let counts = pool.counts;
+                for (outcome, count) in [
+                    ("hit", counts.hits),
+                    ("prepare", counts.prepares),
+                    ("eviction", counts.evictions),
+                    ("stale_missing", counts.stale_missing),
+                    ("stale_result_type", counts.stale_result_type),
+                ] {
+                    observer.observe(
+                        count,
+                        &[
+                            KeyValue::new("pool", pool.pool.clone()),
+                            KeyValue::new("outcome", outcome),
+                        ],
+                    );
+                }
+            }
+        })
+        .build()
+}
+
 /// The memory budget's holding, read at collection: `flusso.memory.built`
 /// (bytes, by `work`) and `flusso.memory.refused` (batches that waited for
 /// the budget, by `work`).
@@ -608,7 +649,9 @@ mod tests {
     use kernel::{IndexName, Position, SinkName};
     use opentelemetry::metrics::MeterProvider;
     use prometheus::TextEncoder;
-    use source::cdc::{ChangeCapture, Continuity, Landed, LiveChange};
+    use source::cdc::{
+        ChangeCapture, Continuity, Landed, LiveChange, PoolStatements, StatementCounts,
+    };
     use stream::LaneKey;
 
     use super::*;
@@ -829,6 +872,71 @@ mod tests {
             !text.contains(r#"index="archive""#),
             "a disabled index has no series:\n{text}"
         );
+    }
+
+    #[test]
+    fn each_source_pools_statement_outcomes_are_exported() {
+        #[derive(Debug)]
+        struct Preparing;
+
+        #[async_trait::async_trait]
+        impl ChangeCapture for Preparing {
+            async fn continuity(&self) -> source::Result<Continuity> {
+                Ok(Continuity::Resumed)
+            }
+            async fn prepare(&self) -> source::Result<()> {
+                Ok(())
+            }
+            async fn live(
+                &self,
+            ) -> source::Result<futures::stream::BoxStream<'static, source::Result<LiveChange>>>
+            {
+                Ok(Box::pin(futures::stream::empty()))
+            }
+            fn confirm(&self, _: Landed) {}
+            fn statements(&self) -> Vec<PoolStatements> {
+                vec![PoolStatements {
+                    pool: "builder".to_owned(),
+                    counts: StatementCounts {
+                        hits: 40,
+                        prepares: 6,
+                        evictions: 2,
+                        stale_missing: 1,
+                        stale_result_type: 3,
+                    },
+                }]
+            }
+        }
+        let status = Arc::new(
+            Status::new(
+                [IndexName::try_new("users").unwrap()],
+                [SinkName::try_new("primary").unwrap()],
+                std::time::Instant::now(),
+            )
+            .with_source(Arc::new(Preparing)),
+        );
+
+        let registry = Registry::new();
+        let exporter = opentelemetry_prometheus::exporter()
+            .with_registry(registry.clone())
+            .scope_info_enabled(false)
+            .build()
+            .unwrap();
+        let provider = provider_builder().with_reader(exporter).build();
+        let _counter = statements_counter(&provider.meter("flusso"), status);
+        let text = TextEncoder::new()
+            .encode_to_string(&registry.gather())
+            .unwrap();
+
+        for line in [
+            r#"flusso_source_statements_total{outcome="hit",pool="builder"} 40"#,
+            r#"flusso_source_statements_total{outcome="prepare",pool="builder"} 6"#,
+            r#"flusso_source_statements_total{outcome="eviction",pool="builder"} 2"#,
+            r#"flusso_source_statements_total{outcome="stale_missing",pool="builder"} 1"#,
+            r#"flusso_source_statements_total{outcome="stale_result_type",pool="builder"} 3"#,
+        ] {
+            assert!(text.contains(line), "no `{line}` in:\n{text}");
+        }
     }
 
     #[test]

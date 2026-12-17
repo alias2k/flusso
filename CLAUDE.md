@@ -4498,7 +4498,13 @@ Two CI guards in the `designer-frontend` job enforce this and will fail the buil
   the URL's CA, the files read again per connection; the replication stream, through
   pgwire-replication, trusts only that CA once one is set), sets the session on every connection
   but the heartbeat's (`session.rs`'s `Session::Bare`), caches named statements per connection (evicted and run once more on `0A000`/
-  `26000` outside a transaction) and renders one `SqlError`. tokio-postgres logs bound values at
+  `26000` outside a transaction) and renders one `SqlError`. Each pool's caches count hits, prepares, evictions and stale
+  statements into one `StatementCounters` (relaxed atomics, no lock per query) kept on the `SourceHealth` under the pool's name
+  (`PoolOptions::named`: `builder`, `resolver`, `admin`, `visibility`; issue #625), read through `ChangeCapture::statements` →
+  `Status::statements` → `/status` `statements` and `flusso.source.statements{pool,outcome}`, and logged as a `source.statements`
+  debug line per pool once a minute when moved (guards: `statements::tests`, `sql::tests::live`'s
+  `a_pools_statement_counts_move_as_its_queries_run`, the daemon's `status_reports_each_source_pools_statement_counts`, the CLI's
+  `each_source_pools_statement_outcomes_are_exported`). tokio-postgres logs bound values at
   `debug`, so both binaries add `source_postgres::QUIET_DRIVER_LOGS` (`tokio_postgres=info`) unless
   `RUST_LOG` names the driver (`names_the_driver`); server notices log under `NOTICE_TARGET` at their
   severity (guard: `sql::tests::live`'s `notices_keep_their_severity`). A new connection reads the

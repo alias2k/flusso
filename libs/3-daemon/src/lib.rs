@@ -23,7 +23,7 @@ pub use status::{
     BackfillSnapshot, BackfillState, DetachedLane, Exemption, IndexErrors, IndexFailure, IndexHold,
     IndexIngestSnapshot, IndexRestarts, IndexState, IngestSnapshot, IngestState, LaneHealthState,
     LaneHealthView, LaneSnapshot, LastScriptFailure, Phase, PinnedBy, ScriptFailures, SinkPhase,
-    SinkSnapshot, SlowQueryState, Status, StatusSnapshot,
+    SinkSnapshot, SlowQueryState, StatementsState, Status, StatusSnapshot,
 };
 pub use supervise::{ControlError, DaemonControl};
 

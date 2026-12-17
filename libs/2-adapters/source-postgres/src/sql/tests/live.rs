@@ -5,6 +5,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use source::cdc::StatementCounts;
 use testcontainers_modules::testcontainers::core::{CopyDataSource, IntoContainerPort};
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use testcontainers_modules::testcontainers::{ContainerAsync, GenericImage, ImageExt};
@@ -425,6 +426,49 @@ async fn a_statement_the_server_lost_is_prepared_again_once() {
     connection.batch_execute("DEALLOCATE ALL").await.unwrap();
     connection.query_one("SELECT 1", &[]).await.unwrap();
     assert_eq!(connection.freshness().state, State::Idle);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn a_pools_statement_counts_move_as_its_queries_run() {
+    let (_container, url) = postgres().await;
+    let health = SourceHealth::default();
+    let pool = Pool::connect(
+        &format!("{url}&statement-cache-capacity=2"),
+        PoolOptions::new(1, Session::Plain).named("builder"),
+        health.clone(),
+    )
+    .await
+    .unwrap();
+
+    pool.batch_execute(TEST, "CREATE TABLE t (v int); INSERT INTO t VALUES (7)")
+        .await
+        .unwrap();
+    pool.query(TEST, "SELECT 1", &[]).await.unwrap();
+    pool.query(TEST, "SELECT 1", &[]).await.unwrap();
+    pool.query(TEST, "SELECT 2", &[]).await.unwrap();
+    pool.query(TEST, "SELECT * FROM t", &[]).await.unwrap();
+    pool.batch_execute(TEST, "DEALLOCATE ALL").await.unwrap();
+    pool.query(TEST, "SELECT * FROM t", &[]).await.unwrap();
+    pool.batch_execute(TEST, "ALTER TABLE t ALTER COLUMN v TYPE bigint")
+        .await
+        .unwrap();
+    pool.query(TEST, "SELECT * FROM t", &[]).await.unwrap();
+
+    let statements = health.statements();
+    assert_eq!(statements.len(), 1, "{statements:?}");
+    let builder = statements.first().unwrap();
+    assert_eq!(builder.pool, "builder");
+    assert_eq!(
+        builder.counts,
+        StatementCounts {
+            hits: 3,
+            prepares: 5,
+            evictions: 1,
+            stale_missing: 1,
+            stale_result_type: 1,
+        }
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

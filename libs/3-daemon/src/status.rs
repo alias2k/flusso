@@ -814,6 +814,16 @@ impl Status {
         self.source.as_ref().and_then(|source| source.slow_query())
     }
 
+    /// What each pool of the source's prepared-statement caches did; empty
+    /// without a source or for one that keeps no statements. Read live, not
+    /// sampled.
+    pub fn statements(&self) -> Vec<source::cdc::PoolStatements> {
+        self.source
+            .as_ref()
+            .map(|source| source.statements())
+            .unwrap_or_default()
+    }
+
     /// Each `(index, sink)` lane and the items routed to it it hasn't
     /// landed; empty without a fence. Read live, not sampled.
     pub fn lanes_outstanding(&self) -> Vec<(stream::LaneKey, usize)> {
@@ -1313,6 +1323,11 @@ impl Status {
                 seconds: slow.running.as_secs_f64(),
                 purpose: slow.purpose,
             }),
+            statements: self
+                .statements()
+                .into_iter()
+                .map(|pool| (pool.pool, StatementsState::from(pool.counts)))
+                .collect(),
             applied_position: positions.applied,
             searchable_position: positions.searchable,
             detached: self
@@ -1550,6 +1565,34 @@ pub struct SlowQueryState {
     pub purpose: String,
 }
 
+/// What one pool's prepared-statement caches did since the process started
+/// ([`StatusSnapshot::statements`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct StatementsState {
+    /// Statements found prepared.
+    pub hits: u64,
+    /// Statements prepared: a `Parse` round trip each.
+    pub prepares: u64,
+    /// Statements dropped to make room.
+    pub evictions: u64,
+    /// Times the server reported a statement it no longer had.
+    pub stale_missing: u64,
+    /// Times the server reported a statement whose result type changed.
+    pub stale_result_type: u64,
+}
+
+impl From<source::cdc::StatementCounts> for StatementsState {
+    fn from(counts: source::cdc::StatementCounts) -> Self {
+        Self {
+            hits: counts.hits,
+            prepares: counts.prepares,
+            evictions: counts.evictions,
+            stale_missing: counts.stale_missing,
+            stale_result_type: counts.stale_result_type,
+        }
+    }
+}
+
 /// The `/status` document.
 #[derive(Debug, Clone, Serialize)]
 pub struct StatusSnapshot {
@@ -1579,6 +1622,11 @@ pub struct StatusSnapshot {
     /// healthy; `None` while every query answers in good time. It is left
     /// running.
     pub slow_query: Option<SlowQueryState>,
+    /// Per pool of the source's connections (`builder`, `resolver`, `admin`,
+    /// `visibility`), what its prepared-statement caches did. Absent for a
+    /// source that keeps no statements.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub statements: BTreeMap<String, StatementsState>,
     /// The source position every sink has applied, in the source's own text
     /// form: a fetch by id sees every commit at or before it. `None` until the
     /// source follows live changes.

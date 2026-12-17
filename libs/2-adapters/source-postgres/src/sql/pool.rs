@@ -43,6 +43,7 @@ use super::connection::{Connection, Lending, Returned, expired, on_lend, on_retu
 use super::error::SqlError;
 use super::row::Bind;
 use super::session::Session;
+use super::statements::StatementCounters;
 use super::url::ConnectSpec;
 use crate::source_health::{CutOnSilence, Purpose, SourceHealth};
 
@@ -96,12 +97,17 @@ struct Shared {
     _reaper: Option<AbortOnDrop>,
 }
 
+/// The name a pool's statement counts carry until it is
+/// [named](PoolOptions::named): every production pool is.
+const UNNAMED: &str = "other";
+
 /// How a pool is sized and what its connections set up.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PoolOptions {
     max_size: usize,
     wait: Duration,
     session: Session,
+    name: &'static str,
 }
 
 impl PoolOptions {
@@ -113,7 +119,16 @@ impl PoolOptions {
             max_size,
             wait: DEFAULT_WAIT,
             session,
+            name: UNNAMED,
         }
+    }
+
+    /// The pool's statement counts carry `name`, a stable label (`builder`,
+    /// `admin`, …). Pools of one [`SourceHealth`] given one name share their
+    /// counts.
+    #[must_use]
+    pub(crate) fn named(self, name: &'static str) -> Self {
+        Self { name, ..self }
     }
 
     /// A lend waits at most `within`.
@@ -165,6 +180,7 @@ impl Pool {
             spec,
             session: options.session,
             sockets: Arc::default(),
+            statements: health.statement_counters(options.name),
         };
         let pool = managed::Pool::builder(manager)
             .max_size(options.max_size)
@@ -213,10 +229,12 @@ impl Pool {
         options: PoolOptions,
     ) -> Result<Self, SourceError> {
         let spec = Arc::new(ConnectSpec::parse(connection_url)?);
+        let health = SourceHealth::default();
         let manager = Manager {
             spec,
             session: options.session,
             sockets: Arc::default(),
+            statements: health.statement_counters(options.name),
         };
         let pool = managed::Pool::builder(manager)
             .max_size(options.max_size)
@@ -229,7 +247,7 @@ impl Pool {
         Ok(Self {
             shared: Arc::new(Shared {
                 pool,
-                health: SourceHealth::default(),
+                health,
                 _reaper: None,
             }),
             wait: options.wait,
@@ -571,6 +589,7 @@ struct Manager {
     spec: Arc<ConnectSpec>,
     session: Session,
     sockets: Arc<Sockets>,
+    statements: Arc<StatementCounters>,
 }
 
 impl managed::Manager for Manager {
@@ -586,7 +605,7 @@ impl managed::Manager for Manager {
             .ok();
         let mut connection = match clock {
             Some(clock) => self.open_until(&clock).await?,
-            None => Connection::open(&self.spec, self.session).await?,
+            None => self.open().await?,
         };
         if let Some(task) = connection.abort_handle() {
             connection.register(self.sockets.register(task));
@@ -604,6 +623,10 @@ impl managed::Manager for Manager {
 }
 
 impl Manager {
+    async fn open(&self) -> Result<Connection, SqlError> {
+        Connection::open_counting(&self.spec, self.session, Arc::clone(&self.statements)).await
+    }
+
     /// Open a connection, again after a pause while the server refuses it for
     /// a moment ([`retryable`]) and the next try would start before
     /// the lend's deadline. The last error once out of time, so a server that
@@ -614,7 +637,7 @@ impl Manager {
         let longest = deadline.saturating_duration_since(Instant::now()) / 5;
         let mut pause = FIRST_RETRY_AFTER;
         loop {
-            let error = match Connection::open(&self.spec, self.session).await {
+            let error = match self.open().await {
                 Ok(connection) => {
                     clock.take_refusal();
                     return Ok(connection);
