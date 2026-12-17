@@ -261,7 +261,8 @@ impl ColumnTypes {
 const BUILD_CHUNK: usize = 512;
 
 /// What the Postgres catalog says about a column: its cast-ready SQL type and
-/// whether it admits null. Fetched once per column and cached — both the
+/// whether it admits null. Fetched with the rest of its table's columns and
+/// cached — both the
 /// document query (which needs the type to cast operands) and mapping resolution
 /// (which needs the type and nullability) read from the same lookup.
 #[derive(Debug, Clone)]
@@ -474,8 +475,9 @@ pub struct PgDocumentBuilder {
     /// generation it was found at: a missing column is never cached as a
     /// type, and is current only while no table's types were forgotten.
     missing_root_columns: Arc<Mutex<MissingColumns>>,
-    /// Cache of each `(schema, table, column)`'s SQL type, used to cast filter
-    /// operands to the column's real type rather than comparing as text.
+    /// Cache of each table's columns and their SQL types, read a whole table
+    /// at a time, used to cast filter operands to the column's real type
+    /// rather than comparing as text.
     col_type_cache: ColumnTypes,
     /// Whether each `(link type, key type)` pair compares, probed once: the
     /// verdict, or the reason the database gave for not answering.

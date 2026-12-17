@@ -3613,7 +3613,14 @@ query error typed (`resolve::LookupError`, the `sql::SqlError` boxed) up to `res
 `read_root_links`, whose loops hold the index, so `resolve`'s happy path is main's and no argument is
 threaded through the hops (its no-query paths are `just bench`'s `resolve_no_io`). The cache entry
 compares `(type OID, typmod)` with the `Relation` message's, so a resize (`varchar(5)` →
-`varchar(10)`) refreshes it. **Statement texts carry every type a prepared statement depends on**
+`varchar(10)`) refreshes it. **A miss reads the whole table** (issue #624, `read_table`): one catalog
+query answers every column of the table, cached as complete, so its other columns cost no query, a
+column it lacks is `UnknownColumn` from the cache, and `Catalog::has_table` reads the cache; an empty
+answer asks `to_regclass` once (a table may have no columns) and is `UnknownTable` when there is none.
+A column cached alone (tests, the bench) leaves its table unread. Guards: `integration`'s
+`a_tables_columns_are_read_from_the_catalog_in_one_query` (`pg_stat_statements`: one read for a
+30-column table through validation and a build), `document::tests`'
+`a_table_read_whole_answers_every_column_from_the_cache`. **Statement texts carry every type a prepared statement depends on**
 (issue #335): the `sql` layer keys its prepared statements per connection by text and declared
 parameter types, and Postgres refuses one whose result type changed. So a bound key is spelled
 `$n::<bound>::<key type>` (`sql::key_cast`, as `root_keys_query` does), and a selected key's typed
