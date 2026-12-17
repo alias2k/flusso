@@ -152,7 +152,7 @@ just bench-startup reference 8     # time to `live` with each index declared 8 t
 just load                          # the soak tool: watch it, it produces no comparable number
 ```
 
-`bench-scenario` starts its own containers, builds a release `flusso` (or takes `FLUSSO_BIN`), and writes `target/bench/<scenario>-<scale>/{smaller,bigger,summary}.json` and `attribution.md`. `BENCH_PG_URL` and `BENCH_OS_URL` point it at an existing pair instead; the Postgres must have `wal_level = logical` and accept plain-text connections (the harness's own sessions speak no TLS, and a URL with `sslmode=require` is refused), and both must be empty.
+`bench-scenario` starts its own containers, builds a release `flusso` (or takes `FLUSSO_BIN`), and writes `target/bench/<scenario>-<scale>/{smaller,bigger,summary}.json` and `attribution.md`. `BENCH_PG_URL` and `BENCH_OS_URL` point it at an existing pair instead; the Postgres must have `wal_level = logical` and accept plain-text connections (the harness's own sessions speak no TLS, and a URL with `sslmode=require` is refused), and both must be empty. `--pg-delay-ms <ms>` (`BENCH_PG_DELAY_MS`) puts Postgres a network round trip away from flusso ([below](#postgres-a-round-trip-away)).
 
 `bench-startup` measures start-up instead of the four phases (`flusso-bench --startup <copies>`): each of the scenario's indexes declared `copies` times under its own name, `--skip-backfill`, timed from spawning the binary to `/status` `live`. Each of `--runs` rounds (3) starts fresh (no index, slot or publication) and then restarts. It writes `target/bench/<scenario>-startup/startup.json`, every start with the load average beside it, and the min/median/max per kind. Each start also keeps the steps flusso timed itself, read from [`flusso.startup.duration`](../reference/metrics.md#start-up): `source`, `stage` per sink (the whole of that sink's concurrent staging), `prepare`, `open_live`, and `live`. The outside figure is a little larger than `live`: it also covers the process starting before `flusso run` takes its first clock reading. It's a by-hand check for a change to staging; `bench.yml` doesn't run it. To compare two builds, pass each as `FLUSSO_BIN` against one `BENCH_PG_URL`/`BENCH_OS_URL` pair, alternating, so the load the machine is under falls on both alike.
 
@@ -182,6 +182,7 @@ just review-ab --clean-results                      # delete target/review-ab, t
 | `--own-review` | off | with `--digest` or `--plans`: run each side's own `review` harness over its own `cases.rs`, nothing laid over the base; for a change to what a form calls, compared with the base's own way (the base must have the harness) |
 | `--bench-cpus`, `--server-cpus` | from `nproc` | core lists (`taskset -c` syntax) for the bench process and the containers; also `REVIEW_AB_BENCH_CPUS`, `REVIEW_AB_SERVER_CPUS` |
 | `--no-pin` | | run unpinned; also `REVIEW_AB_PIN=0` |
+| `--pg-delay-ms` | none | add that round trip, in whole milliseconds, between the benches and Postgres ([below](#postgres-a-round-trip-away)); also `REVIEW_AB_PG_DELAY_MS`; the modes refuse it |
 | `--clean` | | remove the cache, `~/.cache/flusso/review-ab`, and nothing else (results stay), then exit |
 | `--clean-results` | | remove `target/review-ab`, every earlier run's tables and Criterion output, then exit |
 | `--digest`, `--plans` | | instead of the benches, compare the built documents ([`just review-digest`](#same-documents-just-review-digest)) or the query plans ([`just review-plans`](#same-plans-just-review-plans)); a mode refuses `--bench`, `--rounds`, `--limit` and `--own-benches` |
@@ -344,9 +345,38 @@ The head is the PR's merge commit and the base its first parent, so the A/B meas
 - **Runner noise.** A hosted runner has 4 vCPUs, so CPU pinning is off (the output says so), and it shares its host with other jobs. The rounds, the control spread and the re-run of each flagged case still apply, and they're what keep that noise out: expect wider spreads than on a quiet, pinned machine, so a small change is more often called `noise`. For a close look at one case, run it locally with more rounds (above).
 - **Its cache** is the `bench` cache that `main`'s `scenarios` job saves; this job restores it and never saves.
 
+## Postgres a round trip away
+
+Locally a round trip to Postgres costs about 0.03–0.2 ms, so a change that saves round trips (one lookup instead of four) measures as noise, though behind a real network each one saved is milliseconds. Both tools can put Postgres further away ([#622](https://github.com/alias2k/flusso/issues/622)):
+
+```sh
+BENCH_PG_DELAY_MS=5 just bench-scenario reference ci   # flusso-bench --pg-delay-ms 5
+just review-ab main --pg-delay-ms 5 --bench postgres   # REVIEW_AB_PG_DELAY_MS=5 also works
+```
+
+- **How.** [Toxiproxy](https://github.com/Shopify/toxiproxy) (`ghcr.io/shopify/toxiproxy:2.9.0`) runs on the host network in front of Postgres and adds the round trip asked for as two latency toxics, in whole milliseconds: half of it, rounded down, on the way there, the rest on the way back (1 ms is 0 + 1, 5 ms is 2 + 3). The host network makes it Linux only.
+- **What goes through it.** In a scenario, only flusso: it gets the proxied URL, while the harness's seeding, writers and probes stay direct, so the measured latency is flusso's. In `review-ab`, the benches: `REVIEW_AB_PG_URL` names the proxy, and the script's own `psql` (each run's fresh database) stays direct.
+- **It's checked.** At start each tool times `SELECT 1` directly and through the proxy (`flusso-bench` on one session, `review-ab` with `pgbench` for 3 s) and prints both; a proxied round trip below 90% of the delay asked for stops the run, since the toxic didn't take. `review-ab` prints the line above each Postgres version's table; `flusso-bench` writes it to `summary.json` as `pg_round_trip`.
+- **`0` is not "no proxy".** `--pg-delay-ms 0` keeps the proxy in the path with no toxic. The proxy costs about 0.1 ms per round trip of its own (CI measured 0.065 ms direct, 0.158 ms proxied), so compare a delayed run with other delayed runs, 0 included, never with an undelayed one.
+- **The history stays apart.** Every point of a delayed scenario carries `pg_delay_ms` in its `extra.images`, and an undelayed point carries no such key, so its images are what they always were. `bench-regression.py` restarts a series' window when the images change, so delayed and undelayed points never share one. `main`'s scenarios run undelayed.
+- **It's slow per id.** A `cases` id runs `build_many` many times per sample, each several round trips: at 5 ms the whole bench takes most of an hour per side. Narrow it with `--filter`.
+
+### On CI: the `review-latency` label
+
+Add the `review-latency` label to a pull request and `.github/workflows/review-latency.yml` runs `.github/scripts/review-latency.sh` on one runner, the PR's merge commit against its first parent, at a round trip of 0, 1 and 5 ms:
+
+1. **The reference scenario** at `ci` scale, 3 rounds, the head's `flusso-bench` driving the base's and the head's release `flusso` in turn, the side going first alternating each round. Each run gets a fresh Postgres and its own proxy; one OpenSearch, emptied between runs, serves them all.
+2. **The Docker benches** `postgres`, `cases` and `pipeline` through `review-ab.sh --pg-delay-ms`, 2 rounds, over a subset of cases (`baseline/select_1`, `resolve/*`, `build/*`, the composite and keyless roots, `key/int`, `change/item_update`, `change_burst/*`; `REVIEW_LATENCY_FILTER` changes it).
+
+It takes about two to three hours. No new scenario round or bench level starts after 210 minutes; what was skipped is listed under **Notes**. Remove the label so later pushes don't run it.
+
+- **Reading it:** the run's summary page has the scenario's runs, one per row (the round trip measured through the proxy, visible latency p50 and p99, drain throughput and time, backfill throughput, CPU, peak RSS), then the mean over rounds of each headline metric per round trip: base, head, the change, and every round's value, so a mean pulled by one run shows. Then `review-ab`'s tables, one per round trip, with the round trip above each. The `review-latency` artifact holds everything, each scenario run's `summary.json`, `attribution.md` and log included.
+- **What to look for.** A change that saves round trips should gain more at 5 ms than at 1 and show nothing at 0; a change that adds them the reverse. At 0 the two sides should agree within noise: if they don't, the difference isn't about the network.
+- **It's advisory** and judges nothing: `review-ab`'s verdict column still applies to its tables, but the job doesn't fail on it. It isn't a required check.
+
 ## What CI does
 
-`.github/workflows/bench.yml` has two jobs; `review-ab.yml` adds one, on request.
+`.github/workflows/bench.yml` has two jobs; `review-ab.yml` and `review-latency.yml` add one each, on request.
 
 - **On a pull request**, `in-process` checks the PR's base out into a second worktree and builds the six in-process benches there (a base that predates the script, resolve or documents bench builds the others), then builds them on the PR. Then it runs them, the base first, saving baseline `base`, then the PR as `pr`. Both sides run on the same runner, each from its own target directory, and write their baselines to one Criterion directory (`CRITERION_HOME`).
   - Each tree needs its own target directory. With one shared directory, cargo treats the base's build as fresh for the PR tree (a workspace member's artifacts are keyed by its path inside the workspace, and freshness is by modification time) and the PR side runs the base's binary. Before comparing, `bench-provenance.py` checks that each side's recorded executables come from its own target directory and prints both sides' sha256 per bench. Identical hashes alone are not an error: a PR that changes only tests or comments compiles to the same bench binary.
@@ -366,6 +396,7 @@ The head is the PR's merge commit and the base its first parent, so the A/B meas
   - A breach is confirmed, and fails the job, when the re-run is past 10% or the mean of the first-pass and re-run changes is; it clears only when both are within 10%. A breach left unmeasured, because a re-run failed or the 600 s budget (`BENCH_CONFIRM_BUDGET_SECS`, checked before each benchmark) ran out, counts as confirmed: if most of the suite breaches, the gate re-measures it all and a broken runner still goes red.
   - The log and the step summary show the first-pass table, then one row per re-measured bench with the first-pass change, both re-run medians, the re-run change, the mean and the verdict.
 - **On a pull request labelled `review-ab`**, `.github/workflows/review-ab.yml` runs the Docker-backed A/B and both review modes ([above](#on-ci-the-review-ab-label)). Advisory, never a required check.
+- **On a pull request labelled `review-latency`**, `.github/workflows/review-latency.yml` runs the reference scenario and the Docker-backed A/B with Postgres 0, 1 and 5 ms of round trip away ([above](#on-ci-the-review-latency-label)). Advisory, never a required check.
 - **On a push to `main`**, `scenarios` runs the in-process benches, the Docker-backed component benches, and both scenarios at `ci` scale, converts everything to one list of data points, and stores them with `github-action-benchmark` on the `benchmarks` data branch. The Pages workflow folds that branch into the site at [`/bench/`](https://alias2k.github.io/flusso/bench/).
 
 ## What counts as a regression
