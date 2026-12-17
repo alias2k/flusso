@@ -327,9 +327,24 @@ Flags, head against base: **plans every call** (≥ 0.5 plans per call on head, 
 
 What it can't see: the plan on other data sizes and statistics than the `cases` roots', statements other than the document build (resolution's lookups, the catalog reads, the backfill cursor), and the cost of planning: `review-ab` measures time.
 
+### On CI: the `review-ab` label
+
+A laptop on battery, or one building something else, is a poor place to measure. To get the A/B from a CI runner instead, add the `review-ab` label to the pull request. `.github/workflows/review-ab.yml` then runs, on one runner:
+
+1. `review-ab.sh --digest` (`just review-digest`),
+2. `review-ab.sh --plans` (`just review-plans`),
+3. `review-ab.sh` over `postgres`, `cases` and `pipeline` (`just review-ab`), 3 rounds, the tests' default Postgres.
+
+The head is the PR's merge commit and the base its first parent, so the A/B measures the PR's change and nothing else. Each push to the PR runs it again while the label is on, and a newer run cancels the one in flight. Remove the label so later pushes don't run it; a run in flight goes on until it ends, so cancel it from the Actions tab. Most of the time goes to building both sides; the job gives up at 150 minutes.
+
+- **Reading it:** each mode's tables are on the run's summary page, under a heading with the mode's exit code. When a mode failed before printing a table, the summary shows the end of its log instead. The whole `target/review-ab` directory (Criterion output, the digest and plan files, the server log, the build logs) is the `review-ab` artifact.
+- **It's advisory.** The check isn't required: red means a confirmed slower case, a flagged digest or plan, or a setup error (exit 2, a base the review harness can't build, for instance). It blocks nothing; read the tables and say what you found in the review.
+- **Runner noise.** A hosted runner has 4 vCPUs, so CPU pinning is off (the output says so), and it shares its host with other jobs. The rounds, the control spread and the re-run of each flagged case still apply, and they're what keep that noise out: expect wider spreads than on a quiet, pinned machine, so a small change is more often called `noise`. For a close look at one case, run it locally with more rounds (above).
+- **Its cache** is the `bench` cache that `main`'s `scenarios` job saves; this job restores it and never saves.
+
 ## What CI does
 
-`.github/workflows/bench.yml` has two jobs.
+`.github/workflows/bench.yml` has two jobs; `review-ab.yml` adds one, on request.
 
 - **On a pull request**, `in-process` checks the PR's base out into a second worktree and builds the six in-process benches there (a base that predates the script, resolve or documents bench builds the others), then builds them on the PR. Then it runs them, the base first, saving baseline `base`, then the PR as `pr`. Both sides run on the same runner, each from its own target directory, and write their baselines to one Criterion directory (`CRITERION_HOME`).
   - Each tree needs its own target directory. With one shared directory, cargo treats the base's build as fresh for the PR tree (a workspace member's artifacts are keyed by its path inside the workspace, and freshness is by modification time) and the PR side runs the base's binary. Before comparing, `bench-provenance.py` checks that each side's recorded executables come from its own target directory and prints both sides' sha256 per bench. Identical hashes alone are not an error: a PR that changes only tests or comments compiles to the same bench binary.
@@ -348,6 +363,7 @@ What it can't see: the plan on other data sizes and statistics than the `cases` 
   - `.github/scripts/bench-gate.sh` re-measures each breach on its own (Criterion's `--exact` filter on its full id, so `live_drain_held/sinks1/6` never runs `…/64`), base then PR, one bench at a time, saved as `base-confirm` and `pr-confirm`. Both trees and both target directories are kept, so cargo finds both builds fresh, and the provenance check proves each re-run executed the same binary as its first pass.
   - A breach is confirmed, and fails the job, when the re-run is past 10% or the mean of the first-pass and re-run changes is; it clears only when both are within 10%. A breach left unmeasured, because a re-run failed or the 600 s budget (`BENCH_CONFIRM_BUDGET_SECS`, checked before each benchmark) ran out, counts as confirmed: if most of the suite breaches, the gate re-measures it all and a broken runner still goes red.
   - The log and the step summary show the first-pass table, then one row per re-measured bench with the first-pass change, both re-run medians, the re-run change, the mean and the verdict.
+- **On a pull request labelled `review-ab`**, `.github/workflows/review-ab.yml` runs the Docker-backed A/B and both review modes ([above](#on-ci-the-review-ab-label)). Advisory, never a required check.
 - **On a push to `main`**, `scenarios` runs the in-process benches, the Docker-backed component benches, and both scenarios at `ci` scale, converts everything to one list of data points, and stores them with `github-action-benchmark` on the `benchmarks` data branch. The Pages workflow folds that branch into the site at [`/bench/`](https://alias2k.github.io/flusso/bench/).
 
 ## What counts as a regression
