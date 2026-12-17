@@ -1,0 +1,96 @@
+name: latency-ab (experiment, do not merge)
+
+# Throwaway: #620's base vs head with Postgres a network round trip away
+# (Toxiproxy latency toxic), at RTT 0, 1 and 5 ms. See .github/scripts/latency-ab.sh.
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  latency-ab:
+    if: github.head_ref == 'exp/latency-ab-620'
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    concurrency:
+      group: latency-ab-620
+      cancel-in-progress: true
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      BASE_SHA: 6f2a3c01867bce13c94be2fce9884023dfcc4c80
+      HEAD_SHA: d105ab4636fccae2a76864e927c20abfdb3f789d
+    steps:
+      - name: Note the start
+        run: echo "DEADLINE_EPOCH=$(( $(date +%s) + 150 * 60 ))" >>"$GITHUB_ENV"
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: bench
+          save-if: "false"
+
+      - name: Pull images
+        run: |
+          docker pull -q postgres:16-alpine &
+          docker pull -q ghcr.io/shopify/toxiproxy:2.9.0 &
+          docker pull -q opensearchproject/opensearch:2 &
+          wait
+
+      - name: Build base and head
+        run: STEP=build .github/scripts/latency-ab.sh "$BASE_SHA" "$HEAD_SHA" "$RUNNER_TEMP/latency-out"
+
+      - name: Measure
+        run: |
+          df -h "$GITHUB_WORKSPACE"
+          STEP=measure .github/scripts/latency-ab.sh "$BASE_SHA" "$HEAD_SHA" "$RUNNER_TEMP/latency-out"
+
+      - name: Summary
+        if: always()
+        run: |
+          out=$RUNNER_TEMP/latency-out
+          {
+            echo "# Latency A/B of #620"
+            echo
+            echo "Base \`$BASE_SHA\`, head \`$HEAD_SHA\`. Runner: $(nproc) cores, $(lscpu | sed -n 's/^Model name: *//p')."
+            echo
+            echo "## Round trip check (pgbench, one client, SELECT 1, 5 s)"
+            echo
+            cat "$out/rtt.md" 2>/dev/null || echo "(none)"
+            echo
+            echo "## Component benches"
+            cat "$out/components.md" 2>/dev/null || echo "(none)"
+            echo
+            echo "## Scenarios"
+            cat "$out/scenarios.md" 2>/dev/null || echo "(none)"
+            echo
+            cat "$out/notes.md" 2>/dev/null || true
+          } >>"$GITHUB_STEP_SUMMARY"
+          cp "$GITHUB_STEP_SUMMARY" "$out/summary.md" || true
+
+      - name: Upload the results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: latency-ab
+          path: ${{ runner.temp }}/latency-out/**
+          if-no-files-found: ignore
