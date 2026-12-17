@@ -65,7 +65,7 @@ mod matching;
 mod query;
 mod reads;
 mod resolve;
-use resolve::RootLinks;
+use resolve::Resolution;
 pub(crate) mod value;
 
 use std::collections::{HashMap, HashSet};
@@ -1243,7 +1243,7 @@ impl PgDocumentBuilder {
         before: Option<&RowImage>,
         after: Option<&RowImage>,
         scope: Option<ResolveScope>,
-        links: &mut RootLinks,
+        resolution: &mut Resolution,
     ) -> Result<Vec<DocumentId>> {
         let mut ids = Vec::new();
         // Only `Roots` leaves indexes that may read the table unlooked at.
@@ -1302,7 +1302,10 @@ impl PgDocumentBuilder {
                 let steps = path.address.steps(&schema.fields).ok_or_else(|| {
                     SourceError::Query("internal: a path's address is not in its index".into())
                 })?;
-                let found = match self.resolve_path(schema, table, key, before, &steps).await {
+                let found = match self
+                    .resolve_path(schema, table, key, before, &steps, &mut resolution.lookups)
+                    .await
+                {
                     Ok(found) => found,
                     Err(error) => return Err(self.failed_lookup(name, schema, error)),
                 };
@@ -1310,7 +1313,7 @@ impl PgDocumentBuilder {
                     .reads_root_from_a_link(schema, pk_column, path, &steps)
                     .await?
                 {
-                    links.add(name, link, found);
+                    resolution.links.add(name, link, found);
                 } else {
                     roots.extend(found);
                 }
@@ -1346,14 +1349,14 @@ impl PgDocumentBuilder {
     async fn with_root_keys(
         &self,
         ids: Vec<DocumentId>,
-        links: RootLinks,
+        Resolution { links, mut lookups }: Resolution,
     ) -> Result<Vec<DocumentId>> {
         let mut seen = HashSet::new();
         let mut out: Vec<DocumentId> = ids
             .into_iter()
             .filter(|id| seen.insert(id.clone()))
             .collect();
-        for id in self.read_root_links(links).await? {
+        for id in self.read_root_links(links, &mut lookups).await? {
             if seen.insert(id.clone()) {
                 out.push(id);
             }
@@ -1609,14 +1612,14 @@ impl DocumentBuilder for PgDocumentBuilder {
         before: Option<&RowImage>,
         after: Option<&RowImage>,
     ) -> Result<Vec<DocumentId>> {
-        let mut links = RootLinks::default();
+        let mut resolution = Resolution::default();
         let ids = self
-            .resolve_change(table, key, before, after, None, &mut links)
+            .resolve_change(table, key, before, after, None, &mut resolution)
             .await?;
-        if links.is_empty() {
+        if resolution.links.is_empty() {
             return Ok(ids);
         }
-        self.with_root_keys(ids, links).await
+        self.with_root_keys(ids, resolution).await
     }
 
     async fn resolve_scope(
@@ -1627,14 +1630,14 @@ impl DocumentBuilder for PgDocumentBuilder {
         before: Option<&RowImage>,
         after: Option<&RowImage>,
     ) -> Result<Vec<DocumentId>> {
-        let mut links = RootLinks::default();
+        let mut resolution = Resolution::default();
         let ids = self
-            .resolve_change(table, key, before, after, Some(scope), &mut links)
+            .resolve_change(table, key, before, after, Some(scope), &mut resolution)
             .await?;
-        if links.is_empty() {
+        if resolution.links.is_empty() {
             return Ok(ids);
         }
-        self.with_root_keys(ids, links).await
+        self.with_root_keys(ids, resolution).await
     }
 
     #[tracing::instrument(

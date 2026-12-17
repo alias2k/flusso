@@ -219,7 +219,7 @@ pub(super) enum Bytes {
 /// identifiers come from `nutype`-validated schema types (so quoting them is
 /// injection-safe) and every data value is a bound `$n` parameter, never
 /// formatted into the string. Construct it only from query-builder output.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct SqlString(String);
 
 impl SqlString {
@@ -229,6 +229,12 @@ impl SqlString {
 
     pub(super) fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// Any text, for tests that need a statement without building one.
+    #[cfg(test)]
+    pub(in crate::document) fn of(sql: &str) -> Self {
+        Self(sql.to_owned())
     }
 }
 
