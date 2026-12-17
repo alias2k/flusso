@@ -15,7 +15,7 @@ base_sha=${1:?base sha}
 head_sha=${2:?head sha}
 out=$(realpath -m "${3:?out dir}")
 latencies=${LATENCIES:-0 1 5}
-rounds=${ROUNDS:-2}
+rounds=${ROUNDS:-3}
 deadline=${DEADLINE_EPOCH:-0}
 summary=${GITHUB_STEP_SUMMARY:-/dev/stderr}
 repo=$(git rev-parse --show-toplevel)
@@ -264,7 +264,7 @@ def resolve(summary, phase):
     for att in summary["phases"]["attribution"]:
         if att["phase"] != phase:
             continue
-        rs = [r for r in att["stages"] if r["labels"]["stage"] == "resolve"]
+        rs = [r for r in att["stages"] if r.get("stage", r.get("labels", {}).get("stage")) == "resolve"]
         if not rs:
             return None
         busy = sum(r["busy_seconds"] for r in rs)
