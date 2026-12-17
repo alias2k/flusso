@@ -32,6 +32,20 @@
 //! trip; the root-key read-back goes through it too, so indexes sharing a
 //! root and a link column read the key back once. The pre-image's old parent
 //! is added after it, per path.
+//!
+//! A hop looks all its keys up at once (issue #623). Past a reversed
+//! `belongs_to` or `many_to_many` a change fans out: one `products` row in
+//! 240 order items gives the next hop 240 keys. They are sent as one
+//! `column = ANY(…)` per [`LOOKUP_KEYS`] keys, each key cast as its lookup
+//! alone casts it, so the rows found are the same. A hop of one key, the
+//! first hop always, sends the single-key statement it always did. On a
+//! partitioned table the keys are an array of placeholders, so Postgres
+//! prunes the partitions by them.
+//!
+//! ```text
+//! products 7 → order_items: SELECT "id" … WHERE "product_id" = $1::int8::int8
+//!            → orders:      SELECT "order_id" … WHERE "id" = ANY($1::int8[]::int8[])
+//! ```
 
 use std::collections::{HashMap, HashSet};
 
@@ -54,7 +68,10 @@ impl PgDocumentBuilder {
     /// feeds only the first hop: rows further up are matched by their current
     /// state. A key carrying the hop's link column names the parent itself; a
     /// key with a null part and no link in it matches no stored row, so its
-    /// hop reads only `before` (see [`reverse_hop`](Self::reverse_hop)).
+    /// hop reads only `before` (see [`reverse_hop`]).
+    ///
+    /// Each hop sends its lookups together ([`look_up`](Self::look_up)): one
+    /// request for all the keys that need one, not one per key.
     pub(super) async fn resolve_path(
         &self,
         schema: &IndexSchema,
@@ -97,21 +114,7 @@ impl PgDocumentBuilder {
                 .zip(link_on_row(step, &current_table));
             let mut next = Vec::new();
             let mut seen = HashSet::new();
-            for key in &current_keys {
-                let parents = match self
-                    .reverse_hop(
-                        &schema.db_schema,
-                        step,
-                        &current_table,
-                        (&parent_table, &parent_pk),
-                        key,
-                        origin.as_ref(),
-                    )
-                    .await?
-                {
-                    Hop::Found(parents) => parents,
-                    Hop::Lookup(lookup) => self.run_reverse(lookup, lookups).await?,
-                };
+            let mut add = |parents: Vec<GenericValue>| {
                 let parents = match old_link {
                     Some((image, link)) => with_old_parent(parents, image, link),
                     None => parents,
@@ -121,6 +124,22 @@ impl PgDocumentBuilder {
                         next.push(RowKey(vec![(parent_pk.clone(), value)]));
                     }
                 }
+            };
+            let mut probes = Vec::new();
+            for key in &current_keys {
+                match reverse_hop(
+                    step,
+                    &current_table,
+                    (&parent_table, &parent_pk),
+                    key,
+                    origin.as_ref(),
+                )? {
+                    Hop::Found(parents) => add(parents),
+                    Hop::Probe(probe) => probes.push(probe),
+                }
+            }
+            for parents in self.look_up(&schema.db_schema, probes, lookups).await? {
+                add(parents);
             }
             current_keys = next;
             current_table = parent_table;
@@ -135,202 +154,87 @@ impl PgDocumentBuilder {
             .collect())
     }
 
-    /// One reverse hop: from a key in `current_table`, the parent key values
-    /// via `step`, or the lookup that finds them. `parent` (table and key
-    /// column) names the hop's parent side — a `belongs_to` stores its key
-    /// *there*, so its reverse query runs against the parent table rather
-    /// than the changed one.
-    ///
-    /// A key that carries the hop's link column (see [`link_on_row`]) answers
-    /// without a query. Otherwise a key with a null part runs none: it matches
-    /// no stored row, and binding the null would fail the query. Only a table
-    /// with a primary key reaches that, when its old row left the key out (a
-    /// partition decoded under its partitioned parent); its parent comes from
-    /// `before` alone, since such an update carries no post-image. A table
-    /// without one never does on an index that builds: under `FULL` its key is
-    /// every column, so a link on its row is in the key, and any other relation
-    /// over it fails every document build first ("has no primary key").
-    async fn reverse_hop<'a>(
+    /// The parents a hop's `probes` find, a list per request sent: one
+    /// [`reverse_query`](query::reverse_query) per probe, or, for several
+    /// probes of one key column (every hop past the first, whose keys are the
+    /// previous hop's parents), one
+    /// [`reverse_many_query`](query::reverse_many_query) per
+    /// [`LOOKUP_KEYS`] keys (issue #623). Each element is cast as its single
+    /// lookup casts it, so both find the same rows.
+    async fn look_up(
         &self,
         schema: &DatabaseSchema,
-        step: Step<'a>,
-        current_table: &'a TableName,
-        parent: (&'a TableName, &'a ColumnName),
-        key: &RowKey,
-        origin: Origin<'_>,
-    ) -> LookupResult<Hop<'a>> {
-        if let Some(link) = link_on_row(step, current_table)
-            && let Some((_, value)) = key.0.iter().find(|(column, _)| column == link)
-        {
-            return Ok(Hop::Found(match value {
-                GenericValue::Null => Vec::new(),
-                value => vec![value.clone()],
-            }));
+        probes: Vec<Probe<'_>>,
+        lookups: &mut Lookups,
+    ) -> LookupResult<Vec<Vec<GenericValue>>> {
+        let mut found = Vec::new();
+        let Some(column) = Probe::shared_column(&probes) else {
+            for probe in probes {
+                let lookup = self.single_lookup(schema, probe).await?;
+                found.push(self.run_reverse(lookup, lookups).await?);
+            }
+            return Ok(found);
+        };
+        let Some(first) = probes.first() else {
+            return Ok(found);
+        };
+        let (table, selects) = (first.table, first.selects);
+        let (from_table, from_column) = &column.cast_from;
+        let key_type = self.key_type(schema, from_table, from_column).await?;
+        let base = self.column_meta(schema, table, selects).await?;
+        let form = if base.in_partitioned_table {
+            query::KeyForm::Constructor
+        } else {
+            query::KeyForm::Parameters
+        };
+        let keys: Vec<GenericValue> = probes
+            .into_iter()
+            .filter_map(|probe| probe.key.into_iter().next().map(|(_, value)| value))
+            .collect();
+        for chunk in keys.chunks(LOOKUP_KEYS) {
+            let (sql, params) = query::reverse_many_query(
+                schema,
+                table,
+                (selects, &base.key_type, &base.base_name),
+                (&column.name, &key_type),
+                chunk,
+                form,
+            )?;
+            let lookup = Lookup::new(sql, params, (table, selects));
+            found.push(self.run_reverse(lookup, lookups).await?);
         }
-        if key.has_null() {
-            return Ok(Hop::Found(Vec::new()));
-        }
-        let lookup = match step.key() {
-            RelationKey::Through(through) if *current_table == through.table => {
-                self.reverse_through_junction(
-                    schema,
-                    &through.table,
-                    &through.left_key,
-                    key,
-                    origin,
-                )
-                .await
-            }
-            RelationKey::Direct(foreign_key) => {
-                self.reverse_direct(schema, step.table(), foreign_key, key, origin)
-                    .await
-            }
-            RelationKey::Local(column) => {
-                let Step::Relation(relation) = step else {
-                    return Err(
-                        SourceError::Query("internal: a `via` hop is never local".into()).into(),
-                    );
-                };
-                let target = (current_table, origin);
-                self.reverse_local(schema, relation, parent, column, key, target)
-                    .await
-            }
-            RelationKey::Through(through) => {
-                self.reverse_through_far(
-                    schema,
-                    &through.table,
-                    &through.left_key,
-                    &through.right_key,
-                    key,
-                    (current_table, origin),
-                )
-                .await
-            }
-        }?;
-        Ok(Hop::Lookup(lookup))
+        Ok(found)
     }
 
-    /// `belongs_to`: the **parent** rows hold the changed row's key in
-    /// `column`, so the referrers are found on the parent table itself —
-    /// `SELECT parent_pk FROM parent WHERE column = <changed pk>`. Unlike a
-    /// direct-FK child delete, a deleted *target* still resolves: the parent
-    /// rows pointing at it are alive and rebuild with a null object.
-    async fn reverse_local<'a>(
+    /// The lookup one probe sends alone: `= $n::<bound>::<type>` per key
+    /// column, each cast to the type of the column its value was read from.
+    async fn single_lookup<'a>(
         &self,
         schema: &DatabaseSchema,
-        relation: &Relation,
-        (parent_table, parent_pk): (&'a TableName, &'a ColumnName),
-        column: &ColumnName,
-        target_key: &RowKey,
-        (target_table, origin): (&TableName, Origin<'_>),
-    ) -> LookupResult<Lookup<'a>> {
-        let (target_column, value) = local_target_value(relation, target_key)?;
-        let key = [(column.clone(), value.clone())];
-        let col_types = self
-            .cast_types(schema, parent_table, &key, |_| {
-                origin
-                    .cloned()
-                    .unwrap_or_else(|| (target_table.clone(), target_column.clone()))
-            })
-            .await?;
-        let base = self.column_meta(schema, parent_table, parent_pk).await?;
-        let (sql, params) = query::reverse_query(
-            schema,
-            parent_table,
-            (parent_pk, &base.key_type, &base.base_name),
-            &key,
-            &col_types,
-        )?;
-        Ok(Lookup::new(sql, params, (parent_table, parent_pk)))
-    }
-
-    /// Direct foreign key: the child row holds the parent key in `foreign_key`.
-    /// A child *delete* finds nothing here — its row is already gone; the old
-    /// parent comes from the pre-image instead (see [`with_old_parent`]).
-    async fn reverse_direct<'a>(
-        &self,
-        schema: &DatabaseSchema,
-        child: &'a TableName,
-        foreign_key: &'a ColumnName,
-        child_key: &RowKey,
-        origin: Origin<'_>,
+        probe: Probe<'a>,
     ) -> LookupResult<Lookup<'a>> {
         let col_types = self
-            .cast_types(schema, child, &child_key.0, |column| {
-                origin
-                    .cloned()
-                    .unwrap_or_else(|| (child.clone(), column.clone()))
+            .cast_types(schema, probe.table, &probe.key, |column| {
+                probe
+                    .key
+                    .iter()
+                    .zip(&probe.cast_from)
+                    .find(|((key_column, _), _)| key_column == column)
+                    .map_or_else(
+                        || (probe.table.clone(), column.clone()),
+                        |(_, from)| from.clone(),
+                    )
             })
             .await?;
-        let base = self.column_meta(schema, child, foreign_key).await?;
+        let base = self.column_meta(schema, probe.table, probe.selects).await?;
         let (sql, params) = query::reverse_query(
             schema,
-            child,
-            (foreign_key, &base.key_type, &base.base_name),
-            &child_key.0,
+            probe.table,
+            (probe.selects, &base.key_type, &base.base_name),
+            &probe.key,
             &col_types,
         )?;
-        Ok(Lookup::new(sql, params, (child, foreign_key)))
-    }
-
-    /// Many-to-many, key in the far table: it matches `right_key` in the
-    /// junction, and the parents are the junction's `left_key` values.
-    async fn reverse_through_far<'a>(
-        &self,
-        schema: &DatabaseSchema,
-        junction: &'a TableName,
-        left_key: &'a ColumnName,
-        right_key: &ColumnName,
-        far_key: &RowKey,
-        (far_table, origin): (&TableName, Origin<'_>),
-    ) -> LookupResult<Lookup<'a>> {
-        let (far_column, far_pk) = single_far_key(far_key)?;
-        let key = [(right_key.clone(), far_pk.clone())];
-        let col_types = self
-            .cast_types(schema, junction, &key, |_| {
-                origin
-                    .cloned()
-                    .unwrap_or_else(|| (far_table.clone(), far_column.clone()))
-            })
-            .await?;
-        let base = self.column_meta(schema, junction, left_key).await?;
-        let (sql, params) = query::reverse_query(
-            schema,
-            junction,
-            (left_key, &base.key_type, &base.base_name),
-            &key,
-            &col_types,
-        )?;
-        Ok(Lookup::new(sql, params, (junction, left_key)))
-    }
-
-    /// Many-to-many, change on the junction itself, keyed without `left_key`
-    /// (a surrogate key): look `left_key` up by the junction key. A key that
-    /// carries it never gets here (see [`reverse_hop`](Self::reverse_hop)).
-    async fn reverse_through_junction<'a>(
-        &self,
-        schema: &DatabaseSchema,
-        junction: &'a TableName,
-        left_key: &'a ColumnName,
-        junction_key: &RowKey,
-        origin: Origin<'_>,
-    ) -> LookupResult<Lookup<'a>> {
-        let col_types = self
-            .cast_types(schema, junction, &junction_key.0, |column| {
-                origin
-                    .cloned()
-                    .unwrap_or_else(|| (junction.clone(), column.clone()))
-            })
-            .await?;
-        let base = self.column_meta(schema, junction, left_key).await?;
-        let (sql, params) = query::reverse_query(
-            schema,
-            junction,
-            (left_key, &base.key_type, &base.base_name),
-            &junction_key.0,
-            &col_types,
-        )?;
-        Ok(Lookup::new(sql, params, (junction, left_key)))
+        Ok(Lookup::new(sql, params, (probe.table, probe.selects)))
     }
 
     /// The type each key value on `table` is cast to (`= $n::<type>`): the
@@ -439,10 +343,165 @@ impl<'a> Lookup<'a> {
     }
 }
 
-/// A hop's parents: found without a query, or the lookup that finds them.
+/// A hop's parents for one key: found without a query, or the probe that
+/// looks them up.
 enum Hop<'a> {
     Found(Vec<GenericValue>),
-    Lookup(Lookup<'a>),
+    Probe(Probe<'a>),
+}
+
+/// Most keys one reverse lookup over several keys sends (issue #623): a hop
+/// with more is looked up in requests of this many.
+const LOOKUP_KEYS: usize = 1024;
+
+/// One key's reverse lookup, before it is sent: the table it reads, the
+/// column it selects, the key columns it matches with their values, and the
+/// column each value was read from, whose type it is cast to (see
+/// [`cast_types`](PgDocumentBuilder::cast_types)).
+struct Probe<'a> {
+    table: &'a TableName,
+    selects: &'a ColumnName,
+    key: Vec<(ColumnName, GenericValue)>,
+    cast_from: Vec<(TableName, ColumnName)>,
+}
+
+/// The one key column several probes share, with the column its values were
+/// read from.
+struct SharedColumn {
+    name: ColumnName,
+    cast_from: (TableName, ColumnName),
+}
+
+impl Probe<'_> {
+    /// The column every probe matches alone, read from the same column,
+    /// when there are several probes on one table and column: what one
+    /// `= ANY(…)` lookup can send for all of them. `None` for one probe, which
+    /// is sent as it always was.
+    fn shared_column(probes: &[Self]) -> Option<SharedColumn> {
+        let [first, _, ..] = probes else {
+            return None;
+        };
+        fn single<'p>(
+            probe: &'p Probe<'_>,
+        ) -> Option<(&'p ColumnName, &'p (TableName, ColumnName))> {
+            match (probe.key.as_slice(), probe.cast_from.as_slice()) {
+                ([(name, _)], [from]) => Some((name, from)),
+                _ => None,
+            }
+        }
+        let (name, cast_from) = single(first)?;
+        probes
+            .iter()
+            .all(|probe| {
+                probe.table == first.table
+                    && probe.selects == first.selects
+                    && single(probe) == Some((name, cast_from))
+            })
+            .then(|| SharedColumn {
+                name: name.clone(),
+                cast_from: cast_from.clone(),
+            })
+    }
+}
+
+/// One reverse hop: from a key in `current_table`, the parent key values
+/// via `step`, or the probe that finds them. `parent` (table and key column)
+/// names the hop's parent side — a `belongs_to` stores its key *there*, so
+/// its reverse query runs against the parent table rather than the changed
+/// one.
+///
+/// A key that carries the hop's link column (see [`link_on_row`]) answers
+/// without a query. Otherwise a key with a null part runs none: it matches
+/// no stored row, and binding the null would fail the query. Only a table
+/// with a primary key reaches that, when its old row left the key out (a
+/// partition decoded under its partitioned parent); its parent comes from
+/// `before` alone, since such an update carries no post-image. A table
+/// without one never does on an index that builds: under `FULL` its key is
+/// every column, so a link on its row is in the key, and any other relation
+/// over it fails every document build first ("has no primary key").
+fn reverse_hop<'a>(
+    step: Step<'a>,
+    current_table: &'a TableName,
+    (parent_table, parent_pk): (&'a TableName, &'a ColumnName),
+    key: &RowKey,
+    origin: Origin<'_>,
+) -> Result<Hop<'a>> {
+    if let Some(link) = link_on_row(step, current_table)
+        && let Some((_, value)) = key.0.iter().find(|(column, _)| column == link)
+    {
+        return Ok(Hop::Found(match value {
+            GenericValue::Null => Vec::new(),
+            value => vec![value.clone()],
+        }));
+    }
+    if key.has_null() {
+        return Ok(Hop::Found(Vec::new()));
+    }
+    let read_from = |fallback: (TableName, ColumnName)| origin.cloned().unwrap_or(fallback);
+    let probe = match step.key() {
+        // Many-to-many, change on the junction itself, keyed without
+        // `left_key` (a surrogate key): `left_key` looked up by the junction
+        // key. A key that carries it never gets here.
+        RelationKey::Through(through) if *current_table == through.table => Probe {
+            table: &through.table,
+            selects: &through.left_key,
+            cast_from: own_columns(&through.table, key, read_from),
+            key: key.0.clone(),
+        },
+        // Direct foreign key: the child row holds the parent key in
+        // `foreign_key`. A child *delete* finds nothing here, its row being
+        // gone; the old parent comes from the pre-image (see
+        // [`with_old_parent`]).
+        RelationKey::Direct(foreign_key) => Probe {
+            table: step.table(),
+            selects: foreign_key,
+            cast_from: own_columns(step.table(), key, read_from),
+            key: key.0.clone(),
+        },
+        // `belongs_to`: the **parent** rows hold the changed row's key in
+        // `column`, so the referrers are found on the parent table itself.
+        // A deleted *target* still resolves: the parent rows pointing at it
+        // are alive and rebuild with a null object.
+        RelationKey::Local(column) => {
+            let Step::Relation(relation) = step else {
+                return Err(SourceError::Query(
+                    "internal: a `via` hop is never local".into(),
+                ));
+            };
+            let (target_column, value) = local_target_value(relation, key)?;
+            Probe {
+                table: parent_table,
+                selects: parent_pk,
+                key: vec![(column.clone(), value.clone())],
+                cast_from: vec![read_from((current_table.clone(), target_column.clone()))],
+            }
+        }
+        // Many-to-many, key in the far table: it matches `right_key` in the
+        // junction, and the parents are the junction's `left_key` values.
+        RelationKey::Through(through) => {
+            let (far_column, far_pk) = single_far_key(key)?;
+            Probe {
+                table: &through.table,
+                selects: &through.left_key,
+                key: vec![(through.right_key.clone(), far_pk.clone())],
+                cast_from: vec![read_from((current_table.clone(), far_column.clone()))],
+            }
+        }
+    };
+    Ok(Hop::Probe(probe))
+}
+
+/// Where each column of `key`, read on `table`, was read from: `read_from`
+/// given the column itself.
+fn own_columns(
+    table: &TableName,
+    key: &RowKey,
+    read_from: impl Fn((TableName, ColumnName)) -> (TableName, ColumnName),
+) -> Vec<(TableName, ColumnName)> {
+    key.0
+        .iter()
+        .map(|(column, _)| read_from((table.clone(), column.clone())))
+        .collect()
 }
 
 /// The answers one change's lookups got, by request (issue #617).

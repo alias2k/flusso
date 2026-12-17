@@ -182,6 +182,7 @@ impl ColumnTypes {
                 element_name: None,
                 deterministic: true,
                 nullable: true,
+                in_partitioned_table: false,
             }),
         );
     }
@@ -236,6 +237,9 @@ struct ColumnMeta {
     /// type without one).
     deterministic: bool,
     nullable: bool,
+    /// Whether the column's table is partitioned, so a reverse lookup over
+    /// several keys writes them where Postgres prunes partitions by them.
+    in_partitioned_table: bool,
 }
 
 impl ColumnMeta {
@@ -1255,6 +1259,8 @@ impl PgDocumentBuilder {
                     type_mod: sql::get(&row, "type_mod").map_err(query_err)?,
                     key_type: sql::get(&row, "key_type").map_err(query_err)?,
                     nullable: !not_null,
+                    in_partitioned_table: sql::get(&row, "in_partitioned_table")
+                        .map_err(query_err)?,
                 }
             }
             None if !self.table_exists(schema, table).await? => {
@@ -1792,7 +1798,9 @@ macro_rules! column_meta_sql {
                     coalesce((SELECT (to_jsonb(c) ->> 'collisdeterministic')::boolean \
                               FROM pg_collation c WHERE c.oid = a.attcollation), \
                              true) AS deterministic, \
-                    a.attnotnull AS not_null \
+                    a.attnotnull AS not_null, \
+                    (SELECT c.relkind = 'p' FROM pg_class c WHERE c.oid = a.attrelid) \
+                      AS in_partitioned_table \
              FROM pg_attribute a, LATERAL ( \
                     WITH RECURSIVE d(oid, typmod) AS ( \
                          SELECT a.atttypid, a.atttypmod \

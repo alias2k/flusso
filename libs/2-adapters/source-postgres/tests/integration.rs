@@ -2890,7 +2890,7 @@ async fn keys_and_documents_read_through_a_transaction_pooler_equal_a_direct_bui
 }
 
 /// A Postgres with `pg_stat_statements` and `statements` run.
-async fn counting_postgres(statements: &[&str]) -> (impl Drop, String, Pool) {
+async fn counting_postgres(statements: &[&str]) -> (impl Drop + use<>, String, Pool) {
     let container = test_postgres::image()
         .with_cmd([
             "postgres",
@@ -3246,4 +3246,225 @@ fields:
         let written = serde_json::to_string(&sink::Json(body)).unwrap();
         assert!(written.contains(r#""price":0.3}"#), "{written}");
     }
+}
+
+/// A `users` index (`orders` → `order_items` → a `belongs_to` product) and an
+/// `orders` index (`order_items` → the product), over `order_items` plain or
+/// hash-partitioned.
+const FANNED_OUT_USERS: &str = "
+version: 1
+table: users
+primary_key: id
+fields:
+  - integer: id
+    required: true
+  - has_many: orders
+    table: orders
+    foreign_key: user_id
+    primary_key: id
+    fields:
+      - has_many: items
+        table: order_items
+        foreign_key: order_id
+        primary_key: id
+        fields:
+          - belongs_to: product
+            table: products
+            column: product_id
+            primary_key: id
+            fields:
+              - keyword: name
+                required: false
+";
+
+const FANNED_OUT_ORDERS: &str = "
+version: 1
+table: orders
+primary_key: id
+fields:
+  - integer: id
+    required: true
+  - has_many: items
+    table: order_items
+    foreign_key: order_id
+    primary_key: id
+    fields:
+      - belongs_to: product
+        table: products
+        column: product_id
+        primary_key: id
+        fields:
+          - keyword: name
+            required: false
+";
+
+/// A product in 1,500 order items fans out through its reversed
+/// `belongs_to` (issue #623): each hop past it is looked up for all its keys
+/// at once, in requests of 1,024 keys, where it was one request per key
+/// (1 + 1,500 + 100 lookups). It resolves the documents a join over the same
+/// tables names, on a plain `order_items` (one array parameter) and on a
+/// partitioned one (placeholders, which Postgres prunes by).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn a_hop_fanned_out_by_a_belongs_to_looks_its_keys_up_together() {
+    for partitioned in [false, true] {
+        hop_fanned_out(partitioned).await;
+    }
+}
+
+async fn hop_fanned_out(partitioned: bool) {
+    let items = if partitioned {
+        "CREATE TABLE order_items (id int PRIMARY KEY, order_id int NOT NULL, \
+         product_id int NOT NULL) PARTITION BY HASH (id); \
+         CREATE TABLE order_items_0 PARTITION OF order_items \
+           FOR VALUES WITH (MODULUS 4, REMAINDER 0); \
+         CREATE TABLE order_items_1 PARTITION OF order_items \
+           FOR VALUES WITH (MODULUS 4, REMAINDER 1); \
+         CREATE TABLE order_items_2 PARTITION OF order_items \
+           FOR VALUES WITH (MODULUS 4, REMAINDER 2); \
+         CREATE TABLE order_items_3 PARTITION OF order_items \
+           FOR VALUES WITH (MODULUS 4, REMAINDER 3)"
+    } else {
+        "CREATE TABLE order_items (id int PRIMARY KEY, order_id int NOT NULL, \
+         product_id int NOT NULL)"
+    };
+    let (_container, url, pool) = counting_postgres(&[
+        "CREATE TABLE users (id int PRIMARY KEY)",
+        "CREATE TABLE orders (id int PRIMARY KEY, user_id int NOT NULL)",
+        items,
+        "CREATE TABLE products (id int PRIMARY KEY, name text)",
+        "INSERT INTO users SELECT g FROM generate_series(1, 20) g",
+        "INSERT INTO orders SELECT g, g % 20 + 1 FROM generate_series(1, 200) g",
+        "INSERT INTO products VALUES (1, 'one'), (2, 'two'), (3, 'three')",
+        "INSERT INTO order_items SELECT g, g % 200 + 1, g % 2 + 1 \
+         FROM generate_series(1, 3000) g",
+        "CREATE INDEX ON order_items (product_id)",
+    ])
+    .await;
+    let spec = SourceSpec::new(BTreeMap::from([
+        (index_name("users"), schema_from(FANNED_OUT_USERS)),
+        (index_name("orders"), schema_from(FANNED_OUT_ORDERS)),
+    ]));
+    let builder = PgDocumentBuilder::connect(&url, Arc::new(spec))
+        .await
+        .unwrap();
+    let joined = |statement: &'static str| {
+        let pool = pool.clone();
+        async move {
+            let keys: Vec<(i32,)> = sql::query_as(statement).fetch_all(&pool).await.unwrap();
+            keys.into_iter().map(|(key,)| key).collect::<Vec<_>>()
+        }
+    };
+    let expected = sorted(
+        [
+            ids_of(
+                "orders",
+                &joined("SELECT DISTINCT order_id FROM order_items WHERE product_id = 2").await,
+            ),
+            ids_of(
+                "users",
+                &joined(
+                    "SELECT DISTINCT o.user_id FROM order_items i \
+                     JOIN orders o ON o.id = i.order_id WHERE i.product_id = 2",
+                )
+                .await,
+            ),
+        ]
+        .concat(),
+    );
+    assert_eq!(expected.len(), 100 + 10, "partitioned = {partitioned}");
+
+    let product = RowKey(vec![(column("id"), GenericValue::Int(2))]);
+    builder
+        .resolve(&table("products"), &product, None, None)
+        .await
+        .unwrap();
+    reset_calls(&pool).await;
+    let resolved = builder
+        .resolve(&table("products"), &product, None, None)
+        .await
+        .unwrap();
+    let calls = lookup_calls(&pool).await;
+
+    assert_eq!(sorted(resolved), expected, "partitioned = {partitioned}");
+    assert_eq!(
+        calls.values().sum::<i64>(),
+        1 + 2 + 1,
+        "the items of the product, its 1,500 items' orders in two requests, \
+         the orders' users; partitioned = {partitioned}: {calls:#?}"
+    );
+    let together: Vec<&String> = calls.keys().filter(|text| text.contains("ANY(")).collect();
+    assert!(!together.is_empty(), "{calls:#?}");
+    for text in together {
+        assert_eq!(
+            text.contains("ARRAY["),
+            partitioned && text.contains("FROM \"public\".\"order_items\""),
+            "placeholders exactly on a partitioned table: {text}"
+        );
+    }
+}
+
+/// A hop whose keys are bound as different kinds (a `numeric` key holding
+/// `NaN` and values past `rust_decimal`'s range, carried as text) casts each
+/// from the kind it is bound as, as its lookup alone casts it, and finds the
+/// same parents (issue #623).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn a_hop_over_keys_of_several_kinds_finds_what_each_alone_finds() {
+    let (_container, url, pool) = counting_postgres(&[
+        "CREATE TABLE parents (id int PRIMARY KEY)",
+        "CREATE TABLE colors (id int PRIMARY KEY)",
+        "CREATE TABLE kids (id numeric PRIMARY KEY, parent int NOT NULL, color int NOT NULL)",
+        "INSERT INTO parents SELECT g FROM generate_series(1, 9) g",
+        "INSERT INTO colors VALUES (1), (2)",
+        "INSERT INTO kids VALUES (1.5, 1, 1), ('NaN', 2, 1), \
+         (123456789012345678901234567890123456789, 3, 1), (-0.000000000000000000000000000001, 4, 1), \
+         (2, 5, 1), (3.25, 6, 2), (4, 7, 2)",
+    ])
+    .await;
+    let schema = "
+version: 1
+table: parents
+primary_key: id
+fields:
+  - integer: id
+    required: true
+  - has_many: kids
+    table: kids
+    foreign_key: parent
+    primary_key: id
+    fields:
+      - belongs_to: color
+        table: colors
+        column: color
+        primary_key: id
+        fields:
+          - integer: id
+            required: false
+";
+    let spec = SourceSpec::new(BTreeMap::from([(
+        index_name("parents"),
+        schema_from(schema),
+    )]));
+    let builder = PgDocumentBuilder::connect(&url, Arc::new(spec))
+        .await
+        .unwrap();
+    let color = RowKey(vec![(column("id"), GenericValue::Int(1))]);
+    builder
+        .resolve(&table("colors"), &color, None, None)
+        .await
+        .unwrap();
+    reset_calls(&pool).await;
+    let resolved = builder
+        .resolve(&table("colors"), &color, None, None)
+        .await
+        .unwrap();
+    let calls = lookup_calls(&pool).await;
+
+    assert_eq!(sorted(resolved), ids_of("parents", &[1, 2, 3, 4, 5]));
+    assert_eq!(calls.values().sum::<i64>(), 2, "{calls:#?}");
+    assert!(
+        calls.keys().any(|text| text.contains("::text[]::")),
+        "the keys carried as text go as text: {calls:#?}"
+    );
 }

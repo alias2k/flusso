@@ -804,6 +804,113 @@ fn reverse_query_selects_foreign_key() {
     assert_eq!(params, vec![GenericValue::Int(9)]);
 }
 
+/// Several keys of one column are one `= ANY(…)` (issue #623): an array
+/// parameter per kind they are bound as, each cast element by element to
+/// the key type a single lookup casts to, joined in the order of the kinds'
+/// names, each kind's keys in the order given.
+#[test]
+fn a_reverse_lookup_over_several_keys_sends_an_array_per_kind() {
+    let keys = [
+        GenericValue::Decimal("1.5".parse().unwrap()),
+        GenericValue::String("NaN".into()),
+        GenericValue::Decimal("2".parse().unwrap()),
+    ];
+    let (sql, params) = reverse_many_query(
+        &db(),
+        &t("orders"),
+        (&c("user_id"), "pg_catalog.numeric", "numeric"),
+        (&c("total"), "pg_catalog.numeric"),
+        &keys,
+        KeyForm::Parameters,
+    )
+    .unwrap();
+    assert_eq!(
+        sql.as_str(),
+        r#"SELECT format('%s', "user_id") AS "user_id", "user_id"::pg_catalog.numeric AS "user_id:typed" FROM "public"."orders" WHERE "total" = ANY($1::numeric[]::pg_catalog.numeric[] || $2::text[]::pg_catalog.numeric[])"#
+    );
+    assert_eq!(
+        params,
+        vec![
+            GenericValue::Array(vec![
+                GenericValue::Decimal("1.5".parse().unwrap()),
+                GenericValue::Decimal("2".parse().unwrap()),
+            ]),
+            GenericValue::Array(vec![GenericValue::String("NaN".into())]),
+        ]
+    );
+    assert!(super::params(&params).is_ok());
+}
+
+/// The statement text of an array lookup depends on the kinds of its keys
+/// alone, never on how many there are.
+#[test]
+fn a_reverse_lookup_over_more_keys_keeps_its_text() {
+    let render = |count: i64| {
+        let keys: Vec<GenericValue> = (0..count).map(GenericValue::BigInt).collect();
+        reverse_many_query(
+            &db(),
+            &t("orders"),
+            (&c("user_id"), "pg_catalog.int8", "int8"),
+            (&c("id"), "pg_catalog.int8"),
+            &keys,
+            KeyForm::Parameters,
+        )
+        .unwrap()
+        .0
+    };
+    assert_eq!(render(2).as_str(), render(1000).as_str());
+}
+
+/// On a partitioned table the keys are placeholders, each kind padded to a
+/// power of two by repeating its last key, so Postgres prunes by them.
+#[test]
+fn a_reverse_lookup_on_a_partitioned_table_sends_placeholders_padded_per_kind() {
+    let keys = [
+        GenericValue::Int(1),
+        GenericValue::Int(2),
+        GenericValue::Int(3),
+        GenericValue::String("x".into()),
+    ];
+    let (sql, params) = reverse_many_query(
+        &db(),
+        &t("items"),
+        (&c("order_id"), "pg_catalog.int4", "int4"),
+        (&c("product_id"), "pg_catalog.int4"),
+        &keys,
+        KeyForm::Constructor,
+    )
+    .unwrap();
+    assert_eq!(
+        sql.as_str(),
+        r#"SELECT format('%s', "order_id") AS "order_id", "order_id"::pg_catalog.int4 AS "order_id:typed" FROM "public"."items" WHERE "product_id" = ANY(ARRAY[$1::int4::pg_catalog.int4, $2::int4::pg_catalog.int4, $3::int4::pg_catalog.int4, $4::int4::pg_catalog.int4, $5::text::pg_catalog.int4])"#
+    );
+    assert_eq!(
+        params,
+        vec![
+            GenericValue::Int(1),
+            GenericValue::Int(2),
+            GenericValue::Int(3),
+            GenericValue::Int(3),
+            GenericValue::String("x".into()),
+        ]
+    );
+}
+
+/// A null key is refused before anything is sent, as a single lookup
+/// refuses it.
+#[test]
+fn a_reverse_lookup_refuses_a_null_key() {
+    let result = reverse_many_query(
+        &db(),
+        &t("orders"),
+        (&c("user_id"), "pg_catalog.int8", "int8"),
+        (&c("id"), "pg_catalog.int8"),
+        &[GenericValue::BigInt(1), GenericValue::Null],
+        KeyForm::Parameters,
+    );
+    assert!(result.is_err());
+}
+
 fn eq(column: &str, value: &str) -> Filter {
     Filter::ValueOp(ValueOpFilter {
         column: c(column),

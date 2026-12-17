@@ -13,7 +13,8 @@
 //! This module is split into:
 //!
 //! - this file — the [`SqlString`] safety wrapper and the entry queries
-//!   ([`document_query`], [`documents_query`], [`reverse_query`]).
+//!   ([`document_query`], [`documents_query`], [`reverse_query`],
+//!   [`reverse_many_query`]).
 //! - [`params`](mod@params) — the values bound to them, each declared as the
 //!   type its text names.
 //! - [`builder`] — the [`Builder`] that assembles the nested
@@ -987,6 +988,81 @@ pub(super) fn reverse_query(
         ),
         qtable(db, table),
         conditions.join(" AND "),
+    );
+    Ok((SqlString::new(sql), params))
+}
+
+/// Build a reverse-resolution query over several keys of one column: the
+/// [`reverse_query`] of each, in one statement, `column = ANY(…)` (issue #623).
+///
+/// The keys are grouped by the type each is bound as ([`KindGroup`]), so a
+/// key carried as text (`NaN`, `infinity`) is cast from text as it is alone,
+/// and every key is cast to `key_type`, the type a single lookup casts it to:
+/// each element compares as that lookup's `=` does. `form` writes them as
+/// the root's batched build does:
+///
+/// - [`KeyForm::Parameters`]: one array parameter per group,
+///   `$n::<bound>[]::<key type>[]`, joined by `||`. One statement text per
+///   mix of kinds, however many keys; Postgres takes the array for ten
+///   elements, which keeps the lookup on the column's index.
+/// - [`KeyForm::Constructor`]: an array of placeholders, each group padded
+///   to a power of two by repeating its last key, for a partitioned table:
+///   Postgres prunes its partitions by the keys only when it sees each one.
+pub(super) fn reverse_many_query(
+    db: &DatabaseSchema,
+    table: &TableName,
+    (select_column, select_type, select_base): (&ColumnName, &str, &str),
+    (column, key_type): (&ColumnName, &str),
+    keys: &[GenericValue],
+    form: KeyForm,
+) -> Result<(SqlString, Vec<GenericValue>)> {
+    if keys.is_empty() {
+        return Err(SourceError::Query(
+            "internal: a reverse lookup with no key".into(),
+        ));
+    }
+    let mut params = Vec::new();
+    let mut parts = Vec::new();
+    for group in KindGroup::of(keys, 1)? {
+        let bound = group
+            .kinds
+            .first()
+            .ok_or_else(|| SourceError::Query("internal: a key group with no kind".into()))?
+            .name()
+            .to_owned();
+        let values: Vec<GenericValue> = group.keys.iter().flat_map(|key| key.to_vec()).collect();
+        match form {
+            KeyForm::Parameters => {
+                params.push(GenericValue::Array(values));
+                parts.push(format!("${}::{bound}[]::{key_type}[]", params.len()));
+            }
+            KeyForm::Constructor => {
+                let last = values
+                    .last()
+                    .cloned()
+                    .ok_or_else(|| SourceError::Query("internal: an empty key group".into()))?;
+                let pads = values.len().next_power_of_two() - values.len();
+                for value in values.into_iter().chain(std::iter::repeat_n(last, pads)) {
+                    params.push(value);
+                    parts.push(format!("${}::{bound}::{key_type}", params.len()));
+                }
+            }
+        }
+    }
+    let member = match form {
+        KeyForm::Parameters => parts.join(" || "),
+        KeyForm::Constructor => format!("ARRAY[{}]", parts.join(", ")),
+    };
+    let sql = format!(
+        "SELECT {} FROM {} WHERE {} = ANY({member})",
+        super::value::key_select(
+            &qident(select_column.as_ref()),
+            select_column.as_ref(),
+            select_type,
+            select_base,
+        ),
+        qtable(db, table),
+        qident(column.as_ref()),
     );
     Ok((SqlString::new(sql), params))
 }

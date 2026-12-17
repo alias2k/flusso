@@ -90,6 +90,7 @@ fn seed_integer_columns(builder: &PgDocumentBuilder, columns: &[(&str, &str)]) {
                 element_name: None,
                 deterministic: true,
                 nullable: true,
+                in_partitioned_table: false,
             }),
         );
     }
@@ -513,6 +514,7 @@ fn equal_keys_render_alike_except_for_numbers_and_loose_text() {
         element_name: None,
         deterministic,
         nullable: false,
+        in_partitioned_table: false,
     };
     for exact in [
         "int4",
@@ -626,6 +628,7 @@ fn cache_type(builder: &PgDocumentBuilder, table: &str, column: &str, sql_type: 
             element_name: None,
             deterministic: true,
             nullable: true,
+            in_partitioned_table: false,
         }),
     );
 }
