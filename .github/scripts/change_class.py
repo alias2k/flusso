@@ -302,6 +302,7 @@ UNGATED_WORKFLOWS = (
     "docker-image.yml",
     "release.yml",
     "audit.yml",
+    "review-ab.yml",
 )
 
 # What each gated job leaves out when it is skipped, for its summary.
