@@ -452,9 +452,10 @@ enum Hop<'a> {
 /// from here. Values compare as [`GenericValue`] does, the equality `seen`
 /// and [`RootLinks`] merge by. A failed lookup is not kept: the change fails
 /// with it. Lives for one `resolve` or `resolve_scope` call, so the two
-/// scopes of a root-table change look up apart (#547).
+/// scopes of a root-table change look up apart (#547). The map is made on
+/// the first answer kept: a change that sends no request seeds no hasher.
 #[derive(Debug, Default)]
-pub(super) struct Lookups(HashMap<Request, Vec<GenericValue>>);
+pub(super) struct Lookups(Option<HashMap<Request, Vec<GenericValue>>>);
 
 impl Lookups {
     /// The answer to `request`: the one kept, else `run`'s, kept when it
@@ -464,11 +465,13 @@ impl Lookups {
         request: Request,
         run: impl AsyncFnOnce(&Request) -> LookupResult<Vec<GenericValue>>,
     ) -> LookupResult<Vec<GenericValue>> {
-        if let Some(answer) = self.0.get(&request) {
+        if let Some(answer) = self.0.as_ref().and_then(|kept| kept.get(&request)) {
             return Ok(answer.clone());
         }
         let answer = run(&request).await?;
-        self.0.insert(request, answer.clone());
+        self.0
+            .get_or_insert_with(HashMap::new)
+            .insert(request, answer.clone());
         Ok(answer)
     }
 }
