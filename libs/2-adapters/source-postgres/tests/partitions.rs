@@ -983,6 +983,22 @@ async fn a_batch_of_composite_ids_on_a_large_root_reads_it_through_its_primary_k
         .filter_map(|plan| plan["Query Text"].as_str())
         .collect();
     assert_eq!(forms.len(), 2, "a plan of each key form: {plans:#?}");
+    // A bitmap heap scan reads through the index its bitmap index scans name.
+    fn reads_the_primary_key(scan: &serde_json::Value) -> bool {
+        fn bitmap_uses_the_primary_key(node: &serde_json::Value) -> bool {
+            node["Index Name"] == "ledger_pkey"
+                || node["Plans"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(bitmap_uses_the_primary_key)
+        }
+        match scan["Node Type"].as_str() {
+            Some("Index Scan" | "Index Only Scan") => scan["Index Name"] == "ledger_pkey",
+            Some("Bitmap Heap Scan") => bitmap_uses_the_primary_key(scan),
+            _ => false,
+        }
+    }
     fn root_scans(plan: &serde_json::Value, found: &mut Vec<serde_json::Value>) {
         if plan["Relation Name"] == "ledger" {
             found.push(plan.clone());
@@ -997,10 +1013,7 @@ async fn a_batch_of_composite_ids_on_a_large_root_reads_it_through_its_primary_k
         assert!(!scans.is_empty(), "no scan of the root: {:#}", plan["Plan"]);
         for scan in scans {
             assert!(
-                matches!(
-                    scan["Node Type"].as_str(),
-                    Some("Index Scan" | "Index Only Scan")
-                ) && scan["Index Name"] == "ledger_pkey",
+                reads_the_primary_key(&scan),
                 "the root is not read through its primary key: {:#}",
                 plan["Plan"]
             );
