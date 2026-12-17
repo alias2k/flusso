@@ -90,6 +90,8 @@ fn seed_integer_columns(builder: &PgDocumentBuilder, columns: &[(&str, &str)]) {
                 element_name: None,
                 deterministic: true,
                 nullable: true,
+                relation_oid: TEST_RELATION,
+                in_partition_key: false,
             }),
         );
     }
@@ -513,6 +515,8 @@ fn equal_keys_render_alike_except_for_numbers_and_loose_text() {
         element_name: None,
         deterministic,
         nullable: false,
+        relation_oid: 0,
+        in_partition_key: false,
     };
     for exact in [
         "int4",
@@ -628,6 +632,8 @@ fn cache_type(builder: &PgDocumentBuilder, table: &str, column: &str, sql_type: 
             element_name: None,
             deterministic: true,
             nullable: true,
+            relation_oid: TEST_RELATION,
+            in_partition_key: false,
         }),
     );
 }
@@ -657,9 +663,12 @@ async fn a_changed_column_type_reaches_the_kept_root_link_answer() {
     };
     assert_eq!(ask().await, None, "an integer link to an integer key");
 
-    builder
-        .col_type_cache
-        .forget_changed("public", "user_tags", [("user_id", 25, -1)].into_iter());
+    builder.col_type_cache.forget_changed(
+        "public",
+        "user_tags",
+        TEST_RELATION,
+        [("user_id", 25, -1)].into_iter(),
+    );
     cache_type(&builder, "user_tags", "user_id", "text", 25);
     assert_eq!(
         ask().await,
@@ -922,7 +931,12 @@ fn a_table_read_across_a_definition_change_is_not_cached_whole() {
     assert!(!types.has_table("public", "users"));
 
     let read_at = types.definitions();
-    types.forget_changed("public", "users", [("x", 23, -1)].into_iter());
+    types.forget_changed(
+        "public",
+        "users",
+        TEST_RELATION,
+        [("x", 23, -1)].into_iter(),
+    );
     types.insert_table("public", "users", HashMap::new(), read_at);
     assert!(!types.has_table("public", "users"));
 

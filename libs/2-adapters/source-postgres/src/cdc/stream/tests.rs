@@ -276,6 +276,24 @@ fn a_relation_message_with_the_cached_types_keeps_them() {
     assert!(column_types.caches("public", "child"));
 }
 
+/// A table dropped and created again under its name with the same column
+/// types (perhaps partitioned another way) is another relation: its cached
+/// entries, read from the old table, go.
+#[test]
+fn a_relation_message_naming_another_table_oid_forgets_its_column_types() {
+    let (mut decode, _ack) = state();
+    let column_types = crate::ColumnTypes::default();
+    column_types.cache("public", "child", "id", 23);
+    column_types.cache("public", "child", "parent_id", 23);
+    decode.column_types = Some(column_types.clone());
+    let mut recreated = child_relation(b'd');
+    recreated[1..5].copy_from_slice(&16400u32.to_be_bytes());
+
+    handle_xlog(&mut decode, &recreated).unwrap();
+
+    assert!(!column_types.caches("public", "child"));
+}
+
 /// pgoutput leaves a stored generated column, or one outside the
 /// publication's column list, out of every `Relation`. A cached column the
 /// message doesn't list says nothing about its type, so the entries stay:

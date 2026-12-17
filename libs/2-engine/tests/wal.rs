@@ -3841,6 +3841,156 @@ async fn a_burst_reaching_a_table_by_six_paths_looks_each_row_up_once() {
     assert_eq!(lookups, 1_000, "one lookup per change, not one per path");
 }
 
+/// One `colors` row in 300 kids of 30 parents (a `has_many` of kids, each
+/// with a `belongs_to` color) fans out through the reversed `belongs_to`
+/// (issue #623): its change looks the kids up once and the 300 kids' parents
+/// up in one request, not one per kid, and rebuilds the 30 parents of a kid
+/// of that color, and no other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires docker"]
+async fn a_change_fanned_out_by_a_belongs_to_looks_each_hop_up_once() {
+    let container = test_postgres::image()
+        .with_cmd([
+            "postgres",
+            "-c",
+            "wal_level=logical",
+            "-c",
+            "max_wal_senders=10",
+            "-c",
+            "max_replication_slots=10",
+            "-c",
+            "shared_preload_libraries=pg_stat_statements",
+        ])
+        .start()
+        .await
+        .unwrap();
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
+    for statement in [
+        "CREATE EXTENSION pg_stat_statements",
+        "CREATE TABLE parents (id int PRIMARY KEY, name text)",
+        "CREATE TABLE colors (id int PRIMARY KEY, name text)",
+        "CREATE TABLE kids (id int PRIMARY KEY, parent int, color int)",
+        "CREATE PUBLICATION flusso FOR TABLE parents, colors, kids",
+        "INSERT INTO parents SELECT n, 'p' FROM generate_series(1, 40) n",
+        "INSERT INTO colors VALUES (1, 'red'), (2, 'blue')",
+        "INSERT INTO kids SELECT n, n % 30 + 1, 1 FROM generate_series(1, 300) n",
+        "INSERT INTO kids SELECT n, 31 + n % 10, 2 FROM generate_series(301, 400) n",
+    ] {
+        sql::raw_sql(statement).execute(&pool).await.unwrap();
+    }
+    sql::query("SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let color = Join {
+        table: table("colors"),
+        kind: JoinKind::BelongsTo {
+            column: column("color"),
+        },
+        primary_key: column("id"),
+        nullable: true,
+        filters: None,
+        order_by: None,
+        limit: None,
+        fields: vec![column_field("name", "name")],
+        indexed: true,
+        on: vec![],
+    };
+    let kids = Join {
+        table: table("kids"),
+        kind: JoinKind::HasMany {
+            foreign_key: column("parent"),
+        },
+        primary_key: column("id"),
+        nullable: true,
+        filters: None,
+        order_by: None,
+        limit: None,
+        fields: vec![Field {
+            field: field("color"),
+            options: Default::default(),
+            emit: true,
+            source: FieldSource::Relation(Relation::Join(color)),
+        }],
+        indexed: true,
+        on: vec![],
+    };
+    let parents = IndexSchema {
+        table: table("parents"),
+        fields: vec![
+            column_field("name", "name"),
+            Field {
+                field: field("kids"),
+                options: Default::default(),
+                emit: true,
+                source: FieldSource::Relation(Relation::Join(kids)),
+            },
+        ],
+        ..users_schema(vec![])
+    };
+    let spec = SourceSpec::new(BTreeMap::from([(index_name("parents"), parents)]));
+    let documents = PgDocumentBuilder::connect(&url, Arc::new(spec))
+        .await
+        .unwrap();
+    let recorded = Arc::new(Recorded::default());
+    let (mut engine, progress) = deploy(
+        Arc::new(WalChangeCapture::new(replication(port), url.clone())),
+        Arc::new(documents),
+        Arc::new(RecordingSink::new(&recorded)),
+    );
+    sql::query("INSERT INTO parents VALUES (98, 'warm')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    expect_landed(&mut engine, &progress, &recorded, "upsert parents 98").await;
+    sql::query("SELECT pg_stat_statements_reset()")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    recorded.lock().unwrap().clear();
+    sql::query("UPDATE colors SET name = 'crimson' WHERE id = 1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    // Committed after the change: once it has landed, every document the
+    // color's change caused is recorded.
+    sql::query("INSERT INTO parents VALUES (99, 'marker')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    expect_landed(&mut engine, &progress, &recorded, "upsert parents 99").await;
+    let mut rebuilt: Vec<String> = recorded
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|op| *op != "upsert parents 99")
+        .cloned()
+        .collect();
+    rebuilt.sort();
+    rebuilt.dedup();
+    let mut expected: Vec<String> = (1..=30).map(|id| format!("upsert parents {id}")).collect();
+    expected.sort();
+    assert_eq!(rebuilt, expected);
+    engine.abort();
+
+    let lookups: Vec<(String, i64)> = sql::query_as(
+        "SELECT query, calls FROM pg_stat_statements \
+         WHERE query LIKE '%FROM \"public\".\"kids\" WHERE %'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        lookups.iter().map(|(_, calls)| calls).sum::<i64>(),
+        2,
+        "the kids of the color, then their parents in one request: {lookups:#?}"
+    );
+}
+
 macro_rules! linked_from_another_type {
     ($($test:ident: [$sql_type:literal, $link_type:literal], [$root:literal, $link:literal], $id:literal;)*) => {$(
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -300,6 +300,12 @@ A table without a primary key is keyed by its replica identity's columns. Under 
 
 The fix in each case is the same: give the table a primary key.
 
+## How a change is traced
+
+A change to a related row is traced back to the documents it sits in, one relation at a time, up to the root. Each step is one query, whatever the number of rows it starts from: a product in 240 order items finds the items with one query and the orders of those 240 items with one more, not one per item. A step with more than 1,024 rows behind it sends one query per 1,024.
+
+Each query compares the rows' keys as the document query's join compares the columns (see [A link of another type](#a-link-of-another-type)), so it finds the same documents as one query per row would. On a table partitioned by the column a step compares, each key is its own parameter, so Postgres reads only the partitions the keys fall in. A table partitioned by another column gets its keys as one array, as an unpartitioned table does: the keys can't prune its partitions, so every partition is read.
+
 ## How documents are built in batches
 
 The documents of one batch of changes are built with one statement per index and per 512 documents, whatever the root key: one column, a composite key, or a keyless table's whole row. A key of many columns takes fewer documents per statement, so that a statement stays within Postgres's 65,535 parameters (a keyless table of 200 columns, 256). Keys are compared by Postgres with the same `=` a single document uses, and a key several rows share builds the same row both ways (see [Tables without a primary key](#tables-without-a-primary-key)). One exception: when an index's `primary_key` names another column than the table's own single-column primary key, a batch matches on the declared column, so a live change writes a tombstone (`flusso check` reports this as `root_primary_key_mismatch`). Ids keyed by several columns are matched on their own columns, in a batch and alone.
