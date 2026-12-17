@@ -3699,6 +3699,148 @@ async fn a_burst_of_int_links_reads_no_root_key_back() {
     assert_eq!(root_key_lookups_for_a_burst("int", "1", "1", "1").await, 0);
 }
 
+/// A burst of 1,000 kids, each reaching `kids` by six paths of its parent's
+/// document (a `has_many` and five aggregates), looks each row's parent up
+/// once (issue #617): 1,000 lookups, not 6,000, and every change still
+/// rebuilds the parent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires docker"]
+async fn a_burst_reaching_a_table_by_six_paths_looks_each_row_up_once() {
+    let container = test_postgres::image()
+        .with_cmd([
+            "postgres",
+            "-c",
+            "wal_level=logical",
+            "-c",
+            "max_wal_senders=10",
+            "-c",
+            "max_replication_slots=10",
+            "-c",
+            "shared_preload_libraries=pg_stat_statements",
+        ])
+        .start()
+        .await
+        .unwrap();
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
+    for statement in [
+        "CREATE EXTENSION pg_stat_statements",
+        "CREATE TABLE parents (id int PRIMARY KEY, name text)",
+        "CREATE TABLE kids (id int PRIMARY KEY, parent int, n int)",
+        "CREATE PUBLICATION flusso FOR TABLE parents, kids",
+        "INSERT INTO parents VALUES (1, 'pa')",
+    ] {
+        sql::raw_sql(statement).execute(&pool).await.unwrap();
+    }
+    sql::query("SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let kids = Join {
+        table: table("kids"),
+        kind: JoinKind::HasMany {
+            foreign_key: column("parent"),
+        },
+        primary_key: column("id"),
+        nullable: true,
+        filters: None,
+        order_by: None,
+        limit: None,
+        fields: vec![column_field("n", "n")],
+        indexed: true,
+        on: vec![],
+    };
+    let over_kids = |op: AggregateOp, value_type: Option<FlussoType>| Aggregate {
+        table: table("kids"),
+        op,
+        key: AggregateKey::Direct(column("parent")),
+        value_type,
+        filters: None,
+        distinct: false,
+        via: Vec::new(),
+        on: vec![],
+    };
+    let n = || "n".parse::<kernel::Expression>().unwrap();
+    let parents = IndexSchema {
+        table: table("parents"),
+        fields: vec![
+            column_field("name", "name"),
+            Field {
+                field: field("kids"),
+                options: Default::default(),
+                emit: true,
+                source: FieldSource::Relation(Relation::Join(kids)),
+            },
+            aggregate_field("kidCount", over_kids(AggregateOp::Count, None)),
+            aggregate_field(
+                "total",
+                over_kids(AggregateOp::Sum(n()), Some(FlussoType::Long)),
+            ),
+            aggregate_field(
+                "least",
+                over_kids(AggregateOp::Min(n()), Some(FlussoType::Integer)),
+            ),
+            aggregate_field(
+                "most",
+                over_kids(AggregateOp::Max(n()), Some(FlussoType::Integer)),
+            ),
+            aggregate_field("mean", over_kids(AggregateOp::Avg(n()), None)),
+        ],
+        ..users_schema(vec![])
+    };
+    let spec = SourceSpec::new(BTreeMap::from([(index_name("parents"), parents)]));
+    let documents = PgDocumentBuilder::connect(&url, Arc::new(spec))
+        .await
+        .unwrap();
+    let recorded = Arc::new(Recorded::default());
+    let (mut engine, progress) = deploy(
+        Arc::new(WalChangeCapture::new(replication(port), url.clone())),
+        Arc::new(documents),
+        Arc::new(RecordingSink::new(&recorded)),
+    );
+    expect_op(&mut engine, &recorded, "upsert parents 1").await;
+    sql::query("SELECT pg_stat_statements_reset()")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    recorded.lock().unwrap().clear();
+    sql::raw_sql("INSERT INTO kids SELECT n, 1, n FROM generate_series(1, 1000) n")
+        .execute(&pool)
+        .await
+        .unwrap();
+    // Committed after the burst: once every change through it has landed,
+    // every document the burst caused is recorded.
+    sql::query("INSERT INTO parents VALUES (99, 'marker')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    expect_landed(&mut engine, &progress, &recorded, "upsert parents 99").await;
+    let recorded = recorded.lock().unwrap().clone();
+    assert!(
+        recorded.iter().any(|op| op == "upsert parents 1"),
+        "the burst rebuilt its parent: {recorded:?}"
+    );
+    assert!(
+        recorded
+            .iter()
+            .all(|op| op == "upsert parents 1" || op == "upsert parents 99"),
+        "{recorded:?}"
+    );
+    engine.abort();
+
+    let lookups: i64 = sql::query_scalar(
+        "SELECT coalesce(sum(calls), 0)::int8 FROM pg_stat_statements \
+         WHERE query LIKE '%FROM \"public\".\"kids\" WHERE \"id\" = %'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(lookups, 1_000, "one lookup per change, not one per path");
+}
+
 macro_rules! linked_from_another_type {
     ($($test:ident: [$sql_type:literal, $link_type:literal], [$root:literal, $link:literal], $id:literal;)*) => {$(
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

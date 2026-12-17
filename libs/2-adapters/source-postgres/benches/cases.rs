@@ -12,7 +12,7 @@
 //! | `batch` | 1, 10, 100, 1000, 10000 ids of a plain `int` root |
 //! | `hit_ratio` | 0, 50, 100 % of 1000 ids exist |
 //! | `key` | `int`, `uuid`, `varchar`, `numeric`, `float8`, `char(n)`, `citext` |
-//! | `root` | hash- and range-partitioned on the key, composite key, keyless, wide unread column, wide with a composite key, never analysed (see [`Shape`]); read them against `key/int`, the plain 1,000-row root |
+//! | `root` | hash- and range-partitioned on the key, composite key (also hash-partitioned on `tenant` and range-partitioned on `id`), keyless, wide unread column, wide with a composite key, never analysed (see [`Shape`]); read them against `key/int`, the plain 1,000-row root |
 //!
 //! Every root has a `has_many` child keyed by the root's key type, two rows
 //! per root, ordered by `id`. Before measuring, each case is built once and checked: a case
@@ -109,6 +109,12 @@ pub(crate) enum Shape {
     Wide,
     /// [`Shape::Wide`] with [`Shape::Composite`]'s key.
     WideComposite,
+    /// [`Shape::Composite`]'s key, hash-partitioned on `tenant`. Its ids,
+    /// keyed by two columns, build one at a time.
+    HashComposite,
+    /// [`Shape::Composite`]'s key, range-partitioned on `id`, built as
+    /// [`Shape::HashComposite`] is.
+    RangeComposite,
     /// Autovacuum off on the root and its child and never vacuumed or
     /// analysed: the planner has no statistics for either.
     NeverAnalysed,
@@ -160,7 +166,10 @@ impl Root {
     }
 
     fn composite(&self) -> bool {
-        matches!(self.shape, Shape::Composite | Shape::WideComposite)
+        matches!(
+            self.shape,
+            Shape::Composite | Shape::WideComposite | Shape::HashComposite | Shape::RangeComposite
+        )
     }
 
     fn wide(&self) -> bool {
@@ -171,7 +180,10 @@ impl Root {
     /// column of a table without one.
     pub(crate) fn wal_key(&self) -> &'static [&'static str] {
         match self.shape {
-            Shape::Composite | Shape::WideComposite => &["tenant", "id"],
+            Shape::Composite
+            | Shape::WideComposite
+            | Shape::HashComposite
+            | Shape::RangeComposite => &["tenant", "id"],
             Shape::Keyless => &["id", "name"],
             _ => &["id"],
         }
@@ -197,7 +209,8 @@ impl Root {
         };
         let partition = match self.shape {
             Shape::HashPartitioned => " PARTITION BY HASH (id)",
-            Shape::RangePartitioned => " PARTITION BY RANGE (id)",
+            Shape::HashComposite => " PARTITION BY HASH (tenant)",
+            Shape::RangePartitioned | Shape::RangeComposite => " PARTITION BY RANGE (id)",
             _ => "",
         };
         let mut ddl = vec![format!(
@@ -207,11 +220,11 @@ impl Root {
         )];
         for n in 0..4 {
             match self.shape {
-                Shape::HashPartitioned => ddl.push(format!(
+                Shape::HashPartitioned | Shape::HashComposite => ddl.push(format!(
                     "CREATE TABLE {t}_{n} PARTITION OF {t} \
                      FOR VALUES WITH (MODULUS 4, REMAINDER {n})"
                 )),
-                Shape::RangePartitioned => {
+                Shape::RangePartitioned | Shape::RangeComposite => {
                     let bound = |n: i32| match n {
                         0 => "MINVALUE".to_owned(),
                         4 => "MAXVALUE".to_owned(),
@@ -286,6 +299,16 @@ pub(crate) fn roots() -> Vec<Root> {
             "s_wide_composite",
             ("root", "wide_composite_key"),
             Shape::WideComposite,
+        ),
+        Root::new(
+            "s_hash_composite",
+            ("root", "hash_composite"),
+            Shape::HashComposite,
+        ),
+        Root::new(
+            "s_range_composite",
+            ("root", "range_composite"),
+            Shape::RangeComposite,
         ),
         Root::new(
             "s_unanalysed",

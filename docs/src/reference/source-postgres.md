@@ -295,9 +295,19 @@ A table without a primary key is keyed by its replica identity's columns. Under 
 | --- | --- |
 | `many_to_many` junction, aggregate `through` junction | Yes. The parent comes from the row's own `left_key`, so an insert, an update (a null `note` included), a re-parent (both parents), and a delete each rebuild the right documents. A row whose `left_key` is null links no parent. |
 | `has_one` / `has_many` target, direct aggregate, `via` table, `belongs_to` target, `many_to_many` far table | No. Every document build needs the table's primary key and fails with `has no primary key`, at backfill or at the first change that reaches the index. `flusso check` reports it as `relation_primary_key`; see [Validation at start](checks.md#validation-at-start) for `run`. |
-| Index root | No. Backfill skips the table with a warning, live documents are keyed by the whole row, so an update moves a document to a new id, and a row with a null column addresses no document (warned once per table). A composite primary key is skipped by the backfill too. A `primary_key` that several rows share (no primary key, a composite one, a view) builds, for each value, the same document in a batch and alone: from the first row by the table's primary key when it has one, else the first by the text of the columns the document reads (rows equal there build the same document; when it reads none but the key, any row does), else, with a [raw filter](filters-and-soft-delete.md), the first by the whole row's text. Choosing never reads a column the document doesn't, except under that raw filter. `flusso check` reports both as `root_primary_key`; see [Validation at start](checks.md#validation-at-start) for `run`. |
+| Index root | No. Backfill skips the table with a warning, live documents are keyed by the whole row, so an update moves a document to a new id, and a row with a null column addresses no document (warned once per table). A composite primary key is skipped by the backfill too. A `primary_key` that several rows share (no primary key, a composite one, a view) builds, for each value, the same document in a batch and alone: from the first row by the table's primary key when it has one, else the first by the text of the columns the document reads, the key included, compared byte by byte (so of `1.5` and `1.50`, or `Ab` and `ab` under a case-insensitive collation, the first spelling builds; rows equal there build the same document; when it reads none but the key, any row does), else, with a [raw filter](filters-and-soft-delete.md), the first by the whole row's text. Choosing never reads a column the document doesn't, except under that raw filter. `flusso check` reports both as `root_primary_key`; see [Validation at start](checks.md#validation-at-start) for `run`. Documents keyed by several columns (a composite key, or a keyless table's whole row) are built in batches like any other, up to 512 per statement; see [How documents are built in batches](#how-documents-are-built-in-batches). |
 
 The fix in each case is the same: give the table a primary key.
+
+## How documents are built in batches
+
+The documents of one batch of changes are built with one statement per index and per 512 documents, whatever the root key: one column, a composite key, or a keyless table's whole row. A key of many columns takes fewer documents per statement, so that a statement stays within Postgres's 65,535 parameters (a keyless table of 200 columns, 256). Keys are compared by Postgres with the same `=` a single document uses, and a key several rows share builds the same row both ways (see [Tables without a primary key](#tables-without-a-primary-key)). One exception: when an index's `primary_key` names another column than the table's own single-column primary key, a batch matches on the declared column, so a live change writes a tombstone (`flusso check` reports this as `root_primary_key_mismatch`). Ids keyed by several columns are matched on their own columns, in a batch and alone.
+
+Some batches are still built one statement per document, because a batch wouldn't plan as well or isn't proven to pick the same rows:
+
+- **One document keyed by several columns.**
+- **A partitioned root keyed by several columns.** Each lookup uses the key's index and is pruned to one partition. A batch's row-value lookup prunes nothing, so on a table of many partitions Postgres scans every one of them in full.
+- **A keyless table with a column whose type isn't a [key type](#key-types)** (an array, `json`, an enum, a range): its documents are keyed by the whole row, that column included.
 
 ## Key types
 
@@ -327,7 +337,7 @@ A root table's primary key is the document id. It must be of a type flusso reads
 
 A link column can hold a value equal to its parent's key but written differently: `AB` for a `citext` key `Ab`, `1.500` for a `numeric` `1.5`, `-0` for a float `0`, or any text under a nondeterministic collation. The document it rebuilds is still the parent's own, under the parent's stored key: flusso reads that key back from the root table.
 
-That costs one query per change, per index and link column, for a root key whose equal values can be written differently (`numeric`, `real`, `double precision`, `citext`, a nondeterministic collation), and for a link column of another type than the key it names. Every other key costs nothing extra.
+That costs one query per change and link column, for a root key whose equal values can be written differently (`numeric`, `real`, `double precision`, `citext`, a nondeterministic collation), and for a link column of another type than the key it names. Indexes on the same root that reach it through the same link column share that query when they name the same parent rows. Every other key costs nothing extra.
 
 ### A link of another type
 

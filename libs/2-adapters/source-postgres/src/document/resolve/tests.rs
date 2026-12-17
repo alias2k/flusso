@@ -126,3 +126,92 @@ fn a_via_table_links_to_the_table_before_it_through_its_foreign_key() {
         None
     );
 }
+
+fn request(sql: &str, params: Vec<GenericValue>) -> Request {
+    (query::SqlString::of(sql), params)
+}
+
+/// Answers every request it is asked with the number of requests it ran
+/// so far, so a kept answer is told from a fresh one.
+async fn ask(lookups: &mut Lookups, runs: &mut u32, request: Request) -> Vec<GenericValue> {
+    lookups
+        .answer(request, async |_: &Request| {
+            *runs += 1;
+            Ok(vec![GenericValue::Int(i32::try_from(*runs).unwrap())])
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn each_request_is_run_once_per_change() {
+    let mut lookups = Lookups::default();
+    let mut runs = 0;
+    let order = || {
+        request(
+            "SELECT order_id FROM items WHERE id = $1",
+            vec![GenericValue::Int(7)],
+        )
+    };
+
+    let first = ask(&mut lookups, &mut runs, order()).await;
+    let again = ask(&mut lookups, &mut runs, order()).await;
+    let and_again = ask(&mut lookups, &mut runs, order()).await;
+
+    assert_eq!(runs, 1);
+    assert_eq!(first, vec![GenericValue::Int(1)]);
+    assert_eq!(again, first);
+    assert_eq!(and_again, first);
+}
+
+#[tokio::test]
+async fn requests_sending_different_bytes_are_run_apart() {
+    let by_id = "SELECT order_id FROM items WHERE id = $1";
+    let by_other = "SELECT order_id FROM items WHERE other_id = $1";
+    let apart = [
+        request(by_id, vec![GenericValue::Double(0.0)]),
+        request(by_id, vec![GenericValue::Double(-0.0)]),
+        request(by_id, vec![GenericValue::String("Ab".into())]),
+        request(by_id, vec![GenericValue::String("ab".into())]),
+        request(by_id, vec![GenericValue::Int(5)]),
+        request(by_id, vec![GenericValue::BigInt(5)]),
+        request(by_other, vec![GenericValue::Int(5)]),
+    ];
+    let mut lookups = Lookups::default();
+    let mut runs = 0;
+
+    let mut answers = Vec::new();
+    for request in apart.iter().cloned() {
+        answers.push(ask(&mut lookups, &mut runs, request).await);
+    }
+
+    assert_eq!(runs, 7);
+    let distinct: HashSet<_> = answers.into_iter().collect();
+    assert_eq!(distinct.len(), 7);
+}
+
+#[tokio::test]
+async fn a_failed_lookup_is_not_remembered() {
+    let order = || {
+        request(
+            "SELECT order_id FROM items WHERE id = $1",
+            vec![GenericValue::Int(7)],
+        )
+    };
+    let mut lookups = Lookups::default();
+    let mut runs = 0;
+
+    let failed = lookups
+        .answer(order(), async |_: &Request| {
+            runs += 1;
+            Err(SourceError::Query("connection lost".into()).into())
+        })
+        .await;
+    let answered = ask(&mut lookups, &mut runs, order()).await;
+    let kept = ask(&mut lookups, &mut runs, order()).await;
+
+    assert!(failed.is_err());
+    assert_eq!(runs, 2);
+    assert_eq!(answered, vec![GenericValue::Int(2)]);
+    assert_eq!(kept, answered);
+}

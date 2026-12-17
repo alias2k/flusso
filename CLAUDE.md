@@ -134,12 +134,13 @@ cargo +nightly fuzz run pgoutput_decode    # fuzz the WAL decoder (from libs/2-a
   differently) and `no documents` (an index the harness declared with `#index` and nothing built), plus the
   harness's `#note`s (no missing ids on a root keyed by more than `id`, no backfill on a root without a
   single-column key). **`just review-plans`** (`--plans`): Postgres with `pg_stat_statements` (`track_planning`) and
-  `auto_explain` (JSON, every statement); per `plan_cache_mode` (`auto`, `force_generic_plan`, set on the fresh
+  `auto_explain` (JSON, every statement, `log_analyze` with timing off, so a root or partition scan counts only
+  when it ran: `Actual Loops` above 0); per `plan_cache_mode` (`auto`, `force_generic_plan`, set on the fresh
   database) each side runs each root at 1/10/100 keys, 2 × 10 `build_many` calls on one connection, counts
   summed over the root's statements (Postgres 18 merges `ARRAY[…]` lists into one entry), each case opened and
   closed by a `flusso-review-case` marker statement in the server log; `review-ab-plans.py` flags plans per call
   ≥ 0.5 on head only, a changed root scan, lost pruning (partitions left, `Subplans Removed` of the root's own
-  Append), and `no plan` for a case with no logged plan on a side; a log with no plan for a whole side and
+  Append; between sides making as many calls, else `pruning not comparable`: head batching where base built per id), and `no plan` for a case with no logged plan on a side; a log with no plan for a whole side and
   `plan_cache_mode` exits 2. A mode exits 0/1
   (flagged)/2 (setup). Tests: `test_review_modes.py`. (3) **In-process benches**, no Docker, the PR gate: `engine`'s `engine` (both engines
   over the channel stream with mocks, each a spawned task as the daemon runs it, never under criterion's
@@ -320,10 +321,23 @@ Postgres wrote: a mapped number field is an item-level rejection `on_error` deci
   ends on a link column's value (`row_link` of its first step) and the root key's equal values can
   render differently (`ColumnMeta::equal_is_identical`: `numeric`, floats, `citext`, a
   nondeterministic collation) or the link column's type differs from the key's, `resolve` reads the
-  keys back from the root table, **one query per change** per index and link column (`RootLinks`;
+  keys back from the root table, one request per change per root, link column and link values
+  (`RootLinks`, sent through `Lookups`, so indexes naming the same parent rows send it once;
   `root_keys_query` casts each link from its bound type to its link column's type), as the change is
   resolved: a batched read was tried and dropped, since resolving at commit slowed the engine's
   `live_drain` bench by 13% and moved when the database is read; every other key type costs no query.
+  **A change sends each distinct request once** (issue #617): every reverse lookup and root-key
+  read-back goes through `run_reverse`, which answers from `resolve.rs`'s `Lookups`, a memo per
+  `resolve`/`resolve_scope` call keyed by the statement text and its parameters (plain
+  `GenericValue` equality, the one `seen` and `RootLinks` merge by); an error is never kept, the
+  pre-image's old parent is added after it, per path, and the two scopes of a root-table change
+  (#547) don't share it. So a table reached by several paths (a `has_many` and its aggregates, or
+  several indexes) costs one lookup per distinct request, and indexes sharing a root and a link
+  column read the key back once (guards: `resolve::tests`' `each_request_is_run_once_per_change`,
+  `requests_sending_different_bytes_are_run_apart`, `a_failed_lookup_is_not_remembered`;
+  `integration`'s `a_change_reaching_a_table_by_several_paths_looks_it_up_once`,
+  `indexes_sharing_a_root_and_a_link_read_its_key_back_once`; `wal`'s
+  `a_burst_reaching_a_table_by_six_paths_looks_each_row_up_once`).
   Whether a path reads its keys back is decided once per path and kept on its `PathReads`
   (`document/reads.rs`), tagged with the column-type cache's generation, which every
   `ColumnTypes::forget_table` bumps (issue #332; guards: `document::tests`'
@@ -1186,7 +1200,8 @@ is the one concrete piece.
   `Progress` holds unbuilt from the replay. Under `on_error = "stop"` a failed build of one index
   publishes nothing of that index (it restarts alone, slice 8) while other indexes' parts of the
   same change may already have landed; the change stays unconfirmed until the failed index's part
-  lands. A root table's change costs two resolve calls; the lookups of the second step still run
+  lands. A root table's change costs two resolve calls, each with its own memo of lookups (#617), so
+  a request both scopes send runs twice; the lookups of the second step still run
   one after another on the resolver's one connection (concurrent or batched lookups are a
   possible follow-up), and nothing is read from the stream while one is out, so a root change
   that arrives during a lookup waits for that one lookup. One index pays nothing (no slices, no line, one `resolve`). Guards:
@@ -3619,19 +3634,31 @@ backfill's key lookup follows the same rule, and a role refused `has_schema_priv
 gets the lookup once more without the probe, every key cast to its declared type unless the base
 type is in `pg_catalog`, which every role may use (`COLUMN_META_SQL_UNPROBED`, remembered per
 builder). `text_value::is_key_type` reads the row description's `typname` (`citext` in any schema). **The batched
-build serves exactly the ids a single `build` serves, by construction**: `query::documents_query`
-reads the root rows as main did, one level in (`SELECT root.pk AS flusso_key, <document> FROM root
-WHERE root.pk = ANY(<keys>) … OFFSET 0`, the keys written in the `query::KeyForm` decided per chunk
-(`KeyForm::for_batch`): a partitioned root or fewer than 16 keys get `key_constructor`, an
-`ARRAY[$n::<bound>::<key type>, …]` grouped by bound type, each group padded to a power of two by
-repeating its last key (Postgres sees every key: a generic plan knows the length and is cached for a
+build serves exactly the ids a single `build` serves, by construction**: `build_many` groups ids by
+index and by the columns each id is keyed by (issue #618: one column, a composite key, a keyless root
+keyed by its whole row; no declared `primary_key` needed; a one-column id matches the declared
+`primary_key` when there is one, whatever column it names, as on main: `batch_columns`), and `query::documents_query` reads the root
+rows as main did, one level in (`SELECT root.pk AS flusso_key, <document> FROM root
+WHERE root.pk = ANY(<keys>) … OFFSET 0`; a key of several columns is
+`(root.a, root.b) IN (SELECT * FROM unnest(<one array per column>) AS flusso_keys)`, its columns
+`flusso_key`, `flusso_key_2`, …, joined back on every column, by key `doc_key`, `doc_key_2`, …; one
+column renders byte for byte as before), the keys written in the `query::KeyForm` decided per chunk
+(`KeyForm::for_batch`; for several columns: one id, and every id on a partitioned root, build each
+alone, `None`, since a row-value `IN` there prunes nothing and seq-scans every partition on a root of
+many, guard `partitions`' `ids_of_several_columns_on_a_partitioned_root_are_pruned_under_a_generic_plan`;
+else a constructor under 16, parameters from 16; for one column: a partitioned root or fewer
+than 16 keys get `key_constructor`), the constructor being an
+`ARRAY[$n::<bound>::<key type>, …]` per key column, ids grouped by the tuple of their parts' bound
+types (`KindGroup`), each group padded to a power of two by repeating its last key (Postgres sees every key: a generic plan knows the length and is cached for a
 batch of one — `a_small_batch_reuses_its_plan` — and run-time pruning works on a root partitioned by
 its key — `a_batch_is_pruned_to_its_keys_partitions_under_a_generic_plan`; the position form unnests it
 beside a `bigint[]` of positions, `0` for a pad, dropped before the join); any other batch gets
-`key_arrays`, one `$n::<bound>[]::<key type>[]` parameter per kind (declared by `document/query/params.rs`'s `Param` as `sql::array_of` of the kind's bound type), which
+`key_arrays`, one `$n::<bound>[]::<key type>[]` parameter per kind group and column (declared by `document/query/params.rs`'s `Param` as `sql::array_of` of the kind's bound type), which
 binds and plans a large batch cheaper but which Postgres sizes at ten elements and can't prune by; at
 most six statement texts per kind over all batch sizes on an unpartitioned root, ten on a partitioned one,
-whose every size up to the 512-key chunk is a padded constructor), the root the only relation in scope there,
+whose every size up to the 512-key chunk is a padded constructor; a chunk is the largest power of two
+up to 512 whose keys fit a statement's 65,535 parameters in the form a chunk of that size takes, and a
+remainder under 16 in the constructor, `query::chunk_len`, 32 at 1,600 columns), the root the only relation in scope there,
 so a raw filter's unqualified name resolves as in a single build — `integration`'s
 `a_raw_filter_names_the_root_rows_columns_whatever_the_batched_query_names`, which reads the names off
 the statement itself), and one level out joins it to the same keys unnested `WITH ORDINALITY` on the
@@ -3645,7 +3672,7 @@ row matched by several positions answers each under its own id. A batch whose ke
 is identity, and a key type whose cast keeps a requested key as it is —
 `bool`/`int2/4/8`/`uuid`/`bytea`/`date`/`time`/`timestamp(tz)`/`text`/`varchar`, never `numeric`,
 floats, `citext`, `char(n)` (pads) or `name` (cuts to 63 bytes) — and every key already of the kind
-the column reads back as)
+the column reads back as, column by column, `matching::pairing_key` an array of the parts for several)
 runs the inner level alone, selecting `value::key_select` (`query::documents_by_key_query`, main's own
 query, no join, which costs a light document about a quarter of its build) and pairs in
 `match_by_key`, which reports a row no requested key equals: the cached key type is stale (its
@@ -3658,10 +3685,13 @@ the rerun at `debug` (`integration`'s `a_batch_by_key_with_a_stale_type_cache_st
 (`query::RootKey::Shared`: keyless, composite, a partitioned root keyed with its partition column, a
 view) a key several rows share builds the row its `query::TieBreak` orders first, in both builds
 (`DISTINCT ON` / `first_row`): the table's primary-key columns when it has one, else the text of the
-root columns the document reads (`source::root_columns`, the declared key left out; rows equal there
-build the same document, and with none any row answers, `TieBreak(None)`, no term rendered),
-else, under a raw filter, `ROW(root.*)::text`, so the choice reads no column the document doesn't
+root columns the document reads (`source::root_columns`, the declared key included when the table has
+it, since rows sharing a key can spell it differently, `1.5`/`1.50`; each text `COLLATE "C"`, since a
+nondeterministic collation ties `Ab`/`ab`; rows equal there build the same document, and with none any
+row answers, `TieBreak(None)`, no term rendered), else, under a raw filter, `ROW(root.*)::text COLLATE
+"C"`, so the choice reads no column the document doesn't
 (`a_key_several_rows_share_builds_the_same_row_both_ways`,
+`rows_sharing_a_key_spelled_differently_build_the_first_spelling`,
 `choosing_a_shared_keys_row_reads_no_column_the_document_does_not_read`: a view column that raises). The
 builder's pool, which also serves a backfill's key reads (single statements outside any transaction,
 `document/keys.rs`; no cursor and no pool of its own since #386 stage 3), sets `jit = off` on every session (`sql::Session::Builder`, a refusal
@@ -3674,7 +3704,15 @@ the whole statement, as on main. Guard: `source-postgres`'s `key_matching` (a ge
 4,560 pairs: 120 requested keys of every kind and edge form, keys past 63 bytes included, against tables of 19 key types holding
 every stored spelling they accept, `build` vs `build_many` alone, beside every stored row and among 17 keys of
 the requested kind (so both `KeyForm`s), each table also as a hash-partitioned twin, on Postgres 16 with a
-non-UTC database zone). A query Postgres refuses as a schema mismatch (`42883`/`42804`/`42703`/`42P01`), a
+non-UTC database zone; and `the_batched_build_serves_composite_and_keyless_ids_a_single_build_serves`,
+about 42,000 pairs: ids keyed by `(a, b)`, by a keyless table's whole row and by `a` alone, over the 19
+types and a nondeterministic collation, rows equal under `=` but spelled differently, twins
+hash-partitioned on `a` and on `b`, each id alone, in batches of 8, among 17 of its kinds and beside
+every other; `a_batch_of_ids_keyed_by_several_columns_takes_a_statement_per_chunk` counts the
+statements by `pg_stat_statements`). A group still builds per id where a key column's base type is
+outside `value::KEY_TYPES` (`BatchCatalog::batchable`: an array, `json`, an enum, a range, which only a
+keyless root keyed by its whole row has; an array would build a constructor of more dimensions), or an
+id carries no key. A query Postgres refuses as a schema mismatch (`42883`/`42804`/`42703`/`42P01`), a
 document query or a reverse lookup, names the index and `flusso check` (`query_failed`); it is a real
 mismatch, which validation reports, not a stale cache. Guard: the `engine` `type_change` e2e (root key,
 links, junction and `via` keys, a recreated table, a migration in one transaction, a concurrent reader

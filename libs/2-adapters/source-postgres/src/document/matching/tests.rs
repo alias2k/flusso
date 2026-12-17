@@ -17,9 +17,8 @@ fn body(name: &str) -> Outcome {
 /// Pair `rows` (position, body) with `n` requested ids and say, per id, what
 /// it got, checking each document carries its own requested id.
 fn outcomes(rows: Vec<(i64, Outcome)>, n: i32) -> Vec<String> {
-    let values: Vec<GenericValue> = (0..n).map(GenericValue::Int).collect();
-    let ids: Vec<DocumentId> = values.iter().cloned().map(id).collect();
-    let keyed: Vec<(&GenericValue, &DocumentId)> = values.iter().zip(&ids).collect();
+    let ids: Vec<DocumentId> = (0..n).map(GenericValue::Int).map(id).collect();
+    let keyed: Vec<&DocumentId> = ids.iter().collect();
     let mut out = Vec::new();
     match_rows(rows, &keyed, &mut out);
     assert_eq!(out.len(), ids.len());
@@ -101,9 +100,13 @@ fn a_position_outside_the_request_or_answered_twice_changes_nothing() {
 /// Pair `rows` (key, body) with requested `keys` by value and say, per id,
 /// what it got.
 fn by_key(rows: Vec<(GenericValue, Outcome)>, keys: &[i32]) -> Vec<String> {
-    let values: Vec<GenericValue> = keys.iter().copied().map(GenericValue::Int).collect();
-    let ids: Vec<DocumentId> = values.iter().cloned().map(id).collect();
-    let keyed: Vec<(&GenericValue, &DocumentId)> = values.iter().zip(&ids).collect();
+    let ids: Vec<DocumentId> = keys
+        .iter()
+        .copied()
+        .map(GenericValue::Int)
+        .map(id)
+        .collect();
+    let keyed: Vec<&DocumentId> = ids.iter().collect();
     let mut out = Vec::new();
     let rows: ByKey = rows
         .into_iter()
@@ -189,13 +192,69 @@ fn only_keys_of_the_columns_own_kind_kept_by_its_cast_pair_by_value() {
 /// rerun the chunk by position.
 #[test]
 fn a_row_no_requested_key_equals_is_reported() {
-    let values = [GenericValue::Int(2)];
-    let ids: Vec<DocumentId> = values.iter().cloned().map(id).collect();
-    let keyed: Vec<(&GenericValue, &DocumentId)> = values.iter().zip(&ids).collect();
+    let ids = [id(GenericValue::Int(2))];
+    let keyed: Vec<&DocumentId> = ids.iter().collect();
     let rows: ByKey = [(GenericValue::String("2.00".to_owned()), body("b"))]
         .into_iter()
         .map(|(key, outcome)| (key, Ok(outcome)))
         .collect();
     let mut out = Vec::new();
     assert!(!match_by_key(rows, &keyed, &mut out));
+}
+
+fn pair_id(a: i32, b: &str) -> DocumentId {
+    DocumentId {
+        index: IndexName::try_new("users").unwrap(),
+        key: RowKey(vec![
+            (ColumnName::try_new("a").unwrap(), GenericValue::Int(a)),
+            (
+                ColumnName::try_new("b").unwrap(),
+                GenericValue::String(b.to_owned()),
+            ),
+        ]),
+    }
+}
+
+/// A key of one column pairs by its value, borrowed; a key of several by the
+/// array of its values in column order.
+#[test]
+fn a_key_pairs_by_its_value_or_the_array_of_its_values() {
+    let one = id(GenericValue::Int(7));
+    assert!(matches!(
+        pairing_key(&one.key),
+        Cow::Borrowed(GenericValue::Int(7))
+    ));
+    assert_eq!(
+        pairing_key(&pair_id(1, "x").key).into_owned(),
+        GenericValue::Array(vec![
+            GenericValue::Int(1),
+            GenericValue::String("x".to_owned())
+        ])
+    );
+}
+
+/// Ids keyed by several columns pair with rows by every column: an id asked
+/// for twice gets the row twice, one differing in a column is a tombstone.
+#[test]
+fn ids_of_several_columns_pair_by_every_column() {
+    let ids = [pair_id(1, "x"), pair_id(1, "y"), pair_id(1, "x")];
+    let keyed: Vec<&DocumentId> = ids.iter().collect();
+    let rows: ByKey = [(
+        pairing_key(&pair_id(1, "x").key).into_owned(),
+        Ok(body("a")),
+    )]
+    .into_iter()
+    .collect();
+    let mut out = Vec::new();
+
+    assert!(match_by_key(rows, &keyed, &mut out));
+
+    let got: Vec<&str> = out
+        .iter()
+        .map(|document| match document {
+            Document::Upsert { .. } => "upsert",
+            _ => "delete",
+        })
+        .collect();
+    assert_eq!(got, ["upsert", "delete", "upsert"]);
 }

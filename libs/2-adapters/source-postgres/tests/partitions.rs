@@ -13,6 +13,8 @@
 //! set to `FULL` alone, or, unmanaged, reported: its delete arrives under a
 //! null key that addresses no document, while a child's old row still rebuilds
 //! its parent when the partitioned table is `FULL`.
+//! A batch of ids keyed by several columns reads a large unpartitioned root
+//! through its primary key index under a generic plan.
 //!
 //! Requires Docker. Ignored by default; run with:
 //!
@@ -832,6 +834,190 @@ async fn a_batch_is_pruned_to_its_keys_partitions_under_a_generic_plan() {
             "no partition pruned: {:#}",
             plan["Plan"]
         );
+    }
+}
+
+/// Ids keyed by several columns over a root partitioned on one of them, in
+/// batches of 16 and more, run only plans that prune to the partitions their
+/// keys name under a generic plan: never one scanning every partition.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn ids_of_several_columns_on_a_partitioned_root_are_pruned_under_a_generic_plan() {
+    let container = test_postgres::image().start().await.unwrap();
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
+    for statement in [
+        "CREATE TABLE tenanted (tenant int, id int, name text, PRIMARY KEY (tenant, id)) \
+         PARTITION BY HASH (tenant)",
+        "DO $$ BEGIN FOR i IN 0..63 LOOP EXECUTE format('CREATE TABLE tenanted_%s PARTITION OF \
+         tenanted FOR VALUES WITH (MODULUS 64, REMAINDER %s)', i, i); END LOOP; END $$",
+        "INSERT INTO tenanted SELECT g % 500, g, 'n' || g FROM generate_series(0, 49999) g",
+        "ANALYZE",
+        "ALTER DATABASE postgres SET plan_cache_mode = force_generic_plan",
+        "ALTER DATABASE postgres SET session_preload_libraries = 'auto_explain'",
+        "ALTER DATABASE postgres SET auto_explain.log_min_duration = 0",
+        "ALTER DATABASE postgres SET auto_explain.log_analyze = on",
+        "ALTER DATABASE postgres SET auto_explain.log_format = 'json'",
+    ] {
+        sql::query(statement).execute(&pool).await.unwrap();
+    }
+    let schema = IndexSchema::try_from(
+        SchemaYaml::try_parse(
+            "version: 1\ntable: tenanted\nprimary_key: id\nfields:\n  - keyword: name\n    required: false\n",
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let index = index_name("tenanted");
+    let spec = SourceSpec::new(BTreeMap::from([(index.clone(), schema)]));
+    let builder = PgDocumentBuilder::connect(&url, Arc::new(spec))
+        .await
+        .unwrap();
+    let mut documents = 0;
+    for count in [16, 40] {
+        let ids: Vec<DocumentId> = (0..count)
+            .map(|g| DocumentId {
+                index: index.clone(),
+                key: RowKey(vec![
+                    (column("tenant"), GenericValue::Int(g % 500)),
+                    (column("id"), GenericValue::Int(g)),
+                ]),
+            })
+            .collect();
+        let built = builder.build_many(&ids).await.unwrap();
+        assert_eq!(built.len(), ids.len());
+        documents += ids.len();
+    }
+
+    let plans = logged_plans(&container, documents, |text| {
+        text.contains("tenanted") && text.contains("json_build_object")
+    })
+    .await;
+    assert!(!plans.is_empty(), "no document plan logged");
+    fn removed(plan: &serde_json::Value) -> i64 {
+        plan["Subplans Removed"].as_i64().unwrap_or(0)
+            + plan["Plans"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(removed)
+                .sum::<i64>()
+    }
+    for plan in &plans {
+        assert!(
+            removed(&plan["Plan"]) > 0,
+            "no partition pruned: {:#}",
+            plan["Plan"]
+        );
+    }
+}
+
+/// Ids keyed by several columns of mixed types on a large unpartitioned root,
+/// in batches of 10 (keys written as a constructor) and 100 (keys bound as
+/// arrays), are read through the root's primary key index under a generic
+/// plan: never a scan of the whole table. On a root of a
+/// thousand rows a sequential scan is the planner's right choice, so the
+/// cases benches can't tell; 200,000 rows can.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn a_batch_of_composite_ids_on_a_large_root_reads_it_through_its_primary_key() {
+    let container = test_postgres::image().start().await.unwrap();
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
+    for statement in [
+        "CREATE TABLE ledger (tenant int, code text, name text, PRIMARY KEY (tenant, code))",
+        "INSERT INTO ledger SELECT g % 1000, 'c' || g, 'n' || g \
+         FROM generate_series(0, 199999) g",
+        "ANALYZE",
+        "ALTER DATABASE postgres SET plan_cache_mode = force_generic_plan",
+        "ALTER DATABASE postgres SET session_preload_libraries = 'auto_explain'",
+        "ALTER DATABASE postgres SET auto_explain.log_min_duration = 0",
+        "ALTER DATABASE postgres SET auto_explain.log_analyze = on",
+        "ALTER DATABASE postgres SET auto_explain.log_format = 'json'",
+    ] {
+        sql::query(statement).execute(&pool).await.unwrap();
+    }
+    let schema = IndexSchema::try_from(
+        SchemaYaml::try_parse(
+            "version: 1\ntable: ledger\nprimary_key: code\nfields:\n  - keyword: name\n    required: false\n",
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let index = index_name("ledger");
+    let spec = SourceSpec::new(BTreeMap::from([(index.clone(), schema)]));
+    let builder = PgDocumentBuilder::connect(&url, Arc::new(spec))
+        .await
+        .unwrap();
+    for count in [10, 100] {
+        let ids: Vec<DocumentId> = (0..count)
+            .map(|n: i32| {
+                let g = n * 1_999;
+                DocumentId {
+                    index: index.clone(),
+                    key: RowKey(vec![
+                        (column("tenant"), GenericValue::Int(g % 1000)),
+                        (column("code"), GenericValue::String(format!("c{g}"))),
+                    ]),
+                }
+            })
+            .collect();
+        let built = builder.build_many(&ids).await.unwrap();
+        assert_eq!(built.len(), ids.len());
+        assert!(
+            built
+                .iter()
+                .all(|document| matches!(document, source::document::Document::Upsert { .. })),
+            "every id names a row: {built:#?}"
+        );
+    }
+
+    let plans = logged_plans(&container, 2, |text| {
+        text.contains("ledger") && text.contains("json_build_object")
+    })
+    .await;
+    let forms: std::collections::BTreeSet<_> = plans
+        .iter()
+        .filter_map(|plan| plan["Query Text"].as_str())
+        .collect();
+    assert_eq!(forms.len(), 2, "a plan of each key form: {plans:#?}");
+    // A bitmap heap scan reads through the index its bitmap index scans name.
+    fn reads_the_primary_key(scan: &serde_json::Value) -> bool {
+        fn bitmap_uses_the_primary_key(node: &serde_json::Value) -> bool {
+            node["Index Name"] == "ledger_pkey"
+                || node["Plans"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(bitmap_uses_the_primary_key)
+        }
+        match scan["Node Type"].as_str() {
+            Some("Index Scan" | "Index Only Scan") => scan["Index Name"] == "ledger_pkey",
+            Some("Bitmap Heap Scan") => bitmap_uses_the_primary_key(scan),
+            _ => false,
+        }
+    }
+    fn root_scans(plan: &serde_json::Value, found: &mut Vec<serde_json::Value>) {
+        if plan["Relation Name"] == "ledger" {
+            found.push(plan.clone());
+        }
+        for child in plan["Plans"].as_array().into_iter().flatten() {
+            root_scans(child, found);
+        }
+    }
+    for plan in &plans {
+        let mut scans = Vec::new();
+        root_scans(&plan["Plan"], &mut scans);
+        assert!(!scans.is_empty(), "no scan of the root: {:#}", plan["Plan"]);
+        for scan in scans {
+            assert!(
+                reads_the_primary_key(&scan),
+                "the root is not read through its primary key: {:#}",
+                plan["Plan"]
+            );
+        }
     }
 }
 

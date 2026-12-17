@@ -514,7 +514,8 @@ if [ "$mode" != bench ]; then
     if [ "$mode" = plans ]; then
       server_args=(-c shared_preload_libraries=pg_stat_statements,auto_explain
         -c pg_stat_statements.track_planning=on -c auto_explain.log_min_duration=0
-        -c auto_explain.log_format=json)
+        -c auto_explain.log_format=json -c auto_explain.log_analyze=on
+        -c auto_explain.log_timing=off)
     fi
     start_postgres "$container" "$version" "${server_args[@]}"
     port=$(host_port "$container" 5432)

@@ -147,11 +147,11 @@ class Plans(unittest.TestCase):
         self.dir = pathlib.Path(tmp.name)
         self.log: list[str] = []
 
-    def case(self, side: str, mode: str, name: str, plan: dict, per_call: tuple[int, int] = (10, 0), partitions: int = 0, statements: int = 1) -> None:
+    def case(self, side: str, mode: str, name: str, plan: dict, per_call: tuple[int, int] = (10, 0), partitions: int = 0, statements: int = 1, calls: int = 20) -> None:
         relations = ",".join(f"s_hash_{n}" for n in range(4)) if partitions else name.split("/")[1]
         calls2, plans2 = per_call
         with (self.dir / f"plans-{side}-{mode}.tsv").open("a") as tsv:
-            tsv.write(f"{name}\t{relations}\t{partitions}\t{statements}\t20\t{6 + plans2}\t{calls2}\t{plans2}\n")
+            tsv.write(f"{name}\t{relations}\t{partitions}\t{statements}\t{calls}\t{6 + plans2}\t{calls2}\t{plans2}\n")
         self.log.append(marker(f"{side}-{mode}", name))
         self.log.append(logged(plan, "SELECT … FROM root"))
         self.log.append(marker(f"{side}-{mode}", "-"))
@@ -217,6 +217,39 @@ class Plans(unittest.TestCase):
     def test_pruning_kept_passes(self) -> None:
         self.both("root/hash/1", partitioned(1, 3), partitioned(1, 3), partitions=4)
         self.assertEqual(self.check().returncode, 0)
+
+    def test_a_partition_scan_that_never_ran_is_not_left(self) -> None:
+        plan = partitioned(2, 0, node="Index Scan")
+        plan["Plans"][0]["Plans"][0]["Actual Loops"] = 0
+        plan["Plans"][0]["Plans"][1]["Actual Loops"] = 1
+        self.both("root/hash/1", plan, plan, partitions=4)
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("| 1 of 4 |", self.row(result, "root/hash/1"))
+
+    def test_a_plan_logged_without_actual_loops_keeps_its_scans(self) -> None:
+        self.both("root/hash/1", partitioned(2, 0), partitioned(2, 0), partitions=4)
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("| 2 of 4 |", self.row(result, "root/hash/1"))
+
+    def test_more_partitions_left_on_fewer_calls_is_flagged_not_comparable(self) -> None:
+        for mode in ("auto", "force_generic_plan"):
+            self.case("base", mode, "root/hash/100", partitioned(1, 3), partitions=4, calls=600)
+            self.case("head", mode, "root/hash/100", partitioned(4, 0), partitions=4, calls=6)
+        result = self.check()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("1 of 4, 3 removed → 4 of 4", self.row(result, "root/hash/100"))
+        self.assertIn("pruning not comparable ⚠️", self.row(result, "root/hash/100"))
+        self.assertNotIn("pruning lost", self.row(result, "root/hash/100"))
+
+    def test_fewer_partitions_left_on_more_calls_passes(self) -> None:
+        for mode in ("auto", "force_generic_plan"):
+            self.case("base", mode, "root/hash/100", partitioned(4, 0), partitions=4, calls=6)
+            self.case("head", mode, "root/hash/100", partitioned(1, 3), partitions=4, calls=600)
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn("pruning", self.row(result, "root/hash/100").split("|")[-2])
 
     def test_a_plan_after_the_closing_marker_belongs_to_no_case(self) -> None:
         self.both("key/int/1", index_scan("int"), index_scan("int"))

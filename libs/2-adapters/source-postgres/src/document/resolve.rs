@@ -23,6 +23,15 @@
 //! is linked to, a superset of the ones it joins, and each rebuild evaluates
 //! the pairs. A row that only changes a `related` column keeps its key, so the
 //! parent it left is still found.
+//!
+//! A change sends each distinct request once (issue #617). One table is often
+//! reached by several paths, of one index or several (a `has_many` and the
+//! aggregates over the same table), and each path's hop asks the same
+//! statement with the same values. [`Lookups`] keeps every answer for the
+//! rest of the `resolve` or `resolve_scope` call, so a repeat costs no round
+//! trip; the root-key read-back goes through it too, so indexes sharing a
+//! root and a link column read the key back once. The pre-image's old parent
+//! is added after it, per path.
 
 use std::collections::{HashMap, HashSet};
 
@@ -53,6 +62,7 @@ impl PgDocumentBuilder {
         change_key: &RowKey,
         before: Option<&RowImage>,
         path: &[Step<'_>],
+        lookups: &mut Lookups,
     ) -> LookupResult<Vec<GenericValue>> {
         let mut current_keys = vec![change_key.clone()];
         let mut current_table = changed_table.clone();
@@ -88,7 +98,7 @@ impl PgDocumentBuilder {
             let mut next = Vec::new();
             let mut seen = HashSet::new();
             for key in &current_keys {
-                for value in self
+                let parents = match self
                     .reverse_hop(
                         &schema.db_schema,
                         step,
@@ -97,12 +107,16 @@ impl PgDocumentBuilder {
                         key,
                         origin.as_ref(),
                     )
-                    .await
-                    .map(|parents| match old_link {
-                        Some((image, link)) => with_old_parent(parents, image, link),
-                        None => parents,
-                    })?
+                    .await?
                 {
+                    Hop::Found(parents) => parents,
+                    Hop::Lookup(lookup) => self.run_reverse(lookup, lookups).await?,
+                };
+                let parents = match old_link {
+                    Some((image, link)) => with_old_parent(parents, image, link),
+                    None => parents,
+                };
+                for value in parents {
                     if seen.insert(value.clone()) {
                         next.push(RowKey(vec![(parent_pk.clone(), value)]));
                     }
@@ -121,10 +135,11 @@ impl PgDocumentBuilder {
             .collect())
     }
 
-    /// One reverse hop: from a key in `current_table`, find the parent key
-    /// values via `step`. `parent` (table and key column) names the hop's parent
-    /// side — a `belongs_to` stores its key *there*, so its reverse query runs
-    /// against the parent table rather than the changed one.
+    /// One reverse hop: from a key in `current_table`, the parent key values
+    /// via `step`, or the lookup that finds them. `parent` (table and key
+    /// column) names the hop's parent side — a `belongs_to` stores its key
+    /// *there*, so its reverse query runs against the parent table rather
+    /// than the changed one.
     ///
     /// A key that carries the hop's link column (see [`link_on_row`]) answers
     /// without a query. Otherwise a key with a null part runs none: it matches
@@ -135,27 +150,27 @@ impl PgDocumentBuilder {
     /// without one never does on an index that builds: under `FULL` its key is
     /// every column, so a link on its row is in the key, and any other relation
     /// over it fails every document build first ("has no primary key").
-    async fn reverse_hop(
+    async fn reverse_hop<'a>(
         &self,
         schema: &DatabaseSchema,
-        step: Step<'_>,
-        current_table: &TableName,
-        parent: (&TableName, &ColumnName),
+        step: Step<'a>,
+        current_table: &'a TableName,
+        parent: (&'a TableName, &'a ColumnName),
         key: &RowKey,
         origin: Origin<'_>,
-    ) -> LookupResult<Vec<GenericValue>> {
+    ) -> LookupResult<Hop<'a>> {
         if let Some(link) = link_on_row(step, current_table)
             && let Some((_, value)) = key.0.iter().find(|(column, _)| column == link)
         {
-            return Ok(match value {
+            return Ok(Hop::Found(match value {
                 GenericValue::Null => Vec::new(),
                 value => vec![value.clone()],
-            });
+            }));
         }
         if key.has_null() {
-            return Ok(Vec::new());
+            return Ok(Hop::Found(Vec::new()));
         }
-        match step.key() {
+        let lookup = match step.key() {
             RelationKey::Through(through) if *current_table == through.table => {
                 self.reverse_through_junction(
                     schema,
@@ -191,7 +206,8 @@ impl PgDocumentBuilder {
                 )
                 .await
             }
-        }
+        }?;
+        Ok(Hop::Lookup(lookup))
     }
 
     /// `belongs_to`: the **parent** rows hold the changed row's key in
@@ -199,15 +215,15 @@ impl PgDocumentBuilder {
     /// `SELECT parent_pk FROM parent WHERE column = <changed pk>`. Unlike a
     /// direct-FK child delete, a deleted *target* still resolves: the parent
     /// rows pointing at it are alive and rebuild with a null object.
-    async fn reverse_local(
+    async fn reverse_local<'a>(
         &self,
         schema: &DatabaseSchema,
         relation: &Relation,
-        (parent_table, parent_pk): (&TableName, &ColumnName),
+        (parent_table, parent_pk): (&'a TableName, &'a ColumnName),
         column: &ColumnName,
         target_key: &RowKey,
         (target_table, origin): (&TableName, Origin<'_>),
-    ) -> LookupResult<Vec<GenericValue>> {
+    ) -> LookupResult<Lookup<'a>> {
         let (target_column, value) = local_target_value(relation, target_key)?;
         let key = [(column.clone(), value.clone())];
         let col_types = self
@@ -225,21 +241,20 @@ impl PgDocumentBuilder {
             &key,
             &col_types,
         )?;
-        self.run_reverse(sql, params, (parent_table, parent_pk))
-            .await
+        Ok(Lookup::new(sql, params, (parent_table, parent_pk)))
     }
 
     /// Direct foreign key: the child row holds the parent key in `foreign_key`.
     /// A child *delete* finds nothing here — its row is already gone; the old
     /// parent comes from the pre-image instead (see [`with_old_parent`]).
-    async fn reverse_direct(
+    async fn reverse_direct<'a>(
         &self,
         schema: &DatabaseSchema,
-        child: &TableName,
-        foreign_key: &ColumnName,
+        child: &'a TableName,
+        foreign_key: &'a ColumnName,
         child_key: &RowKey,
         origin: Origin<'_>,
-    ) -> LookupResult<Vec<GenericValue>> {
+    ) -> LookupResult<Lookup<'a>> {
         let col_types = self
             .cast_types(schema, child, &child_key.0, |column| {
                 origin
@@ -255,20 +270,20 @@ impl PgDocumentBuilder {
             &child_key.0,
             &col_types,
         )?;
-        self.run_reverse(sql, params, (child, foreign_key)).await
+        Ok(Lookup::new(sql, params, (child, foreign_key)))
     }
 
     /// Many-to-many, key in the far table: it matches `right_key` in the
     /// junction, and the parents are the junction's `left_key` values.
-    async fn reverse_through_far(
+    async fn reverse_through_far<'a>(
         &self,
         schema: &DatabaseSchema,
-        junction: &TableName,
-        left_key: &ColumnName,
+        junction: &'a TableName,
+        left_key: &'a ColumnName,
         right_key: &ColumnName,
         far_key: &RowKey,
         (far_table, origin): (&TableName, Origin<'_>),
-    ) -> LookupResult<Vec<GenericValue>> {
+    ) -> LookupResult<Lookup<'a>> {
         let (far_column, far_pk) = single_far_key(far_key)?;
         let key = [(right_key.clone(), far_pk.clone())];
         let col_types = self
@@ -286,20 +301,20 @@ impl PgDocumentBuilder {
             &key,
             &col_types,
         )?;
-        self.run_reverse(sql, params, (junction, left_key)).await
+        Ok(Lookup::new(sql, params, (junction, left_key)))
     }
 
     /// Many-to-many, change on the junction itself, keyed without `left_key`
     /// (a surrogate key): look `left_key` up by the junction key. A key that
     /// carries it never gets here (see [`reverse_hop`](Self::reverse_hop)).
-    async fn reverse_through_junction(
+    async fn reverse_through_junction<'a>(
         &self,
         schema: &DatabaseSchema,
-        junction: &TableName,
-        left_key: &ColumnName,
+        junction: &'a TableName,
+        left_key: &'a ColumnName,
         junction_key: &RowKey,
         origin: Origin<'_>,
-    ) -> LookupResult<Vec<GenericValue>> {
+    ) -> LookupResult<Lookup<'a>> {
         let col_types = self
             .cast_types(schema, junction, &junction_key.0, |column| {
                 origin
@@ -315,7 +330,7 @@ impl PgDocumentBuilder {
             &junction_key.0,
             &col_types,
         )?;
-        self.run_reverse(sql, params, (junction, left_key)).await
+        Ok(Lookup::new(sql, params, (junction, left_key)))
     }
 
     /// The type each key value on `table` is cast to (`= $n::<type>`): the
@@ -343,15 +358,32 @@ impl PgDocumentBuilder {
         Ok(types)
     }
 
-    /// Run a reverse query and collect the distinct, non-null values of its
-    /// single selected `column` of `table`.
+    /// The distinct, non-null values `lookup` selects, answered from
+    /// `lookups` when the change already sent the same request.
     async fn run_reverse(
         &self,
-        sql: query::SqlString,
-        params: Vec<GenericValue>,
+        Lookup {
+            request,
+            selects: (table, column),
+        }: Lookup<'_>,
+        lookups: &mut Lookups,
+    ) -> LookupResult<Vec<GenericValue>> {
+        lookups
+            .answer(request, async |(sql, params): &Request| {
+                self.query_reverse(sql, params, (table, column)).await
+            })
+            .await
+    }
+
+    /// Run a reverse query and collect the distinct, non-null values of its
+    /// single selected `column` of `table`.
+    async fn query_reverse(
+        &self,
+        sql: &query::SqlString,
+        params: &[GenericValue],
         (table, column): (&TableName, &ColumnName),
     ) -> LookupResult<Vec<GenericValue>> {
-        let params = query::params(&params)?;
+        let params = query::params(params)?;
         let rows = self
             .pool
             .query(
@@ -374,10 +406,81 @@ impl PgDocumentBuilder {
     }
 }
 
+/// What resolving one change gathers on the way: the links read back at its
+/// end, and the lookups already answered.
+#[derive(Debug, Default)]
+pub(super) struct Resolution {
+    pub(super) links: RootLinks,
+    pub(super) lookups: Lookups,
+}
+
+/// A lookup's statement and the values it binds: everything that decides
+/// its answer. The text names the table, the selected column, every key
+/// column and each cast.
+pub(super) type Request = (query::SqlString, Vec<GenericValue>);
+
+/// One reverse lookup or root-key read-back: its request, and the column it
+/// selects (with its table) to read the answer from.
+pub(super) struct Lookup<'a> {
+    request: Request,
+    selects: (&'a TableName, &'a ColumnName),
+}
+
+impl<'a> Lookup<'a> {
+    fn new(
+        sql: query::SqlString,
+        params: Vec<GenericValue>,
+        selects: (&'a TableName, &'a ColumnName),
+    ) -> Self {
+        Self {
+            request: (sql, params),
+            selects,
+        }
+    }
+}
+
+/// A hop's parents: found without a query, or the lookup that finds them.
+enum Hop<'a> {
+    Found(Vec<GenericValue>),
+    Lookup(Lookup<'a>),
+}
+
+/// The answers one change's lookups got, by request (issue #617).
+///
+/// A change reaching one table by several paths, of one index or several,
+/// sends the same request once per path; each after the first is answered
+/// from here. Values compare as [`GenericValue`] does, the equality `seen`
+/// and [`RootLinks`] merge by. A failed lookup is not kept: the change fails
+/// with it. Lives for one `resolve` or `resolve_scope` call, so the two
+/// scopes of a root-table change look up apart (#547). The map is made on
+/// the first answer kept: a change that sends no request seeds no hasher.
+#[derive(Debug, Default)]
+pub(super) struct Lookups(Option<HashMap<Request, Vec<GenericValue>>>);
+
+impl Lookups {
+    /// The answer to `request`: the one kept, else `run`'s, kept when it
+    /// succeeds.
+    pub(super) async fn answer(
+        &mut self,
+        request: Request,
+        run: impl AsyncFnOnce(&Request) -> LookupResult<Vec<GenericValue>>,
+    ) -> LookupResult<Vec<GenericValue>> {
+        if let Some(answer) = self.0.as_ref().and_then(|kept| kept.get(&request)) {
+            return Ok(answer.clone());
+        }
+        let answer = run(&request).await?;
+        self.0
+            .get_or_insert_with(HashMap::new)
+            .insert(request, answer.clone());
+        Ok(answer)
+    }
+}
+
 /// The link values a change's paths ended on, per index and link column:
 /// each is read back as the root row's own key by
-/// [`read_root_links`](PgDocumentBuilder::read_root_links), one query per
-/// index and link column for the change.
+/// [`read_root_links`](PgDocumentBuilder::read_root_links), one request per
+/// index and link column for the change, and indexes sharing a root and a
+/// link column send it once ([`Lookups`]).
 #[derive(Debug, Default)]
 pub(super) struct RootLinks(HashMap<(IndexName, Link), (Vec<GenericValue>, HashSet<GenericValue>)>);
 
@@ -402,7 +505,11 @@ impl RootLinks {
 
 impl PgDocumentBuilder {
     /// The documents `links` name: per index, the root rows' own keys.
-    pub(super) async fn read_root_links(&self, links: RootLinks) -> Result<Vec<DocumentId>> {
+    pub(super) async fn read_root_links(
+        &self,
+        links: RootLinks,
+        lookups: &mut Lookups,
+    ) -> Result<Vec<DocumentId>> {
         let mut ids = Vec::new();
         for ((index, link), (links, _)) in links.0 {
             let Some(schema) = self.spec.schema(&index) else {
@@ -411,7 +518,7 @@ impl PgDocumentBuilder {
             let Some(pk) = schema.primary_key.as_ref() else {
                 continue;
             };
-            let roots = match self.root_keys(schema, pk, &link, &links).await {
+            let roots = match self.root_keys(schema, pk, &link, &links, lookups).await {
                 Ok(roots) => roots,
                 Err(error) => return Err(self.failed_lookup(&index, schema, error)),
             };
@@ -471,6 +578,7 @@ impl PgDocumentBuilder {
         pk: &ColumnName,
         (link_table, link_column): &Link,
         links: &[GenericValue],
+        lookups: &mut Lookups,
     ) -> LookupResult<Vec<GenericValue>> {
         if links.is_empty() {
             return Ok(Vec::new());
@@ -488,7 +596,8 @@ impl PgDocumentBuilder {
             links,
             &sql_type,
         )?;
-        self.run_reverse(sql, params, (&schema.table, pk)).await
+        let lookup = Lookup::new(sql, params, (&schema.table, pk));
+        self.run_reverse(lookup, lookups).await
     }
 }
 
