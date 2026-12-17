@@ -82,11 +82,12 @@ pub(crate) async fn run(
     runs: usize,
     bin: &Path,
     out: &Path,
+    pg_delay_ms: Option<u64>,
 ) -> Result<()> {
     if copies == 0 || runs == 0 {
         bail!("--startup and --runs take at least 1");
     }
-    let services = services::start().await?;
+    let services = services::start(pg_delay_ms).await?;
     let admin = test_postgres::sql::connect(&services.pg_url)
         .await
         .context("connecting to Postgres")?;
@@ -139,10 +140,7 @@ pub(crate) async fn run(
     let report = StartupReport {
         scenario: scenario.name.as_str().to_owned(),
         indexes,
-        images: crate::report::Images {
-            postgres: services.pg_image.clone(),
-            opensearch: services.os_image.clone(),
-        },
+        images: services.images(),
         starts,
         spread,
     };
@@ -175,7 +173,7 @@ async fn time_to_live(
         bin,
         config,
         workdir,
-        &services.pg_url,
+        &services.flusso_pg_url,
         &services.os_url,
         RSS_CAP_MIB,
         &["--skip-backfill"],

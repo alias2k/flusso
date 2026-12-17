@@ -15,6 +15,7 @@ src/main.rs        the four phases: seed → backfill → latency → drain; the
 src/scenario.rs    the two scenarios' seed templating and change mixes
 src/scale.rs       the `ci` and `default` presets
 src/services.rs    containers, or BENCH_PG_URL / BENCH_OS_URL
+src/delay.rs       --pg-delay-ms: Toxiproxy between flusso and Postgres
 src/flusso.rs      the child process: spawn, /status, /metrics, ps sampling, stop
 src/writer.rs      the paced probed trickle and the concurrent burst
 src/probe.rs       when does a stamped row become searchable

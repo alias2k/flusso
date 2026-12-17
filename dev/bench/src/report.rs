@@ -22,6 +22,10 @@ pub(crate) struct Report {
     pub(crate) scenario: String,
     pub(crate) scale: serde_json::Value,
     pub(crate) images: Images,
+    /// The round trip added between flusso and Postgres (`--pg-delay-ms`),
+    /// and the `SELECT 1` it measured at start.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) pg_round_trip: Option<crate::delay::RoundTrip>,
     pub(crate) phases: serde_json::Value,
     pub(crate) smaller: Vec<Point>,
     pub(crate) bigger: Vec<Point>,
@@ -34,6 +38,12 @@ pub(crate) struct Report {
 pub(crate) struct Images {
     pub(crate) postgres: String,
     pub(crate) opensearch: String,
+    /// The round trip added between flusso and Postgres. Absent without a
+    /// delay, so an undelayed point's images are what they always were; a
+    /// delayed point's differ, so `bench-regression.py` never puts it in an
+    /// undelayed series' window.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) pg_delay_ms: Option<u64>,
 }
 
 impl Report {
@@ -239,7 +249,26 @@ pub(crate) fn histogram_quantile(text: &str, metric: &str, sink: &str, q: f64) -
 
 #[cfg(test)]
 mod tests {
-    use super::histogram_quantile;
+    #![allow(clippy::unwrap_used)]
+
+    use super::{Images, histogram_quantile};
+
+    #[test]
+    fn an_undelayed_points_images_are_what_they_always_were() {
+        let images = |pg_delay_ms| Images {
+            postgres: "postgres:18-alpine".to_owned(),
+            opensearch: "opensearchproject/opensearch:2".to_owned(),
+            pg_delay_ms,
+        };
+        assert_eq!(
+            serde_json::to_string(&images(None)).unwrap(),
+            r#"{"postgres":"postgres:18-alpine","opensearch":"opensearchproject/opensearch:2"}"#
+        );
+        assert_eq!(
+            serde_json::to_value(images(Some(0))).unwrap()["pg_delay_ms"],
+            serde_json::json!(0)
+        );
+    }
 
     #[test]
     fn interpolates_within_the_bucket() {
