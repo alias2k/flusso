@@ -3328,3 +3328,128 @@ async fn a_tables_columns_are_read_from_the_catalog_in_one_query() {
         "the table is known to exist from its columns"
     );
 }
+
+/// A column dropped then added back while the builder runs is found again
+/// (issue #624's review): a table read whole answers a column it lacks by
+/// reading the table again, never from the cache alone, so a deployment
+/// stuck on the dropped column resumes once it is back, with no restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn a_column_dropped_then_added_back_is_found_again() {
+    let container = test_postgres::image().start().await.unwrap();
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
+    for statement in [
+        "CREATE TABLE notes (id int PRIMARY KEY, note text)",
+        "INSERT INTO notes VALUES (1, 'kept')",
+    ] {
+        sql::query(statement).execute(&pool).await.unwrap();
+    }
+    let schema = schema_from(
+        "
+version: 1
+table: notes
+primary_key: id
+fields:
+  - keyword: note
+    required: false
+",
+    );
+    let spec = SourceSpec::new(BTreeMap::from([(index_name("notes"), schema)]));
+    let builder = PgDocumentBuilder::connect(&url, Arc::new(spec))
+        .await
+        .unwrap();
+    let ids = int_ids("notes", [1]);
+    assert!(matches!(
+        builder.build(&ids[0]).await.unwrap(),
+        Document::Upsert { .. }
+    ));
+
+    sql::query("ALTER TABLE notes DROP COLUMN note")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(builder.build(&ids[0]).await.is_err(), "the query fails");
+    assert!(builder.build(&ids[0]).await.is_err(), "the column is gone");
+
+    for statement in [
+        "ALTER TABLE notes ADD COLUMN note text",
+        "UPDATE notes SET note = 'back'",
+    ] {
+        sql::query(statement).execute(&pool).await.unwrap();
+    }
+    let built = builder.build(&ids[0]).await;
+
+    assert!(matches!(built, Ok(Document::Upsert { .. })), "{built:?}");
+}
+
+/// A table with no columns exists: a column read from it is unknown, not its
+/// table, and a table that isn't there is unknown (issue #624: an empty
+/// catalog answer asks whether the table exists).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn a_table_with_no_columns_exists_and_a_missing_one_does_not() {
+    let container = test_postgres::image().start().await.unwrap();
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
+    sql::query("CREATE TABLE bare ()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let index = |table: &str| {
+        schema_from(&format!(
+            "version: 1\ntable: {table}\nprimary_key: id\nfields:\n  - integer: id\n    required: true\n"
+        ))
+    };
+    let spec = Arc::new(SourceSpec::new(BTreeMap::from([
+        (index_name("bare"), index("bare")),
+        (index_name("nowhere"), index("nowhere")),
+    ])));
+    let builder = PgDocumentBuilder::connect(&url, Arc::clone(&spec))
+        .await
+        .unwrap();
+    let public = DatabaseSchema::try_new("public").unwrap();
+
+    let bare_column =
+        source::Catalog::column(&builder, &public, &table("bare"), &column("id")).await;
+    let missing_column =
+        source::Catalog::column(&builder, &public, &table("nowhere"), &column("id")).await;
+    let found = source::validate_indexes(&spec, &builder).await.unwrap();
+
+    assert!(
+        matches!(bare_column, Err(source::SourceError::UnknownColumn(_))),
+        "{bare_column:?}"
+    );
+    assert!(
+        matches!(missing_column, Err(source::SourceError::UnknownTable(_))),
+        "{missing_column:?}"
+    );
+    assert!(
+        source::Catalog::has_table(&builder, &public, &table("bare"))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !source::Catalog::has_table(&builder, &public, &table("nowhere"))
+            .await
+            .unwrap()
+    );
+    let kinds_of = |index: &str| -> Vec<source::DiagnosticKind> {
+        found
+            .iter()
+            .filter(|found| found.index.as_ref() == index)
+            .map(|found| found.kind)
+            .collect()
+    };
+    assert!(
+        !kinds_of("bare").contains(&source::DiagnosticKind::UnknownTable),
+        "{found:?}"
+    );
+    assert_eq!(
+        kinds_of("nowhere"),
+        [source::DiagnosticKind::UnknownTable],
+        "{found:?}"
+    );
+}

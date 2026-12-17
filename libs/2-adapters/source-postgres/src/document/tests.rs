@@ -883,9 +883,9 @@ async fn no_filter_operand_cast_carries_a_type_modifier() {
     );
 }
 
-/// A table whose columns were read as a whole answers for any of them from
-/// the cache: a column it lacks is unknown, and the table exists, with no
-/// catalog query (the builder reaches no database).
+/// A table whose columns were read as a whole answers for its columns and
+/// its existence from the cache, but reads the table again for a column it
+/// lacks, which may have been added since (the builder reaches no database).
 #[tokio::test]
 async fn a_table_read_whole_answers_every_column_from_the_cache() {
     let builder = builder();
@@ -902,12 +902,33 @@ async fn a_table_read_whole_answers_every_column_from_the_cache() {
     let exists = builder.has_table(&public, &users()).await;
 
     assert!(known.is_ok());
-    assert!(
-        matches!(missing, Err(SourceError::UnknownColumn(_))),
-        "{missing:?}"
-    );
+    assert!(missing.is_err(), "the pool reaches no database");
     assert!(exists.unwrap());
-    assert_eq!(TABLE_READS.with(Cell::get), 0);
+    assert_eq!(
+        TABLE_READS.with(Cell::get),
+        1,
+        "only the missing column reads"
+    );
+}
+
+/// A table read while its definition may have changed is not cached whole:
+/// its entries dropped meanwhile, or a `Relation` met while it had none.
+#[test]
+fn a_table_read_across_a_definition_change_is_not_cached_whole() {
+    let types = ColumnTypes::default();
+    let read_at = types.definitions();
+    types.forget_table("public", "users");
+    types.insert_table("public", "users", HashMap::new(), read_at);
+    assert!(!types.has_table("public", "users"));
+
+    let read_at = types.definitions();
+    types.forget_changed("public", "users", [("x", 23, -1)].into_iter());
+    types.insert_table("public", "users", HashMap::new(), read_at);
+    assert!(!types.has_table("public", "users"));
+
+    let read_at = types.definitions();
+    types.insert_table("public", "users", HashMap::new(), read_at);
+    assert!(types.has_table("public", "users"));
 }
 
 /// A table only some of whose columns were cached one by one is read again

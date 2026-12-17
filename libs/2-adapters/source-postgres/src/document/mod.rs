@@ -92,19 +92,10 @@ type ColTypeCache = HashMap<String, HashMap<String, CachedTable>>;
 /// The columns of one table known to the cache.
 #[derive(Debug, Default)]
 struct CachedTable {
-    /// Whether `columns` is every column the table has, read by one catalog
-    /// query, so a name missing from it is a column the table lacks.
+    /// Whether `columns` is every column the table had when one catalog
+    /// query read it, which says the table exists.
     complete: bool,
     columns: HashMap<String, Arc<ColumnMeta>>,
-}
-
-/// What the cache knows of one column.
-enum Cached {
-    Column(Arc<ColumnMeta>),
-    /// The table's columns are all cached, and this is none of them.
-    Missing,
-    /// The table's columns were not read as a whole.
-    Unread,
 }
 
 /// The document builder's cache of column types, which shapes every document
@@ -124,19 +115,20 @@ struct CachedTypes {
     columns: Mutex<ColTypeCache>,
     /// Bumped every time a table's entries are dropped.
     generation: AtomicU64,
+    /// Bumped every time a table's definition may have changed: its entries
+    /// dropped, or a `Relation` met for a table with none. A table read
+    /// while this moved may predate the change, so it is not cached whole.
+    definitions: AtomicU64,
 }
 
 impl ColumnTypes {
-    fn get(&self, schema: &str, table: &str, column: &str) -> Cached {
-        let tables = self.lock();
-        let Some(cached) = tables.get(schema).and_then(|tables| tables.get(table)) else {
-            return Cached::Unread;
-        };
-        match cached.columns.get(column) {
-            Some(meta) => Cached::Column(Arc::clone(meta)),
-            None if cached.complete => Cached::Missing,
-            None => Cached::Unread,
-        }
+    fn get(&self, schema: &str, table: &str, column: &str) -> Option<Arc<ColumnMeta>> {
+        self.lock()
+            .get(schema)?
+            .get(table)?
+            .columns
+            .get(column)
+            .cloned()
     }
 
     /// Whether every column of `schema.table` is cached, which says the table
@@ -148,9 +140,26 @@ impl ColumnTypes {
             .is_some_and(|cached| cached.complete)
     }
 
-    /// Cache `columns` as every column `schema.table` has.
-    fn insert_table(&self, schema: &str, table: &str, columns: HashMap<String, Arc<ColumnMeta>>) {
-        self.lock().entry(schema.to_owned()).or_default().insert(
+    /// The count of definition changes so far, read before a table is read.
+    fn definitions(&self) -> u64 {
+        self.0.definitions.load(Ordering::Acquire)
+    }
+
+    /// Cache `columns` as every column `schema.table` has, unless a table's
+    /// definition may have changed since `read_at` (the
+    /// [`definitions`](Self::definitions) taken before the read).
+    fn insert_table(
+        &self,
+        schema: &str,
+        table: &str,
+        columns: HashMap<String, Arc<ColumnMeta>>,
+        read_at: u64,
+    ) {
+        let mut tables = self.lock();
+        if self.definitions() != read_at {
+            return;
+        }
+        tables.entry(schema.to_owned()).or_default().insert(
             table.to_owned(),
             CachedTable {
                 complete: true,
@@ -185,13 +194,14 @@ impl ColumnTypes {
             tables.remove(table);
         }
         self.0.generation.fetch_add(1, Ordering::AcqRel);
+        self.0.definitions.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Forget `schema.table`'s cached columns when one of them has another
     /// type or size in `columns` (each name with its type OID and modifier,
     /// as a `Relation` lists them), or when a table whose columns are all
-    /// cached has a column more (`ADD COLUMN`), which the cache would
-    /// otherwise answer as missing. A table whose columns are unchanged keeps
+    /// cached has a column more (`ADD COLUMN`), so the cache holds no
+    /// snapshot from before it. A table whose columns are unchanged keeps
     /// its entries, so a stream's first `Relation` costs no lookup. A cached
     /// column `columns` leaves out is no evidence: pgoutput omits stored
     /// generated columns and columns outside a publication's column list
@@ -202,18 +212,19 @@ impl ColumnTypes {
         table: &str,
         columns: impl Iterator<Item = (&'a str, u32, i32)> + Clone,
     ) {
-        let changed = self
-            .lock()
-            .get(schema)
-            .and_then(|tables| tables.get(table))
-            .is_some_and(|cached| {
-                columns.clone().any(
-                    |(name, type_oid, type_mod)| match cached.columns.get(name) {
-                        Some(meta) => meta.type_oid != type_oid || meta.type_mod != type_mod,
-                        None => cached.complete,
-                    },
-                )
-            });
+        let tables = self.lock();
+        let Some(cached) = tables.get(schema).and_then(|tables| tables.get(table)) else {
+            self.0.definitions.fetch_add(1, Ordering::AcqRel);
+            return;
+        };
+        let changed =
+            columns.clone().any(
+                |(name, type_oid, type_mod)| match cached.columns.get(name) {
+                    Some(meta) => meta.type_oid != type_oid || meta.type_mod != type_mod,
+                    None => cached.complete,
+                },
+            );
+        drop(tables);
         if changed {
             self.forget_table(schema, table);
         }
@@ -1287,18 +1298,21 @@ impl PgDocumentBuilder {
     ) -> Result<Arc<ColumnMeta>> {
         #[cfg(test)]
         tests::COLUMN_LOOKUPS.with(|count| count.set(count.get() + 1));
-        let cached = self
-            .col_type_cache
-            .get(schema.as_ref(), table.as_ref(), column.as_ref());
-        let found = match cached {
-            Cached::Column(meta) => return Ok(meta),
-            Cached::Missing => None,
-            Cached::Unread => match self.read_table(schema, table).await? {
-                None => return Err(SourceError::UnknownTable(format!("{schema}.{table}"))),
-                Some(mut columns) => columns.remove(column.as_ref()),
-            },
+        if let Some(meta) =
+            self.col_type_cache
+                .get(schema.as_ref(), table.as_ref(), column.as_ref())
+        {
+            return Ok(meta);
+        }
+        // A column a wholly cached table lacks is read again too: it may
+        // have been added since, and no `Relation` the stream replays need
+        // say so.
+        let Some(mut columns) = self.read_table(schema, table).await? else {
+            return Err(SourceError::UnknownTable(format!("{schema}.{table}")));
         };
-        found.ok_or_else(|| SourceError::UnknownColumn(format!("{schema}.{table}.{column}")))
+        columns
+            .remove(column.as_ref())
+            .ok_or_else(|| SourceError::UnknownColumn(format!("{schema}.{table}.{column}")))
     }
 
     /// Read every column of `schema.table` from the catalog in one query and
@@ -1311,6 +1325,7 @@ impl PgDocumentBuilder {
     ) -> Result<Option<HashMap<String, Arc<ColumnMeta>>>> {
         #[cfg(test)]
         tests::TABLE_READS.with(|count| count.set(count.get() + 1));
+        let read_at = self.col_type_cache.definitions();
         let probe = !self.privilege_probe_refused.load(Ordering::Relaxed);
         let qualified = format!("{schema}.{table}");
         let binds: [sql::Bind<'_>; 1] = [(&qualified, Type::TEXT)];
@@ -1342,7 +1357,7 @@ impl PgDocumentBuilder {
             })
             .collect::<Result<HashMap<_, _>>>()?;
         self.col_type_cache
-            .insert_table(schema.as_ref(), table.as_ref(), columns.clone());
+            .insert_table(schema.as_ref(), table.as_ref(), columns.clone(), read_at);
         Ok(Some(columns))
     }
 
