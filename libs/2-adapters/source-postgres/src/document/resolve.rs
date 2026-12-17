@@ -136,9 +136,10 @@ impl PgDocumentBuilder {
     }
 
     /// One reverse hop: from a key in `current_table`, the parent key values
-    /// via `step`, or the lookup that finds them. `parent` (table and key column) names the hop's parent
-    /// side — a `belongs_to` stores its key *there*, so its reverse query runs
-    /// against the parent table rather than the changed one.
+    /// via `step`, or the lookup that finds them. `parent` (table and key
+    /// column) names the hop's parent side — a `belongs_to` stores its key
+    /// *there*, so its reverse query runs against the parent table rather
+    /// than the changed one.
     ///
     /// A key that carries the hop's link column (see [`link_on_row`]) answers
     /// without a query. Otherwise a key with a null part runs none: it matches

@@ -317,7 +317,8 @@ Postgres wrote: a mapped number field is an item-level rejection `on_error` deci
   ends on a link column's value (`row_link` of its first step) and the root key's equal values can
   render differently (`ColumnMeta::equal_is_identical`: `numeric`, floats, `citext`, a
   nondeterministic collation) or the link column's type differs from the key's, `resolve` reads the
-  keys back from the root table, one request per change per index and link column (`RootLinks`;
+  keys back from the root table, one request per change per root, link column and link values
+  (`RootLinks`, sent through `Lookups`, so indexes naming the same parent rows send it once;
   `root_keys_query` casts each link from its bound type to its link column's type), as the change is
   resolved: a batched read was tried and dropped, since resolving at commit slowed the engine's
   `live_drain` bench by 13% and moved when the database is read; every other key type costs no query.

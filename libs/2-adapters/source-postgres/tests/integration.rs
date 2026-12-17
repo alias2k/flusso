@@ -2898,10 +2898,9 @@ fn sorted(mut ids: Vec<DocumentId>) -> Vec<DocumentId> {
 /// sends each lookup once (issue #617): `orders` is reached four ways from
 /// `users` (a `has_many`, a `count`, a `max`, the `via` hop of a `count`),
 /// `order_items` two ways from `users` (nested under the `has_many`, that
-/// `count`) and once from `orders`. Before the memo that was 4 lookups for
-/// an order and 5 for an item; now one per distinct request. Through `resolve` and
-/// through its two scopes alike, the documents unchanged, the old parent
-/// of a deleted item included.
+/// `count`) and once from `orders`. Each distinct request is sent once,
+/// through `resolve` and through its two scopes alike, the documents
+/// unchanged, the old parent of a deleted item included.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires docker"]
 async fn a_change_reaching_a_table_by_several_paths_looks_it_up_once() {
