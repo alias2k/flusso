@@ -24,8 +24,28 @@ declared TLS settings ([`Tls`], from [`PostgresConfig::tls`]) into a
 `ReplicationConfig` — merging the config keys over the URL's libpq `ssl*`
 parameters (config wins; no mode anywhere means `prefer`) — and
 `sql_connection_url` projects the same decision onto the URL handed to the SQL
-pools, so the replication stream and the query connections can't disagree on
-TLS.
+connections, so the replication stream and the query connections share one TLS
+mode and one set of files. Their trusted roots differ once a CA file is set: the
+SQL connections trust the Mozilla roots plus that file, the replication stream
+only that file.
+
+**SQL connections** run on tokio-postgres, pooled by deadpool. flusso reads the
+URL itself and no libpq environment variable or `~/.pgpass`, opens the socket
+with TCP keepalive (and `TCP_USER_TIMEOUT` on Linux), so a connection a router
+dropped fails within 30 s, and sets `DateStyle`, `TimeZone` and, for the
+document builder, `extra_float_digits`, `bytea_output` and `jit` on every
+connection but the heartbeat's, which sends only `SELECT 1`. The driver logs bound parameters (row values) at `debug`: a binary
+embedding this crate adds [`QUIET_DRIVER_LOGS`] to its filter unless
+`RUST_LOG` names `tokio_postgres` ([`names_the_driver`]). Server notices log
+under [`NOTICE_TARGET`].
+
+```rust
+assert_eq!(source_postgres::QUIET_DRIVER_LOGS, "tokio_postgres=info");
+assert!(!source_postgres::names_the_driver("debug"));
+```
+
+The URL keys, the connections each pool holds and the PgBouncer notes are in
+the [Postgres source reference](https://alias2k.github.io/flusso/reference/source-postgres.html).
 
 > 💡 **Did you know** — flusso only reads the WAL; it never polls your tables, so
 > follow-mode load on Postgres stays flat regardless of table size.
@@ -75,8 +95,17 @@ TLS.
   metadata to extract each changed row's key, buffers per transaction and emits
   on commit tagged with the commit LSN, manages the replication slot and
   publication, and snapshots tables for backfill.
-- `source_health.rs`, `sql_pool.rs` — the heartbeat, the slow-query report, and
-  the pools every query goes through.
+- `source_health.rs` — the heartbeat and the slow-query report: every query on
+  every pool is attended, and a silence fails it and cuts the `sql/` pools'
+  connections.
+- `sql/` — the SQL connection layer on tokio-postgres and deadpool: the
+  connection URL read by flusso, sockets with TCP keepalive and
+  `TCP_USER_TIMEOUT`, TLS for every `sslmode`, the session settings, a
+  per-connection statement cache, one error type, and a pool that tests a
+  connection as it lends it or as it comes back, unless its last statement,
+  or a test, was answered in full within a second. Every SQL connection of the
+  source runs on it: the heartbeat, the capture's queries and the document
+  builder.
 - `document/` — document assembly. Resolves a changed row back to the document
   keys it affects (reverse resolution per join kind), generates one server-side
   SQL query per document (nested relations assembled with `json_build_object` /

@@ -9,7 +9,7 @@ mod config;
 mod connection_url;
 mod document;
 mod source_health;
-mod sql_pool;
+mod sql;
 mod text_value;
 mod tls;
 
@@ -18,6 +18,7 @@ pub use config::{Connection, PostgresConfig, SslMode, Tls};
 pub use connection_url::{ConnectionUrl, ConnectionUrlError, Scheme};
 pub use document::{Built, ColumnTypes, PgDocumentBuilder};
 pub use source_health::SourceHealth;
+pub use sql::{NOTICE_TARGET, QUIET_DRIVER_LOGS, names_the_driver};
 pub use tls::{replication_config, sql_connection_url};
 
 // Re-exported so callers can build a capture without depending on

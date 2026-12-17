@@ -491,6 +491,127 @@ exec "$@"
 """
 
 WITH_URL = "// reads REVIEW_AB_PG_URL\n"
+SETUP_CLIENT_SCRIPT = HERE / "review-ab-setup-client.py"
+
+
+def load_setup_client():
+    spec = importlib.util.spec_from_file_location("review_ab_setup_client", SETUP_CLIENT_SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class SetupClient(unittest.TestCase):
+    """`review-ab-setup-client.py`'s `lay_over`, on two throwaway trees."""
+
+    HEAD_MANIFEST = (
+        '[package]\nname = "tp"\n\n[dependencies]\n'
+        'tokio-postgres.workspace = true\n'
+        'tokio = { workspace = true, features = ["net", "rt", "time"] }\n'
+        'thiserror.workspace = true\n'
+        'deadpool = { workspace = true, features = ["managed", "rt_tokio_1"] }\n'
+    )
+    WORKSPACE = (
+        "[workspace.dependencies]\n"
+        'tokio = { version = "1.*", default-features = false }\n'
+        'tokio-postgres = { version = "0.7.19", default-features = false }\n'
+        'thiserror = { version = "2.0.*" }\n'
+        'deadpool = { version = "0.13.1", default-features = false }\n'
+    )
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.head = pathlib.Path(tmp.name) / "head"
+        self.base = pathlib.Path(tmp.name) / "base"
+        self.setup_client = load_setup_client()
+        self.tree(self.head, self.HEAD_MANIFEST, "pub mod sql;\npub mod standby;\n")
+        (self.head / SETUP_CLIENT).write_text("// the head's setup client\n")
+
+    def tree(self, root: pathlib.Path, manifest: str, lib: str) -> None:
+        (root / "dev/test-postgres/src").mkdir(parents=True, exist_ok=True)
+        (root / "Cargo.toml").write_text(self.WORKSPACE)
+        (root / "dev/test-postgres/Cargo.toml").write_text(manifest)
+        (root / "dev/test-postgres/src/lib.rs").write_text(lib)
+
+    def laid_over(self, base_manifest: str) -> str:
+        self.tree(self.base, base_manifest, "pub mod sql;\npub mod standby;\n")
+        self.setup_client.lay_over(self.head, self.base)
+        return (self.base / "dev/test-postgres/Cargo.toml").read_text()
+
+    def test_an_entry_the_base_lacks_is_added(self) -> None:
+        manifest = self.laid_over(
+            '[package]\nname = "tp"\n\n[dependencies]\n'
+            'tokio-postgres.workspace = true\n'
+            'tokio = { workspace = true, features = ["net", "rt", "time"] }\n'
+            'thiserror.workspace = true\n'
+        )
+
+        self.assertEqual(
+            manifest,
+            '[package]\nname = "tp"\n\n[dependencies]\n'
+            'tokio-postgres.workspace = true\n'
+            'tokio = { workspace = true, features = ["net", "rt", "time"] }\n'
+            'thiserror.workspace = true\n'
+            '\n[dependencies.deadpool]\nworkspace = true\nfeatures = ["managed", "rt_tokio_1"]\n',
+        )
+
+    def test_an_entry_with_fewer_features_is_widened_and_nothing_else_changes(self) -> None:
+        base = (
+            '[package]\nname = "tp"\n\n[dependencies]\n'
+            'tokio-postgres.workspace = true\n'
+            'tokio = { workspace = true, features = ["net", "rt"] }\n'
+            'thiserror.workspace = true\n'
+            'deadpool = { workspace = true, features = ["managed", "rt_tokio_1"] }\n'
+            '\n[dev-dependencies]\ntokio = { workspace = true, features = ["macros"] }\n'
+        )
+
+        manifest = self.laid_over(base)
+
+        self.assertEqual(
+            manifest,
+            base.replace('features = ["net", "rt"] }', 'features = ["net", "rt", "time"] }'),
+        )
+
+    def test_an_entry_in_table_form_or_without_features_is_widened(self) -> None:
+        manifest = self.laid_over(
+            '[package]\nname = "tp"\n\n[dependencies]\n'
+            'tokio-postgres.workspace = true\n'
+            'thiserror.workspace = true\n'
+            'deadpool.workspace = true\n'
+            '\n[dependencies.tokio]\nworkspace = true\nfeatures = ["net"]\n'
+        )
+
+        self.assertEqual(
+            manifest,
+            '[package]\nname = "tp"\n\n[dependencies]\n'
+            'tokio-postgres.workspace = true\n'
+            'thiserror.workspace = true\n'
+            'deadpool = { workspace = true, features = ["managed", "rt_tokio_1"] }\n'
+            '\n[dependencies.tokio]\nworkspace = true\nfeatures = ["net", "rt", "time"]\n',
+        )
+
+    def test_an_entry_with_every_feature_is_untouched(self) -> None:
+        manifest = self.laid_over(self.HEAD_MANIFEST)
+
+        self.assertEqual(manifest, self.HEAD_MANIFEST)
+
+    def test_a_second_run_changes_nothing_more(self) -> None:
+        base = (
+            '[package]\nname = "tp"\n\n[dependencies]\n'
+            'tokio = { workspace = true, features = ["net", "rt"] }\n'
+        )
+        once = self.laid_over(base)
+
+        self.setup_client.lay_over(self.head, self.base)
+        twice = (self.base / "dev/test-postgres/Cargo.toml").read_text()
+        reset = self.laid_over(base)
+
+        self.assertEqual(twice, once)
+        self.assertEqual(reset, once)
+
+
+SETUP_CLIENT = "dev/test-postgres/src/sql.rs"
 
 
 class Script(unittest.TestCase):
@@ -531,6 +652,7 @@ class Script(unittest.TestCase):
             "libs/2-adapters/source-postgres/Cargo.toml": "[package]\n",
             "libs/2-adapters/source-postgres/benches/postgres.rs": WITH_URL,
             "libs/2-engine/benches/pipeline.rs": WITH_URL,
+            SETUP_CLIENT: "",
         })
         self.without_cases = self.commit("base without cases")
         self.write_files({"libs/2-adapters/source-postgres/benches/cases.rs": WITH_URL})
@@ -731,6 +853,49 @@ class Script(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn("predates", result.stderr)
         self.assertEqual(self.log_lines("run "), [])
+
+    def test_a_base_without_the_benches_setup_client_gets_the_heads_laid_over_it(self) -> None:
+        self.write_files({
+            "Cargo.toml": '[workspace.dependencies]\ntokio = { version = "1.*", default-features = false }\n',
+            "dev/test-postgres/Cargo.toml": "[package]\nname = \"tp\"\n\n[dependencies]\n",
+            "dev/test-postgres/src/lib.rs": "pub mod standby;\n",
+        })
+        self.git("rm", "-q", SETUP_CLIENT)
+        older = self.commit("a base older than the setup client")
+        self.write_files({
+            "Cargo.toml": (
+                "[workspace.dependencies]\n"
+                'tokio = { version = "1.*", default-features = false }\n'
+                'tokio-postgres = { version = "0.7.19", default-features = false }\n'
+            ),
+            "dev/test-postgres/Cargo.toml": (
+                '[package]\nname = "tp"\n\n[dependencies]\n'
+                'tokio-postgres.workspace = true\ntokio = { workspace = true, features = ["net"] }\n'
+            ),
+            "dev/test-postgres/src/lib.rs": "pub mod sql;\npub mod standby;\n",
+        })
+
+        for client in ("// the head's setup client\n", "// the head's setup client, edited\n"):
+            self.write_files({SETUP_CLIENT: client})
+            self.commit("head")
+            result = self.review(older, "--bench", "cases")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("warm base build is stale", result.stdout)
+            tree = self.home / "tree"
+            self.assertEqual((tree / SETUP_CLIENT).read_text(), client)
+            self.assertEqual((tree / "dev/test-postgres/src/lib.rs").read_text(), "pub mod standby;\n\npub mod sql;\n")
+            self.assertEqual(
+                (tree / "dev/test-postgres/Cargo.toml").read_text(),
+                '[package]\nname = "tp"\n\n[dependencies]\n\n'
+                '[dependencies.tokio-postgres]\nversion = "0.7.19"\ndefault-features = false\n\n'
+                '[dependencies.tokio]\nworkspace = true\nfeatures = ["net"]\n',
+            )
+
+        result = self.review(older, "--bench", "cases", "--own-benches")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        tree = self.home / "tree"
+        self.assertFalse((tree / SETUP_CLIENT).exists())
+        self.assertEqual((tree / "dev/test-postgres/src/lib.rs").read_text(), "pub mod standby;\n")
 
     def owner(self) -> str:
         ns = os.readlink("/proc/self/ns/pid")

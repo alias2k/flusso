@@ -12,8 +12,10 @@
 //!
 //! This module is split into:
 //!
-//! - this file — the [`SqlString`] safety wrapper, [`bind_param`], and the entry
-//!   queries ([`document_query`], [`documents_query`], [`reverse_query`]).
+//! - this file — the [`SqlString`] safety wrapper and the entry queries
+//!   ([`document_query`], [`documents_query`], [`reverse_query`]).
+//! - [`params`](mod@params) — the values bound to them, each declared as the
+//!   type its text names.
 //! - [`builder`] — the [`Builder`] that assembles the nested
 //!   `json_build_object` for a document's field tree.
 //! - [`sql`] — the pure SQL-string fragments (quoting, value expressions,
@@ -23,8 +25,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use kernel::{ColumnName, DatabaseSchema, GenericValue, IndexSchema, TableName, Transform};
 use source::{Result, SourceError};
-use sqlx::Postgres;
-use sqlx::postgres::PgArguments;
+use tokio_postgres::types::Type;
 
 use builder::Builder;
 use sql::{qcol, qident, qtable};
@@ -32,14 +33,15 @@ use sql::{qcol, qident, qtable};
 pub(super) use sql::UNDECODABLE;
 
 mod builder;
+mod params;
 mod sql;
+
+pub(super) use params::{binds, param, params};
 
 #[cfg(test)]
 mod proptests;
 #[cfg(test)]
 mod tests;
-
-type PgQuery<'q> = sqlx::query::Query<'q, Postgres, PgArguments>;
 
 const ROOT: &str = "root";
 
@@ -209,15 +211,12 @@ pub(super) enum Bytes {
     Array,
 }
 
-/// SQL assembled by this module's query builder, ready to hand to
-/// [`sqlx::query`](fn@sqlx::query).
+/// SQL assembled by this module's query builder, ready to hand to the pool as
+/// [`as_str`](Self::as_str).
 ///
-/// Since sqlx 0.9, [`sqlx::query`](fn@sqlx::query) only accepts strings that implement
-/// [`SqlSafeStr`](sqlx::SqlSafeStr) — natively just `&'static str` — to stop
-/// dynamic data being interpolated into SQL. Everything we build here is
-/// dynamic, so wrapping it in this type is the single audit point: a value of
-/// `SqlString` asserts that the SQL was assembled the safe way — identifiers
-/// come from `nutype`-validated schema types (so quoting them is
+/// Everything built here is dynamic, so this type is the single audit point:
+/// a value of `SqlString` asserts that the SQL was assembled the safe way —
+/// identifiers come from `nutype`-validated schema types (so quoting them is
 /// injection-safe) and every data value is a bound `$n` parameter, never
 /// formatted into the string. Construct it only from query-builder output.
 #[derive(Debug, Clone)]
@@ -228,16 +227,8 @@ impl SqlString {
         Self(sql)
     }
 
-    #[cfg(test)]
     pub(super) fn as_str(&self) -> &str {
         &self.0
-    }
-}
-
-impl sqlx::SqlSafeStr for SqlString {
-    fn into_sql_str(self) -> sqlx::SqlStr {
-        // Safe by construction — see the type's documentation.
-        sqlx::AssertSqlSafe(self.0).into_sql_str()
     }
 }
 
@@ -364,118 +355,6 @@ pub(super) fn last_key_query(schema: &IndexSchema, key: WalkKey<'_>) -> SqlStrin
         "SELECT {select} FROM {table} ORDER BY {column} USING {} LIMIT 1",
         key.operators.greater
     ))
-}
-
-/// Bind a scalar parameter onto a query, in `params` order.
-pub(super) fn bind_param<'q>(query: PgQuery<'q>, value: &GenericValue) -> Result<PgQuery<'q>> {
-    Ok(match value {
-        GenericValue::Bool(b) => query.bind(*b),
-        GenericValue::SmallInt(i) => query.bind(*i),
-        GenericValue::Int(i) => query.bind(*i),
-        GenericValue::BigInt(i) => query.bind(*i),
-        GenericValue::Float(f) => query.bind(*f),
-        GenericValue::Double(f) => query.bind(*f),
-        GenericValue::Decimal(d) => query.bind(*d),
-        GenericValue::BigDecimal(d) => query.bind(d.as_str().to_owned()),
-        GenericValue::String(s) => query.bind(s.clone()),
-        GenericValue::Uuid(u) => query.bind(*u),
-        GenericValue::Date(d) => query.bind(*d),
-        GenericValue::Time(t) => query.bind(*t),
-        GenericValue::Timestamp(ts) => query.bind(*ts),
-        GenericValue::TimestampTz(ts) => query.bind(*ts),
-        GenericValue::Bytes(bytes) => query.bind(bytes.clone()),
-        GenericValue::Array(items) => bind_array(query, items)?,
-        GenericValue::Null | GenericValue::Map(_) => {
-            return Err(SourceError::Query(
-                "cannot bind null or map as a parameter".into(),
-            ));
-        }
-    })
-}
-
-/// Bind an array of scalars of one kind (a batch's keys, [`key_arrays`]) as
-/// the array of the type [`sql::bound_type`] names for them.
-fn bind_array<'q>(query: PgQuery<'q>, items: &[GenericValue]) -> Result<PgQuery<'q>> {
-    fn all<T>(items: &[GenericValue], take: impl Fn(&GenericValue) -> Option<T>) -> Result<Vec<T>> {
-        items
-            .iter()
-            .map(|item| {
-                take(item).ok_or_else(|| {
-                    SourceError::Query("internal: an array parameter mixes kinds".into())
-                })
-            })
-            .collect()
-    }
-    use GenericValue as V;
-    Ok(match items.first() {
-        None => {
-            return Err(SourceError::Query(
-                "internal: an empty array parameter".into(),
-            ));
-        }
-        Some(V::Bool(_)) => query.bind(all(items, |v| match v {
-            V::Bool(b) => Some(*b),
-            _ => None,
-        })?),
-        Some(V::SmallInt(_)) => query.bind(all(items, |v| match v {
-            V::SmallInt(i) => Some(*i),
-            _ => None,
-        })?),
-        Some(V::Int(_)) => query.bind(all(items, |v| match v {
-            V::Int(i) => Some(*i),
-            _ => None,
-        })?),
-        Some(V::BigInt(_)) => query.bind(all(items, |v| match v {
-            V::BigInt(i) => Some(*i),
-            _ => None,
-        })?),
-        Some(V::Float(_)) => query.bind(all(items, |v| match v {
-            V::Float(f) => Some(*f),
-            _ => None,
-        })?),
-        Some(V::Double(_)) => query.bind(all(items, |v| match v {
-            V::Double(f) => Some(*f),
-            _ => None,
-        })?),
-        Some(V::Decimal(_)) => query.bind(all(items, |v| match v {
-            V::Decimal(d) => Some(*d),
-            _ => None,
-        })?),
-        Some(V::String(_) | V::BigDecimal(_)) => query.bind(all(items, |v| match v {
-            V::String(s) => Some(s.clone()),
-            V::BigDecimal(d) => Some(d.as_str().to_owned()),
-            _ => None,
-        })?),
-        Some(V::Uuid(_)) => query.bind(all(items, |v| match v {
-            V::Uuid(u) => Some(*u),
-            _ => None,
-        })?),
-        Some(V::Date(_)) => query.bind(all(items, |v| match v {
-            V::Date(d) => Some(*d),
-            _ => None,
-        })?),
-        Some(V::Time(_)) => query.bind(all(items, |v| match v {
-            V::Time(t) => Some(*t),
-            _ => None,
-        })?),
-        Some(V::Timestamp(_)) => query.bind(all(items, |v| match v {
-            V::Timestamp(t) => Some(*t),
-            _ => None,
-        })?),
-        Some(V::TimestampTz(_)) => query.bind(all(items, |v| match v {
-            V::TimestampTz(t) => Some(*t),
-            _ => None,
-        })?),
-        Some(V::Bytes(_)) => query.bind(all(items, |v| match v {
-            V::Bytes(b) => Some(b.clone()),
-            _ => None,
-        })?),
-        Some(V::Null | V::Array(_) | V::Map(_)) => {
-            return Err(SourceError::Query(
-                "cannot bind null, array, or map in an array parameter".into(),
-            ));
-        }
-    })
 }
 
 /// A query that applies `transforms` to a `NULL` of `sql_type` (a column's
@@ -741,7 +620,7 @@ fn key_constructor(
     column: &ColumnName,
     with_positions: bool,
 ) -> Result<KeyList> {
-    let mut kinds: Vec<(&'static str, Vec<(GenericValue, i64)>)> = Vec::new();
+    let mut kinds: Vec<(Type, Vec<(GenericValue, i64)>)> = Vec::new();
     for (at, key) in keys.iter().enumerate() {
         let bound = sql::bound_type(key)
             .ok_or_else(|| SourceError::Query("cannot bind null, array, or map as a key".into()))?;
@@ -752,7 +631,7 @@ fn key_constructor(
             None => kinds.push((bound, vec![(key.clone(), position)])),
         }
     }
-    kinds.sort_by_key(|(kind, _)| *kind);
+    kinds.sort_by(|(a, _), (b, _)| a.name().cmp(b.name()));
     let mut placeholders = Vec::new();
     let mut positions = Vec::new();
     for (_, group) in kinds {
@@ -800,7 +679,7 @@ fn key_arrays(
     column: &ColumnName,
     with_positions: bool,
 ) -> Result<KeyList> {
-    let mut kinds: Vec<(&'static str, Vec<GenericValue>, Vec<i64>)> = Vec::new();
+    let mut kinds: Vec<(Type, Vec<GenericValue>, Vec<i64>)> = Vec::new();
     for (at, key) in keys.iter().enumerate() {
         let bound = sql::bound_type(key)
             .ok_or_else(|| SourceError::Query("cannot bind null, array, or map as a key".into()))?;
@@ -814,7 +693,7 @@ fn key_arrays(
             None => kinds.push((bound, vec![key.clone()], vec![position])),
         }
     }
-    kinds.sort_by_key(|(kind, _, _)| *kind);
+    kinds.sort_by(|(a, _, _), (b, _, _)| a.name().cmp(b.name()));
     if let [(bound, values, _)] = kinds.as_mut_slice() {
         let array = builder.key_array(std::mem::take(values), bound, table, column)?;
         return Ok(KeyList {
@@ -825,7 +704,7 @@ fn key_arrays(
     let mut arrays = Vec::with_capacity(kinds.len());
     let mut unnests = Vec::with_capacity(kinds.len());
     for (bound, values, positions) in kinds {
-        let array = builder.key_array(values, bound, table, column)?;
+        let array = builder.key_array(values, &bound, table, column)?;
         if with_positions {
             let positions = builder.positions(positions);
             unnests.push(format!("SELECT * FROM unnest({array}, {positions})"));
@@ -857,7 +736,7 @@ pub(super) fn root_keys_query(
     for (n, link) in links.iter().enumerate() {
         let bound = sql::bound_type(link)
             .ok_or_else(|| SourceError::Query("cannot bind null, array, or map as a key".into()))?;
-        placeholders.push(format!("${}::{bound}::{sql_type}", n + 1));
+        placeholders.push(format!("${}::{}::{sql_type}", n + 1, bound.name()));
     }
     let column = qident(pk.as_ref());
     let sql = format!(

@@ -35,7 +35,6 @@ tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time
 # component that legitimately spans both halves of the pipeline.
 source-postgres.workspace = true
 sink-opensearch.workspace = true
-sqlx.workspace = true
 rust_decimal.workspace = true
 testcontainers-modules = { workspace = true, features = ["postgres", "http_wait"] }
 test-postgres.workspace = true

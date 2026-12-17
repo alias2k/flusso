@@ -46,13 +46,13 @@ use source::cdc::ChangeCapture;
 use source::document::{DocumentBuilder, DocumentId};
 use source::{DiagnosticKind, RowKey, SourceSpec};
 use source_postgres::{PgDocumentBuilder, ReplicationConfig, WalChangeCapture};
-use sqlx::postgres::PgPoolOptions;
 use stream::Stream;
 use stream_channel::ChannelStream;
 use tokio::task::JoinSet;
 
 mod common;
 use common::{column, field, index_name, start_postgres, table};
+use test_postgres::sql::{self, Pool, PoolOptions};
 
 /// How many concurrent reads the reader runs: more than one connection's
 /// worth, so the builder's pool opens several.
@@ -62,7 +62,7 @@ const READERS: usize = 6;
 #[ignore = "requires docker"]
 async fn every_change_lands_across_column_type_changes_without_a_restart() {
     let (_postgres, url, port) = start().await;
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE TABLE teams (id int PRIMARY KEY, name text)",
         "CREATE TABLE users (id int PRIMARY KEY, team_id int, name text)",
@@ -247,7 +247,7 @@ async fn every_change_lands_across_column_type_changes_without_a_restart() {
 #[ignore = "requires docker"]
 async fn a_link_changed_to_a_type_its_key_cannot_equal_fails_until_changed_back() {
     let (_postgres, url, port) = start().await;
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE TABLE users (id int PRIMARY KEY, name text)",
         "CREATE TABLE posts (id int PRIMARY KEY, user_id int, title text)",
@@ -338,7 +338,7 @@ async fn a_link_changed_to_a_type_its_key_cannot_equal_fails_until_changed_back(
 #[ignore = "requires docker"]
 async fn a_resized_key_column_keeps_every_document() {
     let (_postgres, url, port) = start().await;
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE TABLE vkeys (id varchar(5) PRIMARY KEY, name text)",
         "CREATE TABLE nkeys (id numeric(10, 2) PRIMARY KEY, name text)",
@@ -424,7 +424,7 @@ async fn a_resized_key_column_keeps_every_document() {
 #[ignore = "requires docker"]
 async fn a_numeric_key_read_before_its_scale_changed_keeps_its_document() {
     let (_postgres, url, port) = start().await;
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE TABLE nums (id numeric PRIMARY KEY, name text)",
         "CREATE PUBLICATION flusso FOR ALL TABLES",
@@ -481,7 +481,7 @@ async fn a_numeric_key_read_before_its_scale_changed_keeps_its_document() {
 #[ignore = "requires docker"]
 async fn a_key_changing_between_integer_and_numeric_keeps_every_document() {
     let (_postgres, url, port) = start().await;
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE TABLE kinds (id int PRIMARY KEY, name text)",
         "CREATE PUBLICATION flusso FOR ALL TABLES",
@@ -520,7 +520,7 @@ async fn a_key_changing_between_integer_and_numeric_keeps_every_document() {
 #[ignore = "requires docker"]
 async fn a_key_changing_between_timestamp_and_timestamptz_keeps_every_document() {
     let (_postgres, url, port) = start().await;
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE TABLE stamps (id timestamp PRIMARY KEY, name text)",
         "CREATE PUBLICATION flusso FOR ALL TABLES",
@@ -564,7 +564,7 @@ async fn a_key_changing_between_timestamp_and_timestamptz_keeps_every_document()
 #[ignore = "requires docker"]
 async fn a_key_of_a_domain_over_a_type_the_role_may_not_use_still_indexes() {
     let (_postgres, url, port) = start().await;
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE SCHEMA ext",
         "CREATE EXTENSION citext SCHEMA ext",
@@ -629,7 +629,7 @@ async fn a_key_of_a_domain_over_a_type_the_role_may_not_use_still_indexes() {
 #[ignore = "requires docker"]
 async fn a_role_that_may_not_probe_schema_privileges_still_indexes() {
     let (_postgres, url, port) = start().await;
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "REVOKE EXECUTE ON FUNCTION has_schema_privilege(oid, text) FROM PUBLIC",
         "CREATE TABLE plain (id varchar(10) PRIMARY KEY, name text)",
@@ -662,7 +662,7 @@ async fn a_role_that_may_not_probe_schema_privileges_still_indexes() {
 #[ignore = "requires docker"]
 async fn a_text_key_becoming_timestamptz_keeps_every_document() {
     let (_postgres, url, port) = start().await;
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE TABLE moments (id text PRIMARY KEY, name text)",
         "CREATE PUBLICATION flusso FOR ALL TABLES",
@@ -695,7 +695,7 @@ async fn a_text_key_becoming_timestamptz_keeps_every_document() {
 #[ignore = "requires docker"]
 async fn a_key_and_its_link_becoming_name_keep_resolving() {
     let (_postgres, url, port) = start().await;
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE TABLE owners (id text PRIMARY KEY, name text)",
         "CREATE TABLE pets (id int PRIMARY KEY, owner_id text, name text)",
@@ -1168,18 +1168,15 @@ async fn start() -> (test_postgres::Container, String, u16) {
     (container, url, port)
 }
 
-async fn create_slot(pool: &sqlx::PgPool) {
-    sqlx::query("SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')")
+async fn create_slot(pool: &Pool) {
+    sql::query("SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')")
         .execute(pool)
         .await
         .unwrap();
 }
 
-async fn execute(pool: &sqlx::PgPool, sql: &str) {
-    sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()))
-        .execute(pool)
-        .await
-        .unwrap();
+async fn execute(pool: &Pool, sql: &str) {
+    sql::raw_sql(sql.to_owned()).execute(pool).await.unwrap();
 }
 
 fn replication(port: u16) -> ReplicationConfig {

@@ -25,8 +25,7 @@ use kernel::{DatabaseSchema, TableName};
 use source::QualifiedTable;
 use source::cdc::{ChangeCapture, Landed};
 use source_postgres::{ReplicationConfig, WalChangeCapture};
-use sqlx::Row;
-use sqlx::postgres::PgPoolOptions;
+use test_postgres::sql::{self, PoolOptions};
 use testcontainers_modules::testcontainers::ImageExt;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 
@@ -53,12 +52,12 @@ async fn slot_advances_while_watched_tables_are_idle() {
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
 
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE TABLE users (id int PRIMARY KEY, email text)",
         "CREATE TABLE noise (id serial PRIMARY KEY, payload text)",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
 
     let replication = ReplicationConfig::new(
@@ -98,12 +97,12 @@ async fn slot_advances_while_watched_tables_are_idle() {
 
     // WAL from the unwatched table only, then the position it must clear.
     for _ in 0..50 {
-        sqlx::query("INSERT INTO noise (payload) VALUES (repeat('x', 1000))")
+        sql::query("INSERT INTO noise (payload) VALUES (repeat('x', 1000))")
             .execute(&pool)
             .await
             .unwrap();
     }
-    let target: String = sqlx::query("SELECT pg_current_wal_lsn()::text AS lsn")
+    let target: String = sql::query("SELECT pg_current_wal_lsn()::text AS lsn")
         .fetch_one(&pool)
         .await
         .unwrap()
@@ -112,7 +111,7 @@ async fn slot_advances_while_watched_tables_are_idle() {
 
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        let diff: i64 = sqlx::query(
+        let diff: i64 = sql::query(
             "SELECT pg_wal_lsn_diff(confirmed_flush_lsn, $1::pg_lsn)::bigint AS diff \
              FROM pg_replication_slots WHERE slot_name = 'flusso'",
         )

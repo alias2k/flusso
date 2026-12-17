@@ -34,8 +34,7 @@ use sink_opensearch::OpensearchSink;
 use source::document::{Document, DocumentId};
 use source::{DiagnosticKind, RowKey, SourceSpec, validate_indexes};
 use source_postgres::PgDocumentBuilder;
-use sqlx::AssertSqlSafe;
-use sqlx::postgres::PgPoolOptions;
+use test_postgres::sql::{self, PoolOptions};
 use testcontainers_modules::testcontainers::core::wait::HttpWaitStrategy;
 use testcontainers_modules::testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
@@ -201,9 +200,9 @@ async fn a_time_column_under_a_date_field_is_reported_only_where_no_document_ind
         "postgres://postgres:postgres@127.0.0.1:{}/postgres",
         pg.get_host_port_ipv4(5432).await.unwrap()
     );
-    let pool = PgPoolOptions::new().connect(&pg_url).await.unwrap();
+    let pool = PoolOptions::new().connect(&pg_url).await.unwrap();
     for statement in SETUP.split(';').map(str::trim).filter(|s| !s.is_empty()) {
-        sqlx::query(AssertSqlSafe(statement.to_owned()))
+        sql::query(statement.to_owned())
             .execute(&pool)
             .await
             .unwrap();

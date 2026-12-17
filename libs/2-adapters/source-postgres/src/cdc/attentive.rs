@@ -19,7 +19,9 @@
 //!                                                └── still there: ask again
 //! ```
 //!
-//! The same timeout frees the slot for the next connection.
+//! The same timeout frees the slot for the next connection. A server that
+//! refuses the question out loud (no connection slot free, a pooler with none
+//! left) says nothing about the stream: it is asked again.
 
 use std::future::Future;
 use std::io;
@@ -30,8 +32,8 @@ use pgwire_replication::{Lsn, PgWireError, ReplicationEvent};
 use tokio::time::{Instant, sleep_until};
 
 use super::stream::Replication;
-use crate::source_health::Purpose;
-use crate::sql_pool::SqlPool;
+use crate::source_health::{ANSWER_WITHIN, Purpose};
+use crate::sql::{self, SqlError, Type};
 
 /// How long a connection stays quiet before it is suspected: the server's
 /// `wal_sender_timeout` for the session, so two of its pings. Half of
@@ -42,47 +44,89 @@ pub(super) const SILENT_AFTER: Duration = Duration::from_secs(30);
 /// The pause before a walsender found at work is asked about again.
 const ASK_AGAIN: Duration = Duration::from_secs(5);
 
+/// How long the question waits for a connection of the admin pool. Past it
+/// the pool answers with the server's last refusal, or that it is full, both
+/// refusals, before [`ANSWER_WITHIN`] would call the server silent.
+pub(super) const QUESTION_LEND: Duration = Duration::from_secs(7);
+
+// The lend's last refusal must come back with room left for the question's
+// round trip.
+const _: () = assert!(QUESTION_LEND.as_secs() + 2 <= ANSWER_WITHIN.as_secs());
+
+/// How often the warning that the server refused the question repeats.
+const REFUSAL_WARNING_REPEAT: Duration = Duration::from_secs(60);
+
 /// The session setting that makes the server ping every half of
 /// [`SILENT_AFTER`], whatever the server or role sets.
 pub(super) fn ping_setting() -> String {
     format!("SET wal_sender_timeout = '{}s'", SILENT_AFTER.as_secs())
 }
 
+/// What a walsender check found.
+#[derive(Debug)]
+pub(super) enum Asked {
+    /// The slot is active under the stream's pid.
+    Serves,
+    /// It is not: the walsender is gone.
+    Gone,
+    /// The server refused to answer, so nothing is known about the stream.
+    Refused(String),
+}
+
 /// The server's end of a replication connection. A seam so tests can stand in
 /// for the server.
 pub(super) trait Walsender: Clone + Send + Sync + 'static {
-    /// Whether it still serves the connection; an error when the server can't
-    /// be asked.
-    fn serves(self) -> impl Future<Output = sqlx::Result<bool>> + Send;
+    /// What the server says of the walsender.
+    ///
+    /// # Errors
+    ///
+    /// The question failed without the server refusing it: no answer, no
+    /// route.
+    fn serves(self) -> impl Future<Output = Result<Asked, SqlError>> + Send;
 }
 
 /// The walsender `pid`, streaming `slot`.
 #[derive(Debug, Clone)]
 pub(super) struct SlotWalsender {
-    pub(super) pool: SqlPool,
-    pub(super) slot: String,
-    pub(super) pid: i32,
+    /// The admin pool, its lends bounded by [`QUESTION_LEND`].
+    pool: sql::Pool,
+    slot: String,
+    pid: i32,
 }
 
-impl Walsender for SlotWalsender {
-    async fn serves(self) -> sqlx::Result<bool> {
-        let asked = self.pool.run(
-            Purpose::Other("checking the replication connection"),
-            |pool| {
-                sqlx::query_scalar(
-                    "SELECT EXISTS (SELECT FROM pg_replication_slots \
-                         WHERE slot_name = $1 AND active_pid = $2)",
-                )
-                .bind(&self.slot)
-                .bind(self.pid)
-                .fetch_one(pool)
-            },
-        );
-        self.pool.health().answer_soon(asked).await
+impl SlotWalsender {
+    /// The walsender `pid`, asked about on `admin`'s connections, each lend
+    /// bounded by [`QUESTION_LEND`].
+    pub(super) fn new(admin: &sql::Pool, slot: String, pid: i32) -> Self {
+        Self {
+            pool: admin.lending_within(QUESTION_LEND),
+            slot,
+            pid,
+        }
     }
 }
 
-type Question = Pin<Box<dyn Future<Output = sqlx::Result<bool>> + Send>>;
+impl Walsender for SlotWalsender {
+    async fn serves(self) -> Result<Asked, SqlError> {
+        let binds = [(&self.slot as _, Type::TEXT), (&self.pid as _, Type::INT4)];
+        let asked = self.pool.query_one(
+            Purpose::Other("checking the replication connection"),
+            "SELECT EXISTS (SELECT FROM pg_replication_slots \
+             WHERE slot_name = $1 AND active_pid = $2)",
+            &binds,
+        );
+        match self.pool.health().answer_soon(asked).await {
+            Ok(row) if sql::get::<bool>(&row, 0)? => Ok(Asked::Serves),
+            Ok(_) => Ok(Asked::Gone),
+            Err(error @ (SqlError::Server(_) | SqlError::PoolTimedOut { .. })) => {
+                Ok(Asked::Refused(error.to_string()))
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+type Question = Pin<Box<dyn Future<Output = Result<Asked, SqlError>> + Send>>;
 
 /// A replication connection whose [`recv`](Replication::recv) fails once the
 /// server has been silent for [`SILENT_AFTER`] and its walsender is gone.
@@ -93,6 +137,8 @@ pub(super) struct Attentive<C, W> {
     /// The question in flight, kept across dropped `recv`s: the stream loop
     /// drops one many times a second while it holds a transaction.
     asked: Option<Question>,
+    /// When the warning that the server refused the question was last given.
+    refusal_warned: Option<Instant>,
 }
 
 impl<C, W> Attentive<C, W> {
@@ -103,12 +149,13 @@ impl<C, W> Attentive<C, W> {
             walsender,
             suspect_at: Instant::now() + SILENT_AFTER,
             asked: None,
+            refusal_warned: None,
         }
     }
 }
 
 /// The answer to `question`; never while there is none.
-async fn answer(question: &mut Option<Question>) -> sqlx::Result<bool> {
+async fn answer(question: &mut Option<Question>) -> Result<Asked, SqlError> {
     match question {
         Some(question) => question.await,
         None => std::future::pending().await,
@@ -131,8 +178,12 @@ impl<C: Replication, W: Walsender> Replication for Attentive<C, W> {
                 serves = answer(&mut self.asked) => {
                     self.asked = None;
                     match serves {
-                        Ok(true) => self.suspect_at = Instant::now() + ASK_AGAIN,
-                        Ok(false) => return Err(silent("its walsender is gone")),
+                        Ok(Asked::Serves) => self.suspect_at = Instant::now() + ASK_AGAIN,
+                        Ok(Asked::Refused(why)) => {
+                            self.warn_refused(&why);
+                            self.suspect_at = Instant::now() + ASK_AGAIN;
+                        }
+                        Ok(Asked::Gone) => return Err(silent("its walsender is gone")),
                         Err(error) => return Err(silent(&format!("asking about it failed: {error}"))),
                     }
                 }
@@ -149,6 +200,24 @@ impl<C: Replication, W: Walsender> Replication for Attentive<C, W> {
 
     fn close(&mut self, report: Option<Lsn>) -> impl Future<Output = bool> + Send {
         self.client.close(report)
+    }
+}
+
+impl<C, W> Attentive<C, W> {
+    /// Warn that the server refused the question, at most once a minute.
+    fn warn_refused(&mut self, why: &str) {
+        let now = Instant::now();
+        if self
+            .refusal_warned
+            .is_some_and(|at| now < at + REFUSAL_WARNING_REPEAT)
+        {
+            return;
+        }
+        self.refusal_warned = Some(now);
+        tracing::warn!(
+            reason = why,
+            "could not ask the source whether the replication stream is alive; asking again",
+        );
     }
 }
 
@@ -200,9 +269,13 @@ mod tests {
     const ANSWERS_IN: Duration = Duration::from_secs(1);
 
     impl Walsender for Leaves {
-        async fn serves(self) -> sqlx::Result<bool> {
+        async fn serves(self) -> Result<Asked, SqlError> {
             tokio::time::sleep(ANSWERS_IN).await;
-            Ok(Instant::now() < self.gone_at)
+            Ok(if Instant::now() < self.gone_at {
+                Asked::Serves
+            } else {
+                Asked::Gone
+            })
         }
     }
 
@@ -210,8 +283,28 @@ mod tests {
     struct Unreachable;
 
     impl Walsender for Unreachable {
-        async fn serves(self) -> sqlx::Result<bool> {
-            Err(sqlx::Error::PoolTimedOut)
+        async fn serves(self) -> Result<Asked, SqlError> {
+            Err(SqlError::NoAnswer {
+                within: Duration::from_secs(10),
+            })
+        }
+    }
+
+    /// A server that refuses the question until `answers_at`, then says the
+    /// walsender is gone.
+    #[derive(Clone, Copy)]
+    struct TurnsAway {
+        answers_at: Instant,
+    }
+
+    impl Walsender for TurnsAway {
+        async fn serves(self) -> Result<Asked, SqlError> {
+            tokio::time::sleep(ANSWERS_IN).await;
+            Ok(if Instant::now() < self.answers_at {
+                Asked::Refused("sorry, too many clients already".to_owned())
+            } else {
+                Asked::Gone
+            })
         }
     }
 
@@ -287,6 +380,27 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_refused_question_is_asked_again_not_silent() {
+        let started = Instant::now();
+        let answers_at = started + SILENT_AFTER + seconds(20);
+        let mut connection = Attentive::new(
+            Pinging {
+                pings: VecDeque::new(),
+            },
+            TurnsAway { answers_at },
+        );
+
+        let error = connection.recv().await.unwrap_err();
+
+        assert!(error.to_string().contains("walsender is gone"), "{error}");
+        assert!(
+            started.elapsed() > SILENT_AFTER + seconds(20),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_wait_dropped_and_taken_up_again_keeps_its_deadline_and_its_question() {
         let started = Instant::now();
         let mut connection = pinging(&[], 0);
@@ -315,5 +429,85 @@ mod tests {
     #[test]
     fn the_server_is_asked_to_ping_twice_within_the_silence() {
         assert_eq!(ping_setting(), "SET wal_sender_timeout = '30s'");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_admin_pool_with_no_connection_free_is_a_refusal_not_silence() {
+        use tokio::net::TcpListener;
+
+        use crate::source_health::SourceHealth;
+        use crate::sql::{Pool, PoolOptions, Session};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut unanswered = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                unanswered.push(socket);
+            }
+        });
+        let admin = Pool::connect_lazy(
+            &format!("postgres://u@127.0.0.1:{port}/d?sslmode=disable"),
+            PoolOptions::new(1, Session::Plain),
+            SourceHealth::default(),
+        )
+        .unwrap();
+        let busy = admin.clone();
+        let holder = tokio::spawn(async move {
+            busy.query_one(Purpose::Other("a test"), "SELECT 1", &[])
+                .await
+                .map(drop)
+        });
+        tokio::time::sleep(seconds(1)).await;
+        let walsender = SlotWalsender::new(&admin, "flusso".to_owned(), 1);
+
+        let started = Instant::now();
+        let asked = walsender.serves().await;
+
+        assert!(matches!(asked, Ok(Asked::Refused(_))), "{asked:?}");
+        assert_eq!(started.elapsed(), QUESTION_LEND);
+        holder.abort();
+    }
+
+    mod live {
+        use testcontainers_modules::testcontainers::runners::AsyncRunner;
+
+        use crate::sql::{Pool, PoolOptions, Session};
+
+        use super::*;
+
+        // Regression: #614.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[ignore = "requires docker"]
+        async fn a_refused_connection_is_a_refusal_not_silence() {
+            let container = test_postgres::image().start().await.unwrap();
+            let port = container.get_host_port_ipv4(5432).await.unwrap();
+            let admin =
+                format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres?sslmode=disable");
+            let setup = Pool::unwatched(&admin, PoolOptions::new(1, Session::Plain)).unwrap();
+            setup
+                .batch_execute(
+                    Purpose::Other("a test"),
+                    "CREATE ROLE flusso_limited LOGIN PASSWORD 'limited' CONNECTION LIMIT 0",
+                )
+                .await
+                .unwrap();
+            let limited = format!(
+                "postgres://flusso_limited:limited@127.0.0.1:{port}/postgres?sslmode=disable"
+            );
+            let admin = Pool::unwatched(&limited, PoolOptions::new(2, Session::Plain)).unwrap();
+            let walsender = SlotWalsender::new(&admin, "flusso".to_owned(), 1);
+
+            let started = Instant::now();
+            let asked = walsender.serves().await;
+
+            assert!(started.elapsed() < ANSWER_WITHIN, "{:?}", started.elapsed());
+            match asked {
+                Ok(Asked::Refused(why)) => {
+                    assert!(why.contains("too many connections"), "{why}");
+                }
+                other => panic!("expected a refusal, got {other:?}"),
+            }
+        }
     }
 }

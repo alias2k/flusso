@@ -73,7 +73,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use crate::source_health::{Purpose, SourceHealth};
-use crate::sql_pool::SqlPool;
+use crate::sql::{self, Pool, PoolOptions, Session, SqlError, Type};
 use async_trait::async_trait;
 use kernel::{
     ColumnName, DatabaseSchema, Filter, IndexMapping, IndexName, IndexSchema, SoftDelete,
@@ -81,7 +81,7 @@ use kernel::{
 };
 use source::document::{BuildFailure, Document, DocumentBuilder, DocumentId, ResolveScope};
 use source::{Catalog, ColumnInfo, Result, RowDiff, RowImage, RowKey, SourceError, SourceSpec};
-use sqlx::Row;
+use tokio_postgres::error::SqlState;
 
 use reads::ReadColumns;
 
@@ -310,18 +310,13 @@ impl Stale {
 /// Whether Postgres refused a prepared statement because its result type
 /// changed under it (`0A000`, "cached plan must not change result type").
 ///
-/// sqlx prepares such a statement again and runs it once more, decoding its
-/// rows with the new types, so this is a second refusal: PgBouncer in
-/// transaction mode keeps the old plan under the statement's text, and the
-/// type may have changed again in between. Only another text gets past the
-/// first.
-fn changed_result_type(error: &sqlx::Error) -> bool {
-    error.as_database_error().is_some_and(|error| {
-        error.code().as_deref() == Some(FEATURE_NOT_SUPPORTED)
-            && error
-                .message()
-                .contains("cached plan must not change result type")
-    })
+/// The connection prepares such a statement again and runs it once more,
+/// reading its rows with the new types, so this is a second refusal:
+/// PgBouncer in transaction mode keeps the old plan under the statement's
+/// text, and the type may have changed again in between. Only another text
+/// gets past the first.
+fn changed_result_type(error: &SqlError) -> bool {
+    error.stale() == Some(sql::Stale::ResultType)
 }
 
 /// One root row's document as [`PgDocumentBuilder::document_by_id`] and
@@ -346,7 +341,7 @@ type ComparisonCache = HashMap<(String, String), std::result::Result<bool, Strin
 /// cache are shared.
 #[derive(Debug, Clone)]
 pub struct PgDocumentBuilder {
-    pool: SqlPool,
+    pool: Pool,
     spec: Arc<SourceSpec>,
     /// The columns each index reads, per part, derived from `spec` once.
     reads: Arc<ReadColumns>,
@@ -397,20 +392,31 @@ struct RootTable {
     partitioned: bool,
 }
 
-/// A builder whose pool never connects, for the `resolve` bench.
-#[cfg(feature = "bench")]
+/// How many connections a builder holds when the caller names no number
+/// (`flusso check`, `flusso script run` and the designer): enough for their
+/// few queries, and a tenth of a server's default `max_connections` of 100.
+const DEFAULT_CONNECTIONS: usize = 10;
+
+/// `max_connections` as a pool size; past `usize` (never, on a 32- or 64-bit
+/// target) the largest one.
+fn connections(max_connections: u32) -> usize {
+    usize::try_from(max_connections).unwrap_or(usize::MAX)
+}
+
+/// A builder whose pool never connects, for the `resolve` bench and the unit
+/// tests.
+#[cfg(any(test, feature = "bench"))]
 pub(crate) fn offline_builder(spec: Arc<SourceSpec>) -> PgDocumentBuilder {
-    let options = sqlx::postgres::PgConnectOptions::new()
-        .host("127.0.0.1")
-        .port(1);
-    let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy_with(options);
-    PgDocumentBuilder::new(pool.into(), spec)
+    PgDocumentBuilder::new(
+        Pool::unconnected(PoolOptions::new(1, Session::Builder)),
+        spec,
+    )
 }
 
 impl PgDocumentBuilder {
-    /// Over a pool whose connections read `bytea` as hex text, as
+    /// Over a pool whose sessions read `bytea` as hex text, as
     /// [`connect`](Self::connect)'s do.
-    pub(crate) fn new(pool: SqlPool, spec: Arc<SourceSpec>) -> Self {
+    pub(crate) fn new(pool: Pool, spec: Arc<SourceSpec>) -> Self {
         Self {
             pool,
             reads: Arc::new(ReadColumns::new(&spec)),
@@ -499,31 +505,45 @@ impl PgDocumentBuilder {
         }
     }
 
+    /// A builder on a pool of at most ten connections to `connection_url`,
+    /// one of them opened now.
+    ///
+    /// # Errors
+    ///
+    /// `SourceError::Setup` for a URL flusso cannot read,
+    /// `SourceError::Connection` when the first connection fails.
     #[tracing::instrument(name = "pg.connect", skip_all, err)]
     pub async fn connect(connection_url: &str, spec: Arc<SourceSpec>) -> Result<Self> {
-        Self::connect_pool(connection_url, spec, sqlx::postgres::PgPoolOptions::new()).await
+        Self::connect_pool(connection_url, spec, DEFAULT_CONNECTIONS).await
     }
 
     /// [`connect`](Self::connect), with at most `max_connections` connections
-    /// in the pool instead of sqlx's default ten.
+    /// in the pool instead of ten.
+    ///
+    /// # Errors
+    ///
+    /// As [`connect`](Self::connect).
     #[tracing::instrument(name = "pg.connect", skip_all, err)]
     pub async fn connect_with_max_connections(
         connection_url: &str,
         spec: Arc<SourceSpec>,
         max_connections: u32,
     ) -> Result<Self> {
-        let options = sqlx::postgres::PgPoolOptions::new().max_connections(max_connections);
-        Self::connect_pool(connection_url, spec, options).await
+        Self::connect_pool(connection_url, spec, connections(max_connections)).await
     }
 
     /// This builder on a pool of its own of `max_connections`, sharing every
     /// cache (column types, keys, plans): the reader resolves changes on one
     /// connection while builds use the others (ADR 0012 stage 8a), and a
     /// `Relation` message still reaches both.
+    ///
+    /// # Errors
+    ///
+    /// As [`connect`](Self::connect).
     #[tracing::instrument(name = "pg.connect", skip_all, err)]
     pub async fn on_own_pool(&self, connection_url: &str, max_connections: u32) -> Result<Self> {
-        let options = sqlx::postgres::PgPoolOptions::new().max_connections(max_connections);
-        let pool = Self::open_pool(connection_url, options, self.health()).await?;
+        let pool =
+            Self::open_pool(connection_url, connections(max_connections), self.health()).await?;
         Ok(Self {
             pool,
             ..self.clone()
@@ -533,31 +553,31 @@ impl PgDocumentBuilder {
     async fn connect_pool(
         connection_url: &str,
         spec: Arc<SourceSpec>,
-        options: sqlx::postgres::PgPoolOptions,
+        max_connections: usize,
     ) -> Result<Self> {
-        // The document query renders the `bytea` it can reach itself (see
-        // `byte_columns`). One nested in a composite, a range or a `json` it
-        // builds is rendered by the session's `bytea_output`, which this sets
-        // on every connection a direct link keeps. A transaction-mode pooler
-        // may not.
-        let pool = Self::open_pool(connection_url, options, SourceHealth::default()).await?;
+        let pool =
+            Self::open_pool(connection_url, max_connections, SourceHealth::default()).await?;
         tracing::info!(indexes = spec.indexes().count(), "connected to Postgres");
         Ok(Self::new(pool, spec))
     }
 
+    /// A pool of [`Session::Builder`] connections: the document query renders
+    /// the `bytea` it can reach itself (see `byte_columns`), and one nested in
+    /// a composite, a range or a `json` it builds is rendered by the session's
+    /// `bytea_output`, which a direct link keeps and a transaction-mode pooler
+    /// may not. JIT is off for the session: flusso's queries are short index
+    /// lookups and key reads, and compiling one costs more than running it.
     async fn open_pool(
         connection_url: &str,
-        options: sqlx::postgres::PgPoolOptions,
+        max_connections: usize,
         health: SourceHealth,
-    ) -> Result<SqlPool> {
-        let options = options.after_connect(|connection, _| {
-            Box::pin(async move {
-                sqlx::Executor::execute(&mut *connection, "SET bytea_output = 'hex'").await?;
-                without_jit(connection).await;
-                Ok(())
-            })
-        });
-        SqlPool::connect(connection_url, options, health).await
+    ) -> Result<Pool> {
+        Pool::connect(
+            connection_url,
+            PoolOptions::new(max_connections, Session::Builder),
+            health,
+        )
+        .await
     }
 
     /// Build the document of the root row whose primary key reads as `id` (typed
@@ -611,9 +631,7 @@ impl PgDocumentBuilder {
         );
         let row = self
             .pool
-            .run(Purpose::Documents(index.clone()), |pool| {
-                sqlx::query(sqlx::AssertSqlSafe(sql)).fetch_optional(pool)
-            })
+            .query_first(Purpose::Documents(index.clone()), &sql, &[])
             .await
             .map_err(query_err)?;
         let Some(row) = row else {
@@ -649,15 +667,14 @@ impl PgDocumentBuilder {
             sql = query::first_row(sql, &tie_break);
         }
 
-        let mut statement = sqlx::query(sql);
-        for param in &params {
-            statement = query::bind_param(statement, param)?;
-        }
+        let params = query::params(&params)?;
         let row = self
             .pool
-            .run(Purpose::Documents(id.index.clone()), |pool| {
-                statement.fetch_optional(pool)
-            })
+            .query_first(
+                Purpose::Documents(id.index.clone()),
+                sql.as_str(),
+                &query::binds(&params),
+            )
             .await
             .map_err(|error| self.failed_query(&id.index, schema, error))?;
 
@@ -746,15 +763,14 @@ impl PgDocumentBuilder {
             query::documents_query(schema, pk_column, &keys, pks, col_types, values, shape)?
         };
 
-        let mut statement = sqlx::query(sql);
-        for param in &params {
-            statement = query::bind_param(statement, param)?;
-        }
+        let params = query::params(&params)?;
         let rows = match self
             .pool
-            .run(Purpose::Documents((*index_name).clone()), |pool| {
-                statement.fetch_all(pool)
-            })
+            .query(
+                Purpose::Documents((*index_name).clone()),
+                sql.as_str(),
+                &query::binds(&params),
+            )
             .await
         {
             Ok(rows) => rows,
@@ -777,7 +793,7 @@ impl PgDocumentBuilder {
         for row in &rows {
             // A built row the join paired with no position (never expected:
             // it was read by the same keys) answers nothing.
-            let position: Option<i64> = row.try_get(query::DOC_POSITION).map_err(query_err)?;
+            let position: Option<i64> = sql::get(row, query::DOC_POSITION).map_err(query_err)?;
             let Some(position) = position else {
                 continue;
             };
@@ -889,7 +905,7 @@ impl PgDocumentBuilder {
         schema: &DatabaseSchema,
         table: &TableName,
     ) -> Result<Vec<ColumnName>> {
-        let names = primary_key_column_names(&self.pool, format!("{schema}.{table}")).await?;
+        let names = primary_key_column_names(&self.pool, &format!("{schema}.{table}")).await?;
         names
             .into_iter()
             .map(|name| {
@@ -972,14 +988,10 @@ impl PgDocumentBuilder {
             return Ok(meta);
         }
         let probe = !self.privilege_probe_refused.load(Ordering::Relaxed);
-        let fetch = |sql: &'static str| {
-            self.pool.run(Purpose::CATALOG, move |pool| {
-                sqlx::query(sql)
-                    .bind(format!("{schema}.{table}"))
-                    .bind(column.as_ref().to_owned())
-                    .fetch_optional(pool)
-            })
-        };
+        let qualified = format!("{schema}.{table}");
+        let column_name = column.as_ref();
+        let binds: [sql::Bind<'_>; 2] = [(&qualified, Type::TEXT), (&column_name, Type::TEXT)];
+        let fetch = |text: &'static str| self.pool.query_first(Purpose::CATALOG, text, &binds);
         let row = match fetch(if probe {
             COLUMN_META_SQL
         } else {
@@ -996,19 +1008,19 @@ impl PgDocumentBuilder {
         .map_err(query_err)?;
         let meta = Arc::new(match row {
             Some(row) => {
-                let sql_type: String = row.try_get("sql_type").map_err(query_err)?;
-                let type_oid: i64 = row.try_get("type_oid").map_err(query_err)?;
-                let base_type: Option<String> = row.try_get("base_type").map_err(query_err)?;
-                let not_null: bool = row.try_get("not_null").map_err(query_err)?;
+                let sql_type: String = sql::get(&row, "sql_type").map_err(query_err)?;
+                let type_oid: i64 = sql::get(&row, "type_oid").map_err(query_err)?;
+                let base_type: Option<String> = sql::get(&row, "base_type").map_err(query_err)?;
+                let not_null: bool = sql::get(&row, "not_null").map_err(query_err)?;
                 ColumnMeta {
                     base_type: base_type.filter(|base| *base != sql_type),
-                    base_name: row.try_get("base_name").map_err(query_err)?,
-                    element_name: row.try_get("element_name").map_err(query_err)?,
-                    deterministic: row.try_get("deterministic").map_err(query_err)?,
+                    base_name: sql::get(&row, "base_name").map_err(query_err)?,
+                    element_name: sql::get(&row, "element_name").map_err(query_err)?,
+                    deterministic: sql::get(&row, "deterministic").map_err(query_err)?,
                     sql_type,
                     type_oid: u32::try_from(type_oid).unwrap_or_default(),
-                    type_mod: row.try_get("type_mod").map_err(query_err)?,
-                    key_type: row.try_get("key_type").map_err(query_err)?,
+                    type_mod: sql::get(&row, "type_mod").map_err(query_err)?,
+                    key_type: sql::get(&row, "key_type").map_err(query_err)?,
                     nullable: !not_null,
                 }
             }
@@ -1033,14 +1045,17 @@ impl PgDocumentBuilder {
     /// Whether `schema.table` names a relation, resolved the way a column
     /// lookup resolves it.
     async fn table_exists(&self, schema: &DatabaseSchema, table: &TableName) -> Result<bool> {
-        self.pool
-            .run(Purpose::CATALOG, |pool| {
-                sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
-                    .bind(format!("{schema}.{table}"))
-                    .fetch_one(pool)
-            })
+        let qualified = format!("{schema}.{table}");
+        let row = self
+            .pool
+            .query_one(
+                Purpose::CATALOG,
+                "SELECT to_regclass($1) IS NOT NULL",
+                &[(&qualified, Type::TEXT)],
+            )
             .await
-            .map_err(query_err)
+            .map_err(query_err)?;
+        sql::get(&row, 0).map_err(query_err)
     }
 
     /// The [`key_type`](Self::key_type) of every column a value filter
@@ -1103,7 +1118,7 @@ impl PgDocumentBuilder {
         &self,
         index: &IndexName,
         schema: &IndexSchema,
-        error: sqlx::Error,
+        error: SqlError,
     ) -> SourceError {
         self.forget_tables_of(schema);
         query_failed(index, error)
@@ -1377,15 +1392,20 @@ impl Catalog for PgDocumentBuilder {
     /// (a foreign table's declared `NOT NULL` is trusted, not enforced, and
     /// reads as not null, so it never asks).
     async fn tracks_nullability(&self, schema: &DatabaseSchema, table: &TableName) -> Result<bool> {
-        let kind: Option<String> = self
+        let qualified = format!("{schema}.{table}");
+        let row = self
             .pool
-            .run(Purpose::CATALOG, |pool| {
-                sqlx::query_scalar("SELECT relkind::text FROM pg_class WHERE oid = to_regclass($1)")
-                    .bind(format!("{schema}.{table}"))
-                    .fetch_optional(pool)
-            })
+            .query_first(
+                Purpose::CATALOG,
+                "SELECT relkind::text FROM pg_class WHERE oid = to_regclass($1)",
+                &[(&qualified, Type::TEXT)],
+            )
             .await
             .map_err(query_err)?;
+        let kind: Option<String> = match row {
+            Some(row) => sql::get(&row, 0).map_err(query_err)?,
+            None => None,
+        };
         Ok(!matches!(kind.as_deref(), Some("v" | "m" | "f")))
     }
 
@@ -1466,57 +1486,50 @@ impl PgDocumentBuilder {
     /// [`SourceError::Unchecked`] with Postgres's message, which validation
     /// reports as a skipped check.
     async fn probe(&self, probe: query::SqlString) -> Result<bool> {
-        match self
+        let error = match self
             .pool
-            .run(Purpose::CATALOG, |pool| sqlx::raw_sql(probe).execute(pool))
+            .batch_execute(Purpose::CATALOG, probe.as_str())
             .await
         {
-            Ok(_) => Ok(true),
-            Err(sqlx::Error::Database(error))
-                if matches!(
-                    error.code().as_deref(),
-                    Some(UNDEFINED_FUNCTION | AMBIGUOUS_FUNCTION)
-                ) =>
-            {
-                Ok(false)
-            }
-            Err(sqlx::Error::Database(error)) => {
-                Err(SourceError::Unchecked(error.message().to_owned()))
-            }
-            Err(error) => Err(query_err(error)),
+            Ok(()) => return Ok(true),
+            Err(error) => error,
+        };
+        let Some(server) = error.server() else {
+            return Err(query_err(error));
+        };
+        if [SqlState::UNDEFINED_FUNCTION, SqlState::AMBIGUOUS_FUNCTION].contains(server.code()) {
+            return Ok(false);
         }
+        Err(SourceError::Unchecked(server.message().to_owned()))
     }
 }
 
-/// SQLSTATE `42883`: no function takes the argument's type.
-const UNDEFINED_FUNCTION: &str = "42883";
-/// SQLSTATE `42725`: several functions could take it.
-const AMBIGUOUS_FUNCTION: &str = "42725";
-/// SQLSTATE `42804`: an expression is of another type than its place takes.
-const DATATYPE_MISMATCH: &str = "42804";
-/// SQLSTATE `42703`: no such column.
-const UNDEFINED_COLUMN: &str = "42703";
-/// SQLSTATE `42P01`: no such table.
-const UNDEFINED_TABLE: &str = "42P01";
 /// The base types whose arithmetic takes a `numeric` operand.
 const NUMBER_TYPES: [&str; 6] = ["int2", "int4", "int8", "numeric", "float4", "float8"];
-/// SQLSTATE `P0001`: a function's `RAISE EXCEPTION`.
-const RAISE_EXCEPTION: &str = "P0001";
-/// SQLSTATE `54000`: a value is past one of Postgres's own limits, such as 1 GB.
-const PROGRAM_LIMIT_EXCEEDED: &str = "54000";
-/// SQLSTATE `23514`: a value breaks its domain's check.
-const CHECK_VIOLATION: &str = "23514";
-/// SQLSTATE `42501`: the role lacks a privilege.
-const INSUFFICIENT_PRIVILEGE: &str = "42501";
-/// `feature_not_supported`, which a cached plan whose result type changed
-/// raises.
-const FEATURE_NOT_SUPPORTED: &str = "0A000";
+
+/// The SQLSTATEs of a schema the database no longer matches: no such
+/// function (`42883`), an expression of another type than its place takes
+/// (`42804`), no such column (`42703`) or table (`42P01`).
+const SCHEMA_MISMATCHES: [SqlState; 4] = [
+    SqlState::UNDEFINED_FUNCTION,
+    SqlState::DATATYPE_MISMATCH,
+    SqlState::UNDEFINED_COLUMN,
+    SqlState::UNDEFINED_TABLE,
+];
+
+/// The SQLSTATEs, outside class 22, of Postgres refusing a value: a
+/// function's `RAISE EXCEPTION` (`P0001`), a value past one of Postgres's own
+/// limits such as 1 GB (`54000`), a value breaking its domain's check
+/// (`23514`).
+const REFUSED_VALUES: [SqlState; 3] = [
+    SqlState::RAISE_EXCEPTION,
+    SqlState::PROGRAM_LIMIT_EXCEEDED,
+    SqlState::CHECK_VIOLATION,
+];
 
 /// Whether Postgres refused `error` for a privilege the role lacks.
-pub(crate) fn refused_for_privilege(error: &sqlx::Error) -> bool {
-    error
-        .as_database_error()
-        .is_some_and(|error| error.code().as_deref() == Some(INSUFFICIENT_PRIVILEGE))
+pub(crate) fn refused_for_privilege(error: &SqlError) -> bool {
+    error.sqlstate() == Some(&SqlState::INSUFFICIENT_PRIVILEGE)
 }
 
 /// The catalog lookup behind the column-type cache, with `$usable` saying
@@ -1772,24 +1785,7 @@ impl DocumentBuilder for PgDocumentBuilder {
     }
 }
 
-/// Turn JIT compilation off for a session the source opened. flusso's
-/// queries are short index lookups and key reads: compiling one costs more
-/// than running it, and a batch over a partitioned root or a wide document can
-/// pass `jit_above_cost`. `jit` is user-settable, so this is expected to hold;
-/// where it is refused (a server without the parameter), the session keeps the
-/// server's setting and the refusal is a warning, never a failed connection.
-/// Behind a transaction-mode pooler the setting may not stay with the session,
-/// so the manual recommends `ALTER ROLE … SET jit = off` there.
-pub(crate) async fn without_jit(connection: &mut sqlx::PgConnection) {
-    if let Err(error) = sqlx::Executor::execute(&mut *connection, "SET jit = off").await {
-        tracing::warn!(
-            error = %error,
-            "could not turn JIT compilation off for this session; it keeps the server's setting"
-        );
-    }
-}
-
-pub(super) fn query_err(error: sqlx::Error) -> SourceError {
+pub(super) fn query_err(error: SqlError) -> SourceError {
     SourceError::Query(error.to_string())
 }
 
@@ -1801,19 +1797,13 @@ pub(super) fn query_err(error: sqlx::Error) -> SourceError {
 /// - Postgres refused a value it read. The error doesn't say whose: Postgres
 ///   may run a raw filter or a view on rows no document reads, so no document
 ///   is blamed and `on_error` isn't asked.
-pub(super) fn query_failed(index: &IndexName, error: sqlx::Error) -> SourceError {
-    let code = error
-        .as_database_error()
-        .and_then(|error| error.code())
-        .unwrap_or_default();
-    match code.as_ref() {
-        UNDEFINED_FUNCTION | DATATYPE_MISMATCH | UNDEFINED_COLUMN | UNDEFINED_TABLE => {
-            SourceError::Query(format!(
-                "{error}: the database no longer matches index `{index}`; `flusso check` names \
-                 the field"
-            ))
-        }
-        code if refuses_a_value(code) => SourceError::Query(format!(
+pub(super) fn query_failed(index: &IndexName, error: SqlError) -> SourceError {
+    match error.sqlstate() {
+        Some(code) if SCHEMA_MISMATCHES.contains(code) => SourceError::Query(format!(
+            "{error}: the database no longer matches index `{index}`; `flusso check` names \
+             the field"
+        )),
+        Some(code) if refuses_a_value(code) => SourceError::Query(format!(
             "{error}: Postgres refused a value while reading index `{index}`. The index waits \
              and tries again whatever its `on_error` says, since Postgres doesn't say which \
              document it is. Usual causes: a raw filter, a view or a function that fails on \
@@ -1828,12 +1818,8 @@ pub(super) fn query_failed(index: &IndexName, error: sqlx::Error) -> SourceError
 /// raises, or a domain's check.
 ///
 /// <https://www.postgresql.org/docs/current/errcodes-appendix.html>
-fn refuses_a_value(code: &str) -> bool {
-    code.starts_with("22")
-        || matches!(
-            code,
-            RAISE_EXCEPTION | PROGRAM_LIMIT_EXCEEDED | CHECK_VIOLATION
-        )
+fn refuses_a_value(code: &SqlState) -> bool {
+    code.code().starts_with("22") || REFUSED_VALUES.contains(code)
 }
 
 /// Primary-key column names of a table, in index order. `$1` binds the
@@ -1843,36 +1829,43 @@ pub(crate) const PRIMARY_KEY_SQL: &str = "SELECT a.attname AS name \
      JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) \
      WHERE i.indrelid = $1::regclass AND i.indisprimary";
 
+/// Whether a table is partitioned. `$1` binds the qualified `schema.table`
+/// (cast to `regclass`).
+pub(crate) const IS_PARTITIONED_SQL: &str =
+    "SELECT relkind = 'p' FROM pg_class WHERE oid = $1::regclass";
+
 /// Fetch the raw primary-key column-name strings for the table `qualified`
-/// names (e.g. `"public"."users"` or `public.users`). Callers apply their own
-/// policy for an invalid name, a missing key, or a composite key.
-pub(crate) async fn primary_key_column_names(
-    pool: &SqlPool,
-    qualified: String,
-) -> Result<Vec<String>> {
+/// names: `schema.table` as the builder holds it, or `"schema"."table"` as
+/// the replication stream quotes it, both read by `::regclass`. Callers apply
+/// their own policy for an invalid name, a missing key, or a composite key.
+pub(crate) async fn primary_key_column_names(pool: &Pool, qualified: &str) -> Result<Vec<String>> {
     let rows = pool
-        .run(Purpose::CATALOG, |pool| {
-            sqlx::query(PRIMARY_KEY_SQL).bind(qualified).fetch_all(pool)
-        })
+        .query(
+            Purpose::CATALOG,
+            PRIMARY_KEY_SQL,
+            &[(&qualified, Type::TEXT)],
+        )
         .await
         .map_err(query_err)?;
     let mut names = Vec::with_capacity(rows.len());
     for row in &rows {
-        names.push(row.try_get::<String, _>("name").map_err(query_err)?);
+        names.push(sql::get::<String>(row, "name").map_err(query_err)?);
     }
     Ok(names)
 }
 
-/// Whether `qualified` (`schema.table`, in the form each caller already holds:
-/// the stream quotes it, the builder does not) names a partitioned table.
-pub(crate) async fn is_partitioned(pool: &SqlPool, qualified: &str) -> Result<bool> {
-    pool.run(Purpose::CATALOG, |pool| {
-        sqlx::query_scalar("SELECT relkind = 'p' FROM pg_class WHERE oid = $1::regclass")
-            .bind(qualified)
-            .fetch_one(pool)
-    })
-    .await
-    .map_err(query_err)
+/// Whether `qualified` names a partitioned table, in either form
+/// [`primary_key_column_names`] reads.
+pub(crate) async fn is_partitioned(pool: &Pool, qualified: &str) -> Result<bool> {
+    let row = pool
+        .query_one(
+            Purpose::CATALOG,
+            IS_PARTITIONED_SQL,
+            &[(&qualified, Type::TEXT)],
+        )
+        .await
+        .map_err(query_err)?;
+    sql::get(&row, 0).map_err(query_err)
 }
 
 /// The type of an array column's elements, as a transform probe casts to:

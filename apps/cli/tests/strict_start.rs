@@ -21,6 +21,7 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
+use test_postgres::sql::{self, PoolOptions};
 
 const SETUP: &str = "CREATE TABLE t (id int PRIMARY KEY, tags text[]);
 INSERT INTO t VALUES (1, ARRAY['a', 'b'])";
@@ -107,12 +108,7 @@ async fn plain_start(dir: &Path, wanted: &str, slot: Option<(&str, &str)>) -> (S
     });
 
     let pool = match slot {
-        Some((url, _)) => Some(
-            sqlx::postgres::PgPoolOptions::new()
-                .connect(url)
-                .await
-                .unwrap(),
-        ),
+        Some((url, _)) => Some(PoolOptions::new().connect(url).await.unwrap()),
         None => None,
     };
     let http = reqwest::Client::new();
@@ -128,13 +124,12 @@ async fn plain_start(dir: &Path, wanted: &str, slot: Option<(&str, &str)>) -> (S
             metrics = response.text().await.unwrap_or_default();
         }
         if let (Some(pool), Some((_, name))) = (&pool, slot) {
-            let slots: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM pg_replication_slots WHERE slot_name = $1",
-            )
-            .bind(name)
-            .fetch_one(pool)
-            .await
-            .unwrap();
+            let slots: i64 =
+                sql::query_scalar("SELECT count(*) FROM pg_replication_slots WHERE slot_name = $1")
+                    .bind(name)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
             prepared = slots > 0;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -265,31 +260,28 @@ async fn a_gap_run_wont_close_fails_check_and_a_strict_start() {
 /// No slot `s_<name>`, no publication `p_<name>`, and `t` still at its
 /// default replica identity: nothing was staged.
 async fn assert_untouched(url: &str, name: &str, args: &[&str]) {
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .connect(url)
-        .await
-        .unwrap();
+    let pool = PoolOptions::new().connect(url).await.unwrap();
     let slots: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM pg_replication_slots WHERE slot_name = $1")
+        sql::query_scalar("SELECT count(*) FROM pg_replication_slots WHERE slot_name = $1")
             .bind(format!("s_{name}"))
             .fetch_one(&pool)
             .await
             .unwrap();
     let publications: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM pg_publication WHERE pubname = $1")
+        sql::query_scalar("SELECT count(*) FROM pg_publication WHERE pubname = $1")
             .bind(format!("p_{name}"))
             .fetch_one(&pool)
             .await
             .unwrap();
     let identity: String =
-        sqlx::query_scalar("SELECT relreplident::text FROM pg_class WHERE oid = 't'::regclass")
+        sql::query_scalar("SELECT relreplident::text FROM pg_class WHERE oid = 't'::regclass")
             .fetch_one(&pool)
             .await
             .unwrap();
     assert_eq!(slots, 0, "{args:?}: a slot was created");
     assert_eq!(publications, 0, "{args:?}: a publication was created");
     assert_eq!(identity, "d", "{args:?}: the replica identity was changed");
-    pool.close().await;
+    pool.close();
 }
 
 /// `flusso run` with `args`, expected to exit on its own.

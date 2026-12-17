@@ -58,10 +58,7 @@ fn builder_with(extra: Vec<Field>) -> PgDocumentBuilder {
         IndexName::try_new("users").unwrap(),
         schema,
     )]));
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .connect_lazy("postgres://unused@localhost/unused")
-        .unwrap();
-    let builder = PgDocumentBuilder::new(pool.into(), Arc::new(spec));
+    let builder = offline_builder(Arc::new(spec));
     seed_integer_columns(
         &builder,
         &[
@@ -108,6 +105,23 @@ fn image(email: &str, last_seen: i64) -> RowImage {
         (column("email"), GenericValue::String(email.into())),
         (column("last_seen"), GenericValue::BigInt(last_seen)),
     ])
+}
+
+/// `resolve` is boxed on every call, a table no index reads included, so its
+/// future must not carry a query's lend and round trip inline.
+#[test]
+fn the_resolve_future_stays_small_on_paths_that_never_query() {
+    let builder = builder();
+    let (table, key) = (users(), key());
+    let mut links = RootLinks::default();
+
+    let resolving = builder.resolve_change(&table, &key, None, None, None, &mut links);
+
+    assert!(
+        size_of_val(&resolving) < 4096,
+        "{} bytes",
+        size_of_val(&resolving)
+    );
 }
 
 #[tokio::test]
@@ -813,10 +827,7 @@ async fn no_filter_operand_cast_carries_a_type_modifier() {
         IndexName::try_new("users").unwrap(),
         schema.clone(),
     )]));
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .connect_lazy("postgres://unused@localhost/unused")
-        .unwrap();
-    let builder = PgDocumentBuilder::new(pool.into(), Arc::new(spec));
+    let builder = offline_builder(Arc::new(spec));
     for table in ["users", "pets", "teams", "user_tags", "toys"] {
         cache_type(&builder, table, "status", "character varying(5)", 1043);
         cache_type(&builder, table, "amount", "numeric(10,2)", 1700);

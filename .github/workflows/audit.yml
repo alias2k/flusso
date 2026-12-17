@@ -7,8 +7,8 @@ name: audit
 # is the signal; the response is in docs/src/contribute/dependencies.md.
 #
 # cargo-deny, not cargo-audit: it resolves the feature graph, so a crate that is
-# only in Cargo.lock through an optional dependency nothing enables (sqlx's
-# sqlite driver, quinn) isn't reported as if it were compiled.
+# only in Cargo.lock through an optional dependency nothing enables (quinn)
+# isn't reported as if it were compiled.
 
 on:
   schedule:

@@ -82,28 +82,22 @@ fn a_float_key_parses_every_value_postgres_renders() {
 
 #[test]
 fn a_key_type_is_a_decoded_or_text_type() {
-    for oid in [23, 20, 1700, 17, 1082, 1184, 25, 1042] {
+    for oid in [
+        23, 20, 1700, 17, 1082, 1184, 25, 1042, 1043, 19, 16, 21, 700, 701, 1083, 1114, 2950,
+    ] {
         assert!(is_key_type(oid, ""), "{oid}");
     }
     assert!(is_key_type(91_234, "citext"));
-    assert!(is_key_type(91_234, "ext.citext"));
-    assert!(is_key_type(91_234, r#""Ext"."citext""#));
-    assert!(is_key_type(91_234, r#""a.b".citext"#));
     for name in [
-        r#""a.citext""#,
-        r#"ext."a.citext""#,
+        "a.citext",
+        "ext.citext",
         "notcitext",
-        "ext.citext2",
-        r#"ext."citext"x"#,
+        "citext2",
+        r#""citext""#,
     ] {
         assert!(!is_key_type(91_234, name), "{name}");
     }
-    for (oid, name) in [
-        (26, "oid"),
-        (3802, "jsonb"),
-        (18, "\"char\""),
-        (869, "inet"),
-    ] {
+    for (oid, name) in [(26, "oid"), (3802, "jsonb"), (18, "char"), (869, "inet")] {
         assert!(!is_key_type(oid, name), "{name}");
     }
 }

@@ -3,6 +3,9 @@
 use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::{ContainerAsync, ContainerRequest, ImageExt};
 
+#[cfg(target_os = "linux")]
+pub mod route;
+pub mod sql;
 pub mod standby;
 
 /// A started Postgres container; the type callers name, since only this crate

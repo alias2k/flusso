@@ -1218,3 +1218,35 @@ fn json_nested_in_text_under_serde_jsons_private_key_is_read_once() {
         );
     }
 }
+
+#[test]
+fn a_document_column_reads_as_json_text_whichever_json_type_it_is() {
+    let text = br#"{"a":1}"#;
+    let mut jsonb = vec![1];
+    jsonb.extend_from_slice(text);
+
+    assert_eq!(document_text(Some(text), &Type::JSON), Some(&text[..]));
+    assert_eq!(document_text(Some(&jsonb), &Type::JSONB), Some(&text[..]));
+    assert_eq!(document_text(None, &Type::JSONB), None);
+}
+
+#[test]
+fn a_key_is_read_by_the_type_its_row_description_names() {
+    let citext = Type::new("citext".into(), 91_234, Kind::Simple, "ext".into());
+    let id = Type::new("id".into(), 91_235, Kind::Domain(Type::INT8), "app".into());
+
+    let read = |text: Option<&str>, ty: &Type| key_from(text.map(str::to_owned), ty, "key");
+
+    assert_eq!(read(Some("42"), &Type::INT4), GenericValue::Int(42));
+    assert_eq!(
+        read(Some("2024-01-02"), &Type::DATE),
+        GenericValue::Date(NaiveDate::from_ymd_opt(2024, 1, 2).unwrap())
+    );
+    assert_eq!(
+        read(Some("Ada"), &citext),
+        GenericValue::String("Ada".to_owned())
+    );
+    assert_eq!(read(Some("7"), &id), GenericValue::BigInt(7));
+    assert_eq!(read(Some("{}"), &Type::JSONB), GenericValue::Null);
+    assert_eq!(read(None, &Type::INT4), GenericValue::Null);
+}

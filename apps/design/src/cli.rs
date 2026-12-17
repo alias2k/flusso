@@ -115,9 +115,9 @@ fn log_to_stderr() {
     let json = std::env::var("FLUSSO_LOG_FORMAT").is_ok_and(|f| f.eq_ignore_ascii_case("json"));
     let colored = std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none();
     let log = tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
+        .with_env_filter(log_filter(
+            std::env::var(EnvFilter::DEFAULT_ENV).ok().as_deref(),
+        ))
         .with_writer(std::io::stderr)
         .with_ansi(colored);
     if json {
@@ -177,9 +177,45 @@ async fn run(args: Args) -> anyhow::Result<()> {
     }
 }
 
+/// `RUST_LOG`'s filter, `info` when it is unset or unreadable, with
+/// tokio-postgres kept at `info` unless a directive names it: at `debug` it
+/// logs every bound parameter, and those are row values.
+fn log_filter(rust_log: Option<&str>) -> EnvFilter {
+    let filter = rust_log
+        .and_then(|directives| EnvFilter::try_new(directives).ok())
+        .unwrap_or_else(|| EnvFilter::new("info"));
+    let named = rust_log.is_some_and(source_postgres::names_the_driver);
+    match source_postgres::QUIET_DRIVER_LOGS.parse() {
+        Ok(quiet) if !named => filter.add_directive(quiet),
+        _ => filter,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
+
+    #[test]
+    fn debug_keeps_the_driver_at_info() {
+        let filter = log_filter(Some("debug")).to_string();
+        assert!(filter.contains("tokio_postgres=info"), "{filter}");
+    }
+
+    #[test]
+    fn naming_the_driver_overrides_it() {
+        let filter = log_filter(Some("tokio_postgres::query=trace")).to_string();
+        assert!(!filter.contains("tokio_postgres=info"), "{filter}");
+    }
+
+    #[test]
+    fn an_invalid_rust_log_falls_back_to_info() {
+        let filter = log_filter(Some("info,=[=")).to_string();
+        assert!(filter.contains("tokio_postgres=info"), "{filter}");
+        assert!(
+            filter.split(',').any(|directive| directive == "info"),
+            "{filter}"
+        );
+    }
 
     use config::ParseFrom;
     use config::toml::ConfigToml;

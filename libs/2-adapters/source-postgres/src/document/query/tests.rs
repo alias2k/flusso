@@ -535,8 +535,9 @@ fn soft_delete_folds_into_where() {
 }
 
 /// A key decoded before its column changed type (`int4`) and one decoded
-/// after (`int8`) are two statements (issue #335): sqlx prepares a text once
-/// per connection with the parameter types of its first use.
+/// after (`int8`) are two statement texts (issue #335): a pooler or
+/// `pg_stat_statements` keying a statement by its text alone never mixes
+/// the two.
 #[test]
 fn keys_bound_as_different_types_are_different_statements() {
     let schema = index(Some("id"), None, vec![col_field("id", "id")]);
@@ -730,8 +731,9 @@ fn document_at_the_chunk_boundary_stays_a_single_call() {
 }
 
 /// A key its type's parser can't represent stays text and is cast from text,
-/// a statement of its own (issue #295): bound where a typed key was
-/// prepared, sqlx would send it in the wrong format.
+/// a statement text of its own (issue #295): a pooler keying a statement by
+/// its text alone never runs a text-bound key through a typed key's
+/// statement.
 #[test]
 fn a_key_carried_as_text_is_cast_from_text() {
     let schema = index(Some("id"), None, vec![col_field("id", "id")]);

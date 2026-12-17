@@ -14,7 +14,7 @@
 //! that pairing.
 
 use crate::source_health::Purpose;
-use crate::sql_pool::SqlPool;
+use crate::sql::{self, Pool, SqlError};
 use async_trait::async_trait;
 use kernel::common::ColumnName;
 use kernel::{DatabaseSchema, FlussoType, TableName};
@@ -22,8 +22,9 @@ use source::{
     ColumnShape, ForeignKey, RelationalCatalog, Result, SchemaIntrospection, SourceError,
     TableShape,
 };
-use sqlx::Row;
 use std::collections::BTreeMap;
+use tokio_postgres::Row;
+use tokio_postgres::types::FromSql;
 
 use super::WalChangeCapture;
 
@@ -49,13 +50,11 @@ struct FkRows {
 
 /// Read the relational catalog from `pool` — the query/assembly the trait
 /// method delegates to, kept free of `self` so it depends only on a pool.
-async fn introspect_catalog(pool: &SqlPool) -> Result<RelationalCatalog> {
+async fn introspect_catalog(pool: &Pool) -> Result<RelationalCatalog> {
     let mut tables: BTreeMap<TableKey, TableShape> = BTreeMap::new();
 
     for row in pool
-        .run(Purpose::CATALOG, |pool| {
-            sqlx::query(COLUMNS_SQL).fetch_all(pool)
-        })
+        .query(Purpose::CATALOG, COLUMNS_SQL, &[])
         .await
         .map_err(query_err)?
     {
@@ -76,9 +75,7 @@ async fn introspect_catalog(pool: &SqlPool) -> Result<RelationalCatalog> {
     }
 
     for row in pool
-        .run(Purpose::CATALOG, |pool| {
-            sqlx::query(PRIMARY_KEY_SQL).fetch_all(pool)
-        })
+        .query(Purpose::CATALOG, PRIMARY_KEY_SQL, &[])
         .await
         .map_err(query_err)?
     {
@@ -100,9 +97,7 @@ async fn introspect_catalog(pool: &SqlPool) -> Result<RelationalCatalog> {
     // and the composite columns accumulate in `WITH ORDINALITY` order.
     let mut foreign_keys: BTreeMap<(TableKey, String), FkRows> = BTreeMap::new();
     for row in pool
-        .run(Purpose::CATALOG, |pool| {
-            sqlx::query(FOREIGN_KEY_SQL).fetch_all(pool)
-        })
+        .query(Purpose::CATALOG, FOREIGN_KEY_SQL, &[])
         .await
         .map_err(query_err)?
     {
@@ -208,14 +203,11 @@ fn entry<'a>(
         .ok_or_else(|| SourceError::Query("table just inserted is missing".to_owned()))
 }
 
-fn get<T>(row: &sqlx::postgres::PgRow, col: &str) -> Result<T>
-where
-    T: for<'r> sqlx::Decode<'r, sqlx::Postgres> + sqlx::Type<sqlx::Postgres>,
-{
-    row.try_get(col).map_err(query_err)
+fn get<'r, T: FromSql<'r>>(row: &'r Row, column: &str) -> Result<T> {
+    sql::get(row, column).map_err(query_err)
 }
 
-fn query_err(e: sqlx::Error) -> SourceError {
+fn query_err(e: SqlError) -> SourceError {
     SourceError::Query(e.to_string())
 }
 

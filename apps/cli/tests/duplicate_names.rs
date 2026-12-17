@@ -54,8 +54,7 @@ use sink_opensearch::OpensearchSink;
 use source::document::{Document, DocumentId};
 use source::{DuplicateOutcome, NeverIndexed, Rejection, RowKey, SourceSpec};
 use source_postgres::PgDocumentBuilder;
-use sqlx::AssertSqlSafe;
-use sqlx::postgres::{PgPool, PgPoolOptions};
+use test_postgres::sql::{self, Pool, PoolOptions};
 use testcontainers_modules::testcontainers::core::wait::HttpWaitStrategy;
 use testcontainers_modules::testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
@@ -222,7 +221,7 @@ async fn the_duplicate_warning_says_what_a_live_pipeline_does() {
     let pg = start_postgres().await;
     let os = start_opensearch().await;
     for statement in SETUP.split(';').map(str::trim).filter(|s| !s.is_empty()) {
-        sqlx::query(AssertSqlSafe(statement.to_owned()))
+        sql::query(statement.to_owned())
             .execute(&pg.pool)
             .await
             .unwrap();
@@ -767,7 +766,7 @@ async fn write(
 
 struct Pg {
     _container: test_postgres::Container,
-    pool: PgPool,
+    pool: Pool,
     url: String,
 }
 
@@ -780,7 +779,7 @@ async fn start_postgres() -> Pg {
     let container = test_postgres::image().start().await.unwrap();
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     Pg {
         _container: container,
         pool,

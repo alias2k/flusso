@@ -32,7 +32,7 @@ Every secret-valued option also has an **override variable**, so one file runs u
 3. The literal in the file.
 4. Otherwise, an error for anything required.
 
-**`PGHOSTADDR` must be unset**, or be the connection URL's host. Otherwise flusso refuses to connect: see [PGHOSTADDR](source-postgres.md#pghostaddr).
+**No libpq variable is read on its own**: `PGHOSTADDR`, `PGHOST` and the rest change nothing unless a `{ env = "…" }` reference names one, see [Environment variables and password files](source-postgres.md#environment-variables-and-password-files).
 
 ## CLI flags
 
@@ -101,6 +101,20 @@ Defaults and semantics are on the [CLI](cli.md) page.
 | `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf` | Transport for both signals: `http/protobuf` or `grpc`. An unrecognized value warns and falls back. |
 | `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` | the general one | Per-signal override. |
 | `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL` | the general one | Per-signal override. |
+
+**The Postgres driver stays at `info`.** Unless a directive in `RUST_LOG` names `tokio_postgres`, `flusso` and `flusso-design` add `tokio_postgres=info`: at `debug` the driver logs every bound parameter, and those are row values. So `RUST_LOG=debug` leaves it at `info`, and `RUST_LOG=debug,tokio_postgres=debug` turns it on.
+
+**Postgres's notices** log under the target `flusso::postgres::notice`, at the level their severity maps to:
+
+| Severity | Level |
+| --- | --- |
+| `ERROR`, `FATAL`, `PANIC` | `error` |
+| `WARNING` | `warn` |
+| `NOTICE` | `info` |
+| `DEBUG` | `debug` |
+| `INFO`, `LOG` | `trace` |
+
+The target sits under `flusso`, so `flusso=debug` covers it too. `RUST_LOG=info,flusso::postgres::notice=warn` keeps only the warnings.
 
 With no OTLP endpoint set, no exporter is installed and telemetry costs nothing. When one is set, the rest of the standard `OTEL_*` variables (`OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_SERVICE_NAME`, …) are honored by the SDK. The protocol is **not** inferred from the port: pointing the default HTTP exporter at a gRPC `:4317` fails with a network error. Over `http/protobuf` an `https://` endpoint is verified against the operating system's trust store (unlike the OpenSearch sink, which carries its own root bundle); `grpc` is plaintext only. A failed export is retried up to three times with backoff (on HTTP 429, 502, 503, 504 or a retryable gRPC code), and a metric export that still fails logs an `ERROR` on every push (`RUST_LOG=info,opentelemetry_sdk=off` silences it). Prometheus is a separate pull path at `/metrics` and needs no variable. The runbook is [Ship traces over OTLP](../operate/traces-otlp.md).
 

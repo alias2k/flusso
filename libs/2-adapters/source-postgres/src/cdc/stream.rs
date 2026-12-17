@@ -46,7 +46,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::source_health::Purpose;
-use crate::sql_pool::SqlPool;
+use crate::sql::{self, Pool, Type};
 use futures::stream::{self, BoxStream};
 use kernel::{ColumnName, TableName};
 use pgwire_replication::{Lsn, PgWireError, ReplicationClient, ReplicationEvent};
@@ -143,7 +143,7 @@ impl Replication for ReplicationClient {
 struct State<C, V> {
     client: C,
     /// Catalog connection for the per-relation primary-key lookup.
-    catalog: SqlPool,
+    catalog: Pool,
     visibility: V,
     decode: DecodeState,
     read_ahead: usize,
@@ -419,7 +419,7 @@ impl DecodeState {
 /// and a fence on a position past the last watched commit still passes.
 pub(crate) fn build<C: Replication, V: Visibility>(
     client: C,
-    catalog: SqlPool,
+    catalog: Pool,
     visibility: V,
     settings: Settings,
     ack: Arc<Positions>,
@@ -712,7 +712,7 @@ impl<C: Replication, V: Visibility> State<C, V> {
 /// replica identity instead. A domain column is retyped to its base type, so
 /// its values decode as the document builder reads them back.
 async fn key_relations(
-    catalog: &SqlPool,
+    catalog: &Pool,
     state: &mut DecodeState,
 ) -> std::result::Result<(), SourceError> {
     for oid in std::mem::take(&mut state.unkeyed) {
@@ -726,7 +726,7 @@ async fn key_relations(
         );
         relation.partitioned = Some(crate::document::is_partitioned(catalog, &qualified).await?);
         retype_domains(catalog, &mut relation.columns).await?;
-        relation.primary_key = crate::document::primary_key_column_names(catalog, qualified)
+        relation.primary_key = crate::document::primary_key_column_names(catalog, &qualified)
             .await?
             .into_iter()
             .map(|name| {
@@ -746,7 +746,7 @@ async fn key_relations(
 /// names it by its base type: left as text, a domain key would miss its
 /// document (issue #295). Only columns of a type `typed_value` doesn't
 /// already decode are looked up.
-async fn retype_domains(catalog: &SqlPool, columns: &mut [pgoutput::Column]) -> Result<()> {
+async fn retype_domains(catalog: &Pool, columns: &mut [pgoutput::Column]) -> Result<()> {
     let unknown: Vec<i64> = columns
         .iter()
         .filter(|column| !crate::text_value::is_decoded(column.type_oid))
@@ -755,10 +755,11 @@ async fn retype_domains(catalog: &SqlPool, columns: &mut [pgoutput::Column]) -> 
     if unknown.is_empty() {
         return Ok(());
     }
-    let bases: Vec<(i64, i64)> = catalog
-        .run(Purpose::CATALOG, |pool| {
-            sqlx::query_as(
-                "WITH RECURSIVE base(oid, ty) AS ( \
+    let failed = |e: sql::SqlError| SourceError::Query(e.to_string());
+    let rows = catalog
+        .query(
+            Purpose::CATALOG,
+            "WITH RECURSIVE base(oid, ty) AS ( \
            SELECT oid, oid FROM pg_type WHERE oid = ANY($1::oid[]) \
            UNION ALL \
            SELECT base.oid, t.typbasetype FROM base JOIN pg_type t ON t.oid = base.ty \
@@ -766,12 +767,15 @@ async fn retype_domains(catalog: &SqlPool, columns: &mut [pgoutput::Column]) -> 
          ) \
          SELECT base.oid::int8, base.ty::int8 FROM base JOIN pg_type t ON t.oid = base.ty \
          WHERE t.typtype <> 'd'",
-            )
-            .bind(unknown)
-            .fetch_all(pool)
-        })
+            &[(&unknown, Type::INT8_ARRAY)],
+        )
         .await
-        .map_err(|e| SourceError::Query(e.to_string()))?;
+        .map_err(failed)?;
+    let bases = rows
+        .iter()
+        .map(|row| Ok((sql::get::<i64>(row, 0)?, sql::get::<i64>(row, 1)?)))
+        .collect::<std::result::Result<Vec<_>, sql::SqlError>>()
+        .map_err(failed)?;
     for column in columns {
         if let Some((_, base)) = bases
             .iter()

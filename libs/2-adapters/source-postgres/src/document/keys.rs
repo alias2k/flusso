@@ -74,9 +74,9 @@ use std::cmp::Ordering;
 
 use kernel::{ColumnName, GenericValue, IndexName, IndexSchema};
 use source::{Result, RowKey, SourceError};
-use sqlx::Row;
 
 use crate::source_health::Purpose;
+use crate::sql::{self, SqlError, Type};
 
 use super::query::{WalkKey, WalkOperators};
 use super::{PgDocumentBuilder, changed_result_type, query, refused_for_privilege, value};
@@ -100,11 +100,10 @@ impl PgDocumentBuilder {
                 base_name: &meta.base_name,
                 operators: &operators,
             };
+            let text = query::last_key_query(schema, walk);
             let row = self
                 .pool
-                .run(Purpose::Keys(index.clone()), |pool| {
-                    sqlx::query(query::last_key_query(schema, walk)).fetch_optional(pool)
-                })
+                .query_first(Purpose::Keys(index.clone()), text.as_str(), &[])
                 .await;
             Ok::<_, SourceError>(row.map(|row| {
                 row.map(|row| {
@@ -171,7 +170,7 @@ impl PgDocumentBuilder {
         after: Option<&GenericValue>,
         through: &GenericValue,
         limit: usize,
-    ) -> Result<std::result::Result<Vec<RowKey>, sqlx::Error>> {
+    ) -> Result<std::result::Result<Vec<RowKey>, SqlError>> {
         let meta = self
             .column_meta(&schema.db_schema, &schema.table, key)
             .await?;
@@ -183,16 +182,18 @@ impl PgDocumentBuilder {
             operators: &operators,
         };
         let text = query::key_page_query(schema, walk, after, through, limit)?;
-        let mut statement = sqlx::query(text);
+        let mut params = Vec::with_capacity(2);
         if let Some(after) = after {
-            statement = query::bind_param(statement, after)?;
+            params.push(query::param(after)?);
         }
-        statement = query::bind_param(statement, through)?;
+        params.push(query::param(through)?);
         let rows = match self
             .pool
-            .run(Purpose::Keys(index.clone()), |pool| {
-                statement.fetch_all(pool)
-            })
+            .query(
+                Purpose::Keys(index.clone()),
+                text.as_str(),
+                &query::binds(&params),
+            )
             .await
         {
             Ok(rows) => rows,
@@ -200,9 +201,7 @@ impl PgDocumentBuilder {
         };
         let mut page = Vec::with_capacity(rows.len());
         for row in &rows {
-            let within: bool = row
-                .try_get(query::KEY_PAGE_WITHIN)
-                .map_err(super::query_err)?;
+            let within: bool = sql::get(row, query::KEY_PAGE_WITHIN).map_err(super::query_err)?;
             if !within {
                 break;
             }
@@ -287,16 +286,18 @@ impl PgDocumentBuilder {
             operators: &operators,
         };
         let text = query::compare_keys_query(walk, order.collation.as_deref(), a, b)?;
-        let statement = query::bind_param(query::bind_param(sqlx::query(text), a)?, b)?;
+        let params = [query::param(a)?, query::param(b)?];
         let row = self
             .pool
-            .run(Purpose::Keys(index.clone()), |pool| {
-                statement.fetch_one(pool)
-            })
+            .query_one(
+                Purpose::Keys(index.clone()),
+                text.as_str(),
+                &query::binds(&params),
+            )
             .await
             .map_err(|error| self.failed_walk(index, schema, error))?;
-        let before: Option<bool> = row.try_get("before").map_err(super::query_err)?;
-        let after: Option<bool> = row.try_get("after").map_err(super::query_err)?;
+        let before: Option<bool> = sql::get(&row, "before").map_err(super::query_err)?;
+        let after: Option<bool> = sql::get(&row, "after").map_err(super::query_err)?;
         Ok(match (before, after) {
             (Some(true), _) => Some(Ordering::Less),
             (_, Some(true)) => Some(Ordering::Greater),
@@ -319,21 +320,21 @@ impl PgDocumentBuilder {
             return Ok(Some(found.clone()));
         }
         let table = format!("{}.{}", schema.db_schema, schema.table);
+        let column = key.as_ref();
         let row = self
             .pool
-            .run(Purpose::CATALOG, |pool| {
-                sqlx::query(WALK_ORDER_SQL)
-                    .bind(table)
-                    .bind(key.as_ref().to_owned())
-                    .fetch_optional(pool)
-            })
+            .query_first(
+                Purpose::CATALOG,
+                WALK_ORDER_SQL,
+                &[(&table, Type::TEXT), (&column, Type::TEXT)],
+            )
             .await
             .map_err(super::query_err)?;
         let Some(row) = row else {
             return Ok(None);
         };
-        let catalog: String = row.try_get(0).map_err(super::query_err)?;
-        let search_path: String = row.try_get(2).map_err(super::query_err)?;
+        let catalog: String = sql::get(&row, 0).map_err(super::query_err)?;
+        let search_path: String = sql::get(&row, 2).map_err(super::query_err)?;
         // The operators the pages compare with decide the order as much as
         // the opclass: bare ones resolve through the search path, and a
         // grant of USAGE on their schema switches the walk to the
@@ -347,7 +348,7 @@ impl PgDocumentBuilder {
         };
         let order = WalkOrder {
             text: format!("{catalog}|{used}"),
-            collation: row.try_get(1).map_err(super::query_err)?,
+            collation: sql::get(&row, 1).map_err(super::query_err)?,
         };
         self.lock_walk_orders().insert(cache_key, order.clone());
         Ok(Some(order))
@@ -381,15 +382,9 @@ impl PgDocumentBuilder {
             return Ok(found.clone());
         }
         let table = format!("{}.{}", schema.db_schema, schema.table);
-        let fetch = |sql: &'static str| {
-            let table = table.clone();
-            self.pool.run(Purpose::CATALOG, move |pool| {
-                sqlx::query(sql)
-                    .bind(table)
-                    .bind(key.as_ref().to_owned())
-                    .fetch_optional(pool)
-            })
-        };
+        let column = key.as_ref();
+        let binds: [sql::Bind<'_>; 2] = [(&table, Type::TEXT), (&column, Type::TEXT)];
+        let fetch = |text: &'static str| self.pool.query_first(Purpose::CATALOG, text, &binds);
         let row = match fetch(WALK_OPERATORS_SQL).await {
             Err(error) if refused_for_privilege(&error) => fetch(WALK_OPERATORS_SQL_UNPROBED).await,
             other => other,
@@ -397,8 +392,8 @@ impl PgDocumentBuilder {
         .map_err(super::query_err)?;
         let operators = match row {
             Some(row) => {
-                let schema_name: String = row.try_get(0).map_err(super::query_err)?;
-                let usable: bool = row.try_get(1).map_err(super::query_err)?;
+                let schema_name: String = sql::get(&row, 0).map_err(super::query_err)?;
+                let usable: bool = sql::get(&row, 1).map_err(super::query_err)?;
                 if usable {
                     WalkOperators::qualified(&schema_name)
                 } else {
@@ -447,12 +442,7 @@ impl PgDocumentBuilder {
         self.lock_walk_orders().remove(&table);
     }
 
-    fn failed_walk(
-        &self,
-        index: &IndexName,
-        schema: &IndexSchema,
-        error: sqlx::Error,
-    ) -> SourceError {
+    fn failed_walk(&self, index: &IndexName, schema: &IndexSchema, error: SqlError) -> SourceError {
         self.forget_walk(schema);
         self.failed_query(index, schema, error)
     }

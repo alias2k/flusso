@@ -13,7 +13,7 @@
 use kernel::FlussoType;
 use source::{SchemaIntrospection, junction_candidates};
 use source_postgres::{ReplicationConfig, WalChangeCapture};
-use sqlx::postgres::PgPoolOptions;
+use test_postgres::sql::{self, PoolOptions};
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -23,7 +23,7 @@ async fn introspects_tables_columns_keys_and_junctions() {
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
 
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE TABLE users (id bigint PRIMARY KEY, email varchar(255) NOT NULL, bio text)",
         "CREATE TABLE products (id integer PRIMARY KEY, price numeric(10,2) NOT NULL)",
@@ -32,7 +32,7 @@ async fn introspects_tables_columns_keys_and_junctions() {
         "CREATE TABLE product_tags (product_id integer NOT NULL REFERENCES products(id), \
          tag_id integer NOT NULL REFERENCES tags(id), PRIMARY KEY (product_id, tag_id))",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sql::query(statement).execute(&pool).await.unwrap();
     }
 
     let config = ReplicationConfig::new(

@@ -18,3 +18,13 @@ workspace = true
 
 [dependencies]
 testcontainers-modules = { workspace = true, features = ["postgres"] }
+# The setup client (`sql`). No `runtime` feature: features unify across the
+# workspace, and it would let flusso's own crates call `Config::connect`.
+tokio-postgres.workspace = true
+tokio = { workspace = true, features = ["net", "rt", "time"] }
+deadpool = { workspace = true, features = ["managed", "rt_tokio_1"] }
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util", "io-util"] }

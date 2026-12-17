@@ -31,8 +31,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use sqlx::PgPool;
-use sqlx::postgres::PgPoolOptions;
+use test_postgres::sql::{self, Pool, PoolOptions};
 use testcontainers_modules::testcontainers::ImageExt;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -58,12 +57,12 @@ pub(crate) async fn postgres(extra: &[&str]) -> (test_postgres::Container, Strin
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
     let pool = pool(&url).await;
-    sqlx::query(TABLE).execute(&pool).await.unwrap();
+    sql::query(TABLE).execute(&pool).await.unwrap();
     (container, url)
 }
 
-pub(crate) async fn pool(url: &str) -> PgPool {
-    PgPoolOptions::new()
+pub(crate) async fn pool(url: &str) -> Pool {
+    PoolOptions::new()
         .max_connections(4)
         .connect(url)
         .await
@@ -1006,7 +1005,7 @@ pub(crate) fn differences(
 }
 
 /// Fail unless what the alias `target` serves equals the table.
-pub(crate) async fn assert_index_equals_table(os_url: &str, target: &str, pool: &PgPool) {
+pub(crate) async fn assert_index_equals_table(os_url: &str, target: &str, pool: &Pool) {
     let differ = differences(&documents(os_url, target).await, &table(pool).await);
     assert!(
         differ.is_empty(),
@@ -1015,8 +1014,8 @@ pub(crate) async fn assert_index_equals_table(os_url: &str, target: &str, pool: 
 }
 
 /// The table as the index should hold it.
-pub(crate) async fn table(pool: &PgPool) -> std::collections::BTreeMap<i32, Option<String>> {
-    sqlx::query_as::<_, (i32, Option<String>)>("SELECT id, name FROM t")
+pub(crate) async fn table(pool: &Pool) -> std::collections::BTreeMap<i32, Option<String>> {
+    sql::query_as::<(i32, Option<String>)>("SELECT id, name FROM t")
         .fetch_all(pool)
         .await
         .unwrap()
@@ -1081,7 +1080,7 @@ pub(crate) async fn detach_while_running(
     flusso: &mut Flusso,
     proxy: &OsProxy,
     os_url: &str,
-    pool: &PgPool,
+    pool: &Pool,
     id: i32,
 ) -> String {
     let alias = hash_alias(os_url).await;
@@ -1107,32 +1106,26 @@ pub(crate) async fn detach_while_running(
 /// A role a flusso process runs as, with `REPLICATION`, reading `t`: what a
 /// deployment's role holds. Revoking its `REPLICATION` keeps that process off
 /// the slot while its SQL still works.
-pub(crate) async fn role(pool: &PgPool, name: &str) {
+pub(crate) async fn role(pool: &Pool, name: &str) {
     for statement in [
         format!("CREATE ROLE {name} LOGIN REPLICATION PASSWORD 'flusso'"),
         format!("GRANT SELECT ON t TO {name}"),
         format!("GRANT CREATE ON DATABASE postgres TO {name}"),
     ] {
-        sqlx::query(sqlx::AssertSqlSafe(statement))
-            .execute(pool)
-            .await
-            .unwrap();
+        sql::query(statement).execute(pool).await.unwrap();
     }
 }
 
 /// What a role-run project needs made up front: the publication and the
 /// replica identity, which a role that owns neither can't set.
-pub(crate) async fn publish(pool: &PgPool, project_name: &str) {
+pub(crate) async fn publish(pool: &Pool, project_name: &str) {
     for statement in [
         format!(
             "CREATE PUBLICATION p_{project_name} FOR TABLE t WITH (publish_via_partition_root = true)"
         ),
         "ALTER TABLE t REPLICA IDENTITY FULL".to_owned(),
     ] {
-        sqlx::query(sqlx::AssertSqlSafe(statement))
-            .execute(pool)
-            .await
-            .unwrap();
+        sql::query(statement).execute(pool).await.unwrap();
     }
 }
 
@@ -1143,14 +1136,12 @@ pub(crate) fn as_role(url: &str, role: &str) -> String {
 
 /// Take `role`'s `REPLICATION` away and end its walsenders: its process
 /// loses the slot and can't take it again until [`allow_replication`].
-pub(crate) async fn deny_replication(pool: &PgPool, role: &str) {
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "ALTER ROLE {role} NOREPLICATION"
-    )))
-    .execute(pool)
-    .await
-    .unwrap();
-    sqlx::query(
+pub(crate) async fn deny_replication(pool: &Pool, role: &str) {
+    sql::query(format!("ALTER ROLE {role} NOREPLICATION"))
+        .execute(pool)
+        .await
+        .unwrap();
+    sql::query(
         "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
          WHERE usename = $1 AND backend_type = 'walsender'",
     )
@@ -1160,18 +1151,16 @@ pub(crate) async fn deny_replication(pool: &PgPool, role: &str) {
     .unwrap();
 }
 
-pub(crate) async fn allow_replication(pool: &PgPool, role: &str) {
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "ALTER ROLE {role} REPLICATION"
-    )))
-    .execute(pool)
-    .await
-    .unwrap();
+pub(crate) async fn allow_replication(pool: &Pool, role: &str) {
+    sql::query(format!("ALTER ROLE {role} REPLICATION"))
+        .execute(pool)
+        .await
+        .unwrap();
 }
 
 /// The role whose walsender holds `slot`, if one does.
-pub(crate) async fn slot_holder(pool: &PgPool, slot: &str) -> Option<String> {
-    sqlx::query_scalar(
+pub(crate) async fn slot_holder(pool: &Pool, slot: &str) -> Option<String> {
+    sql::query_scalar(
         "SELECT a.usename::text FROM pg_replication_slots s \
          JOIN pg_stat_activity a ON a.pid = s.active_pid WHERE s.slot_name = $1",
     )
@@ -1181,15 +1170,15 @@ pub(crate) async fn slot_holder(pool: &PgPool, slot: &str) -> Option<String> {
     .unwrap()
 }
 
-pub(crate) async fn current_lsn(pool: &PgPool) -> String {
-    sqlx::query_scalar("SELECT pg_current_wal_lsn()::text")
+pub(crate) async fn current_lsn(pool: &Pool) -> String {
+    sql::query_scalar("SELECT pg_current_wal_lsn()::text")
         .fetch_one(pool)
         .await
         .unwrap()
 }
 
-pub(crate) async fn insert(pool: &PgPool, ids: std::ops::RangeInclusive<i32>, name: &str) {
-    sqlx::query("INSERT INTO t SELECT g, $1 FROM generate_series($2::int, $3::int) g")
+pub(crate) async fn insert(pool: &Pool, ids: std::ops::RangeInclusive<i32>, name: &str) {
+    sql::query("INSERT INTO t SELECT g, $1 FROM generate_series($2::int, $3::int) g")
         .bind(name)
         .bind(*ids.start())
         .bind(*ids.end())
@@ -1199,8 +1188,8 @@ pub(crate) async fn insert(pool: &PgPool, ids: std::ops::RangeInclusive<i32>, na
 }
 
 /// Run `statement`, commit, and return the position after it.
-pub(crate) async fn commit(pool: &PgPool, statement: &str) -> String {
-    sqlx::query(sqlx::AssertSqlSafe(statement.to_owned()))
+pub(crate) async fn commit(pool: &Pool, statement: &str) -> String {
+    sql::query(statement.to_owned())
         .execute(pool)
         .await
         .unwrap();
@@ -1208,8 +1197,8 @@ pub(crate) async fn commit(pool: &PgPool, statement: &str) -> String {
 }
 
 /// The slot's `confirmed_flush_lsn` as a number.
-pub(crate) async fn confirmed_flush(pool: &PgPool, slot: &str) -> u64 {
-    let text: Option<String> = sqlx::query_scalar(
+pub(crate) async fn confirmed_flush(pool: &Pool, slot: &str) -> u64 {
+    let text: Option<String> = sql::query_scalar(
         "SELECT confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name = $1",
     )
     .bind(slot)
@@ -1225,8 +1214,8 @@ pub(crate) fn lsn_value(text: &str) -> u64 {
 }
 
 /// The pid of the walsender serving `slot`, if one does.
-pub(crate) async fn walsender(pool: &PgPool, slot: &str) -> Option<i32> {
-    sqlx::query_scalar("SELECT active_pid FROM pg_replication_slots WHERE slot_name = $1")
+pub(crate) async fn walsender(pool: &Pool, slot: &str) -> Option<i32> {
+    sql::query_scalar("SELECT active_pid FROM pg_replication_slots WHERE slot_name = $1")
         .bind(slot)
         .fetch_optional(pool)
         .await
@@ -1235,11 +1224,11 @@ pub(crate) async fn walsender(pool: &PgPool, slot: &str) -> Option<i32> {
 }
 
 /// Terminate the walsender serving `slot`; whether there was one.
-pub(crate) async fn terminate_walsender(pool: &PgPool, slot: &str) -> bool {
+pub(crate) async fn terminate_walsender(pool: &Pool, slot: &str) -> bool {
     let Some(pid) = walsender(pool, slot).await else {
         return false;
     };
-    sqlx::query_scalar::<_, bool>("SELECT pg_terminate_backend($1)")
+    sql::query_scalar::<bool>("SELECT pg_terminate_backend($1)")
         .bind(pid)
         .fetch_one(pool)
         .await

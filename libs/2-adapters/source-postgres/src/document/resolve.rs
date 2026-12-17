@@ -351,15 +351,14 @@ impl PgDocumentBuilder {
         params: Vec<GenericValue>,
         (table, column): (&TableName, &ColumnName),
     ) -> LookupResult<Vec<GenericValue>> {
-        let mut query = sqlx::query(sql);
-        for param in &params {
-            query = query::bind_param(query, param)?;
-        }
+        let params = query::params(&params)?;
         let rows = self
             .pool
-            .run(Purpose::Reached(table.clone()), |pool| {
-                query.fetch_all(pool)
-            })
+            .query(
+                Purpose::Reached(table.clone()),
+                sql.as_str(),
+                &query::binds(&params),
+            )
             .await
             .map_err(|error| LookupError::Query(Box::new(error)))?;
 
@@ -500,7 +499,7 @@ impl PgDocumentBuilder {
 pub(super) enum LookupError {
     Source(SourceError),
     /// Boxed, so a lookup's `Result` is no larger than a `SourceError` one.
-    Query(Box<sqlx::Error>),
+    Query(Box<crate::sql::SqlError>),
 }
 
 impl From<SourceError> for LookupError {

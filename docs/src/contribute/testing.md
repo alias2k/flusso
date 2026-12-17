@@ -106,6 +106,10 @@ Two tests need one version whatever the run's tag, and name it with a `test_post
 
 `test_postgres::standby` runs a streaming standby beside a test's primary: a second server in the same container, copied with `pg_basebackup` and following over a physical slot. A test can stop it, start it again and promote it. Use it where the behavior depends on a server in recovery or on a standby's own answer; commits that only have to stay held are cheaper to make with a standby name nobody answers to (`SyncRep` in the engine's test helpers).
 
+### A route that goes silent
+
+`test_postgres::route` gives a test a second way to its Postgres: `Route::open` attaches the container to a Docker network of its own and returns the container's address there, and `Route::silence` detaches it. Packets to that address then reach nothing and nothing answers, while the mapped port keeps working, so the test can still look at the server. Use it where one connection has to die alone and flusso has to notice from the socket: the kernel's keepalive and `TCP_USER_TIMEOUT` are what end it. A user-space proxy can't stand in for it, since the proxy keeps its own socket alive and answers the keepalive probes, so a test through one passes without them. It works only on Linux (Docker Desktop's virtual machine doesn't route the host to a bridge network), so gate such a test on `cfg(target_os = "linux")`.
+
 ### The suites
 
 | Crate | Binary | Needs | Proves |

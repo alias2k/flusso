@@ -164,12 +164,11 @@ async fn postgres_agrees_on_every_widened_xid() {
 
     let container = test_postgres::image().start().await.unwrap();
     let port = container.get_host_port_ipv4(5432).await.unwrap();
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .connect(&format!(
-            "postgres://postgres:postgres@127.0.0.1:{port}/postgres"
-        ))
-        .await
-        .unwrap();
+    let pool = test_postgres::sql::Pool::connect(&format!(
+        "postgres://postgres:postgres@127.0.0.1:{port}/postgres"
+    ))
+    .await
+    .unwrap();
     let epoch = 1u64 << 32;
     let mut snapshots = Vec::new();
     for base in [0, epoch, 2 * epoch] {
@@ -192,7 +191,7 @@ async fn postgres_agrees_on_every_widened_xid() {
             #[allow(clippy::cast_possible_truncation)]
             let xid = full as u32;
             assert_eq!(widen(xid, snapshot.xmax), full, "{text} {xid}");
-            let postgres: bool = sqlx::query_scalar(
+            let postgres: bool = test_postgres::sql::query_scalar(
                 "SELECT pg_visible_in_snapshot($1::text::xid8, $2::pg_snapshot)",
             )
             .bind(full.to_string())

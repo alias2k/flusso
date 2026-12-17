@@ -1,9 +1,11 @@
 use std::collections::VecDeque;
 use std::future::pending;
+use std::io;
 
-use sqlx::error::{DatabaseError, ErrorKind};
+use tokio_postgres::error::SqlState;
 
 use super::*;
+use crate::sql::ServerError;
 
 fn documents() -> Purpose {
     Purpose::Documents(IndexName::try_new("orders").unwrap())
@@ -14,7 +16,7 @@ async fn a_query_is_reported_as_slow_past_its_limit_and_still_answers() {
     let health = SourceHealth::default();
     let query = health.attend(documents(), async {
         sleep(Duration::from_secs(100)).await;
-        Ok(7)
+        Ok::<_, SqlError>(7)
     });
     let watched = async {
         sleep(SLOW_QUERY - Duration::from_secs(1)).await;
@@ -40,8 +42,11 @@ async fn a_query_is_reported_as_slow_past_its_limit_and_still_answers() {
 #[tokio::test(start_paused = true)]
 async fn the_slow_query_is_the_one_running_longest() {
     let health = SourceHealth::default();
-    let keys = health.attend(Purpose::CATALOG, pending::<sqlx::Result<()>>());
-    let later = health.attend(documents(), pending::<sqlx::Result<()>>());
+    let keys = health.attend(
+        Purpose::CATALOG,
+        pending::<std::result::Result<(), SqlError>>(),
+    );
+    let later = health.attend(documents(), pending::<std::result::Result<(), SqlError>>());
     let watched = async {
         sleep(Duration::from_secs(60)).await;
         health.slow_query().unwrap()
@@ -62,7 +67,7 @@ async fn a_dropped_query_is_forgotten() {
 
     let dropped = timeout(
         Duration::from_millis(5),
-        health.attend(documents(), pending::<sqlx::Result<()>>()),
+        health.attend(documents(), pending::<std::result::Result<(), SqlError>>()),
     )
     .await;
 
@@ -73,14 +78,16 @@ async fn a_dropped_query_is_forgotten() {
 #[tokio::test(start_paused = true)]
 async fn a_silence_fails_the_queries_running_and_no_later_one() {
     let health = SourceHealth::default();
-    let running = health.attend(documents(), pending::<sqlx::Result<()>>());
+    let running = health.attend(documents(), pending::<std::result::Result<(), SqlError>>());
     let silence = async {
         sleep(Duration::from_secs(1)).await;
         health.0.silences.send_modify(|count| *count += 1);
     };
 
     let (failed, ()) = tokio::join!(running, silence);
-    let later = health.attend(documents(), async { Ok(()) }).await;
+    let later = health
+        .attend(documents(), async { Ok::<_, SqlError>(()) })
+        .await;
 
     let error = failed.unwrap_err().to_string();
     assert!(error.contains("went silent"), "{error}");
@@ -97,7 +104,10 @@ async fn a_small_question_waits_longer_only_while_the_server_is_busy() {
         health.0.busy.store(false, Ordering::Relaxed);
     };
 
-    let (answer, ()) = tokio::join!(health.answer_soon(pending::<sqlx::Result<()>>()), recovers);
+    let (answer, ()) = tokio::join!(
+        health.answer_soon(pending::<std::result::Result<(), SqlError>>()),
+        recovers
+    );
 
     answer.unwrap_err();
     assert_eq!(started.elapsed(), ANSWER_WITHIN * 3);
@@ -110,54 +120,62 @@ enum Does {
     AnswerAfter(Duration),
     /// The server says no.
     TurnAway,
-    /// The connection fails.
+    /// The server refuses the login.
+    RefuseLogin,
+    /// No socket.
     Refuse,
+    /// The connection had ended, as said.
+    Close(Ends),
     Nothing,
 }
 
-#[derive(Debug)]
-struct TooManyConnections;
-
-impl fmt::Display for TooManyConnections {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.message())
-    }
-}
-
-impl std::error::Error for TooManyConnections {}
-
-impl DatabaseError for TooManyConnections {
-    fn message(&self) -> &str {
-        "sorry, too many clients already"
-    }
-
-    fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
-        self
-    }
-
-    fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
-        self
-    }
-
-    fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
-        self
-    }
-
-    fn kind(&self) -> ErrorKind {
-        ErrorKind::Other
-    }
+/// How a connection ended.
+#[derive(Debug, Clone, Copy)]
+enum Ends {
+    /// Keepalive declared the path dead.
+    TimedOut,
+    /// The server ended the session.
+    Server,
+    /// The server closed the socket.
+    Socket,
 }
 
 impl Does {
-    async fn act(self) -> sqlx::Result<()> {
+    async fn act(self) -> std::result::Result<(), SqlError> {
         match self {
             Self::Answer => Ok(()),
             Self::AnswerAfter(delay) => {
                 sleep(delay).await;
                 Ok(())
             }
-            Self::TurnAway => Err(sqlx::Error::Database(Box::new(TooManyConnections))),
-            Self::Refuse => Err(sqlx::Error::PoolClosed),
+            Self::TurnAway => Err(SqlError::Server(ServerError::new(
+                SqlState::TOO_MANY_CONNECTIONS,
+                "sorry, too many clients already",
+            ))),
+            Self::RefuseLogin => Err(SqlError::Server(ServerError::new(
+                SqlState::INVALID_PASSWORD,
+                "password authentication failed for user \"flusso\"",
+            ))),
+            Self::Refuse => Err(SqlError::Connect {
+                target: "db:5432".to_owned(),
+                source: io::Error::from(io::ErrorKind::ConnectionRefused),
+            }),
+            Self::Close(ends) => Err(SqlError::Closed {
+                ending: Some(match ends {
+                    Ends::TimedOut => Ending::Io {
+                        kind: io::ErrorKind::TimedOut,
+                        text: "error communicating with the server: Connection timed out"
+                            .to_owned(),
+                    },
+                    Ends::Server => Ending::Server(ServerError::new(
+                        SqlState::ADMIN_SHUTDOWN,
+                        "terminating connection due to administrator command",
+                    )),
+                    Ends::Socket => {
+                        Ending::Closed("the server closed the socket without a word".to_owned())
+                    }
+                }),
+            }),
             Self::Nothing => pending().await,
         }
     }
@@ -170,13 +188,13 @@ struct Scripted(Mutex<VecDeque<(Does, Does)>>);
 impl Beats for Scripted {
     type Connection = Does;
 
-    async fn connect(&self) -> sqlx::Result<Does> {
+    async fn connect(&self) -> std::result::Result<Does, SqlError> {
         let (opening, asked) = self.0.lock().unwrap().pop_front().unwrap();
         opening.act().await?;
         Ok(asked)
     }
 
-    async fn ask(&self, connection: &mut Does) -> sqlx::Result<()> {
+    async fn ask(&self, connection: &mut Does) -> std::result::Result<(), SqlError> {
         connection.act().await
     }
 }
@@ -185,6 +203,7 @@ fn heartbeat(open: Option<Does>, later: &[(Does, Does)]) -> Heartbeat<Scripted> 
     Heartbeat {
         server: Scripted(Mutex::new(later.iter().copied().collect())),
         connection: open,
+        login_warned: Mutex::new(None),
     }
 }
 
@@ -194,7 +213,29 @@ async fn a_beat_on_an_open_connection_tells_silent_from_busy() {
     const LATE: Does = Does::AnswerAfter(Duration::from_secs(15));
     for (open, fresh, pulse, keeps) in [
         (Does::Answer, ANSWERED, Pulse::Heard, true),
-        (Does::Refuse, ANSWERED, Pulse::Heard, false),
+        (Does::TurnAway, ANSWERED, Pulse::Heard, false),
+        (Does::Close(Ends::Server), ANSWERED, Pulse::Heard, false),
+        (Does::Close(Ends::Socket), ANSWERED, Pulse::Heard, false),
+        (Does::Close(Ends::TimedOut), ANSWERED, Pulse::Silent, true),
+        (Does::Refuse, ANSWERED, Pulse::Silent, true),
+        (
+            Does::Close(Ends::TimedOut),
+            (Does::Refuse, Does::Nothing),
+            Pulse::Silent,
+            false,
+        ),
+        (
+            Does::Close(Ends::TimedOut),
+            (Does::Answer, Does::Nothing),
+            Pulse::Busy,
+            false,
+        ),
+        (
+            Does::Close(Ends::TimedOut),
+            (Does::TurnAway, Does::Nothing),
+            Pulse::Busy,
+            false,
+        ),
         (LATE, (Does::Answer, Does::Nothing), Pulse::Heard, true),
         (Does::Nothing, ANSWERED, Pulse::Silent, true),
         (
@@ -311,7 +352,103 @@ async fn the_heartbeat_ends_with_the_last_handle() {
     assert!(shared.upgrade().is_none(), "the task holds none");
 }
 
+#[tokio::test]
+async fn a_url_flusso_cannot_read_fails_the_caller() {
+    for url in [
+        "not a url",
+        "postgres://u@db/d?sslmode=sometimes",
+        "postgres://u@db/d?port=x",
+    ] {
+        assert!(SourceHealth::default().watch(url).is_err(), "{url}");
+    }
+}
+
+/// Counts the silences that reached it.
+#[derive(Debug, Default)]
+struct Counting(AtomicU64);
+
+impl CutOnSilence for Counting {
+    fn condemn(&self) {}
+
+    fn cut(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn hold(health: &SourceHealth) -> Arc<Counting> {
+    let holder = Arc::new(Counting::default());
+    let weak: Weak<dyn CutOnSilence> = Arc::downgrade(&holder) as Weak<dyn CutOnSilence>;
+    health.cut_on_silence(weak);
+    holder
+}
+
+#[tokio::test]
+async fn a_silence_cuts_every_holder_still_alive_once() {
+    let health = SourceHealth::default();
+    let first = hold(&health);
+    let second = hold(&health);
+    let dropped = hold(&health);
+    drop(dropped);
+
+    health.declare_silent();
+
+    assert_eq!(first.0.load(Ordering::Relaxed), 1);
+    assert_eq!(second.0.load(Ordering::Relaxed), 1);
+    assert_eq!(health.0.lock_cut().len(), 2, "the dropped holder is pruned");
+}
+
 #[test]
-fn a_url_sqlx_refuses_fails_the_caller() {
-    assert!(SourceHealth::default().watch("not a url").is_err());
+fn registering_a_holder_prunes_the_dead_ones() {
+    let health = SourceHealth::default();
+    let kept = hold(&health);
+    for _ in 0..1000 {
+        drop(hold(&health));
+    }
+    assert_eq!(
+        health.0.lock_cut().len(),
+        2,
+        "the kept one and the last registered"
+    );
+    drop(kept);
+}
+
+#[tokio::test]
+async fn a_silence_outranks_an_error_ready_in_the_same_poll() {
+    let health = SourceHealth::default();
+    let failed = health
+        .attend(documents(), async {
+            health.declare_silent();
+            Err::<(), _>(SqlError::Closed { ending: None })
+        })
+        .await;
+    assert!(matches!(failed, Err(SqlError::WentSilent)), "{failed:?}");
+}
+
+#[tokio::test]
+async fn an_answer_ready_in_the_same_poll_as_a_silence_is_kept() {
+    let health = SourceHealth::default();
+    let answered = health
+        .attend(documents(), async {
+            health.declare_silent();
+            Ok::<_, SqlError>(7)
+        })
+        .await;
+    assert_eq!(answered.unwrap(), 7);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_heartbeat_that_cannot_log_in_says_so_once_a_minute() {
+    let heartbeat = heartbeat(None, &[]);
+    let refused = Does::RefuseLogin.act().await.unwrap_err();
+    assert!(refuses_login(&refused));
+    assert!(!refuses_login(&Does::TurnAway.act().await.unwrap_err()));
+    assert!(matches!(heartbeat.failed(&refused), Fresh::TurnedAway));
+
+    let now = Instant::now();
+    assert!(
+        !heartbeat.login_warning_due(now),
+        "the first refusal warned"
+    );
+    assert!(!heartbeat.login_warning_due(now + LOGIN_WARNING_REPEAT - Duration::from_secs(1)));
+    assert!(heartbeat.login_warning_due(now + LOGIN_WARNING_REPEAT));
 }

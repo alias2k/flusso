@@ -144,7 +144,7 @@ fn sql_url_unchanged_without_config_keys() {
 
 #[test]
 fn sql_url_unchanged_when_only_sni_is_set() {
-    // SNI has no sqlx-side representation, so it alone must not rewrite the URL.
+    // The SQL connection URL has no key for SNI, so it alone must not rewrite the URL.
     let config = Tls {
         sni_hostname: Some("db.internal".to_owned()),
         ..Tls::default()

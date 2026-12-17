@@ -29,6 +29,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use test_postgres::sql::{self, Pool, PoolOptions};
 use testcontainers_modules::testcontainers::ImageExt;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 
@@ -348,7 +349,7 @@ async fn under_steady_writes_a_stop_lands_and_confirms_everything_it_read_and_a_
     let (_opensearch, os_url) = common::start_opensearch().await;
     let dir = project_opensearch(&url, &os_url, "steady");
     let mut flusso = Flusso::start(&dir, &[]);
-    let pool = sqlx::postgres::PgPoolOptions::new()
+    let pool = PoolOptions::new()
         .max_connections(2)
         .connect(&url)
         .await
@@ -429,10 +430,7 @@ async fn a_stop_with_opensearch_paused_gives_up_at_the_deadline_naming_the_sink_
     let (opensearch, os_url) = common::start_opensearch().await;
     let dir = project_opensearch(&url, &os_url, "paused");
     let mut flusso = Flusso::start(&dir, &["--shutdown-timeout-secs", "5"]);
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .connect(&url)
-        .await
-        .unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     insert(&pool, 1..=10).await;
     wait_for_count(&os_url, 10).await;
 
@@ -487,10 +485,7 @@ async fn a_stop_with_a_write_blocked_lane_gives_up_at_the_deadline_naming_the_la
     let (_opensearch, os_url) = common::start_opensearch().await;
     let dir = project_opensearch(&url, &os_url, "blocked");
     let mut flusso = Flusso::start(&dir, &["--shutdown-timeout-secs", "5"]);
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .connect(&url)
-        .await
-        .unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     insert(&pool, 1..=10).await;
     wait_for_count(&os_url, 10).await;
 
@@ -562,12 +557,9 @@ async fn a_position_reached_before_a_graceful_stop_is_answered_by_the_next_proce
     let (_opensearch, os_url) = common::start_opensearch().await;
     let dir = project_opensearch(&url, &os_url, "fence");
     let mut flusso = Flusso::start(&dir, &[]);
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .connect(&url)
-        .await
-        .unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     insert(&pool, 1..=1).await;
-    let position: String = sqlx::query_scalar("SELECT pg_current_wal_lsn()::text")
+    let position: String = sql::query_scalar("SELECT pg_current_wal_lsn()::text")
         .fetch_one(&pool)
         .await
         .unwrap();
@@ -591,17 +583,17 @@ async fn a_position_reached_before_a_graceful_stop_is_answered_by_the_next_proce
 
 /// Insert one row per transaction until `writing` turns false; each id with
 /// the WAL position read right after its commit (at or past its commit's end).
-async fn write_steadily(pool: sqlx::PgPool, writing: Arc<AtomicBool>) -> Vec<(i32, u64)> {
+async fn write_steadily(pool: Pool, writing: Arc<AtomicBool>) -> Vec<(i32, u64)> {
     let mut written = Vec::new();
     let mut id = 0;
     while writing.load(Ordering::SeqCst) {
         id += 1;
-        sqlx::query("INSERT INTO t VALUES ($1, 'x')")
+        sql::query("INSERT INTO t VALUES ($1, 'x')")
             .bind(id)
             .execute(&pool)
             .await
             .unwrap();
-        let lsn: String = sqlx::query_scalar("SELECT pg_current_wal_lsn()::text")
+        let lsn: String = sql::query_scalar("SELECT pg_current_wal_lsn()::text")
             .fetch_one(&pool)
             .await
             .unwrap();
@@ -611,9 +603,9 @@ async fn write_steadily(pool: sqlx::PgPool, writing: Arc<AtomicBool>) -> Vec<(i3
     written
 }
 
-async fn insert(pool: &sqlx::PgPool, ids: std::ops::RangeInclusive<i32>) {
+async fn insert(pool: &Pool, ids: std::ops::RangeInclusive<i32>) {
     for id in ids {
-        sqlx::query("INSERT INTO t VALUES ($1, 'x')")
+        sql::query("INSERT INTO t VALUES ($1, 'x')")
             .bind(id)
             .execute(pool)
             .await
@@ -626,8 +618,8 @@ fn lsn_value(text: &str) -> u64 {
     (u64::from_str_radix(high, 16).unwrap() << 32) | u64::from_str_radix(low, 16).unwrap()
 }
 
-async fn confirmed_flush(pool: &sqlx::PgPool, slot: &str) -> u64 {
-    let lsn: String = sqlx::query_scalar(
+async fn confirmed_flush(pool: &Pool, slot: &str) -> u64 {
+    let lsn: String = sql::query_scalar(
         "SELECT confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name = $1",
     )
     .bind(slot)
@@ -723,12 +715,12 @@ async fn random_stops_under_writes_converge_after_a_restart() {
     let mut random = Lcg(seed);
     let (_postgres, url) = common::start_postgres(TABLE).await;
     let (_opensearch, os_url) = common::start_opensearch().await;
-    let pool = sqlx::postgres::PgPoolOptions::new()
+    let pool = PoolOptions::new()
         .max_connections(2)
         .connect(&url)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO t SELECT g, 'row ' || g FROM generate_series(1, 100000) g")
+    sql::query("INSERT INTO t SELECT g, 'row ' || g FROM generate_series(1, 100000) g")
         .execute(&pool)
         .await
         .unwrap();
@@ -758,7 +750,7 @@ async fn random_stops_under_writes_converge_after_a_restart() {
     }
 
     let mut last = Flusso::start(&dir, &[]);
-    let wanted: std::collections::BTreeMap<i32, String> = sqlx::query_as("SELECT id, name FROM t")
+    let wanted: std::collections::BTreeMap<i32, String> = sql::query_as("SELECT id, name FROM t")
         .fetch_all(&pool)
         .await
         .unwrap()
@@ -812,7 +804,7 @@ impl Lcg {
 }
 
 /// Random inserts, updates and deletes on `t` until `writing` turns false.
-async fn write_randomly(pool: sqlx::PgPool, writing: Arc<AtomicBool>, seed: u64) {
+async fn write_randomly(pool: Pool, writing: Arc<AtomicBool>, seed: u64) {
     let mut random = Lcg(seed);
     while writing.load(Ordering::SeqCst) {
         let id = i32::try_from(random.next() % 120_000).unwrap() + 1;
@@ -823,11 +815,7 @@ async fn write_randomly(pool: sqlx::PgPool, writing: Arc<AtomicBool>, seed: u64)
             1 => "UPDATE t SET name = 'updated ' || $1 || ' ' || clock_timestamp() WHERE id = $1",
             _ => "DELETE FROM t WHERE id = $1",
         };
-        sqlx::query(statement)
-            .bind(id)
-            .execute(&pool)
-            .await
-            .unwrap();
+        sql::query(statement).bind(id).execute(&pool).await.unwrap();
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
 }
@@ -1149,7 +1137,7 @@ async fn a_killed_backfill_resumes_and_reads_fewer_rows_than_a_full_one() {
     let port = postgres.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
     let (_opensearch, os_url) = common::start_opensearch().await;
-    let pool = sqlx::postgres::PgPoolOptions::new()
+    let pool = PoolOptions::new()
         .max_connections(2)
         .connect(&url)
         .await
@@ -1159,7 +1147,7 @@ async fn a_killed_backfill_resumes_and_reads_fewer_rows_than_a_full_one() {
         TABLE,
         "INSERT INTO t SELECT g, 'row ' || g FROM generate_series(1, 1000000) g",
     ] {
-        sqlx::query(sqlx::AssertSqlSafe(statement.to_owned()))
+        sql::query(statement.to_owned())
             .execute(&pool)
             .await
             .unwrap();
@@ -1208,7 +1196,7 @@ async fn a_killed_backfill_resumes_and_reads_fewer_rows_than_a_full_one() {
                 1_000_100 + 100 * round
             ),
         ] {
-            sqlx::query(sqlx::AssertSqlSafe(statement))
+            sql::query(statement)
                 .execute(&pool)
                 .await
                 .unwrap();
@@ -1225,8 +1213,8 @@ async fn a_killed_backfill_resumes_and_reads_fewer_rows_than_a_full_one() {
 }
 
 /// Wait until the index holds exactly the table, for at most three minutes.
-async fn wait_until_indexed(pool: &sqlx::PgPool, os_url: &str) {
-    let wanted: std::collections::BTreeMap<i32, String> = sqlx::query_as("SELECT id, name FROM t")
+async fn wait_until_indexed(pool: &Pool, os_url: &str) {
+    let wanted: std::collections::BTreeMap<i32, String> = sql::query_as("SELECT id, name FROM t")
         .fetch_all(pool)
         .await
         .unwrap()
@@ -1265,16 +1253,16 @@ async fn wait_until_indexed(pool: &sqlx::PgPool, os_url: &str) {
     }
 }
 
-async fn reset_statements(pool: &sqlx::PgPool) {
-    sqlx::query("SELECT pg_stat_statements_reset()")
+async fn reset_statements(pool: &Pool) {
+    sql::query("SELECT pg_stat_statements_reset()")
         .execute(pool)
         .await
         .unwrap();
 }
 
 /// Rows the backfill's key pages returned since the last reset.
-async fn key_page_rows(pool: &sqlx::PgPool) -> i64 {
-    sqlx::query_scalar(
+async fn key_page_rows(pool: &Pool) -> i64 {
+    sql::query_scalar(
         "SELECT coalesce(sum(rows), 0)::int8 FROM pg_stat_statements WHERE query LIKE '%\"within\"%'",
     )
     .fetch_one(pool)

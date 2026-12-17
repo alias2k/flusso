@@ -52,10 +52,9 @@ use source::SourceSpec;
 use source::cdc::ChangeCapture;
 use source::document::DocumentBuilder;
 use source_postgres::{PgDocumentBuilder, ReplicationConfig, WalChangeCapture};
-use sqlx::AssertSqlSafe;
-use sqlx::postgres::{PgPool, PgPoolOptions};
 use stream::{LaneKey, Stream};
 use stream_channel::ChannelStream;
+use test_postgres::sql::{self, Pool, PoolOptions};
 use testcontainers_modules::testcontainers::core::wait::HttpWaitStrategy;
 use testcontainers_modules::testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
@@ -75,7 +74,7 @@ impl Observer for Quarantined {
 
 struct Pg {
     _container: test_postgres::Container,
-    pool: PgPool,
+    pool: Pool,
     url: String,
     port: u16,
 }
@@ -1012,7 +1011,7 @@ async fn start_postgres(test: &str) -> Pg {
         .unwrap();
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
     Pg {
         _container: container,
         pool,
@@ -1046,9 +1045,6 @@ async fn start_opensearch(test: &str) -> Os {
     }
 }
 
-async fn exec(pool: &PgPool, sql: &str) {
-    sqlx::query(AssertSqlSafe(sql.to_owned()))
-        .execute(pool)
-        .await
-        .unwrap();
+async fn exec(pool: &Pool, sql: &str) {
+    sql::query(sql.to_owned()).execute(pool).await.unwrap();
 }

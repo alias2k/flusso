@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 
 use flusso_query::{Client, Search, position};
 use serde_json::{Value, json};
-use sqlx::postgres::{PgPool, PgPoolOptions};
+use test_postgres::sql::{self, Pool, PoolOptions};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires docker"]
@@ -37,7 +37,7 @@ async fn fenced_reads_made_while_flusso_restarts_return_the_committed_rows() {
     let (_postgres, pg_url) =
         common::start_postgres("CREATE TABLE t (id int PRIMARY KEY, name text NOT NULL)").await;
     let (_opensearch, os_url) = common::start_opensearch().await;
-    let pool = PgPoolOptions::new().connect(&pg_url).await.unwrap();
+    let pool = PoolOptions::new().connect(&pg_url).await.unwrap();
     let dir = project(&pg_url, &os_url);
     let public = free_address();
 
@@ -125,7 +125,7 @@ async fn a_fenced_read_with_an_index_prefix_waits_on_the_logical_index() {
     let (_postgres, pg_url) =
         common::start_postgres("CREATE TABLE t (id int PRIMARY KEY, name text NOT NULL)").await;
     let (_opensearch, os_url) = common::start_opensearch().await;
-    let pool = PgPoolOptions::new().connect(&pg_url).await.unwrap();
+    let pool = PoolOptions::new().connect(&pg_url).await.unwrap();
     let dir = project(&pg_url, &os_url);
     let public = free_address();
     let mut flusso = start(&dir, public, &["--index-prefix", "dev_"]);
@@ -153,14 +153,14 @@ async fn a_fenced_read_with_an_index_prefix_waits_on_the_logical_index() {
 }
 
 /// Insert a row and return the source position read after its commit.
-async fn commit(pool: &PgPool, id: i32, name: &str) -> String {
-    sqlx::query("INSERT INTO t VALUES ($1, $2)")
+async fn commit(pool: &Pool, id: i32, name: &str) -> String {
+    sql::query("INSERT INTO t VALUES ($1, $2)")
         .bind(id)
         .bind(name)
         .execute(pool)
         .await
         .unwrap();
-    sqlx::query_scalar(position::CURRENT_SQL)
+    sql::query_scalar(position::CURRENT_SQL)
         .fetch_one(pool)
         .await
         .unwrap()

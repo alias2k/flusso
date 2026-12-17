@@ -32,7 +32,7 @@ use tracing_subscriber::{EnvFilter, Layer, Registry};
 /// Returns the tracer provider (if OTLP was enabled) so the caller can flush it
 /// on shutdown.
 pub(crate) fn init_tracing() -> Option<SdkTracerProvider> {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let filter = log_filter(std::env::var(EnvFilter::DEFAULT_ENV).ok().as_deref());
 
     let json = std::env::var("FLUSSO_LOG_FORMAT")
         .map(|value| value.eq_ignore_ascii_case("json"))
@@ -133,9 +133,49 @@ fn resolve_protocol(per_signal: Option<&str>, general: Option<&str>) -> OtlpProt
     }
 }
 
+/// `RUST_LOG`'s filter, `info` when it is unset or unreadable, with
+/// tokio-postgres kept at `info` unless a directive names it: at `debug` it
+/// logs every bound parameter, and those are row values.
+fn log_filter(rust_log: Option<&str>) -> EnvFilter {
+    let filter = rust_log
+        .and_then(|directives| EnvFilter::try_new(directives).ok())
+        .unwrap_or_else(|| EnvFilter::new("info"));
+    let named = rust_log.is_some_and(source_postgres::names_the_driver);
+    match source_postgres::QUIET_DRIVER_LOGS.parse() {
+        Ok(quiet) if !named => filter.add_directive(quiet),
+        _ => filter,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{OtlpProtocol, resolve_protocol};
+    use super::{OtlpProtocol, log_filter, resolve_protocol};
+
+    #[test]
+    fn debug_keeps_the_driver_at_info() {
+        let filter = log_filter(Some("debug")).to_string();
+        assert!(filter.contains("tokio_postgres=info"), "{filter}");
+        assert!(filter.contains("debug"), "{filter}");
+    }
+
+    #[test]
+    fn naming_the_driver_overrides_it() {
+        let filter = log_filter(Some("info,tokio_postgres=debug")).to_string();
+        assert!(!filter.contains("tokio_postgres=info"), "{filter}");
+        assert!(filter.contains("tokio_postgres=debug"), "{filter}");
+    }
+
+    #[test]
+    fn an_invalid_rust_log_falls_back_to_info() {
+        for rust_log in [None, Some("info,=[=")] {
+            let filter = log_filter(rust_log).to_string();
+            assert!(filter.contains("tokio_postgres=info"), "{filter}");
+            assert!(
+                filter.split(',').any(|directive| directive == "info"),
+                "{filter}"
+            );
+        }
+    }
 
     #[test]
     fn unset_defaults_to_http_protobuf() {
