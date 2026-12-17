@@ -335,7 +335,7 @@ A laptop on battery, or one building something else, is a poor place to measure.
 2. `review-ab.sh --plans` (`just review-plans`),
 3. `review-ab.sh` over `postgres`, `cases` and `pipeline` (`just review-ab`), 3 rounds, the tests' default Postgres.
 
-The head is the PR's merge commit and the base its first parent, so the A/B measures the PR's change and nothing else. Each push to the PR runs it again while the label is on, and a newer run cancels the one in flight; remove the label to stop. Most of the time goes to building both sides; the job gives up at 150 minutes.
+The head is the PR's merge commit and the base its first parent, so the A/B measures the PR's change and nothing else. Each push to the PR runs it again while the label is on, and a newer run cancels the one in flight. Remove the label so later pushes don't run it; a run in flight goes on until it ends, so cancel it from the Actions tab. Most of the time goes to building both sides; the job gives up at 150 minutes.
 
 - **Reading it:** each mode's tables are on the run's summary page, under a heading with the mode's exit code. When a mode failed before printing a table, the summary shows the end of its log instead. The whole `target/review-ab` directory (Criterion output, the digest and plan files, the server log, the build logs) is the `review-ab` artifact.
 - **It's advisory.** The check isn't required: red means a confirmed slower case, a flagged digest or plan, or a setup error (exit 2, a base the review harness can't build, for instance). It blocks nothing; read the tables and say what you found in the review.

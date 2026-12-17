@@ -14,6 +14,9 @@ name: review-ab
 # Each mode's tables go to the job summary; the results directory is an
 # artifact. Advisory: not a required check. A red job means a confirmed slower
 # case, a flagged digest or plan, or a setup error; it blocks nothing.
+# Each mode step reads its exit status through `|| status=...`: GitHub runs a
+# step under `bash -e`, which would stop at a failing pipeline before the
+# summary is written.
 # A 4-vCPU runner leaves CPU pinning off (review-ab.sh says so), on a shared
 # host: the rounds and the control-spread rule are what keep noise out.
 
@@ -81,8 +84,8 @@ jobs:
         run: |
           set -uo pipefail
           log=$RUNNER_TEMP/digest.log
-          .github/scripts/review-ab.sh --digest "$REVIEW_AB_BASE" 2>&1 | tee "$log"
-          status=${PIPESTATUS[0]}
+          status=0
+          .github/scripts/review-ab.sh --digest "$REVIEW_AB_BASE" 2>&1 | tee "$log" || status=${PIPESTATUS[0]}
           out=$(sed -n 's/^Output: //p' "$log" | tail -1)
           {
             echo "# review-digest (exit $status)"
@@ -99,8 +102,8 @@ jobs:
         run: |
           set -uo pipefail
           log=$RUNNER_TEMP/plans.log
-          .github/scripts/review-ab.sh --plans "$REVIEW_AB_BASE" 2>&1 | tee "$log"
-          status=${PIPESTATUS[0]}
+          status=0
+          .github/scripts/review-ab.sh --plans "$REVIEW_AB_BASE" 2>&1 | tee "$log" || status=${PIPESTATUS[0]}
           out=$(sed -n 's/^Output: //p' "$log" | tail -1)
           {
             echo "# review-plans (exit $status)"
@@ -117,8 +120,8 @@ jobs:
         run: |
           set -uo pipefail
           log=$RUNNER_TEMP/bench.log
-          .github/scripts/review-ab.sh "$REVIEW_AB_BASE" 2>&1 | tee "$log"
-          status=${PIPESTATUS[0]}
+          status=0
+          .github/scripts/review-ab.sh "$REVIEW_AB_BASE" 2>&1 | tee "$log" || status=${PIPESTATUS[0]}
           out=$(sed -n 's/^Criterion output: //p' "$log" | tail -1)
           {
             echo "# review-ab (exit $status)"
@@ -137,3 +140,5 @@ jobs:
           name: review-ab
           path: target/review-ab/**
           if-no-files-found: ignore
+          # A re-run of failed jobs is the same run; replace its earlier upload.
+          overwrite: true
