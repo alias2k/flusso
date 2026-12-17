@@ -140,7 +140,7 @@ cargo +nightly fuzz run pgoutput_decode    # fuzz the WAL decoder (from libs/2-a
   summed over the root's statements (Postgres 18 merges `ARRAY[…]` lists into one entry), each case opened and
   closed by a `flusso-review-case` marker statement in the server log; `review-ab-plans.py` flags plans per call
   ≥ 0.5 on head only, a changed root scan, lost pruning (partitions left, `Subplans Removed` of the root's own
-  Append; only between sides making as many calls), and `no plan` for a case with no logged plan on a side; a log with no plan for a whole side and
+  Append; between sides making as many calls, else `pruning not comparable`: head batching where base built per id), and `no plan` for a case with no logged plan on a side; a log with no plan for a whole side and
   `plan_cache_mode` exits 2. A mode exits 0/1
   (flagged)/2 (setup). Tests: `test_review_modes.py`. (3) **In-process benches**, no Docker, the PR gate: `engine`'s `engine` (both engines
   over the channel stream with mocks, each a spawned task as the daemon runs it, never under criterion's

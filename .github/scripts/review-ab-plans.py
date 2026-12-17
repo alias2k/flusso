@@ -34,9 +34,13 @@ sides differ. Flags, head against base:
 - `plans every call`: the second half of the calls made ≥ 0.5 plans per call
   on head and fewer on base (a plan that is never cached);
 - `root scan changed`;
-- `pruning lost`: more partitions left on head, when both sides ran as many
-  statements: a batch's one plan runs every partition its keys reach, so it
-  is never compared with one id's plan;
+- `pruning lost`: more partitions left on head, when both sides made as many
+  calls;
+- `pruning not comparable`: more partitions left on head, when the sides made
+  different numbers of calls: a batch's one plan runs every partition its keys
+  reach, so it can't be compared with one id's plan, but a head that batches
+  where base built per id is exactly what loses pruning, so it is flagged for
+  a look, not passed;
 - `one side only`: a case measured on one side;
 - `no plan`: no logged plan of the case scans its root on a side, so its scan
   and pruning can't be compared.
@@ -173,8 +177,8 @@ def table(mode: str, base: dict, head: dict, plans: dict) -> tuple[list[str], bo
             flags.append("plans every call")
         if pb and ph and pb["scan"] != ph["scan"]:
             flags.append("root scan changed")
-        if pb and ph and h["partitions"] and b["calls"] == h["calls"] and ph["left"] > pb["left"]:
-            flags.append("pruning lost")
+        if pb and ph and h["partitions"] and ph["left"] > pb["left"]:
+            flags.append("pruning lost" if b["calls"] == h["calls"] else "pruning not comparable")
         missing = [side for side, found in (("base", pb), ("head", ph)) if found is None]
         if missing:
             flags.append(f"no plan on {' and '.join(missing)}")

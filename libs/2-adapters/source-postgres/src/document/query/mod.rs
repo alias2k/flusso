@@ -534,8 +534,8 @@ pub(super) fn document_query(
 /// batch whose keys pair by value (`matching::pairs_by_key`) runs the inner
 /// level alone instead: [`documents_by_key_query`].
 ///
-/// One column renders under the names it always had (`flusso_key`,
-/// `doc_key`); the second and later are numbered (`flusso_key_2`).
+/// The first key column is `flusso_key`/`doc_key`; the second and later are
+/// numbered (`flusso_key_2`, `doc_key_2`).
 pub(super) fn documents_query(
     schema: &IndexSchema,
     columns: &[ColumnName],

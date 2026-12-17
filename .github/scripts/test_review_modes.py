@@ -233,14 +233,23 @@ class Plans(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn("| 2 of 4 |", self.row(result, "root/hash/1"))
 
-    def test_pruning_is_not_compared_between_sides_running_different_statement_counts(self) -> None:
+    def test_more_partitions_left_on_fewer_calls_is_flagged_not_comparable(self) -> None:
         for mode in ("auto", "force_generic_plan"):
             self.case("base", mode, "root/hash/100", partitioned(1, 3), partitions=4, calls=600)
             self.case("head", mode, "root/hash/100", partitioned(4, 0), partitions=4, calls=6)
         result = self.check()
-        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn("1 of 4, 3 removed → 4 of 4", self.row(result, "root/hash/100"))
+        self.assertIn("pruning not comparable ⚠️", self.row(result, "root/hash/100"))
         self.assertNotIn("pruning lost", self.row(result, "root/hash/100"))
+
+    def test_fewer_partitions_left_on_more_calls_passes(self) -> None:
+        for mode in ("auto", "force_generic_plan"):
+            self.case("base", mode, "root/hash/100", partitioned(4, 0), partitions=4, calls=6)
+            self.case("head", mode, "root/hash/100", partitioned(1, 3), partitions=4, calls=600)
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn("pruning", self.row(result, "root/hash/100").split("|")[-2])
 
     def test_a_plan_after_the_closing_marker_belongs_to_no_case(self) -> None:
         self.both("key/int/1", index_scan("int"), index_scan("int"))
