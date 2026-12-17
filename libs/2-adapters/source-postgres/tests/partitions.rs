@@ -13,6 +13,8 @@
 //! set to `FULL` alone, or, unmanaged, reported: its delete arrives under a
 //! null key that addresses no document, while a child's old row still rebuilds
 //! its parent when the partitioned table is `FULL`.
+//! A batch of ids keyed by several columns reads a large unpartitioned root
+//! through its primary key index under a generic plan.
 //!
 //! Requires Docker. Ignored by default; run with:
 //!
@@ -908,6 +910,96 @@ async fn ids_of_several_columns_on_a_partitioned_root_are_pruned_under_a_generic
             "no partition pruned: {:#}",
             plan["Plan"]
         );
+    }
+}
+
+/// Ids keyed by several columns of mixed types on a large unpartitioned root,
+/// in batches of 16 and 100, are read through the root's primary key index
+/// under a generic plan: never a scan of the whole table. On a root of a
+/// thousand rows a sequential scan is the planner's right choice, so the
+/// cases benches can't tell; 200,000 rows can.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn a_batch_of_composite_ids_on_a_large_root_reads_it_through_its_primary_key() {
+    let container = test_postgres::image().start().await.unwrap();
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
+    for statement in [
+        "CREATE TABLE ledger (tenant int, code text, name text, PRIMARY KEY (tenant, code))",
+        "INSERT INTO ledger SELECT g % 1000, 'c' || g, 'n' || g \
+         FROM generate_series(0, 199999) g",
+        "ANALYZE",
+        "ALTER DATABASE postgres SET plan_cache_mode = force_generic_plan",
+        "ALTER DATABASE postgres SET session_preload_libraries = 'auto_explain'",
+        "ALTER DATABASE postgres SET auto_explain.log_min_duration = 0",
+        "ALTER DATABASE postgres SET auto_explain.log_analyze = on",
+        "ALTER DATABASE postgres SET auto_explain.log_format = 'json'",
+    ] {
+        sql::query(statement).execute(&pool).await.unwrap();
+    }
+    let schema = IndexSchema::try_from(
+        SchemaYaml::try_parse(
+            "version: 1\ntable: ledger\nprimary_key: code\nfields:\n  - keyword: name\n    required: false\n",
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let index = index_name("ledger");
+    let spec = SourceSpec::new(BTreeMap::from([(index.clone(), schema)]));
+    let builder = PgDocumentBuilder::connect(&url, Arc::new(spec))
+        .await
+        .unwrap();
+    for count in [16, 100] {
+        let ids: Vec<DocumentId> = (0..count)
+            .map(|n: i32| {
+                let g = n * 1_999;
+                DocumentId {
+                    index: index.clone(),
+                    key: RowKey(vec![
+                        (column("tenant"), GenericValue::Int(g % 1000)),
+                        (column("code"), GenericValue::String(format!("c{g}"))),
+                    ]),
+                }
+            })
+            .collect();
+        let built = builder.build_many(&ids).await.unwrap();
+        assert_eq!(built.len(), ids.len());
+        assert!(
+            built
+                .iter()
+                .all(|document| matches!(document, source::document::Document::Upsert { .. })),
+            "every id names a row: {built:#?}"
+        );
+    }
+
+    let plans = logged_plans(&container, 2, |text| {
+        text.contains("ledger") && text.contains("json_build_object")
+    })
+    .await;
+    assert!(plans.len() >= 2, "a plan per batch: {plans:#?}");
+    fn root_scans(plan: &serde_json::Value, found: &mut Vec<serde_json::Value>) {
+        if plan["Relation Name"] == "ledger" {
+            found.push(plan.clone());
+        }
+        for child in plan["Plans"].as_array().into_iter().flatten() {
+            root_scans(child, found);
+        }
+    }
+    for plan in &plans {
+        let mut scans = Vec::new();
+        root_scans(&plan["Plan"], &mut scans);
+        assert!(!scans.is_empty(), "no scan of the root: {:#}", plan["Plan"]);
+        for scan in scans {
+            assert!(
+                matches!(
+                    scan["Node Type"].as_str(),
+                    Some("Index Scan" | "Index Only Scan")
+                ) && scan["Index Name"] == "ledger_pkey",
+                "the root is not read through its primary key: {:#}",
+                plan["Plan"]
+            );
+        }
     }
 }
 

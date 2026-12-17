@@ -325,6 +325,8 @@ A cell reads `base → head` when the sides differ.
 
 Flags, head against base: **plans every call** (≥ 0.5 plans per call on head, fewer on base), **root scan changed**, **pruning lost** (more partitions left on head, `Subplans Removed` read from the root's own Append; only when both sides made as many calls, since a batch's one plan runs every partition its keys reach and is never compared with one id's plan), **no plan** (no logged plan of the case scans its root on a side, so nothing about its scan can be said), **one side only**. A server log with no plan at all for a side and `plan_cache_mode` is a setup error, naming both and the log, not a quiet pass. Planning on every call on both sides is shown, not flagged: under `auto`, the partitioned roots and some 10-key batches do that on `main`. Exit 0 when nothing is flagged, 1 on a flag, 2 on a setup error.
 
+A **root scan changed** on a cases root can be the planner right: those roots hold about a thousand rows, where a sequential scan beats the index for a batch of 10 or 100 keys. What keeps a batch on the primary key index of a large table is `source-postgres`'s `a_batch_of_composite_ids_on_a_large_root_reads_it_through_its_primary_key` (200,000 rows, generic plans), not this flag.
+
 What it can't see: the plan on other data sizes and statistics than the `cases` roots', statements other than the document build (resolution's lookups, the catalog reads, the backfill cursor), and the cost of planning: `review-ab` measures time.
 
 ### On CI: the `review-ab` label
