@@ -23,6 +23,15 @@
 //! is linked to, a superset of the ones it joins, and each rebuild evaluates
 //! the pairs. A row that only changes a `related` column keeps its key, so the
 //! parent it left is still found.
+//!
+//! A change sends each distinct request once (issue #617). One table is often
+//! reached by several paths, of one index or several (a `has_many` and the
+//! aggregates over the same table), and each path's hop asks the same
+//! statement with the same values. [`Lookups`] keeps every answer for the
+//! rest of the `resolve` or `resolve_scope` call, so a repeat costs no round
+//! trip; the root-key read-back goes through it too, so indexes sharing a
+//! root and a link column read the key back once. The pre-image's old parent
+//! is added after it, per path.
 
 use std::collections::{HashMap, HashSet};
 

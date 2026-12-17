@@ -107,6 +107,7 @@ the [Postgres source reference](https://alias2k.github.io/flusso/reference/sourc
   source runs on it: the heartbeat, the capture's queries and the document
   builder.
 - `document/` — document assembly. Resolves a changed row back to the document
-  keys it affects (reverse resolution per join kind), generates one server-side
+  keys it affects (reverse resolution per join kind, each distinct lookup run
+  once per change however many paths reach the table), generates one server-side
   SQL query per document (nested relations assembled with `json_build_object` /
   `json_agg`, so there's no N+1), and decodes the result into the value tree.

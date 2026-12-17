@@ -317,10 +317,22 @@ Postgres wrote: a mapped number field is an item-level rejection `on_error` deci
   ends on a link column's value (`row_link` of its first step) and the root key's equal values can
   render differently (`ColumnMeta::equal_is_identical`: `numeric`, floats, `citext`, a
   nondeterministic collation) or the link column's type differs from the key's, `resolve` reads the
-  keys back from the root table, **one query per change** per index and link column (`RootLinks`;
+  keys back from the root table, one request per change per index and link column (`RootLinks`;
   `root_keys_query` casts each link from its bound type to its link column's type), as the change is
   resolved: a batched read was tried and dropped, since resolving at commit slowed the engine's
   `live_drain` bench by 13% and moved when the database is read; every other key type costs no query.
+  **A change sends each distinct request once** (issue #617): every reverse lookup and root-key
+  read-back goes through `run_reverse`, which answers from `resolve.rs`'s `Lookups`, a memo per
+  `resolve`/`resolve_scope` call keyed by the statement text and its parameters (plain
+  `GenericValue` equality, the one `seen` and `RootLinks` merge by); an error is never kept, the
+  pre-image's old parent is added after it, per path, and the two scopes of a root-table change
+  (#547) don't share it. So a table reached by several paths (a `has_many` and its aggregates, or
+  several indexes) costs one lookup per distinct request, and indexes sharing a root and a link
+  column read the key back once (guards: `resolve::tests`' `each_request_is_run_once_per_change`,
+  `requests_sending_different_bytes_are_run_apart`, `a_failed_lookup_is_not_remembered`;
+  `integration`'s `a_change_reaching_a_table_by_several_paths_looks_it_up_once`,
+  `indexes_sharing_a_root_and_a_link_read_its_key_back_once`; `wal`'s
+  `a_burst_reaching_a_table_by_six_paths_looks_each_row_up_once`).
   Whether a path reads its keys back is decided once per path and kept on its `PathReads`
   (`document/reads.rs`), tagged with the column-type cache's generation, which every
   `ColumnTypes::forget_table` bumps (issue #332; guards: `document::tests`'
@@ -1183,7 +1195,8 @@ is the one concrete piece.
   `Progress` holds unbuilt from the replay. Under `on_error = "stop"` a failed build of one index
   publishes nothing of that index (it restarts alone, slice 8) while other indexes' parts of the
   same change may already have landed; the change stays unconfirmed until the failed index's part
-  lands. A root table's change costs two resolve calls; the lookups of the second step still run
+  lands. A root table's change costs two resolve calls, each with its own memo of lookups (#617), so
+  a request both scopes send runs twice; the lookups of the second step still run
   one after another on the resolver's one connection (concurrent or batched lookups are a
   possible follow-up), and nothing is read from the stream while one is out, so a root change
   that arrives during a lookup waits for that one lookup. One index pays nothing (no slices, no line, one `resolve`). Guards:
