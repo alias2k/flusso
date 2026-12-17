@@ -15,6 +15,8 @@
 //! its parent when the partitioned table is `FULL`.
 //! A batch of ids keyed by several columns reads a large unpartitioned root
 //! through its primary key index under a generic plan.
+//! A reverse lookup over several keys is pruned to their partitions on a table
+//! partitioned by the column it compares, under a generic plan (issue #623).
 //!
 //! Requires Docker. Ignored by default; run with:
 //!
@@ -835,6 +837,148 @@ async fn a_batch_is_pruned_to_its_keys_partitions_under_a_generic_plan() {
             plan["Plan"]
         );
     }
+}
+
+/// A hop of several keys on a table partitioned by the column it compares
+/// writes them as placeholders, and its plan, generic too, reads only the
+/// partitions they fall in; on a table partitioned by another column the
+/// placeholders prune nothing, so it takes one array parameter (issue #623).
+/// A color in three fars reaches the junction with three far keys: `by_far`
+/// partitions it by `far`, `by_parent` by `parent`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn a_hop_of_several_keys_is_pruned_where_its_table_is_partitioned_by_them() {
+    let container = test_postgres::image().start().await.unwrap();
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
+    for statement in [
+        "CREATE TABLE parents (id int PRIMARY KEY)",
+        "CREATE TABLE colors (id int PRIMARY KEY)",
+        "CREATE TABLE fars (id int PRIMARY KEY, color int NOT NULL)",
+        "CREATE TABLE by_far (parent int, far int, PRIMARY KEY (parent, far)) \
+         PARTITION BY HASH (far)",
+        "CREATE TABLE by_parent (parent int, far int, PRIMARY KEY (parent, far)) \
+         PARTITION BY HASH (parent)",
+        "DO $$ BEGIN FOR i IN 0..7 LOOP \
+           EXECUTE format('CREATE TABLE by_far_%s PARTITION OF by_far \
+             FOR VALUES WITH (MODULUS 8, REMAINDER %s)', i, i); \
+           EXECUTE format('CREATE TABLE by_parent_%s PARTITION OF by_parent \
+             FOR VALUES WITH (MODULUS 8, REMAINDER %s)', i, i); \
+         END LOOP; END $$",
+        "INSERT INTO parents SELECT g FROM generate_series(1, 20) g",
+        "INSERT INTO colors SELECT g FROM generate_series(0, 9) g",
+        "INSERT INTO fars SELECT g, g % 10 FROM generate_series(1, 30) g",
+        "INSERT INTO by_far SELECT g % 20 + 1, g FROM generate_series(1, 30) g",
+        "INSERT INTO by_parent SELECT g % 20 + 1, g FROM generate_series(1, 30) g",
+        "ANALYZE",
+        "ALTER DATABASE postgres SET plan_cache_mode = force_generic_plan",
+        "ALTER DATABASE postgres SET session_preload_libraries = 'auto_explain'",
+        "ALTER DATABASE postgres SET auto_explain.log_min_duration = 0",
+        "ALTER DATABASE postgres SET auto_explain.log_analyze = on",
+        "ALTER DATABASE postgres SET auto_explain.log_format = 'json'",
+    ] {
+        sql::query(statement).execute(&pool).await.unwrap();
+    }
+    let schema = |junction: &str| {
+        IndexSchema::try_from(
+            SchemaYaml::try_parse(&format!(
+                "
+version: 1
+table: parents
+primary_key: id
+fields:
+  - integer: id
+    required: true
+  - many_to_many: fars
+    table: fars
+    through:
+      table: {junction}
+      left_key: parent
+      right_key: far
+    primary_key: id
+    fields:
+      - belongs_to: color
+        table: colors
+        column: color
+        primary_key: id
+        fields:
+          - integer: id
+            required: false
+"
+            ))
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    let spec = SourceSpec::new(BTreeMap::from([
+        (index_name("by_far"), schema("by_far")),
+        (index_name("by_parent"), schema("by_parent")),
+    ]));
+    let builder = PgDocumentBuilder::connect(&url, Arc::new(spec))
+        .await
+        .unwrap();
+    let mut resolved = builder
+        .resolve(
+            &table("colors"),
+            &RowKey(vec![(column("id"), GenericValue::Int(1))]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    resolved.sort_by_key(|id| format!("{id:?}"));
+    let parents = |index: &str| -> Vec<DocumentId> {
+        [2, 12]
+            .into_iter()
+            .map(|key| DocumentId {
+                index: index_name(index),
+                key: RowKey(vec![(column("id"), GenericValue::Int(key))]),
+            })
+            .collect()
+    };
+    let mut expected = [parents("by_far"), parents("by_parent")].concat();
+    expected.sort_by_key(|id| format!("{id:?}"));
+    assert_eq!(
+        resolved, expected,
+        "fars 1, 11 and 21 link parents 2 and 12"
+    );
+
+    let plans = logged_plans(&container, 2, |text| text.contains("= ANY(")).await;
+    let plan = |junction: &str| {
+        plans
+            .iter()
+            .find(|plan| {
+                plan["Query Text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains(&format!("\"{junction}\"")))
+            })
+            .unwrap_or_else(|| panic!("no plan of a lookup on {junction}: {plans:#?}"))
+    };
+    fn removed(plan: &serde_json::Value) -> i64 {
+        plan["Subplans Removed"].as_i64().unwrap_or(0)
+            + plan["Plans"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(removed)
+                .sum::<i64>()
+    }
+    let by_far = plan("by_far");
+    assert!(
+        by_far["Query Text"].as_str().unwrap().contains("ARRAY["),
+        "placeholders on a table partitioned by the column compared: {by_far:#}"
+    );
+    assert!(
+        removed(&by_far["Plan"]) >= 5,
+        "three keys read at most three of eight partitions: {:#}",
+        by_far["Plan"]
+    );
+    let by_parent = plan("by_parent");
+    assert!(
+        !by_parent["Query Text"].as_str().unwrap().contains("ARRAY["),
+        "one array parameter on a table partitioned by another column: {by_parent:#}"
+    );
 }
 
 /// Ids keyed by several columns over a root partitioned on one of them, in

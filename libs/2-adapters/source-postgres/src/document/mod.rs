@@ -138,7 +138,9 @@ impl ColumnTypes {
 
     /// Forget `schema.table`'s cached columns when one of them has another
     /// type or size in `columns` (each name with its type OID and modifier,
-    /// as a `Relation` lists them). A table whose types are unchanged keeps its entries, so a
+    /// as a `Relation` lists them), or was read from another table than
+    /// `relation_oid` (the table was dropped and created again, perhaps
+    /// partitioned another way). A table whose types are unchanged keeps its entries, so a
     /// stream's first `Relation` costs no lookup. A cached column `columns`
     /// leaves out is no evidence: pgoutput omits stored generated columns
     /// and columns outside a publication's column list from every `Relation`.
@@ -146,6 +148,7 @@ impl ColumnTypes {
         &self,
         schema: &str,
         table: &str,
+        relation_oid: u32,
         columns: impl Iterator<Item = (&'a str, u32, i32)> + Clone,
     ) {
         let changed = self
@@ -153,18 +156,22 @@ impl ColumnTypes {
             .get(schema)
             .and_then(|tables| tables.get(table))
             .is_some_and(|cached| {
-                columns.clone().any(|(name, type_oid, type_mod)| {
-                    cached
-                        .get(name)
-                        .is_some_and(|meta| meta.type_oid != type_oid || meta.type_mod != type_mod)
-                })
+                cached
+                    .values()
+                    .any(|meta| meta.relation_oid != relation_oid)
+                    || columns.clone().any(|(name, type_oid, type_mod)| {
+                        cached.get(name).is_some_and(|meta| {
+                            meta.type_oid != type_oid || meta.type_mod != type_mod
+                        })
+                    })
             });
         if changed {
             self.forget_table(schema, table);
         }
     }
 
-    /// Cache an `integer` column of `schema.table` of type `type_oid`, for
+    /// Cache an `integer` column of `schema.table` (the table of OID
+    /// [`TEST_RELATION`]) of type `type_oid`, for
     /// tests elsewhere in the crate and the `resolve` bench.
     #[cfg(any(test, feature = "bench"))]
     pub(crate) fn cache(&self, schema: &str, table: &str, column: &str, type_oid: u32) {
@@ -182,6 +189,8 @@ impl ColumnTypes {
                 element_name: None,
                 deterministic: true,
                 nullable: true,
+                relation_oid: TEST_RELATION,
+                in_partition_key: false,
             }),
         );
     }
@@ -202,6 +211,10 @@ impl ColumnTypes {
             .unwrap_or_else(PoisonError::into_inner)
     }
 }
+
+/// The table OID the test caches give every column.
+#[cfg(any(test, feature = "bench"))]
+pub(crate) const TEST_RELATION: u32 = 16385;
 
 /// Most keys per batched `build_many` query. The keys travel as one array
 /// parameter per kind, so the statement's text no longer grows with them;
@@ -236,6 +249,14 @@ struct ColumnMeta {
     /// type without one).
     deterministic: bool,
     nullable: bool,
+    /// `pg_attribute.attrelid`: the table the column was read from, which a
+    /// `Relation` message names by OID. A table dropped and created again
+    /// under the same name has another.
+    relation_oid: u32,
+    /// Whether the column is one of its table's partition key columns, so a
+    /// reverse lookup over several keys compared on it writes them where
+    /// Postgres prunes partitions by them.
+    in_partition_key: bool,
 }
 
 impl ColumnMeta {
@@ -1245,6 +1266,7 @@ impl PgDocumentBuilder {
                 let type_oid: i64 = sql::get(&row, "type_oid").map_err(query_err)?;
                 let base_type: Option<String> = sql::get(&row, "base_type").map_err(query_err)?;
                 let not_null: bool = sql::get(&row, "not_null").map_err(query_err)?;
+                let relation_oid: i64 = sql::get(&row, "relation_oid").map_err(query_err)?;
                 ColumnMeta {
                     base_type: base_type.filter(|base| *base != sql_type),
                     base_name: sql::get(&row, "base_name").map_err(query_err)?,
@@ -1255,6 +1277,8 @@ impl PgDocumentBuilder {
                     type_mod: sql::get(&row, "type_mod").map_err(query_err)?,
                     key_type: sql::get(&row, "key_type").map_err(query_err)?,
                     nullable: !not_null,
+                    relation_oid: u32::try_from(relation_oid).unwrap_or_default(),
+                    in_partition_key: sql::get(&row, "in_partition_key").map_err(query_err)?,
                 }
             }
             None if !self.table_exists(schema, table).await? => {
@@ -1792,7 +1816,11 @@ macro_rules! column_meta_sql {
                     coalesce((SELECT (to_jsonb(c) ->> 'collisdeterministic')::boolean \
                               FROM pg_collation c WHERE c.oid = a.attcollation), \
                              true) AS deterministic, \
-                    a.attnotnull AS not_null \
+                    a.attnotnull AS not_null, a.attrelid::int8 AS relation_oid, \
+                    EXISTS (SELECT FROM pg_partitioned_table p \
+                            WHERE p.partrelid = a.attrelid \
+                              AND a.attnum = ANY (p.partattrs::int2[])) \
+                      AS in_partition_key \
              FROM pg_attribute a, LATERAL ( \
                     WITH RECURSIVE d(oid, typmod) AS ( \
                          SELECT a.atttypid, a.atttypmod \

@@ -215,3 +215,53 @@ async fn a_failed_lookup_is_not_remembered() {
     assert_eq!(answered, vec![GenericValue::Int(2)]);
     assert_eq!(kept, answered);
 }
+
+fn probe<'a>(
+    on: &'a TableName,
+    selects: &'a ColumnName,
+    key: &str,
+    value: i32,
+    from: &str,
+) -> Probe<'a> {
+    Probe {
+        table: on,
+        selects,
+        key: vec![(column(key), GenericValue::Int(value))],
+        cast_from: vec![(table("orders"), column(from))],
+    }
+}
+
+#[test]
+fn probes_of_one_column_read_from_one_column_are_sent_together() {
+    let (items, order_id) = (table("items"), column("order_id"));
+    let probes = [
+        probe(&items, &order_id, "id", 1, "item_id"),
+        probe(&items, &order_id, "id", 2, "item_id"),
+    ];
+    let shared = Probe::shared_column(&probes).unwrap();
+    assert_eq!(shared.name, column("id"));
+    assert_eq!(shared.cast_from, (table("orders"), column("item_id")));
+}
+
+#[test]
+fn one_probe_or_probes_cast_apart_are_sent_one_by_one() {
+    let (items, order_id) = (table("items"), column("order_id"));
+    assert!(Probe::shared_column(&[probe(&items, &order_id, "id", 1, "item_id")]).is_none());
+    let read_apart = [
+        probe(&items, &order_id, "id", 1, "item_id"),
+        probe(&items, &order_id, "id", 2, "other_id"),
+    ];
+    assert!(Probe::shared_column(&read_apart).is_none());
+    let matched_apart = [
+        probe(&items, &order_id, "id", 1, "item_id"),
+        probe(&items, &order_id, "sku", 2, "item_id"),
+    ];
+    assert!(Probe::shared_column(&matched_apart).is_none());
+    let mut two_columns = probe(&items, &order_id, "id", 1, "item_id");
+    two_columns.key.push((column("sku"), GenericValue::Int(3)));
+    two_columns.cast_from.push((table("orders"), column("sku")));
+    assert!(
+        Probe::shared_column(&[two_columns, probe(&items, &order_id, "id", 2, "item_id")])
+            .is_none()
+    );
+}
