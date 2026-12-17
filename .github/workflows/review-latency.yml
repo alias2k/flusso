@@ -33,7 +33,10 @@ jobs:
       contains(github.event.pull_request.labels.*.name, 'review-latency') &&
       (github.event.action != 'labeled' || github.event.label.name == 'review-latency')
     runs-on: ubuntu-latest
-    timeout-minutes: 270
+    # A job past its timeout is cancelled, and a cancelled job runs no
+    # Summary or Upload: the step timeouts and the script's own stop end the
+    # measuring well before it.
+    timeout-minutes: 300
     # On the job, not the workflow: a skipped run (another label added) must
     # not cancel a running A/B.
     concurrency:
@@ -44,10 +47,14 @@ jobs:
       # restores the `bench` cache that the `scenarios` job saves from main.
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
-      # No new scenario round or component level starts after 210 minutes,
-      # leaving time to write the summary before the job's timeout.
+      # No new scenario round or component level starts after 210 minutes;
+      # at 245 the run still going is killed (review-latency.sh's
+      # REVIEW_LATENCY_STOP), leaving time for the summary and the upload.
       - name: Note the deadline
-        run: echo "REVIEW_LATENCY_DEADLINE=$(( $(date +%s) + 210 * 60 ))" >>"$GITHUB_ENV"
+        run: |
+          now=$(date +%s)
+          echo "REVIEW_LATENCY_DEADLINE=$(( now + 210 * 60 ))" >>"$GITHUB_ENV"
+          echo "REVIEW_LATENCY_STOP=$(( now + 245 * 60 ))" >>"$GITHUB_ENV"
 
       - uses: actions/checkout@v7
         with:
@@ -87,15 +94,20 @@ jobs:
           } >>"$GITHUB_STEP_SUMMARY"
 
       - name: Pull images
+        timeout-minutes: 15
         run: |
           docker pull -q ghcr.io/shopify/toxiproxy:2.9.0 &
           docker pull -q opensearchproject/opensearch:2 &
           wait
 
       - name: Build base and head
+        timeout-minutes: 60
         run: STEP=build .github/scripts/review-latency.sh "$REVIEW_LATENCY_BASE" "$REVIEW_LATENCY_OUT"
 
+      # A backstop behind REVIEW_LATENCY_STOP: a step past its timeout fails,
+      # it doesn't cancel the job, so the steps below still run.
       - name: Measure
+        timeout-minutes: 215
         run: STEP=measure .github/scripts/review-latency.sh "$REVIEW_LATENCY_BASE" "$REVIEW_LATENCY_OUT"
 
       - name: Summary

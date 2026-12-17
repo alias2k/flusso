@@ -6,7 +6,8 @@
 Reads:
 
 - `<out>/scenario/rtt<R>/<side>-<round>/reference-ci/summary.json` (flusso-bench's report; a run
-  without one failed and is listed as such),
+  without one failed, and its row gives the phase and reason from `failure.json` beside it, or says
+  the run was cut at the stop when review-latency.sh left a `cut` file in the run's directory),
 - `<out>/components/rtt<R>.md` (review-ab.sh's tables at that round trip),
 - `<out>/notes.md` (what was skipped), when present.
 
@@ -42,8 +43,14 @@ def runs(out: pathlib.Path) -> list[dict]:
             side, _, round_ = run.name.rpartition("-")
             record = {"rtt": rtt_of(rtt_dir), "side": side, "round": int(round_)}
             summary = run / "reference-ci" / "summary.json"
-            if not summary.is_file():
-                record["failed"] = True
+            failure = run / "reference-ci" / "failure.json"
+            if (run / "cut").exists():
+                record["failed"] = "cut at the stop"
+            elif failure.is_file():
+                reason = json.loads(failure.read_text())
+                record["failed"] = f"failed in {reason.get('phase', '?')}: {reason.get('reason', '?')}"
+            elif not summary.is_file():
+                record["failed"] = "failed, no report (see stderr.log)"
             else:
                 report = json.loads(summary.read_text())
                 for point in report.get("smaller", []) + report.get("bigger", []):
@@ -72,7 +79,8 @@ def scenario_tables(records: list[dict]) -> list[str]:
     for r in records:
         head = f"| {r['rtt']} | {r['side']} | {r['round']} |"
         if r.get("failed"):
-            lines.append(f"{head} failed | | | | | | | |")
+            reason = " ".join(r["failed"].split()).replace("|", "\\|")
+            lines.append(f"{head} {reason} | | | | | | | |")
             continue
         lines.append(
             f"{head} {number(r.get('round_trip_ms'), 3)} | {number(r.get('visible_latency_p50_ms'), 1)}"

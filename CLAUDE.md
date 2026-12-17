@@ -149,7 +149,8 @@ cargo +nightly fuzz run pgoutput_decode    # fuzz the WAL decoder (from libs/2-a
   (`REVIEW_AB_PG_URL` through the proxy); the round trip is split down then up in whole ms and measured at start
   (below 90% is an error); the `review-latency` label's job (`review-latency.yml` → `review-latency.sh`, tables by
   `review-latency-table.py`, tests `test_review_latency.py`) runs the reference scenario and the Docker benches at
-  0, 1 and 5 ms, advisory. (3) **In-process benches**, no Docker, the PR gate: `engine`'s `engine` (both engines
+  0, 1 and 5 ms, advisory (no new run past 210 minutes, the one going killed at 245, `REVIEW_LATENCY_STOP`, so
+  the summary and artifact always land; a failed run or a review-ab setup failure fails the job after it). (3) **In-process benches**, no Docker, the PR gate: `engine`'s `engine` (both engines
   over the channel stream with mocks, each a spawned task as the daemon runs it, never under criterion's
   `block_on`, where a spent coop budget wakes at once: issue #447, its points carry `extra.images.engine`; `live_drain_held` holds each sink write until the ingest engine
   has begun its next build, so the sink always frees the batch, overlapping that build: the contended

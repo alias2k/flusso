@@ -9,9 +9,12 @@
 //! in whole milliseconds (Toxiproxy's unit). The harness's own sessions (the
 //! seed, the writers, the probes' stamps) stay direct, so only flusso pays it.
 //!
-//! - Toxiproxy runs on the host network (Linux only), listening on
-//!   `127.0.0.1`, so it reaches a testcontainer's published port and a
-//!   `BENCH_PG_URL` server alike.
+//! - Toxiproxy runs on the host network, so the option is Linux only (refused
+//!   at once elsewhere). It listens on `127.0.0.1` and forwards to the URL's
+//!   host and port: a testcontainer's published port, or a `BENCH_PG_URL`
+//!   server the host reaches. flusso connects to `127.0.0.1`, so a URL that
+//!   verifies the server's host name (`sslmode=verify-full`) fails through it;
+//!   the harness speaks plain text anyway.
 //! - `0` still puts the proxy in the path, with no toxic: its own cost is
 //!   about 0.1 ms per round trip, so a 0 ms run compares with other delayed
 //!   runs, not with an undelayed one.
@@ -51,9 +54,11 @@ pub(crate) struct Delay {
 
 /// Start Toxiproxy in front of `pg_url`, adding `added_ms` to each round trip.
 pub(crate) async fn start(pg_url: &str, added_ms: u64) -> Result<Delay> {
+    if !cfg!(target_os = "linux") {
+        bail!("--pg-delay-ms runs Toxiproxy on the host network, which only Linux has");
+    }
     let target = Authority::of(pg_url)?;
-    let api_port = free_port()?;
-    let listen_port = free_port()?;
+    let [api_port, listen_port] = free_ports()?;
     tracing::info!(added_ms, "starting Toxiproxy in front of Postgres");
     let proxy = GenericImage::new("ghcr.io/shopify/toxiproxy", "2.9.0")
         .with_network("host")
@@ -132,11 +137,14 @@ fn split(added_ms: u64) -> (u64, u64) {
     (upstream, added_ms - upstream)
 }
 
-/// A port free now; Toxiproxy binds it a moment later (a race this tool takes).
-fn free_port() -> Result<u16> {
-    let listener =
-        std::net::TcpListener::bind(("127.0.0.1", 0)).context("finding a free local port")?;
-    Ok(listener.local_addr()?.port())
+/// Two distinct ports free now; Toxiproxy binds them a moment later (a race
+/// this tool takes). Both listeners stay open until both ports are read, so
+/// the two can't be the same.
+fn free_ports() -> Result<[u16; 2]> {
+    let bind =
+        || std::net::TcpListener::bind(("127.0.0.1", 0)).context("finding a free local port");
+    let (first, second) = (bind()?, bind()?);
+    Ok([first.local_addr()?.port(), second.local_addr()?.port()])
 }
 
 async fn wait_for_api(client: &reqwest::Client, api: &str) -> Result<()> {
@@ -151,7 +159,10 @@ async fn wait_for_api(client: &reqwest::Client, api: &str) -> Result<()> {
             return Ok(());
         }
         if Instant::now() > deadline {
-            bail!("Toxiproxy's API at {api} did not answer within 60 s");
+            bail!(
+                "Toxiproxy's API at {api} did not answer within 60 s \
+                 (it runs on the host network: is this Docker Engine on Linux?)"
+            );
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
