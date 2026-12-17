@@ -295,9 +295,19 @@ A table without a primary key is keyed by its replica identity's columns. Under 
 | --- | --- |
 | `many_to_many` junction, aggregate `through` junction | Yes. The parent comes from the row's own `left_key`, so an insert, an update (a null `note` included), a re-parent (both parents), and a delete each rebuild the right documents. A row whose `left_key` is null links no parent. |
 | `has_one` / `has_many` target, direct aggregate, `via` table, `belongs_to` target, `many_to_many` far table | No. Every document build needs the table's primary key and fails with `has no primary key`, at backfill or at the first change that reaches the index. `flusso check` reports it as `relation_primary_key`; see [Validation at start](checks.md#validation-at-start) for `run`. |
-| Index root | No. Backfill skips the table with a warning, live documents are keyed by the whole row, so an update moves a document to a new id, and a row with a null column addresses no document (warned once per table). A composite primary key is skipped by the backfill too. A `primary_key` that several rows share (no primary key, a composite one, a view) builds, for each value, the same document in a batch and alone: from the first row by the table's primary key when it has one, else the first by the text of the columns the document reads (rows equal there build the same document; when it reads none but the key, any row does), else, with a [raw filter](filters-and-soft-delete.md), the first by the whole row's text. Choosing never reads a column the document doesn't, except under that raw filter. `flusso check` reports both as `root_primary_key`; see [Validation at start](checks.md#validation-at-start) for `run`. |
+| Index root | No. Backfill skips the table with a warning, live documents are keyed by the whole row, so an update moves a document to a new id, and a row with a null column addresses no document (warned once per table). A composite primary key is skipped by the backfill too. A `primary_key` that several rows share (no primary key, a composite one, a view) builds, for each value, the same document in a batch and alone: from the first row by the table's primary key when it has one, else the first by the text of the columns the document reads, the key included, compared byte by byte (so of `1.5` and `1.50`, or `Ab` and `ab` under a case-insensitive collation, the first spelling builds; rows equal there build the same document; when it reads none but the key, any row does), else, with a [raw filter](filters-and-soft-delete.md), the first by the whole row's text. Choosing never reads a column the document doesn't, except under that raw filter. `flusso check` reports both as `root_primary_key`; see [Validation at start](checks.md#validation-at-start) for `run`. Documents keyed by several columns (a composite key, or a keyless table's whole row) are built in batches like any other, one statement per 512; see [How documents are built in batches](#how-documents-are-built-in-batches). |
 
 The fix in each case is the same: give the table a primary key.
+
+## How documents are built in batches
+
+The documents of one batch of changes are built with one statement per index and per 512 documents, whatever the root key: one column, a composite key, or a keyless table's whole row. A batch builds exactly the row a single document's query builds, keys compared by Postgres with the same `=`.
+
+Some batches are still built one statement per document, because a batch wouldn't plan better or isn't proven to pick the same rows:
+
+- **One document keyed by several columns.**
+- **Fewer than 16 documents of a partitioned root keyed by several columns.** Each lookup is pruned to its partitions; a small batch over every partition costs more.
+- **A keyless table with a column whose type isn't a [key type](#key-types)** (an array, `json`, an enum, a range): its documents are keyed by the whole row, that column included.
 
 ## Key types
 
