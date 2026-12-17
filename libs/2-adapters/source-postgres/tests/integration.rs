@@ -3247,3 +3247,84 @@ fields:
         assert!(written.contains(r#""price":0.3}"#), "{written}");
     }
 }
+
+/// Validating and building an index over a table of thirty columns reads the
+/// table's catalog once, not once per column (issue #624): one query fills
+/// the column-type cache for every column, and asking whether the table
+/// exists reads that cache.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn a_tables_columns_are_read_from_the_catalog_in_one_query() {
+    const COLUMNS: usize = 30;
+    let container = test_postgres::image()
+        .with_cmd([
+            "postgres",
+            "-c",
+            "shared_preload_libraries=pg_stat_statements",
+        ])
+        .start()
+        .await
+        .unwrap();
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
+    let names: Vec<String> = (1..COLUMNS).map(|n| format!("c{n}")).collect();
+    let create = format!(
+        "CREATE TABLE wide (id int PRIMARY KEY, {})",
+        names
+            .iter()
+            .map(|name| format!("{name} int NOT NULL"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let insert = format!(
+        "INSERT INTO wide VALUES (1, {})",
+        vec!["7"; names.len()].join(", ")
+    );
+    for statement in ["CREATE EXTENSION pg_stat_statements", &create, &insert] {
+        sql::query(statement).execute(&pool).await.unwrap();
+    }
+    let fields: String = names
+        .iter()
+        .map(|name| format!("  - integer: {name}\n    required: true\n"))
+        .collect();
+    let schema = schema_from(&format!(
+        "version: 1\ntable: wide\nprimary_key: id\nfilters:\n  - {{ column: c1, op: eq, value: 7 }}\nfields:\n  - integer: id\n    required: true\n{fields}"
+    ));
+    let spec = Arc::new(SourceSpec::new(BTreeMap::from([(
+        index_name("wide"),
+        schema,
+    )])));
+    let builder = PgDocumentBuilder::connect(&url, Arc::clone(&spec))
+        .await
+        .unwrap();
+    sql::query("SELECT pg_stat_statements_reset()")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let found = source::validate_indexes(&spec, &builder).await.unwrap();
+    let built = builder.build(&int_ids("wide", [1])[0]).await.unwrap();
+
+    assert!(found.is_empty(), "{found:?}");
+    assert!(matches!(built, Document::Upsert { .. }), "{built:?}");
+    let (catalog_reads,): (i64,) = sql::query_as(
+        "SELECT coalesce(sum(calls), 0)::int8 FROM pg_stat_statements \
+         WHERE query LIKE '%base_usable%'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let (existence_checks,): (i64,) = sql::query_as(
+        "SELECT coalesce(sum(calls), 0)::int8 FROM pg_stat_statements \
+         WHERE query LIKE '%to_regclass($1) IS NOT NULL%'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(catalog_reads, 1, "one catalog read for the whole table");
+    assert_eq!(
+        existence_checks, 0,
+        "the table is known to exist from its columns"
+    );
+}

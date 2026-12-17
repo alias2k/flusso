@@ -85,13 +85,32 @@ use tokio_postgres::error::SqlState;
 
 use reads::ReadColumns;
 
-/// Each `schema` → `table` → `column`'s catalog metadata, nested so a lookup
-/// borrows the names instead of building a key.
-type ColTypeCache = HashMap<String, HashMap<String, HashMap<String, Arc<ColumnMeta>>>>;
+/// Each `schema` → `table`'s catalog metadata, nested so a lookup borrows
+/// the names instead of building a key.
+type ColTypeCache = HashMap<String, HashMap<String, CachedTable>>;
+
+/// The columns of one table known to the cache.
+#[derive(Debug, Default)]
+struct CachedTable {
+    /// Whether `columns` is every column the table has, read by one catalog
+    /// query, so a name missing from it is a column the table lacks.
+    complete: bool,
+    columns: HashMap<String, Arc<ColumnMeta>>,
+}
+
+/// What the cache knows of one column.
+enum Cached {
+    Column(Arc<ColumnMeta>),
+    /// The table's columns are all cached, and this is none of them.
+    Missing,
+    /// The table's columns were not read as a whole.
+    Unread,
+}
 
 /// The document builder's cache of column types, which shapes every document
 /// query it writes. Cheap to clone; clones share it.
 ///
+/// A table's columns are read in one catalog query and cached together.
 /// A table's types can change while flusso runs (`ALTER COLUMN … TYPE`), so
 /// entries are dropped per table: when a document query fails (its retry
 /// looks the types up again), and when the WAL capture this is handed to
@@ -108,16 +127,48 @@ struct CachedTypes {
 }
 
 impl ColumnTypes {
-    fn get(&self, schema: &str, table: &str, column: &str) -> Option<Arc<ColumnMeta>> {
-        self.lock().get(schema)?.get(table)?.get(column).cloned()
+    fn get(&self, schema: &str, table: &str, column: &str) -> Cached {
+        let tables = self.lock();
+        let Some(cached) = tables.get(schema).and_then(|tables| tables.get(table)) else {
+            return Cached::Unread;
+        };
+        match cached.columns.get(column) {
+            Some(meta) => Cached::Column(Arc::clone(meta)),
+            None if cached.complete => Cached::Missing,
+            None => Cached::Unread,
+        }
     }
 
+    /// Whether every column of `schema.table` is cached, which says the table
+    /// exists.
+    fn has_table(&self, schema: &str, table: &str) -> bool {
+        self.lock()
+            .get(schema)
+            .and_then(|tables| tables.get(table))
+            .is_some_and(|cached| cached.complete)
+    }
+
+    /// Cache `columns` as every column `schema.table` has.
+    fn insert_table(&self, schema: &str, table: &str, columns: HashMap<String, Arc<ColumnMeta>>) {
+        self.lock().entry(schema.to_owned()).or_default().insert(
+            table.to_owned(),
+            CachedTable {
+                complete: true,
+                columns,
+            },
+        );
+    }
+
+    /// Cache one column of `schema.table`, leaving the table's other columns
+    /// unread.
+    #[cfg(any(test, feature = "bench"))]
     fn insert(&self, schema: &str, table: &str, column: &str, meta: Arc<ColumnMeta>) {
         self.lock()
             .entry(schema.to_owned())
             .or_default()
             .entry(table.to_owned())
             .or_default()
+            .columns
             .insert(column.to_owned(), meta);
     }
 
@@ -148,17 +199,17 @@ impl ColumnTypes {
         table: &str,
         columns: impl Iterator<Item = (&'a str, u32, i32)> + Clone,
     ) {
-        let changed = self
-            .lock()
-            .get(schema)
-            .and_then(|tables| tables.get(table))
-            .is_some_and(|cached| {
-                columns.clone().any(|(name, type_oid, type_mod)| {
-                    cached
-                        .get(name)
-                        .is_some_and(|meta| meta.type_oid != type_oid || meta.type_mod != type_mod)
-                })
-            });
+        let changed =
+            self.lock()
+                .get(schema)
+                .and_then(|tables| tables.get(table))
+                .is_some_and(|cached| {
+                    columns.clone().any(|(name, type_oid, type_mod)| {
+                        cached.columns.get(name).is_some_and(|meta| {
+                            meta.type_oid != type_oid || meta.type_mod != type_mod
+                        })
+                    })
+                });
         if changed {
             self.forget_table(schema, table);
         }
@@ -192,7 +243,7 @@ impl ColumnTypes {
         self.lock()
             .get(schema)
             .and_then(|tables| tables.get(table))
-            .is_some_and(|columns| !columns.is_empty())
+            .is_some_and(|cached| !cached.columns.is_empty())
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, ColTypeCache> {
@@ -1214,18 +1265,35 @@ impl PgDocumentBuilder {
     ) -> Result<Arc<ColumnMeta>> {
         #[cfg(test)]
         tests::COLUMN_LOOKUPS.with(|count| count.set(count.get() + 1));
-        if let Some(meta) =
-            self.col_type_cache
-                .get(schema.as_ref(), table.as_ref(), column.as_ref())
-        {
-            return Ok(meta);
-        }
+        let cached = self
+            .col_type_cache
+            .get(schema.as_ref(), table.as_ref(), column.as_ref());
+        let found = match cached {
+            Cached::Column(meta) => return Ok(meta),
+            Cached::Missing => None,
+            Cached::Unread => match self.read_table(schema, table).await? {
+                None => return Err(SourceError::UnknownTable(format!("{schema}.{table}"))),
+                Some(mut columns) => columns.remove(column.as_ref()),
+            },
+        };
+        found.ok_or_else(|| SourceError::UnknownColumn(format!("{schema}.{table}.{column}")))
+    }
+
+    /// Read every column of `schema.table` from the catalog in one query and
+    /// cache them all, so the table's other columns cost no query. `None`
+    /// when no such table exists.
+    async fn read_table(
+        &self,
+        schema: &DatabaseSchema,
+        table: &TableName,
+    ) -> Result<Option<HashMap<String, Arc<ColumnMeta>>>> {
+        #[cfg(test)]
+        tests::TABLE_READS.with(|count| count.set(count.get() + 1));
         let probe = !self.privilege_probe_refused.load(Ordering::Relaxed);
         let qualified = format!("{schema}.{table}");
-        let column_name = column.as_ref();
-        let binds: [sql::Bind<'_>; 2] = [(&qualified, Type::TEXT), (&column_name, Type::TEXT)];
-        let fetch = |text: &'static str| self.pool.query_first(Purpose::CATALOG, text, &binds);
-        let row = match fetch(if probe {
+        let binds: [sql::Bind<'_>; 1] = [(&qualified, Type::TEXT)];
+        let fetch = |text: &'static str| self.pool.query(Purpose::CATALOG, text, &binds);
+        let rows = match fetch(if probe {
             COLUMN_META_SQL
         } else {
             COLUMN_META_SQL_UNPROBED
@@ -1239,40 +1307,21 @@ impl PgDocumentBuilder {
             other => other,
         }
         .map_err(query_err)?;
-        let meta = Arc::new(match row {
-            Some(row) => {
-                let sql_type: String = sql::get(&row, "sql_type").map_err(query_err)?;
-                let type_oid: i64 = sql::get(&row, "type_oid").map_err(query_err)?;
-                let base_type: Option<String> = sql::get(&row, "base_type").map_err(query_err)?;
-                let not_null: bool = sql::get(&row, "not_null").map_err(query_err)?;
-                ColumnMeta {
-                    base_type: base_type.filter(|base| *base != sql_type),
-                    base_name: sql::get(&row, "base_name").map_err(query_err)?,
-                    element_name: sql::get(&row, "element_name").map_err(query_err)?,
-                    deterministic: sql::get(&row, "deterministic").map_err(query_err)?,
-                    sql_type,
-                    type_oid: u32::try_from(type_oid).unwrap_or_default(),
-                    type_mod: sql::get(&row, "type_mod").map_err(query_err)?,
-                    key_type: sql::get(&row, "key_type").map_err(query_err)?,
-                    nullable: !not_null,
-                }
-            }
-            None if !self.table_exists(schema, table).await? => {
-                return Err(SourceError::UnknownTable(format!("{schema}.{table}")));
-            }
-            None => {
-                return Err(SourceError::UnknownColumn(format!(
-                    "{schema}.{table}.{column}"
-                )));
-            }
-        });
-        self.col_type_cache.insert(
-            schema.as_ref(),
-            table.as_ref(),
-            column.as_ref(),
-            Arc::clone(&meta),
-        );
-        Ok(meta)
+        // A table may have no columns, so only an empty answer asks whether
+        // the table is there.
+        if rows.is_empty() && !self.table_exists(schema, table).await? {
+            return Ok(None);
+        }
+        let columns = rows
+            .iter()
+            .map(|row| {
+                let name: String = sql::get(row, "column_name").map_err(query_err)?;
+                Ok((name, Arc::new(column_meta_of(row)?)))
+            })
+            .collect::<Result<HashMap<_, _>>>()?;
+        self.col_type_cache
+            .insert_table(schema.as_ref(), table.as_ref(), columns.clone());
+        Ok(Some(columns))
     }
 
     /// Whether `schema.table` names a relation, resolved the way a column
@@ -1620,7 +1669,13 @@ impl Catalog for PgDocumentBuilder {
     }
 
     async fn has_table(&self, schema: &DatabaseSchema, table: &TableName) -> Result<bool> {
-        self.table_exists(schema, table).await
+        if self
+            .col_type_cache
+            .has_table(schema.as_ref(), table.as_ref())
+        {
+            return Ok(true);
+        }
+        Ok(self.read_table(schema, table).await?.is_some())
     }
 
     /// A view's, a materialized view's and a foreign table's columns carry no
@@ -1768,7 +1823,27 @@ pub(crate) fn refused_for_privilege(error: &SqlError) -> bool {
     error.sqlstate() == Some(&SqlState::INSUFFICIENT_PRIVILEGE)
 }
 
-/// The catalog lookup behind the column-type cache, with `$usable` saying
+/// One table's column metadata, read from a row of [`column_meta_sql`].
+fn column_meta_of(row: &tokio_postgres::Row) -> Result<ColumnMeta> {
+    let sql_type: String = sql::get(row, "sql_type").map_err(query_err)?;
+    let type_oid: i64 = sql::get(row, "type_oid").map_err(query_err)?;
+    let base_type: Option<String> = sql::get(row, "base_type").map_err(query_err)?;
+    let not_null: bool = sql::get(row, "not_null").map_err(query_err)?;
+    Ok(ColumnMeta {
+        base_type: base_type.filter(|base| *base != sql_type),
+        base_name: sql::get(row, "base_name").map_err(query_err)?,
+        element_name: sql::get(row, "element_name").map_err(query_err)?,
+        deterministic: sql::get(row, "deterministic").map_err(query_err)?,
+        sql_type,
+        type_oid: u32::try_from(type_oid).unwrap_or_default(),
+        type_mod: sql::get(row, "type_mod").map_err(query_err)?,
+        key_type: sql::get(row, "key_type").map_err(query_err)?,
+        nullable: !not_null,
+    })
+}
+
+/// The catalog lookup behind the column-type cache: every column of the
+/// table named by `$1`, with `$usable` saying
 /// whether the role may use the base type's schema. `format_type` yields a
 /// canonical, re-parseable type name, so it can be dropped straight into a
 /// `$n::<type>` cast. `attnotnull` is the column's NOT NULL constraint.
@@ -1781,7 +1856,8 @@ pub(crate) fn refused_for_privilege(error: &SqlError) -> bool {
 macro_rules! column_meta_sql {
     ($usable:literal) => {
         concat!(
-            "SELECT format_type(a.atttypid, a.atttypmod) AS sql_type, \
+            "SELECT a.attname::text AS column_name, \
+                    format_type(a.atttypid, a.atttypmod) AS sql_type, \
                     a.atttypid::int8 AS type_oid, a.atttypmod AS type_mod, \
                     b.base_type, b.base_name, el.element_name, \
                     CASE WHEN b.base_usable THEN b.base_key ELSE ( \
@@ -1819,7 +1895,7 @@ macro_rules! column_meta_sql {
                     ) SELECT t.typname::text AS element_name \
                       FROM e JOIN pg_type t ON t.oid = e.oid WHERE t.typtype <> 'd' \
                   ) el ON true \
-             WHERE a.attrelid = to_regclass($1) AND a.attname = $2 \
+             WHERE a.attrelid = to_regclass($1) \
                AND a.attnum > 0 AND NOT a.attisdropped"
         )
     };

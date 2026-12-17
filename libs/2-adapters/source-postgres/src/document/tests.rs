@@ -535,6 +535,8 @@ fn equal_keys_render_alike_except_for_numbers_and_loose_text() {
 thread_local! {
     /// Catalog lookups (`column_meta` calls, cache hits included) on this thread.
     pub(super) static COLUMN_LOOKUPS: Cell<usize> = const { Cell::new(0) };
+    /// Catalog queries reading a table's columns (`read_table` calls) on this thread.
+    pub(super) static TABLE_READS: Cell<usize> = const { Cell::new(0) };
     /// Searches of an index's field tree for the paths to a table, on this thread.
     pub(super) static PATH_SEARCHES: Cell<usize> = const { Cell::new(0) };
 }
@@ -879,4 +881,55 @@ async fn no_filter_operand_cast_carries_a_type_modifier() {
         params.len() - 1,
         "every operand but the key is cast to its unsized type: {sql}"
     );
+}
+
+/// A table whose columns were read as a whole answers for any of them from
+/// the cache: a column it lacks is unknown, and the table exists, with no
+/// catalog query (the builder reaches no database).
+#[tokio::test]
+async fn a_table_read_whole_answers_every_column_from_the_cache() {
+    let builder = builder();
+    let public = DatabaseSchema::try_new("public").unwrap();
+    let id = ColumnTypes::default();
+    id.cache("public", "users", "id", 23);
+    let Cached::Column(meta) = id.get("public", "users", "id") else {
+        panic!("cached above");
+    };
+    builder.col_type_cache.insert_table(
+        "public",
+        "users",
+        HashMap::from([("id".to_owned(), meta)]),
+    );
+    TABLE_READS.with(|count| count.set(0));
+
+    let known = builder.column_meta(&public, &users(), &column("id")).await;
+    let missing = builder
+        .column_meta(&public, &users(), &column("email"))
+        .await;
+    let exists = builder.has_table(&public, &users()).await;
+
+    assert!(known.is_ok());
+    assert!(
+        matches!(missing, Err(SourceError::UnknownColumn(_))),
+        "{missing:?}"
+    );
+    assert!(exists.unwrap());
+    assert_eq!(TABLE_READS.with(Cell::get), 0);
+}
+
+/// A table only some of whose columns were cached one by one is read again
+/// for a column it doesn't hold: nothing says the table lacks it.
+#[tokio::test]
+async fn a_column_missing_from_a_partly_cached_table_is_looked_up() {
+    let builder = builder();
+    let public = DatabaseSchema::try_new("public").unwrap();
+    cache_type(&builder, "users", "id", "integer", 23);
+    TABLE_READS.with(|count| count.set(0));
+
+    let missing = builder
+        .column_meta(&public, &users(), &column("email"))
+        .await;
+
+    assert!(missing.is_err(), "the pool reaches no database");
+    assert_eq!(TABLE_READS.with(Cell::get), 1);
 }
