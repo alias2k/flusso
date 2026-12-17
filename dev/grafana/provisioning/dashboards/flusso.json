@@ -652,6 +652,39 @@
         "type": "prometheus",
         "uid": "prometheus"
       }
+    },
+    {
+      "id": 24,
+      "title": "Source statement cache, by pool and outcome (per second)",
+      "description": "What each pool of SQL connections to the source did with its prepared statements: hit, prepare (a Parse round trip), eviction, stale_missing, stale_result_type. Evictions growing with prepares mean statement-cache-capacity is too small.",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 98
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (pool, outcome) (rate(flusso_source_statements_total[5m]))",
+          "legendFormat": "{{pool}} {{outcome}}",
+          "refId": "A"
+        }
+      ]
     }
   ]
 }

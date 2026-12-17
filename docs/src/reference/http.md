@@ -41,6 +41,7 @@ The live status document as JSON: the deployment, then one block per sink.
 | `pinned_by` | object or null | What holds the replication slot back the most: whatever holds the oldest change not yet written. Two forms. **A lane**, `{ "index", "sink" }`: that index's oldest change on that sink. **An index's backlog**, `{ "index", "sink": null }`: documents of that index waiting to be built or being built, not yet handed to any sink. The backlog form shows up for a moment during live builds; one that stays means builds aren't keeping up ([A lane is stalled](../operate/stalled-lane.md#when-an-indexs-backlog-holds-the-slot)). On a tie the lane is named. Null while nothing is outstanding. |
 | `visibility_wait_seconds` | number or null | How long the source has held a committed transaction that isn't visible yet; every later change waits behind it. Timed from when that transaction was first found invisible, so an ingest engine restart doesn't reset it. Null while nothing waits, and once the source server is refused. See [Behind a synchronous standby](source-postgres.md#behind-a-synchronous-standby). |
 | `slow_query` | object or null | The source query that has been running longest, once past 30 s: `seconds`, how long it has run, and `purpose`, what it is for in words (``building documents of index `orders` ``). It is left running. Null while every query answers in time. See [A source query is slow](../operate/watch-it-run.md#a-source-query-is-slow). |
+| `statements.<pool>` | object, absent | What each pool of SQL connections to the source did with its prepared statements since the start, summed over its connections: `hits`, `prepares`, `evictions`, `stale_missing`, `stale_result_type`. The pools and what each count means are [`flusso.source.statements`](metrics.md)'s. |
 | `applied_position` | string or null | The source position every sink has applied: a fetch by id sees every commit at or before it. The slowest sink's. Null until the source follows live changes. |
 | `searchable_position` | string or null | The source position every sink can search. The slowest sink's. |
 | `detached` | list, absent | Every [detached](#lane-health) lane, as `{"index", "sink"}`: reads of that index on that sink are frozen. Absent while none is. See [Bring back a detached index](../operate/detached-index.md). |
@@ -99,6 +100,12 @@ A source position is in the source's own text form: for Postgres, a WAL LSN such
   "slot_lag_bytes": 3211264,
   "visibility_wait_seconds": null,
   "slow_query": null,
+  "statements": {
+    "admin": { "hits": 812, "prepares": 9, "evictions": 0, "stale_missing": 0, "stale_result_type": 0 },
+    "builder": { "hits": 4210, "prepares": 28, "evictions": 0, "stale_missing": 0, "stale_result_type": 0 },
+    "resolver": { "hits": 1517, "prepares": 6, "evictions": 0, "stale_missing": 0, "stale_result_type": 0 },
+    "visibility": { "hits": 380, "prepares": 1, "evictions": 0, "stale_missing": 0, "stale_result_type": 0 }
+  },
   "applied_position": "0/16B3748",
   "searchable_position": "0/16B3748",
   "errors": 0,
