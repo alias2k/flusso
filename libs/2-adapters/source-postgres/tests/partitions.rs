@@ -914,8 +914,9 @@ async fn ids_of_several_columns_on_a_partitioned_root_are_pruned_under_a_generic
 }
 
 /// Ids keyed by several columns of mixed types on a large unpartitioned root,
-/// in batches of 16 and 100, are read through the root's primary key index
-/// under a generic plan: never a scan of the whole table. On a root of a
+/// in batches of 10 (keys written as a constructor) and 100 (keys bound as
+/// arrays), are read through the root's primary key index under a generic
+/// plan: never a scan of the whole table. On a root of a
 /// thousand rows a sequential scan is the planner's right choice, so the
 /// cases benches can't tell; 200,000 rows can.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -950,7 +951,7 @@ async fn a_batch_of_composite_ids_on_a_large_root_reads_it_through_its_primary_k
     let builder = PgDocumentBuilder::connect(&url, Arc::new(spec))
         .await
         .unwrap();
-    for count in [16, 100] {
+    for count in [10, 100] {
         let ids: Vec<DocumentId> = (0..count)
             .map(|n: i32| {
                 let g = n * 1_999;
@@ -977,7 +978,11 @@ async fn a_batch_of_composite_ids_on_a_large_root_reads_it_through_its_primary_k
         text.contains("ledger") && text.contains("json_build_object")
     })
     .await;
-    assert!(plans.len() >= 2, "a plan per batch: {plans:#?}");
+    let forms: std::collections::BTreeSet<_> = plans
+        .iter()
+        .filter_map(|plan| plan["Query Text"].as_str())
+        .collect();
+    assert_eq!(forms.len(), 2, "a plan of each key form: {plans:#?}");
     fn root_scans(plan: &serde_json::Value, found: &mut Vec<serde_json::Value>) {
         if plan["Relation Name"] == "ledger" {
             found.push(plan.clone());
