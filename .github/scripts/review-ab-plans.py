@@ -20,8 +20,13 @@ scans its root gives:
 - the root scan: the first node scanning a root relation (`Index Scan using
   …`, `Seq Scan`, `Bitmap Heap Scan`); for a partitioned root, the node type;
 - for a partitioned root, the partitions left in the plan and `Subplans
-  Removed` (run-time pruning) of the root's own Append (one whose children
+  Removed` (init-time pruning) of the root's own Append (one whose children
   scan the root's partitions; a partitioned child's Append doesn't count).
+
+Plans are logged with `log_analyze` (timing off), so a scan counts only when
+it ran (`Actual Loops` above 0): a partition run-time pruning skipped below a
+join is never executed and counts as pruned. A plan without the field keeps
+every scan.
 
 Prints one table per `plan_cache_mode`; a cell reads `base → head` when the
 sides differ. Flags, head against base:
@@ -29,7 +34,9 @@ sides differ. Flags, head against base:
 - `plans every call`: the second half of the calls made ≥ 0.5 plans per call
   on head and fewer on base (a plan that is never cached);
 - `root scan changed`;
-- `pruning lost`: more partitions left on head;
+- `pruning lost`: more partitions left on head, when both sides ran as many
+  statements: a batch's one plan runs every partition its keys reach, so it
+  is never compared with one id's plan;
 - `one side only`: a case measured on one side;
 - `no plan`: no logged plan of the case scans its root on a side, so its scan
   and pruning can't be compared.
@@ -166,7 +173,7 @@ def table(mode: str, base: dict, head: dict, plans: dict) -> tuple[list[str], bo
             flags.append("plans every call")
         if pb and ph and pb["scan"] != ph["scan"]:
             flags.append("root scan changed")
-        if pb and ph and h["partitions"] and ph["left"] > pb["left"]:
+        if pb and ph and h["partitions"] and b["calls"] == h["calls"] and ph["left"] > pb["left"]:
             flags.append("pruning lost")
         missing = [side for side, found in (("base", pb), ("head", ph)) if found is None]
         if missing:
