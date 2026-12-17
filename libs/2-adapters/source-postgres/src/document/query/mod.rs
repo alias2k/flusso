@@ -1006,7 +1006,7 @@ pub(super) fn reverse_query(
 ///   mix of kinds, however many keys; Postgres takes the array for ten
 ///   elements, which keeps the lookup on the column's index.
 /// - [`KeyForm::Constructor`]: an array of placeholders, each group padded
-///   to a power of two by repeating its last key, for a partitioned table:
+///   to a power of two by repeating its last key, for a table partitioned by `column`:
 ///   Postgres prunes its partitions by the keys only when it sees each one.
 pub(super) fn reverse_many_query(
     db: &DatabaseSchema,

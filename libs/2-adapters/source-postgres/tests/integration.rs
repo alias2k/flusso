@@ -3302,8 +3302,9 @@ fields:
 /// `belongs_to` (issue #623): each hop past it is looked up for all its keys
 /// at once, in requests of 1,024 keys, where it was one request per key
 /// (1 + 1,500 + 100 lookups). It resolves the documents a join over the same
-/// tables names, on a plain `order_items` (one array parameter) and on a
-/// partitioned one (placeholders, which Postgres prunes by).
+/// tables names, on a plain `order_items` (one array parameter) and on
+/// one partitioned by `id`, the column its items are looked up by
+/// (placeholders, which Postgres prunes by).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires docker"]
 async fn a_hop_fanned_out_by_a_belongs_to_looks_its_keys_up_together() {
@@ -3467,4 +3468,226 @@ fields:
         calls.keys().any(|text| text.contains("::text[]::")),
         "the keys carried as text go as text: {calls:#?}"
     );
+}
+
+/// One case of [`a_hop_of_several_keys_compares_each_as_the_join_does`]: the
+/// type of `parents.id` and of the junction's `parent`, each parent's key
+/// with its group, the junction's `parent` values (all linked to far 1), and
+/// the groups a join names.
+struct LinkCase {
+    key: &'static str,
+    link: &'static str,
+    parents: &'static [(&'static str, i32)],
+    links: &'static [&'static str],
+    groups: &'static [i32],
+}
+
+/// A hop of several keys casts each to the type of the column it was read
+/// from, as its lookup alone does (issue #623): the junction's `parent`
+/// values of a far reach `parents` in one request over every one, compared
+/// with `parents.id` as the document query's join compares the two columns.
+/// Where the link's type differs from the key's, a cast to the key's type
+/// would find other parents (a `char` link padded where the `text` key is
+/// not, a `numeric` 1.5 rounded to the `int` 2, a `citext` match the `text`
+/// link doesn't make); every other type sends its keys through its array
+/// cast. Each case's groups are what a join over the same rows names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn a_hop_of_several_keys_compares_each_as_the_join_does() {
+    let cases = [
+        LinkCase {
+            key: "char(5)",
+            link: "text",
+            parents: &[("'ab'", 1), ("'cd'", 2)],
+            links: &["'ab'", "'cd '"],
+            groups: &[1],
+        },
+        LinkCase {
+            key: "text",
+            link: "char(5)",
+            parents: &[("'ab'", 1), ("'cd   '", 2)],
+            links: &["'ab'", "'cd'"],
+            groups: &[1],
+        },
+        LinkCase {
+            key: "citext",
+            link: "text",
+            parents: &[("'Ab'", 1), ("'cd'", 2)],
+            links: &["'Ab'", "'CD'"],
+            groups: &[1],
+        },
+        LinkCase {
+            key: "int",
+            link: "numeric",
+            parents: &[("1", 1), ("2", 2)],
+            links: &["1", "1.5"],
+            groups: &[1],
+        },
+        LinkCase {
+            key: "citext",
+            link: "citext",
+            parents: &[("'Ab'", 1), ("'cd'", 2)],
+            links: &["'AB'", "'CD'"],
+            groups: &[1, 2],
+        },
+        LinkCase {
+            key: "char(3)",
+            link: "char(3)",
+            parents: &[("'ab'", 1), ("'cd'", 2)],
+            links: &["'ab'", "'cd'"],
+            groups: &[1, 2],
+        },
+        LinkCase {
+            key: "positive",
+            link: "positive",
+            parents: &[("1", 1), ("2", 2)],
+            links: &["1", "2"],
+            groups: &[1, 2],
+        },
+        LinkCase {
+            key: "bytea",
+            link: "bytea",
+            parents: &[("'\\x01ab'", 1), ("'\\x02cd'", 2)],
+            links: &["'\\x01ab'", "'\\x02cd'"],
+            groups: &[1, 2],
+        },
+        LinkCase {
+            key: "uuid",
+            link: "uuid",
+            parents: &[
+                ("'00000000-0000-0000-0000-00000000000a'", 1),
+                ("'00000000-0000-0000-0000-00000000000b'", 2),
+            ],
+            links: &[
+                "'00000000-0000-0000-0000-00000000000a'",
+                "'00000000-0000-0000-0000-00000000000b'",
+            ],
+            groups: &[1, 2],
+        },
+        LinkCase {
+            key: "timestamp",
+            link: "timestamp",
+            parents: &[("'2024-01-01 10:00:00'", 1), ("'infinity'", 2)],
+            links: &["'2024-01-01 10:00:00'", "'infinity'"],
+            groups: &[1, 2],
+        },
+        LinkCase {
+            key: "timestamptz",
+            link: "timestamptz",
+            parents: &[
+                ("'2024-01-01 10:00:00+00'", 1),
+                ("'10000-01-01 00:00:00+00'", 2),
+            ],
+            links: &["'2024-01-01 12:00:00+02'", "'10000-01-01 00:00:00+00'"],
+            groups: &[1, 2],
+        },
+        LinkCase {
+            key: "float8",
+            link: "float8",
+            parents: &[("0.1", 1), ("'-0'", 2)],
+            links: &["0.1", "0"],
+            groups: &[1, 2],
+        },
+        LinkCase {
+            key: "numeric",
+            link: "numeric",
+            parents: &[("1.5", 1), ("'NaN'", 2)],
+            links: &["1.50", "'NaN'"],
+            groups: &[1, 2],
+        },
+    ];
+    let (_container, url, pool) = counting_postgres(&[
+        "CREATE EXTENSION citext",
+        "CREATE DOMAIN positive AS int CHECK (VALUE > 0)",
+    ])
+    .await;
+    let schema = schema_from(
+        "
+version: 1
+table: groups
+primary_key: id
+fields:
+  - integer: id
+    required: true
+  - has_many: parents
+    table: parents
+    foreign_key: grp
+    primary_key: id
+    fields:
+      - many_to_many: fars
+        table: fars
+        through:
+          table: links
+          left_key: parent
+          right_key: far
+        primary_key: id
+        fields:
+          - integer: id
+            required: false
+",
+    );
+    for case in cases {
+        let what = format!("a {} key linked by a {}", case.key, case.link);
+        let parents: Vec<String> = case
+            .parents
+            .iter()
+            .map(|(key, group)| format!("({key}, {group})"))
+            .collect();
+        let links: Vec<String> = case
+            .links
+            .iter()
+            .map(|link| format!("({link}, 1)"))
+            .collect();
+        for statement in [
+            "DROP TABLE IF EXISTS groups, parents, links, fars".to_owned(),
+            "CREATE TABLE groups (id int PRIMARY KEY)".to_owned(),
+            format!(
+                "CREATE TABLE parents (id {} PRIMARY KEY, grp int NOT NULL)",
+                case.key
+            ),
+            "CREATE TABLE fars (id int PRIMARY KEY)".to_owned(),
+            format!(
+                "CREATE TABLE links (parent {}, far int, PRIMARY KEY (parent, far))",
+                case.link
+            ),
+            "INSERT INTO groups VALUES (1), (2)".to_owned(),
+            "INSERT INTO fars VALUES (1)".to_owned(),
+            format!("INSERT INTO parents VALUES {}", parents.join(", ")),
+            format!("INSERT INTO links VALUES {}", links.join(", ")),
+        ] {
+            sql::raw_sql(statement).execute(&pool).await.unwrap();
+        }
+        let joined: Vec<i32> = sql::query_scalar(
+            "SELECT DISTINCT p.grp FROM links l JOIN parents p ON p.id = l.parent \
+             WHERE l.far = 1 ORDER BY 1",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(joined, case.groups, "the join, {what}");
+
+        let spec = SourceSpec::new(BTreeMap::from([(index_name("groups"), schema.clone())]));
+        let builder = PgDocumentBuilder::connect(&url, Arc::new(spec))
+            .await
+            .unwrap();
+        reset_calls(&pool).await;
+        let resolved = builder
+            .resolve(
+                &table("fars"),
+                &RowKey(vec![(column("id"), GenericValue::Int(1))]),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let calls = lookup_calls(&pool).await;
+
+        assert_eq!(sorted(resolved), ids_of("groups", case.groups), "{what}");
+        assert!(
+            calls
+                .keys()
+                .any(|text| text.contains("FROM \"public\".\"parents\" WHERE \"id\" = ANY(")),
+            "the parents looked up together, {what}: {calls:#?}"
+        );
+    }
 }

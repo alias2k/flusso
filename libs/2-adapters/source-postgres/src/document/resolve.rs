@@ -39,12 +39,13 @@
 //! `column = ANY(…)` per [`LOOKUP_KEYS`] keys, each key cast as its lookup
 //! alone casts it, so the rows found are the same. A hop of one key, the
 //! first hop always, sends the single-key statement it always did. On a
-//! partitioned table the keys are an array of placeholders, so Postgres
-//! prunes the partitions by them.
+//! table partitioned by the column compared, the keys are an array of
+//! placeholders, so Postgres prunes the partitions by them; any other
+//! table takes one array parameter.
 //!
 //! ```text
-//! products 7 → order_items: SELECT "id" … WHERE "product_id" = $1::int8::int8
-//!            → orders:      SELECT "order_id" … WHERE "id" = ANY($1::int8[]::int8[])
+//! products 7 → order_items: SELECT "id" … WHERE "product_id" = $1::int8::pg_catalog.int8
+//!            → orders:      SELECT "order_id" … WHERE "id" = ANY($1::int8[]::pg_catalog.int8[])
 //! ```
 
 use std::collections::{HashMap, HashSet};
@@ -182,7 +183,8 @@ impl PgDocumentBuilder {
         let (from_table, from_column) = &column.cast_from;
         let key_type = self.key_type(schema, from_table, from_column).await?;
         let base = self.column_meta(schema, table, selects).await?;
-        let form = if base.in_partitioned_table {
+        let compared = self.column_meta(schema, table, &column.name).await?;
+        let form = if compared.in_partition_key {
             query::KeyForm::Constructor
         } else {
             query::KeyForm::Parameters

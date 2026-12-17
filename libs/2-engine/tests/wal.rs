@@ -3843,9 +3843,9 @@ async fn a_burst_reaching_a_table_by_six_paths_looks_each_row_up_once() {
 
 /// One `colors` row in 300 kids of 30 parents (a `has_many` of kids, each
 /// with a `belongs_to` color) fans out through the reversed `belongs_to`
-/// (issue #623): its change looks the kids up once and their 300 parents up
-/// in one request, not one per kid, and rebuilds every parent of a kid of
-/// that color, and no other.
+/// (issue #623): its change looks the kids up once and the 300 kids' parents
+/// up in one request, not one per kid, and rebuilds the 30 parents of a kid
+/// of that color, and no other.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires docker"]
 async fn a_change_fanned_out_by_a_belongs_to_looks_each_hop_up_once() {
