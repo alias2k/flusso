@@ -131,12 +131,13 @@ cargo +nightly fuzz run pgoutput_decode    # fuzz the WAL decoder (from libs/2-a
   differently) and `no documents` (an index the harness declared with `#index` and nothing built), plus the
   harness's `#note`s (no missing ids on a root keyed by more than `id`, no backfill on a root without a
   single-column key). **`just review-plans`** (`--plans`): Postgres with `pg_stat_statements` (`track_planning`) and
-  `auto_explain` (JSON, every statement); per `plan_cache_mode` (`auto`, `force_generic_plan`, set on the fresh
+  `auto_explain` (JSON, every statement, `log_analyze` with timing off, so a root or partition scan counts only
+  when it ran: `Actual Loops` above 0); per `plan_cache_mode` (`auto`, `force_generic_plan`, set on the fresh
   database) each side runs each root at 1/10/100 keys, 2 × 10 `build_many` calls on one connection, counts
   summed over the root's statements (Postgres 18 merges `ARRAY[…]` lists into one entry), each case opened and
   closed by a `flusso-review-case` marker statement in the server log; `review-ab-plans.py` flags plans per call
   ≥ 0.5 on head only, a changed root scan, lost pruning (partitions left, `Subplans Removed` of the root's own
-  Append), and `no plan` for a case with no logged plan on a side; a log with no plan for a whole side and
+  Append; only between sides making as many calls), and `no plan` for a case with no logged plan on a side; a log with no plan for a whole side and
   `plan_cache_mode` exits 2. A mode exits 0/1
   (flagged)/2 (setup). Tests: `test_review_modes.py`. (3) **In-process benches**, no Docker, the PR gate: `engine`'s `engine` (both engines
   over the channel stream with mocks, each a spawned task as the daemon runs it, never under criterion's
@@ -3639,9 +3640,11 @@ WHERE root.pk = ANY(<keys>) … OFFSET 0`; a key of several columns is
 `(root.a, root.b) IN (SELECT * FROM unnest(<one array per column>) AS flusso_keys)`, its columns
 `flusso_key`, `flusso_key_2`, …, joined back on every column, by key `doc_key`, `doc_key_2`, …; one
 column renders byte for byte as before), the keys written in the `query::KeyForm` decided per chunk
-(`KeyForm::for_batch`; several columns: one id, or under 16 on a partitioned root, build each alone,
-`None`; a constructor under 16, parameters from 16, partitioned or not): a partitioned root or fewer
-than 16 keys get `key_constructor`, an
+(`KeyForm::for_batch`; for several columns: one id, and every id on a partitioned root, build each
+alone, `None`, since a row-value `IN` there prunes nothing and seq-scans every partition on a root of
+many, guard `partitions`' `ids_of_several_columns_on_a_partitioned_root_are_pruned_under_a_generic_plan`;
+else a constructor under 16, parameters from 16; for one column: a partitioned root or fewer
+than 16 keys get `key_constructor`), the constructor being an
 `ARRAY[$n::<bound>::<key type>, …]` per key column, ids grouped by the tuple of their parts' bound
 types (`KindGroup`), each group padded to a power of two by repeating its last key (Postgres sees every key: a generic plan knows the length and is cached for a
 batch of one — `a_small_batch_reuses_its_plan` — and run-time pruning works on a root partitioned by
@@ -3651,7 +3654,8 @@ beside a `bigint[]` of positions, `0` for a pad, dropped before the join); any o
 binds and plans a large batch cheaper but which Postgres sizes at ten elements and can't prune by; at
 most six statement texts per kind over all batch sizes on an unpartitioned root, ten on a partitioned one,
 whose every size up to the 512-key chunk is a padded constructor; a chunk is the largest power of two
-up to 512 whose keys fit a statement's 65,535 parameters, `query::chunk_len`, 16 at 1,600 columns), the root the only relation in scope there,
+up to 512 whose keys fit a statement's 65,535 parameters in the form a chunk of that size takes, and a
+remainder under 16 in the constructor, `query::chunk_len`, 32 at 1,600 columns), the root the only relation in scope there,
 so a raw filter's unqualified name resolves as in a single build — `integration`'s
 `a_raw_filter_names_the_root_rows_columns_whatever_the_batched_query_names`, which reads the names off
 the statement itself), and one level out joins it to the same keys unnested `WITH ORDINALITY` on the

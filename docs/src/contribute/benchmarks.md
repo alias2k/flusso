@@ -307,7 +307,7 @@ just review-plans main --pg 14,16,18     # pg_stat_statements differs across ver
 just review-plans --filter '^root/'      # only these cases (a regex over the case)
 ```
 
-It's `review-ab.sh --plans`. Postgres starts with `shared_preload_libraries = pg_stat_statements,auto_explain`, `pg_stat_statements.track_planning = on` and `auto_explain` logging every statement's plan as JSON. Per `plan_cache_mode` (`auto`, `force_generic_plan`, set on each side's fresh database), each side runs every case: each `cases` root at 1, 10 and 100 keys (`plain/1`, `key/uuid/10`, `root/hash_partitioned/100`, …), 20 calls of `build_many` over one connection, as a daemon's pool reuses its prepared statements.
+It's `review-ab.sh --plans`. Postgres starts with `shared_preload_libraries = pg_stat_statements,auto_explain`, `pg_stat_statements.track_planning = on` and `auto_explain` logging every statement's plan as JSON, with `log_analyze` (timing off). Per `plan_cache_mode` (`auto`, `force_generic_plan`, set on each side's fresh database), each side runs every case: each `cases` root at 1, 10 and 100 keys (`plain/1`, `key/uuid/10`, `root/hash_partitioned/100`, …), 20 calls of `build_many` over one connection, as a daemon's pool reuses its prepared statements.
 
 ```text
 | case | statements | calls | plans | plans per call | root scan | partitions | flag |
@@ -318,12 +318,12 @@ It's `review-ab.sh --plans`. Postgres starts with `shared_preload_libraries = pg
 
 A cell reads `base → head` when the sides differ.
 
-- **statements, calls, plans**: from `pg_stat_statements`, summed over every statement naming the case's root. Summed, because Postgres 18 merges `ARRAY[…]` lists of different lengths into one entry. A composite-key or keyless root makes 1 call per batch of 10, as a plain root does; a partitioned root keyed by several columns makes 10, since a batch of it under 16 ids builds each id alone.
+- **statements, calls, plans**: from `pg_stat_statements`, summed over every statement naming the case's root. Summed, because Postgres 18 merges `ARRAY[…]` lists of different lengths into one entry. A composite-key or keyless root makes 1 call per batch of 10, as a plain root does; a partitioned root keyed by several columns makes 10, since each of its ids builds alone.
 - **plans per call**: over the second 10 calls, so the first 5 custom plans under `auto` don't count. 0.00 is a cached plan; 1.00 is a plan made on every call.
-- **root scan**: the first node of the case's last logged plan that scans the root (or one of its partitions), with its index.
-- **partitions**: for a partitioned root, the partitions left in that plan and `Subplans Removed` (pruning at run time, under a generic plan). A custom plan prunes while planning, so it shows fewer partitions and nothing removed.
+- **root scan**: the first node of the case's last logged plan that scans the root (or one of its partitions) and ran, with its index.
+- **partitions**: for a partitioned root, the partitions scanned in that plan and `Subplans Removed` (pruning when the plan starts, under a generic plan). A scan counts only when it ran (`Actual Loops` above 0): a partition skipped by run-time pruning below a join counts as pruned, though the plan lists it. A custom plan prunes while planning, so it shows fewer partitions and nothing removed.
 
-Flags, head against base: **plans every call** (≥ 0.5 plans per call on head, fewer on base), **root scan changed**, **pruning lost** (more partitions left on head, `Subplans Removed` read from the root's own Append), **no plan** (no logged plan of the case scans its root on a side, so nothing about its scan can be said), **one side only**. A server log with no plan at all for a side and `plan_cache_mode` is a setup error, naming both and the log, not a quiet pass. Planning on every call on both sides is shown, not flagged: under `auto`, the partitioned roots and some 10-key batches do that on `main`. Exit 0 when nothing is flagged, 1 on a flag, 2 on a setup error.
+Flags, head against base: **plans every call** (≥ 0.5 plans per call on head, fewer on base), **root scan changed**, **pruning lost** (more partitions left on head, `Subplans Removed` read from the root's own Append; only when both sides made as many calls, since a batch's one plan runs every partition its keys reach and is never compared with one id's plan), **no plan** (no logged plan of the case scans its root on a side, so nothing about its scan can be said), **one side only**. A server log with no plan at all for a side and `plan_cache_mode` is a setup error, naming both and the log, not a quiet pass. Planning on every call on both sides is shown, not flagged: under `auto`, the partitioned roots and some 10-key batches do that on `main`. Exit 0 when nothing is flagged, 1 on a flag, 2 on a setup error.
 
 What it can't see: the plan on other data sizes and statistics than the `cases` roots', statements other than the document build (resolution's lookups, the catalog reads, the backfill cursor), and the cost of planning: `review-ab` measures time.
 
