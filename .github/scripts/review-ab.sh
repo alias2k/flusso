@@ -4,6 +4,7 @@
 #   review-ab.sh [<base>] [--pg 14,16,18] [--bench postgres,cases,pipeline]
 #                [--filter <criterion filter>] [--limit <percent>] [--rounds <n>]
 #                [--own-benches] [--bench-cpus LIST --server-cpus LIST | --no-pin]
+#                [--pg-delay-ms <ms>]
 #   review-ab.sh --digest [<base>] [--pg …] [--filter <index regex>] [--own-review] [cpu flags]
 #   review-ab.sh --plans  [<base>] [--pg …] [--filter <case regex>]  [--own-review] [cpu flags]
 #   review-ab.sh --clean            # the warm cache (~/.cache/flusso/review-ab)
@@ -50,6 +51,15 @@
 #    base then head) and judged by the PR gate's confirm rule. Exits 1 only on
 #    a confirmed case. Results: `<head target>/review-ab/<timestamp>/`.
 #
+# --pg-delay-ms N (or REVIEW_AB_PG_DELAY_MS) puts Toxiproxy (host network,
+# Linux) between the benches and Postgres and adds a round trip of N whole
+# milliseconds: N/2 rounded down on the way there, the rest on the way back.
+# REVIEW_AB_PG_URL points at the proxy; the script's own psql stays direct.
+# The round trip is measured with pgbench (SELECT 1, direct and proxied) and
+# printed; one below 90% of N is a setup error. 0 keeps the proxy with no
+# delay (about 0.1 ms of its own). A bench comparison only: the modes refuse it.
+# At a few milliseconds `cases` takes seconds per id: narrow it with --filter.
+#
 # --digest and --plans swap steps 6-9 for one run of the `review` bench
 # target per side (REVIEW_AB_MODE, see benches/review.rs, which includes
 # cases.rs for its roots), built, stamped and checked as above, laid over the
@@ -83,7 +93,7 @@ if [ -z "$pg_versions" ]; then
   echo "error: no \`pub const DEFAULT_TAG: &str = \"<major>-alpine\";\` in $test_postgres" >&2
   exit 2
 fi
-usage="usage: review-ab.sh [--digest | --plans [--own-review]] [<base>] [--pg $pg_versions] [--bench postgres,cases,pipeline] [--filter <f>] [--limit 5] [--rounds 3] [--own-benches] [--bench-cpus LIST --server-cpus LIST | --no-pin] | --clean | --clean-results"
+usage="usage: review-ab.sh [--digest | --plans [--own-review]] [<base>] [--pg $pg_versions] [--bench postgres,cases,pipeline] [--filter <f>] [--limit 5] [--rounds 3] [--own-benches] [--bench-cpus LIST --server-cpus LIST | --no-pin] [--pg-delay-ms N] | --clean | --clean-results"
 mode=bench
 bench_only_flags=()
 base=origin/main
@@ -99,6 +109,7 @@ keep=5
 bench_cpus=${REVIEW_AB_BENCH_CPUS:-}
 server_cpus=${REVIEW_AB_SERVER_CPUS:-}
 pin=${REVIEW_AB_PIN:-1}
+pg_delay_ms=${REVIEW_AB_PG_DELAY_MS:-}
 positional=0
 while [ $# -gt 0 ]; do
   case $1 in
@@ -112,6 +123,7 @@ while [ $# -gt 0 ]; do
     --bench-cpus) bench_cpus=${2:?$usage}; shift 2 ;;
     --server-cpus) server_cpus=${2:?$usage}; shift 2 ;;
     --no-pin) pin=0; shift ;;
+    --pg-delay-ms) pg_delay_ms=${2:?$usage}; shift 2 ;;
     --digest) mode=digest; shift ;;
     --plans) mode=plans; shift ;;
     --clean) clean=1; shift ;;
@@ -124,10 +136,18 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+if [ -n "$pg_delay_ms" ] && ! [[ $pg_delay_ms =~ ^[0-9]+$ ]]; then
+  echo "error: --pg-delay-ms takes whole milliseconds, not \`$pg_delay_ms\`" >&2
+  exit 2
+fi
+
 # A mode reports a setup failure as 2; the bench comparison keeps its 1.
 setup_exit=1
 if [ "$mode" != bench ]; then
   setup_exit=2
+  if [ -n "$pg_delay_ms" ]; then
+    bench_only_flags+=(--pg-delay-ms)
+  fi
   if [ "$own_benches" -eq 1 ]; then
     bench_only_flags+=(--own-benches)
   fi
@@ -327,6 +347,9 @@ build() { # build <tree> <target dir> <log>
 echo "review-ab: base $base = ${base_sha:0:12}, committed $base_date (not fetched: \`git fetch\` first for the latest)"
 if [ "$mode" = bench ]; then
   echo "vs the working tree; Postgres $pg_versions; benches ${selected[*]}; $rounds rounds"
+  if [ -n "$pg_delay_ms" ]; then
+    echo "Postgres $pg_delay_ms ms of round trip away (Toxiproxy); at a few ms \`cases\` takes seconds per id"
+  fi
 else
   echo "vs the working tree; Postgres $pg_versions; --$mode with the \`review\` harness"
 fi
@@ -443,6 +466,57 @@ if [[ " ${selected[*]} " == *" pipeline "* ]]; then
   done
 fi
 
+# --pg-delay-ms: Toxiproxy on the host network, one proxy re-pointed at each
+# Postgres in turn. bench_port is what the benches connect to.
+toxi_api=
+toxi_port=
+if [ -n "$pg_delay_ms" ]; then
+  free_port() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
+  toxi=flusso-review-$$-toxi
+  toxi_api=http://127.0.0.1:$(free_port)
+  toxi_port=$(free_port)
+  containers+=("$toxi")
+  docker run -d --name "$toxi" --label "flusso.review-ab.owner=$owner" "${server_pin[@]}" --network host \
+    ghcr.io/shopify/toxiproxy:2.9.0 -host=127.0.0.1 -port="${toxi_api##*:}" >/dev/null
+  deadline=$((SECONDS + 60))
+  until curl -sf "$toxi_api/version" >/dev/null; do
+    ((SECONDS < deadline)) || { echo "error: Toxiproxy did not start" >&2; exit "$setup_exit"; }
+    sleep 0.5
+  done
+fi
+
+# SELECT 1 on one connection for 3 s through pgbench: "<n> ms", the mean.
+select_1() { # select_1 <port>
+  docker run --rm --network host -e PGPASSWORD=postgres "postgres:$version-alpine" sh -c \
+    "printf 'SELECT 1;\\n' >/tmp/select_1.sql && pgbench -h 127.0.0.1 -p $1 -U postgres -n -c 1 -T 3 -f /tmp/select_1.sql postgres" 2>&1 |
+    sed -n 's/^latency average = //p' || true
+}
+
+# delay_postgres <Postgres host port> <file>: point the proxy at it, add the
+# round trip, measure it, write the line to <file>. bench_port is the proxy's.
+delay_postgres() {
+  local up=$((pg_delay_ms / 2)) direct proxied stream latency
+  local down=$((pg_delay_ms - up))
+  curl -s -X DELETE "$toxi_api/proxies/postgres" >/dev/null || true
+  curl -sf -X POST "$toxi_api/proxies" \
+    -d "{\"name\":\"postgres\",\"listen\":\"127.0.0.1:$toxi_port\",\"upstream\":\"127.0.0.1:$1\",\"enabled\":true}" >/dev/null
+  for stream in upstream downstream; do
+    latency=$up
+    [ "$stream" = upstream ] || latency=$down
+    [ "$latency" -gt 0 ] || continue
+    curl -sf -X POST "$toxi_api/proxies/postgres/toxics" \
+      -d "{\"name\":\"latency_$stream\",\"type\":\"latency\",\"stream\":\"$stream\",\"toxicity\":1.0,\"attributes\":{\"latency\":$latency,\"jitter\":0}}" >/dev/null
+  done
+  direct=$(select_1 "$1")
+  proxied=$(select_1 "$toxi_port")
+  echo "Round trip (pgbench SELECT 1): direct ${direct:-?}, through Toxiproxy ${proxied:-?} ($pg_delay_ms ms added: $up ms there, $down ms back)." | tee "$2"
+  if ! awk -v got="${proxied%% *}" -v want="$pg_delay_ms" 'BEGIN { exit !(got != "" && got + 0 >= want * 0.9) }'; then
+    echo "error: a round trip through Toxiproxy took ${proxied:-nothing measured}, below the $pg_delay_ms ms asked for" >&2
+    exit "$setup_exit"
+  fi
+  bench_port=$toxi_port
+}
+
 executable() { # executable <target dir> <bench>
   awk -F'\t' -v b="$2" '$1 == b { print $2 }' "$1/bench-executables/review-run.tsv"
 }
@@ -472,7 +546,7 @@ run_side() { # run_side <side> <bench> <baseline> [<exact id>]
   # --quiet; the bench's own messages (a skipped case) stay.
   echo "── $2 · $3${4:+ · $4} · pg$version"
   (cd "$tree/${package_dir[$2]}" &&
-    REVIEW_AB_PG_URL=postgres://postgres:postgres@127.0.0.1:$port/r$database REVIEW_AB_OS_URL=$os_url \
+    REVIEW_AB_PG_URL=postgres://postgres:postgres@127.0.0.1:$bench_port/r$database REVIEW_AB_OS_URL=$os_url \
       CRITERION_HOME=$out/pg$version/$2 \
       "${bench_pin[@]}" "$exe" --bench --quiet --noplot --plotting-backend plotters --save-baseline "$3" "${selector[@]}" 2>&1 >/dev/null |
       sed -E '/^(Gnuplot not found|Benchmarking |Warning: Unable to complete )/d' >&2)
@@ -557,6 +631,13 @@ for version in ${pg_versions//,/ }; do
   container=flusso-review-$$-pg$version
   start_postgres "$container" "$version"
   port=$(host_port "$container" 5432)
+  bench_port=$port
+  mkdir -p "$out/pg$version"
+  round_trip=$out/pg$version/round-trip.md
+  : >"$round_trip"
+  if [ -n "$pg_delay_ms" ]; then
+    delay_postgres "$port" "$round_trip"
+  fi
   for bench in "${selected[@]}"; do
     for ((round = 1; round <= rounds; round++)); do
       run_side base "$bench" "base-$round"
@@ -579,6 +660,10 @@ for version in ${pg_versions//,/ }; do
     echo
     echo "## Postgres $version: $base (${base_sha:0:12}) vs the working tree"
     echo
+    if [ -s "$round_trip" ]; then
+      cat "$round_trip"
+      echo
+    fi
     python3 "$scripts/bench-compare.py" "$out/pg$version" base head "$limit" --repeats "$rounds" \
       --confirm base-confirm head-confirm || echo "status $?"
     if [ -n "$aa" ]; then

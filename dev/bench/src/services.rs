@@ -3,6 +3,10 @@
 //! `wal_level = logical` and accept plain-text connections, which the
 //! harness's own sessions open, and both must be empty — the harness creates
 //! the scenario's tables and flusso creates its indexes).
+//!
+//! With a delay (`--pg-delay-ms`, `delay.rs`) flusso reaches Postgres through
+//! Toxiproxy: [`Services::flusso_pg_url`] is the proxied URL, while
+//! [`Services::pg_url`] stays direct for the harness's own sessions.
 
 use std::time::Duration;
 
@@ -19,16 +23,25 @@ pub(crate) const OPENSEARCH_IMAGE: &str = "opensearchproject/opensearch:2";
 
 #[derive(Debug)]
 pub(crate) struct Services {
+    /// Postgres, direct: the harness's seeding, writers and probes.
     pub(crate) pg_url: String,
+    /// Postgres as flusso reaches it: through Toxiproxy under a delay, else
+    /// `pg_url`.
+    pub(crate) flusso_pg_url: String,
     pub(crate) os_url: String,
     /// What actually served the run: the image, or `external` for an env URL.
     pub(crate) pg_image: String,
     pub(crate) os_image: String,
+    /// The round trip added between flusso and Postgres, and what it measured.
+    pub(crate) pg_delay: Option<crate::delay::RoundTrip>,
+    _delay: Option<crate::delay::Delay>,
     _pg: Option<test_postgres::Container>,
     _os: Option<ContainerAsync<GenericImage>>,
 }
 
-pub(crate) async fn start() -> Result<Services> {
+/// Start (or take) the two services; `pg_delay_ms` puts Toxiproxy between
+/// flusso and Postgres.
+pub(crate) async fn start(pg_delay_ms: Option<u64>) -> Result<Services> {
     let (pg_url, pg_image, pg) = match std::env::var("BENCH_PG_URL") {
         Ok(url) => (url, "external".to_owned(), None),
         Err(_) => {
@@ -83,7 +96,16 @@ pub(crate) async fn start() -> Result<Services> {
             )
         }
     };
+    let delay = match pg_delay_ms {
+        Some(added_ms) => Some(crate::delay::start(&pg_url, added_ms).await?),
+        None => None,
+    };
     Ok(Services {
+        flusso_pg_url: delay
+            .as_ref()
+            .map_or_else(|| pg_url.clone(), |delay| delay.url.clone()),
+        pg_delay: delay.as_ref().map(|delay| delay.round_trip.clone()),
+        _delay: delay,
         pg_url,
         os_url,
         pg_image,
@@ -91,4 +113,15 @@ pub(crate) async fn start() -> Result<Services> {
         _pg: pg,
         _os: os,
     })
+}
+
+impl Services {
+    /// What served the run, as recorded in every point's `extra.images`.
+    pub(crate) fn images(&self) -> crate::report::Images {
+        crate::report::Images {
+            postgres: self.pg_image.clone(),
+            opensearch: self.os_image.clone(),
+            pg_delay_ms: self.pg_delay.as_ref().map(|delay| delay.added_ms),
+        }
+    }
 }

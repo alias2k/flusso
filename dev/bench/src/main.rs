@@ -34,10 +34,15 @@
 //! `--startup <COPIES>` measures start-up instead (see `startup.rs`): time to
 //! `live` with each index declared `COPIES` times and the backfill skipped.
 //!
+//! `--pg-delay-ms <MS>` (`BENCH_PG_DELAY_MS`) puts that round trip between
+//! flusso and Postgres through Toxiproxy (see `delay.rs`); the harness's own
+//! sessions stay direct.
+//!
 //! Needs Docker (or the two env URLs) and the `flusso` binary: `--flusso-bin`
 //! or `FLUSSO_BIN`, else a release build of `flusso-cli` is made first.
 
 mod attribution;
+mod delay;
 mod flusso;
 mod probe;
 mod report;
@@ -56,7 +61,7 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 
 use crate::attribution::{Attribution, Scrape};
-use crate::report::{Failure, Images, Report};
+use crate::report::{Failure, Report};
 use crate::scale::{Scale, ScaleName};
 use crate::scenario::{Scenario, ScenarioName};
 
@@ -93,6 +98,11 @@ struct Args {
     /// the memory budget (`FLUSSO_MAX_BUILT_MIB`) still binds.
     #[arg(long, value_name = "MIB")]
     max_peak_rss_mib: Option<f64>,
+    /// Add this round trip, in whole milliseconds, between flusso and
+    /// Postgres through Toxiproxy (`0`: the proxy with no delay). The
+    /// harness's own sessions stay direct. Linux only (host networking).
+    #[arg(long, env = "BENCH_PG_DELAY_MS", value_name = "MS")]
+    pg_delay_ms: Option<u64>,
 }
 
 #[tokio::main]
@@ -122,11 +132,20 @@ async fn main() -> Result<()> {
     };
     if let Some(copies) = args.startup {
         let out = args.out.join(format!("{}-startup", args.scenario.as_str()));
-        return startup::run(&scenario, copies, args.runs, &bin, &out).await;
+        return startup::run(&scenario, copies, args.runs, &bin, &out, args.pg_delay_ms).await;
     }
 
     let mut phase = "setup".to_owned();
-    match run(&scenario, &scale, &bin, args.seed, &mut phase).await {
+    match run(
+        &scenario,
+        &scale,
+        &bin,
+        args.seed,
+        args.pg_delay_ms,
+        &mut phase,
+    )
+    .await
+    {
         Ok(report) => {
             report.write(&out)?;
             report.log();
@@ -193,6 +212,7 @@ async fn run(
     scale: &Scale,
     bin: &Path,
     seed: u64,
+    pg_delay_ms: Option<u64>,
     phase: &mut String,
 ) -> Result<Report> {
     let run_started = Instant::now();
@@ -204,7 +224,7 @@ async fn run(
     };
 
     // ── 1. seed ──────────────────────────────────────────────────────────────
-    let services = services::start().await?;
+    let services = services::start(pg_delay_ms).await?;
     let admin = Arc::new(
         test_postgres::sql::connect(&services.pg_url)
             .await
@@ -231,7 +251,7 @@ async fn run(
         bin,
         &scenario.config_path(),
         workdir.path(),
-        &services.pg_url,
+        &services.flusso_pg_url,
         &services.os_url,
         scale.rss_cap_mib,
         &[],
@@ -358,10 +378,8 @@ async fn run(
     let mut report = Report {
         scenario: scenario.name.as_str().to_owned(),
         scale: serde_json::to_value(scale)?,
-        images: Images {
-            postgres: services.pg_image.clone(),
-            opensearch: services.os_image.clone(),
-        },
+        images: services.images(),
+        pg_round_trip: services.pg_delay.clone(),
         phases: serde_json::json!({
             "seed_seconds": seed_seconds,
             "backfill_seconds": backfill.as_secs_f64(),

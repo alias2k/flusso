@@ -456,6 +456,7 @@ baseline = args[args.index("--save-baseline") + 1]
 exact = args[args.index("--exact") + 1] if "--exact" in args else None
 with open(os.environ["FAKE_LOG"], "a") as log:
     log.write(f"run {side} {target} {baseline} {exact or '-'} {' '.join(args)}\n")
+    log.write(f"url {os.environ['REVIEW_AB_PG_URL']}\n")
 print("Gnuplot not found, using plotters backend", file=sys.stderr)
 print("Benchmarking key/int: Warming up for 1.0000 s", file=sys.stderr)
 print("Warning: Unable to complete 20 samples in 4.0s. You may wish to increase target time", file=sys.stderr)
@@ -476,7 +477,17 @@ echo "docker $*" >>"$FAKE_LOG"
 case $1 in
   port) echo 127.0.0.1:55432 ;;
   ps) printf '%b\n' "$FAKE_CONTAINERS" ;;
+  run)
+    case "$*" in
+      *"pgbench -h 127.0.0.1 -p 55432 "*) echo "latency average = 0.065 ms" ;;
+      *pgbench*) echo "latency average = ${FAKE_PROXIED_MS:-5.493} ms" ;;
+    esac ;;
 esac
+exit 0
+"""
+
+FAKE_CURL = r"""#!/usr/bin/env bash
+echo "curl $*" >>"$FAKE_LOG"
 exit 0
 """
 
@@ -627,7 +638,10 @@ class Script(unittest.TestCase):
         self.log.write_text("")
         bin_dir = self.dir / "bin"
         bin_dir.mkdir()
-        for name, body in (("cargo", FAKE_CARGO), ("docker", FAKE_DOCKER), ("nproc", FAKE_NPROC), ("taskset", FAKE_TASKSET)):
+        for name, body in (
+            ("cargo", FAKE_CARGO), ("docker", FAKE_DOCKER), ("nproc", FAKE_NPROC), ("taskset", FAKE_TASKSET),
+            ("curl", FAKE_CURL),
+        ):
             (bin_dir / name).write_text(body)
             (bin_dir / name).chmod(0o755)
         (self.dir / "bench.py").write_text(FAKE_BENCH)
@@ -690,6 +704,72 @@ class Script(unittest.TestCase):
             [r.split()[2] for r in self.runs()], ["base-1", "head-1", "base-2", "head-2", "base-3", "head-3"]
         )
         self.assertEqual([r.split()[0] for r in self.runs()], ["base", "head"] * 3)
+
+    def test_without_a_delay_the_benches_reach_postgres_directly(self) -> None:
+        result = self.review(self.with_cases, "--bench", "cases")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        urls = {line.split()[1].rsplit("/", 1)[0] for line in self.log_lines("url ")}
+        self.assertEqual(urls, {"postgres://postgres:postgres@127.0.0.1:55432"})
+        self.assertFalse(any("toxiproxy" in line for line in self.log_lines("docker run")))
+
+    def delayed(self, *args: str, **env: str) -> subprocess.CompletedProcess:
+        result = self.review(self.with_cases, "--bench", "cases", *args, **env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result
+
+    def test_a_delay_puts_toxiproxy_between_the_benches_and_postgres(self) -> None:
+        result = self.delayed("--pg-delay-ms", "5")
+        proxies = [line for line in self.log_lines("docker run") if "toxiproxy" in line]
+        self.assertEqual(len(proxies), 1, proxies)
+        self.assertIn("--network host", proxies[0])
+        self.assertIn("flusso.review-ab.owner=", proxies[0])
+        created = [line for line in self.log_lines("curl ") if line.rstrip().endswith("/proxies") or '"upstream":' in line]
+        self.assertTrue(any('"upstream":"127.0.0.1:55432"' in line for line in created), created)
+        listen = next(line for line in created if '"listen":' in line).split('"listen":"127.0.0.1:')[1].split('"')[0]
+        toxics = [line for line in self.log_lines("curl ") if '"type":"latency"' in line]
+        self.assertEqual(len(toxics), 2, toxics)
+        self.assertIn('"stream":"upstream"', toxics[0])
+        self.assertIn('"latency":2,', toxics[0])
+        self.assertIn('"stream":"downstream"', toxics[1])
+        self.assertIn('"latency":3,', toxics[1])
+        urls = {line.split()[1].rsplit("/", 1)[0] for line in self.log_lines("url ")}
+        self.assertEqual(urls, {f"postgres://postgres:postgres@127.0.0.1:{listen}"})
+        self.assertIn("direct 0.065 ms, through Toxiproxy 5.493 ms (5 ms added: 2 ms there, 3 ms back)", result.stdout)
+        self.assertIn("seconds per id", result.stdout)
+
+    def test_the_round_trip_heads_the_table(self) -> None:
+        result = self.delayed("--pg-delay-ms", "5")
+        table = next(self.home.parent.glob("head-target/review-ab/*/pg*/table.md")).read_text()
+        self.assertIn("through Toxiproxy 5.493 ms", table)
+        self.assertIn("through Toxiproxy 5.493 ms", result.stdout.split("## Postgres")[-1])
+
+    def test_a_delay_can_be_set_by_env_and_zero_keeps_the_proxy_without_a_toxic(self) -> None:
+        self.delayed(REVIEW_AB_PG_DELAY_MS="0", FAKE_PROXIED_MS="0.158")
+        self.assertTrue(any("toxiproxy" in line for line in self.log_lines("docker run")))
+        self.assertEqual([line for line in self.log_lines("curl ") if '"type":"latency"' in line], [])
+        self.assertTrue(all(":55432/" not in line for line in self.log_lines("url ")))
+
+    def test_one_ms_is_all_on_the_way_back(self) -> None:
+        self.delayed("--pg-delay-ms", "1", FAKE_PROXIED_MS="1.257")
+        toxics = [line for line in self.log_lines("curl ") if '"type":"latency"' in line]
+        self.assertEqual(len(toxics), 1, toxics)
+        self.assertIn('"stream":"downstream"', toxics[0])
+
+    def test_a_delay_that_did_not_take_is_a_setup_error(self) -> None:
+        result = self.review(self.with_cases, "--bench", "cases", "--pg-delay-ms", "5", FAKE_PROXIED_MS="0.158")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("below the 5 ms asked for", result.stderr)
+        self.assertEqual(self.log_lines("run "), [])
+
+    def test_a_delay_that_is_not_whole_milliseconds_is_refused(self) -> None:
+        result = self.review(self.with_cases, "--pg-delay-ms", "1.5")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("whole milliseconds", result.stderr)
+
+    def test_a_review_mode_refuses_a_delay(self) -> None:
+        result = self.review("--digest", self.with_cases, REVIEW_AB_PG_DELAY_MS="5")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("--pg-delay-ms", result.stderr)
 
     def test_only_the_benches_asked_for_are_built(self) -> None:
         self.review(self.with_cases, "--bench", "cases")
