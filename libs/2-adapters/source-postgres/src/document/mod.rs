@@ -336,6 +336,22 @@ fn keyed_groups(ids: &[DocumentId]) -> KeyedGroups<'_> {
     groups
 }
 
+/// The root columns a batch matches `key`'s values on: the declared
+/// `primary_key` for a key of one column, whatever column the id names, else
+/// the id's own key columns.
+///
+/// HAZARD: a one-column id names the table's catalog key, which can differ
+/// from a declared `primary_key` (`RootPrimaryKeyMismatch`). Matching the
+/// declared column writes only tombstones live for such an index, as
+/// validation says; matching the id's column would index documents under ids
+/// the backfill never writes.
+fn batch_columns(schema: &IndexSchema, key: &RowKey) -> Vec<ColumnName> {
+    if let ([_], Some(declared)) = (key.0.as_slice(), &schema.primary_key) {
+        return vec![declared.clone()];
+    }
+    key.0.iter().map(|(column, _)| column.clone()).collect()
+}
+
 /// How a build showed a cached column type stale.
 #[derive(Debug, Clone, Copy)]
 enum Stale {
@@ -1855,7 +1871,7 @@ impl DocumentBuilder for PgDocumentBuilder {
                 .spec
                 .schema(index_name)
                 .ok_or_else(|| SourceError::Query(format!("unknown index `{index_name}`")))?;
-            let columns: Vec<ColumnName> = key.0.iter().map(|(column, _)| column.clone()).collect();
+            let columns = batch_columns(schema, key);
             self.build_keyed(index_name, schema, &columns, &group, &mut out)
                 .await?;
         }

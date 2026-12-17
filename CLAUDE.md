@@ -3632,7 +3632,8 @@ type is in `pg_catalog`, which every role may use (`COLUMN_META_SQL_UNPROBED`, r
 builder). `text_value::is_key_type` reads the row description's `typname` (`citext` in any schema). **The batched
 build serves exactly the ids a single `build` serves, by construction**: `build_many` groups ids by
 index and by the columns each id is keyed by (issue #618: one column, a composite key, a keyless root
-keyed by its whole row; no declared `primary_key` needed), and `query::documents_query` reads the root
+keyed by its whole row; no declared `primary_key` needed; a one-column id matches the declared
+`primary_key` when there is one, whatever column it names, as on main: `batch_columns`), and `query::documents_query` reads the root
 rows as main did, one level in (`SELECT root.pk AS flusso_key, <document> FROM root
 WHERE root.pk = ANY(<keys>) … OFFSET 0`; a key of several columns is
 `(root.a, root.b) IN (SELECT * FROM unnest(<one array per column>) AS flusso_keys)`, its columns
