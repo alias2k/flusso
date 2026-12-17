@@ -37,7 +37,7 @@ use super::pool::{IDLE_TIMEOUT, MAX_LIFETIME, Registration};
 use super::row::Bind;
 use super::session::{self, Session};
 use super::socket::{self, CONNECT_WITHIN, Socket};
-use super::statements::{self, Stale, StatementCache};
+use super::statements::{self, Stale, StatementCache, StatementCounters};
 use super::tls::{TlsConnector, TlsStream};
 use super::url::ConnectSpec;
 use super::{JUST_TESTED, NOTICE_TARGET, TEST_WITHIN};
@@ -178,6 +178,19 @@ impl Connection {
     /// refuses (authentication, too many clients, starting up), another
     /// `SqlError` for TLS or a connection that broke.
     pub(crate) async fn open(spec: &Arc<ConnectSpec>, session: Session) -> Result<Self, SqlError> {
+        Self::open_counting(spec, session, Arc::default()).await
+    }
+
+    /// [`open`](Self::open), its statement cache counting into `counters`.
+    ///
+    /// # Errors
+    ///
+    /// As [`open`](Self::open).
+    pub(crate) async fn open_counting(
+        spec: &Arc<ConnectSpec>,
+        session: Session,
+        counters: Arc<StatementCounters>,
+    ) -> Result<Self, SqlError> {
         let socket = socket::open(spec.target()).await?;
         let tls = TlsConnector::new(spec.tls(), spec.target().server_name());
         let (client, connection) = spec
@@ -196,7 +209,7 @@ impl Connection {
             spec: Arc::clone(spec),
             registration: None,
             backend_pid: None,
-            statements: StatementCache::new(spec.statement_capacity()),
+            statements: StatementCache::new(spec.statement_capacity(), counters),
             opened_at: now,
             tested_at: Some(now),
             returned_at: now,
@@ -407,10 +420,13 @@ impl Connection {
             Ok(fetched) => return Ok(fetched),
             Err(error) => error,
         };
-        if statements::stale(&error).is_none() || self.state == State::Broken {
+        let Some(stale) = statements::stale(&error) else {
+            return Err(error);
+        };
+        if self.state == State::Broken {
             return Err(error);
         }
-        drop(self.statements.remove(sql, &types));
+        drop(self.statements.remove_stale(sql, &types, stale));
         if retry == Retry::Never {
             return Err(error);
         }

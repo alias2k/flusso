@@ -9,7 +9,8 @@ use async_trait::async_trait;
 use futures::stream::BoxStream;
 use pgwire_replication::{Lsn, ReplicationClient, ReplicationConfig};
 use source::cdc::{
-    AdvanceListener, ChangeCapture, Continuity, Landed, LiveChange, SlowQuery, SourcePosition,
+    AdvanceListener, ChangeCapture, Continuity, Landed, LiveChange, PoolStatements, SlowQuery,
+    SourcePosition,
 };
 use source::{
     CaptureProvisioning, CoverageReport, PreImageColumns, PreImageReport, QualifiedTable, Result,
@@ -419,7 +420,9 @@ impl WalChangeCapture {
             .get_or_try_init(|| async {
                 Pool::connect_lazy(
                     &self.connection_url,
-                    PoolOptions::new(1, Session::Plain).wait(stream::READ_TIMEOUT),
+                    PoolOptions::new(1, Session::Plain)
+                        .wait(stream::READ_TIMEOUT)
+                        .named("visibility"),
                     self.health.clone(),
                 )
             })
@@ -434,7 +437,7 @@ impl WalChangeCapture {
             .get_or_try_init(|| async {
                 Pool::connect(
                     &self.connection_url,
-                    PoolOptions::new(2, Session::Plain),
+                    PoolOptions::new(2, Session::Plain).named("admin"),
                     self.health.clone(),
                 )
                 .await
@@ -677,6 +680,10 @@ impl ChangeCapture for WalChangeCapture {
 
     fn slow_query(&self) -> Option<SlowQuery> {
         self.health.slow_query()
+    }
+
+    fn statements(&self) -> Vec<PoolStatements> {
+        self.health.statements()
     }
 
     fn streams_opened(&self) -> Option<u64> {

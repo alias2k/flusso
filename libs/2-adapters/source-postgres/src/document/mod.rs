@@ -724,8 +724,13 @@ impl PgDocumentBuilder {
     /// As [`connect`](Self::connect).
     #[tracing::instrument(name = "pg.connect", skip_all, err)]
     pub async fn on_own_pool(&self, connection_url: &str, max_connections: u32) -> Result<Self> {
-        let pool =
-            Self::open_pool(connection_url, connections(max_connections), self.health()).await?;
+        let pool = Self::open_pool(
+            connection_url,
+            connections(max_connections),
+            self.health(),
+            "resolver",
+        )
+        .await?;
         Ok(Self {
             pool,
             ..self.clone()
@@ -737,8 +742,13 @@ impl PgDocumentBuilder {
         spec: Arc<SourceSpec>,
         max_connections: usize,
     ) -> Result<Self> {
-        let pool =
-            Self::open_pool(connection_url, max_connections, SourceHealth::default()).await?;
+        let pool = Self::open_pool(
+            connection_url,
+            max_connections,
+            SourceHealth::default(),
+            "builder",
+        )
+        .await?;
         tracing::info!(indexes = spec.indexes().count(), "connected to Postgres");
         Ok(Self::new(pool, spec))
     }
@@ -753,10 +763,11 @@ impl PgDocumentBuilder {
         connection_url: &str,
         max_connections: usize,
         health: SourceHealth,
+        name: &'static str,
     ) -> Result<Pool> {
         Pool::connect(
             connection_url,
-            PoolOptions::new(max_connections, Session::Builder),
+            PoolOptions::new(max_connections, Session::Builder).named(name),
             health,
         )
         .await

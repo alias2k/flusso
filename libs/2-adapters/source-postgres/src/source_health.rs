@@ -15,10 +15,16 @@
 //! A silence also closes every connection a pool holds ([`CutOnSilence`]), so
 //! none waits on a dead path again.
 //!
+//! Each pool's statement counts live here too, under the pool's name
+//! ([`SourceHealth::statement_counters`]), so the capture reports the
+//! builder's and its own alike ([`SourceHealth::statements`]). While the
+//! heartbeat runs, a debug line per pool sums them up once a minute, when they
+//! moved.
+//!
 //! The replication stream is not judged here: `cdc::attentive` listens for the
 //! server's own pings.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -27,12 +33,12 @@ use std::time::Duration;
 
 use kernel::{IndexName, TableName};
 use source::Result;
-use source::cdc::SlowQuery;
+use source::cdc::{PoolStatements, SlowQuery, StatementCounts};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 
-use crate::sql::{self, ConnectSpec, Ending, Session, SqlError};
+use crate::sql::{self, ConnectSpec, Ending, Session, SqlError, StatementCounters};
 
 /// How long a query runs before it is reported as slow. A document query
 /// answers in milliseconds, so one this far past that names a missing index or
@@ -60,6 +66,10 @@ const _: () =
 
 /// How often the warning that the heartbeat cannot log in repeats.
 const LOGIN_WARNING_REPEAT: Duration = Duration::from_secs(60);
+
+/// How often the statement counts are summed up in the log: often enough to
+/// watch a cache thrash, rarely enough to stay out of the way at debug.
+const STATEMENTS_SUMMARY_EVERY: Duration = Duration::from_secs(60);
 
 /// Something holding SQL connections that a silence must close.
 pub(crate) trait CutOnSilence: Send + Sync + fmt::Debug {
@@ -125,9 +135,12 @@ struct Shared {
     busy: AtomicBool,
     running: Mutex<HashMap<u64, Running>>,
     next_query: AtomicU64,
-    heartbeat: Mutex<Option<HeartbeatTask>>,
+    watching: Mutex<Option<Watching>>,
     /// What a silence closes, while it lives.
     cut: Mutex<Vec<Weak<dyn CutOnSilence>>>,
+    /// Each pool's statement counts, by the pool's name. Locked only to add
+    /// a pool or to read them all; a query counts through its own `Arc`.
+    statements: Mutex<BTreeMap<&'static str, Arc<StatementCounters>>>,
 }
 
 impl Default for Shared {
@@ -137,8 +150,9 @@ impl Default for Shared {
             busy: AtomicBool::new(false),
             running: Mutex::default(),
             next_query: AtomicU64::new(0),
-            heartbeat: Mutex::default(),
+            watching: Mutex::default(),
             cut: Mutex::default(),
+            statements: Mutex::default(),
         }
     }
 }
@@ -150,12 +164,19 @@ struct Running {
     purpose: Purpose,
 }
 
-/// The heartbeat's task, aborted with the last [`SourceHealth`], which the
-/// task only refers to weakly.
+/// The tasks [`SourceHealth::watch`] starts, aborted with the last
+/// [`SourceHealth`], which they only refer to weakly.
 #[derive(Debug)]
-struct HeartbeatTask(JoinHandle<()>);
+struct Watching {
+    _heartbeat: Task,
+    _summary: Task,
+}
 
-impl Drop for HeartbeatTask {
+/// A task aborted when dropped.
+#[derive(Debug)]
+struct Task(JoinHandle<()>);
+
+impl Drop for Task {
     fn drop(&mut self) {
         self.0.abort();
     }
@@ -231,18 +252,30 @@ impl SourceHealth {
             })
     }
 
-    /// Start the heartbeat on `connection_url`, unless it runs already.
+    /// The counters of the pool named `pool`, shared by every pool given
+    /// that name.
+    pub(crate) fn statement_counters(&self, pool: &'static str) -> Arc<StatementCounters> {
+        Arc::clone(self.0.lock_statements().entry(pool).or_default())
+    }
+
+    /// What each pool's statement caches did, by pool name.
+    pub(crate) fn statements(&self) -> Vec<PoolStatements> {
+        self.0.statements()
+    }
+
+    /// Start the heartbeat on `connection_url`, and the statement summary,
+    /// unless they run already.
     ///
     /// # Errors
     ///
     /// `SourceError::Setup` for a URL flusso cannot read.
     pub(crate) fn watch(&self, connection_url: &str) -> Result<()> {
-        let mut heartbeat = self
+        let mut watching = self
             .0
-            .heartbeat
+            .watching
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if heartbeat.is_some() {
+        if watching.is_some() {
             return Ok(());
         }
         // Parsed here, so a URL flusso cannot read fails the caller, not the task.
@@ -256,9 +289,10 @@ impl SourceHealth {
         let server = Server {
             spec: Arc::new(spec),
         };
-        *heartbeat = Some(HeartbeatTask(tokio::spawn(
-            Heartbeat::new(server).run(on_pulse),
-        )));
+        *watching = Some(Watching {
+            _heartbeat: Task(tokio::spawn(Heartbeat::new(server).run(on_pulse))),
+            _summary: Task(tokio::spawn(sum_up_statements(Arc::downgrade(&self.0)))),
+        });
         Ok(())
     }
 
@@ -330,6 +364,58 @@ impl Shared {
     fn lock_cut(&self) -> MutexGuard<'_, Vec<Weak<dyn CutOnSilence>>> {
         self.cut.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    fn statements(&self) -> Vec<PoolStatements> {
+        self.lock_statements()
+            .iter()
+            .map(|(pool, counters)| PoolStatements {
+                pool: (*pool).to_owned(),
+                counts: counters.read(),
+            })
+            .collect()
+    }
+
+    fn lock_statements(&self) -> MutexGuard<'_, BTreeMap<&'static str, Arc<StatementCounters>>> {
+        self.statements
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Log each pool's statement counts every [`STATEMENTS_SUMMARY_EVERY`], those
+/// that moved since the last line only, while `shared` lives.
+async fn sum_up_statements(shared: Weak<Shared>) {
+    let mut logged = HashMap::new();
+    loop {
+        sleep(STATEMENTS_SUMMARY_EVERY).await;
+        let Some(shared) = shared.upgrade() else {
+            return;
+        };
+        for pool in moved(&mut logged, shared.statements()) {
+            let counts = pool.counts;
+            tracing::debug!(
+                name: "source.statements",
+                pool = %pool.pool,
+                hits = counts.hits,
+                prepares = counts.prepares,
+                evictions = counts.evictions,
+                stale_missing = counts.stale_missing,
+                stale_result_type = counts.stale_result_type,
+                "source statement caches",
+            );
+        }
+    }
+}
+
+/// The pools of `now` whose counts differ from those in `logged`, which
+/// takes the new counts.
+fn moved(
+    logged: &mut HashMap<String, StatementCounts>,
+    now: Vec<PoolStatements>,
+) -> Vec<PoolStatements> {
+    now.into_iter()
+        .filter(|pool| logged.insert(pool.pool.clone(), pool.counts) != Some(pool.counts))
+        .collect()
 }
 
 /// A query's entry in [`Shared::running`], removed when the query ends or is
