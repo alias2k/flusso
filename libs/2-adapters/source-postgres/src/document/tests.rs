@@ -890,16 +890,9 @@ async fn no_filter_operand_cast_carries_a_type_modifier() {
 async fn a_table_read_whole_answers_every_column_from_the_cache() {
     let builder = builder();
     let public = DatabaseSchema::try_new("public").unwrap();
-    let id = ColumnTypes::default();
-    id.cache("public", "users", "id", 23);
-    let Cached::Column(meta) = id.get("public", "users", "id") else {
-        panic!("cached above");
-    };
-    builder.col_type_cache.insert_table(
-        "public",
-        "users",
-        HashMap::from([("id".to_owned(), meta)]),
-    );
+    builder
+        .col_type_cache
+        .cache_whole("public", "users", &[("id", 23)]);
     TABLE_READS.with(|count| count.set(0));
 
     let known = builder.column_meta(&public, &users(), &column("id")).await;

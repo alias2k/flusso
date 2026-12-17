@@ -189,27 +189,31 @@ impl ColumnTypes {
 
     /// Forget `schema.table`'s cached columns when one of them has another
     /// type or size in `columns` (each name with its type OID and modifier,
-    /// as a `Relation` lists them). A table whose types are unchanged keeps its entries, so a
-    /// stream's first `Relation` costs no lookup. A cached column `columns`
-    /// leaves out is no evidence: pgoutput omits stored generated columns
-    /// and columns outside a publication's column list from every `Relation`.
+    /// as a `Relation` lists them), or when a table whose columns are all
+    /// cached has a column more (`ADD COLUMN`), which the cache would
+    /// otherwise answer as missing. A table whose columns are unchanged keeps
+    /// its entries, so a stream's first `Relation` costs no lookup. A cached
+    /// column `columns` leaves out is no evidence: pgoutput omits stored
+    /// generated columns and columns outside a publication's column list
+    /// from every `Relation`.
     pub(crate) fn forget_changed<'a>(
         &self,
         schema: &str,
         table: &str,
         columns: impl Iterator<Item = (&'a str, u32, i32)> + Clone,
     ) {
-        let changed =
-            self.lock()
-                .get(schema)
-                .and_then(|tables| tables.get(table))
-                .is_some_and(|cached| {
-                    columns.clone().any(|(name, type_oid, type_mod)| {
-                        cached.columns.get(name).is_some_and(|meta| {
-                            meta.type_oid != type_oid || meta.type_mod != type_mod
-                        })
-                    })
-                });
+        let changed = self
+            .lock()
+            .get(schema)
+            .and_then(|tables| tables.get(table))
+            .is_some_and(|cached| {
+                columns.clone().any(
+                    |(name, type_oid, type_mod)| match cached.columns.get(name) {
+                        Some(meta) => meta.type_oid != type_oid || meta.type_mod != type_mod,
+                        None => cached.complete,
+                    },
+                )
+            });
         if changed {
             self.forget_table(schema, table);
         }
@@ -237,6 +241,22 @@ impl ColumnTypes {
         );
     }
 
+    /// Cache `columns`, each an `integer` of its type OID, as every column
+    /// `schema.table` has.
+    #[cfg(test)]
+    pub(crate) fn cache_whole(&self, schema: &str, table: &str, columns: &[(&str, u32)]) {
+        for (column, type_oid) in columns {
+            self.cache(schema, table, column, *type_oid);
+        }
+        if let Some(cached) = self
+            .lock()
+            .get_mut(schema)
+            .and_then(|tables| tables.get_mut(table))
+        {
+            cached.complete = true;
+        }
+    }
+
     /// Whether any column of `schema.table` is cached.
     #[cfg(test)]
     pub(crate) fn caches(&self, schema: &str, table: &str) -> bool {
@@ -262,9 +282,9 @@ const BUILD_CHUNK: usize = 512;
 
 /// What the Postgres catalog says about a column: its cast-ready SQL type and
 /// whether it admits null. Fetched with the rest of its table's columns and
-/// cached — both the
-/// document query (which needs the type to cast operands) and mapping resolution
-/// (which needs the type and nullability) read from the same lookup.
+/// cached — both the document query (which needs the type to cast operands)
+/// and mapping resolution (which needs the type and nullability) read from
+/// the same lookup.
 #[derive(Debug, Clone)]
 struct ColumnMeta {
     sql_type: String,

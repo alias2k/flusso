@@ -3617,7 +3617,9 @@ compares `(type OID, typmod)` with the `Relation` message's, so a resize (`varch
 query answers every column of the table, cached as complete, so its other columns cost no query, a
 column it lacks is `UnknownColumn` from the cache, and `Catalog::has_table` reads the cache; an empty
 answer asks `to_regclass` once (a table may have no columns) and is `UnknownTable` when there is none.
-A column cached alone (tests, the bench) leaves its table unread. Guards: `integration`'s
+A column cached alone (tests, the bench) leaves its table unread. A `Relation` naming a column a wholly
+cached table lacks (`ADD COLUMN`) forgets the table too (`stream::tests`'
+`a_relation_message_with_a_column_more_forgets_a_wholly_cached_table`). Guards: `integration`'s
 `a_tables_columns_are_read_from_the_catalog_in_one_query` (`pg_stat_statements`: one read for a
 30-column table through validation and a build), `document::tests`'
 `a_table_read_whole_answers_every_column_from_the_cache`. **Statement texts carry every type a prepared statement depends on**
