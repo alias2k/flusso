@@ -24,10 +24,10 @@
 //! - **What giving up leaves on the source.** Postgres keeps running a query
 //!   whose client is gone until it next writes to the socket, holding its
 //!   snapshot and `xmin`. So a stop that gives up at its deadline, or a
-//!   `--shutdown-timeout-secs 0` stop, asks the server to cancel every
-//!   statement still running on the source's SQL connections
-//!   ([`cancel_source_queries`]), all at once, waiting at most
-//!   [`CANCEL_WITHIN`]. A forced exit cancels nothing: it was asked for at
+//!   `--shutdown-timeout-secs 0` stop, closes the source's SQL pools, so no
+//!   statement starts on them again, and asks the server to cancel every
+//!   statement still running on them ([`cancel_source_queries`]), all at
+//!   once, waiting at most [`CANCEL_WITHIN`]. A forced exit cancels nothing: it was asked for at
 //!   once. The replication stream needs nothing: its walsender ends when it
 //!   next writes to the closed socket.
 
@@ -174,14 +174,15 @@ pub(crate) async fn side_step(
     tokio::time::timeout_at(until, step).await.is_ok()
 }
 
-/// Ask the source to cancel every statement still running on its SQL
-/// connections, waiting at most [`CANCEL_WITHIN`], and say how many. Nothing
-/// when the source was never built.
+/// Close the source's SQL pools, so no statement starts on them again, then
+/// ask the source to cancel every statement still running on them, waiting at
+/// most [`CANCEL_WITHIN`], and say how many when one was. Nothing when the
+/// source was never built.
 pub(crate) async fn cancel_source_queries(health: Option<SourceHealth>) {
     let Some(health) = health else {
         return;
     };
-    let cancelled = health.cancel_running(CANCEL_WITHIN).await;
+    let cancelled = health.close(CANCEL_WITHIN).await;
     if cancelled.running == 0 {
         return;
     }

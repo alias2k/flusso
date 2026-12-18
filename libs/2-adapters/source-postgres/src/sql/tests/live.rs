@@ -707,14 +707,14 @@ async fn a_silence_closes_the_lent_connections_and_drops_the_idle_ones() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires docker"]
-async fn a_cancel_of_what_runs_stops_the_running_query_and_leaves_an_idle_one_alone() {
+async fn a_close_cancels_the_running_query_and_sends_nothing_for_an_idle_one() {
     let (_container, url) = postgres().await;
     let health = SourceHealth::default();
     let pool = Pool::connect(&url, PoolOptions::new(2, Session::Plain), health.clone())
         .await
         .unwrap();
     let mut observer = open(&url, Session::Plain).await;
-    let mut idle = pool.lend().await.unwrap();
+    let idle = pool.lend().await.unwrap();
     let idle_pid = idle.backend_pid();
     let sleeping = pool.clone();
     let query = tokio::spawn(async move {
@@ -743,7 +743,7 @@ async fn a_cancel_of_what_runs_stops_the_running_query_and_leaves_an_idle_one_al
     };
 
     let started = Instant::now();
-    let cancelled = health.cancel_running(Duration::from_millis(500)).await;
+    let cancelled = health.close(Duration::from_millis(500)).await;
 
     assert!(started.elapsed() < Duration::from_millis(600));
     assert_eq!(cancelled.running, 1);
@@ -760,30 +760,114 @@ async fn a_cancel_of_what_runs_stops_the_running_query_and_leaves_an_idle_one_al
         "{error:?}"
     );
     assert!(!busy(&mut observer, sleeper).await);
-    idle.query("SELECT 1", &[]).await.unwrap();
-    assert_eq!(idle.backend_pid(), idle_pid);
+    let idle_session = observer
+        .query_one(
+            "SELECT state FROM pg_stat_activity WHERE pid = $1",
+            &[(&idle_pid.unwrap(), Type::INT4)],
+        )
+        .await
+        .unwrap();
+    assert_eq!(get::<String>(&idle_session, 0).unwrap(), "idle");
+    drop(idle);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires docker"]
-async fn a_cancel_with_nothing_running_sends_nothing() {
+async fn a_close_with_nothing_running_sends_nothing() {
     let (_container, url) = postgres().await;
     let health = SourceHealth::default();
     let pool = Pool::connect(&url, PoolOptions::new(2, Session::Plain), health.clone())
         .await
         .unwrap();
-    let mut lent = pool.lend().await.unwrap();
+    let _idle = pool.lend().await.unwrap();
 
-    let cancelled = health.cancel_running(Duration::from_millis(500)).await;
+    let cancelled = health.close(Duration::from_millis(500)).await;
 
     assert_eq!(cancelled, crate::Cancelled::default());
-    lent.query("SELECT 1", &[]).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn after_a_close_no_statement_starts_on_a_lent_connection_or_a_new_lend() {
+    let (_container, url) = postgres().await;
+    let health = SourceHealth::default();
+    let pool = Pool::connect(&url, PoolOptions::new(2, Session::Plain), health.clone())
+        .await
+        .unwrap();
+    let mut observer = open(&url, Session::Plain).await;
+    let mut lent = pool.lend().await.unwrap();
+    let lent_pid = lent.backend_pid().unwrap();
+
+    let cancelled = health.close(Duration::from_millis(500)).await;
+
+    assert_eq!(cancelled, crate::Cancelled::default());
+    let error = lent.query("SELECT pg_sleep(60)", &[]).await.unwrap_err();
+    assert!(matches!(error, SqlError::PoolClosed), "{error:?}");
+    let error = lent.transaction().await.map(|_| ()).unwrap_err();
+    assert!(matches!(error, SqlError::PoolClosed), "{error:?}");
+    let error = pool.query_one(TEST, "SELECT 1", &[]).await.unwrap_err();
+    assert!(matches!(error, SqlError::PoolClosed), "{error:?}");
+    assert!(!busy(&mut observer, lent_pid).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn a_close_cancels_a_commit_still_running() {
+    let (_container, url) = postgres().await;
+    let health = SourceHealth::default();
+    let pool = Pool::connect(&url, PoolOptions::new(1, Session::Plain), health.clone())
+        .await
+        .unwrap();
+    let mut observer = open(&url, Session::Plain).await;
+    pool.batch_execute(
+        TEST,
+        "CREATE TABLE t (v int);
+         CREATE FUNCTION slow() RETURNS trigger LANGUAGE plpgsql AS
+           $$ BEGIN PERFORM pg_sleep(60); RETURN NULL; END $$;
+         CREATE CONSTRAINT TRIGGER slow AFTER INSERT ON t
+           DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION slow();",
+    )
+    .await
+    .unwrap();
+    let committer = pid(&pool).await;
+    let committing = pool.clone();
+    let commit = tokio::spawn(async move {
+        committing
+            .run(TEST, |lent| {
+                Box::pin(async move {
+                    let mut transaction = lent.transaction().await?;
+                    transaction
+                        .batch_execute("INSERT INTO t VALUES (1)")
+                        .await?;
+                    transaction.commit().await
+                })
+            })
+            .await
+    });
+    while !busy(&mut observer, committer).await {
+        sleep(Duration::from_millis(20)).await;
+    }
+
+    let cancelled = health.close(Duration::from_millis(500)).await;
+
+    assert_eq!(cancelled.running, 1);
+    assert_eq!(cancelled.sent, 1);
+    let committed = tokio::time::timeout(Duration::from_secs(5), commit)
+        .await
+        .expect("the cancelled commit still runs")
+        .unwrap();
+    let error = committed.unwrap_err();
+    assert!(
+        matches!(&error, SqlError::Server(server) if *server.code() == SqlState::QUERY_CANCELED),
+        "{error:?}"
+    );
+    assert!(!busy(&mut observer, committer).await);
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires docker"]
-async fn a_cancel_the_server_never_answers_ends_within_its_bound() {
+async fn a_close_whose_cancel_the_server_never_answers_ends_within_its_bound() {
     use test_postgres::route::Route;
 
     let (container, url_a) = postgres().await;
@@ -806,7 +890,7 @@ async fn a_cancel_the_server_never_answers_ends_within_its_bound() {
     route.silence().unwrap();
 
     let started = Instant::now();
-    let cancelled = health.cancel_running(Duration::from_millis(500)).await;
+    let cancelled = health.close(Duration::from_millis(500)).await;
 
     let took = started.elapsed();
     assert!(took >= Duration::from_millis(500), "{took:?}");

@@ -15,8 +15,9 @@
 //!   cancel its query; one left in a transaction or broken is dropped.
 //! - Every query goes through [`SourceHealth::attend`], and a silence the
 //!   heartbeat finds closes every connection the pool holds, lent or idle.
-//! - [`SourceHealth::cancel_running`] reaches every connection the pool
-//!   opened, through [`Sockets`], to cancel the statements running on them.
+//! - [`SourceHealth::close`] closes the pool, refuses every statement a
+//!   connection it opened would start, and reaches each of them through
+//!   [`Sockets`] to cancel the statements running on them.
 //! - A connection the server refuses for a moment (a refused socket, too many
 //!   clients, a server starting up) is opened again with a growing pause
 //!   until the lend's wait ends.
@@ -25,7 +26,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
@@ -480,6 +481,11 @@ impl ConnectionHolder for Shared {
         tracing::info!(lent, idle, "closed the source connections after a silence");
     }
 
+    fn close(&self) {
+        self.pool.manager().sockets.close();
+        self.pool.close();
+    }
+
     fn running(&self) -> Vec<Canceller> {
         self.pool.manager().sockets.running()
     }
@@ -688,6 +694,9 @@ struct Sockets {
     /// ([`cut_all`](Self::cut_all)): a connection registered before the last
     /// one reads as cut.
     epoch: AtomicU64,
+    /// Whether [`close`](Self::close) ran: no statement starts on a
+    /// registered connection after it.
+    closed: AtomicBool,
 }
 
 impl Sockets {
@@ -718,6 +727,17 @@ impl Sockets {
             socket.task.abort();
         }
         tasks.len()
+    }
+
+    /// Refuse every statement a registered connection would start from now
+    /// on.
+    fn close(&self) {
+        // HAZARD: `SeqCst` here, on each connection's running flag, and on
+        // both loads. A statement marks itself running, then reads `closed`;
+        // `close` sets `closed`, then `running` reads the flags. With both
+        // sides `SeqCst`, one of them sees the other, so no statement starts
+        // unseen by the cancel that follows.
+        self.closed.store(true, Ordering::SeqCst);
     }
 
     /// The canceller of each registered connection running a statement now.
@@ -751,6 +771,11 @@ pub(super) struct Registration {
 }
 
 impl Registration {
+    /// Whether its pool was closed: no statement may start on it.
+    pub(super) fn closed(&self) -> bool {
+        self.sockets.closed.load(Ordering::SeqCst)
+    }
+
     /// Whether a cut was announced or ran since it registered: its task is
     /// aborted or about to be, so it must not be returned or cancelled.
     pub(super) fn was_cut(&self) -> bool {

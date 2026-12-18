@@ -549,9 +549,9 @@ async fn a_stop_without_a_drain_cancels_the_query_still_running() {
 
 /// Start flusso over `t`, whose documents count the rows of `u`; hold a lock
 /// on `u` so the document query of a new row waits; stop flusso with
-/// `--shutdown-timeout-secs <timeout>`; and assert that the waiting query is
-/// gone from the server within a second of the exit and that the log says it
-/// was cancelled. The exit status and the log, for the caller's own checks.
+/// `--shutdown-timeout-secs <timeout>`; and assert that the waiting query, and
+/// every other query flusso ran, is gone from the server within a second of
+/// the exit and that the log says it was cancelled. The exit status and the log, for the caller's own checks.
 async fn stop_with_a_query_waiting_on_u(name: &str, timeout: &str) -> (ExitStatus, String) {
     let (_postgres, url) = common::start_postgres(&format!(
         "{TABLE}; CREATE TABLE u (id int PRIMARY KEY, t_id int)"
@@ -586,23 +586,46 @@ async fn stop_with_a_query_waiting_on_u(name: &str, timeout: &str) -> (ExitStatu
     let status = flusso.exit_within(Duration::from_secs(15));
     let exited = Instant::now();
 
-    let mut left = waiting_on_u(&pool).await;
-    while left > 0 && exited.elapsed() < Duration::from_secs(1) {
+    let mut left = (waiting_on_u(&pool).await, active_elsewhere(&pool).await);
+    while left != (0, 0) && exited.elapsed() < Duration::from_secs(1) {
         tokio::time::sleep(Duration::from_millis(20)).await;
-        left = waiting_on_u(&pool).await;
+        left = (waiting_on_u(&pool).await, active_elsewhere(&pool).await);
     }
     let stderr = flusso.stderr();
     assert_eq!(
-        left, 0,
-        "a query still waited on the lock a second after the exit: {stderr}"
+        left,
+        (0, 0),
+        "(waiting on the lock, running) a second after the exit: {stderr}"
     );
     let said = stderr
         .lines()
         .find(|line| line.contains("asked the source to cancel"))
         .unwrap_or_else(|| panic!("the log says nothing of a cancel: {stderr}"));
-    assert!(said.contains("running=1 sent=1"), "{said}");
+    let (running, sent) = (field(said, "running"), field(said, "sent"));
+    assert!(running >= 1, "{said}");
+    assert_eq!(sent, running, "{said}");
     lock.rollback().await.unwrap();
     (status, stderr)
+}
+
+/// The number a log line gives `name`, as `name=<n>`.
+fn field(line: &str, name: &str) -> usize {
+    let prefix = format!("{name}=");
+    line.split_whitespace()
+        .find_map(|word| word.strip_prefix(prefix.as_str()))
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_else(|| panic!("no {name} in {line}"))
+}
+
+/// How many client sessions but the asking one run a statement.
+async fn active_elsewhere(pool: &Pool) -> i64 {
+    sql::query_scalar(
+        "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend' \
+         AND state = 'active' AND pid <> pg_backend_pid()",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
 }
 
 /// How many queries wait for a lock on `u`.

@@ -274,7 +274,7 @@ impl Connection {
         {
             self.tests_run += 1;
         }
-        self.set_state(State::InQuery);
+        self.start_statement()?;
         let checked = match self.client() {
             Ok(client) => timeout(TEST_WITHIN, client.check_connection()).await,
             Err(error) => return Err(error),
@@ -373,7 +373,7 @@ impl Connection {
     /// connection answered otherwise.
     pub(crate) async fn batch_execute(&mut self, sql: &str) -> Result<(), SqlError> {
         refuse_transaction_control(sql)?;
-        let marked = self.mark_in_query();
+        let marked = self.start_statement()?;
         let ran = self.batch(sql).await;
         self.unmark(marked);
         ran
@@ -394,7 +394,16 @@ impl Connection {
             )));
         }
         self.set_state(State::InTransaction);
-        self.batch("BEGIN").await?;
+        let marked = match self.start_statement() {
+            Ok(marked) => marked,
+            Err(error) => {
+                self.set_state(State::Idle);
+                return Err(error);
+            }
+        };
+        let began = self.batch("BEGIN").await;
+        self.unmark(marked);
+        began?;
         Ok(Transaction { connection: self })
     }
 
@@ -410,7 +419,7 @@ impl Connection {
                 Retry::Never
             }
         };
-        let marked = self.mark_in_query();
+        let marked = self.start_statement()?;
         let fetched = self.fetch_retrying(sql, binds, keep, retry).await;
         self.unmark(marked);
         self.answered(&fetched);
@@ -519,6 +528,23 @@ impl Connection {
         self.tested_at = outcome.is_ok().then(Instant::now);
     }
 
+    /// Mark the connection running a statement, unless its pool was closed;
+    /// the state to go back to, if it marked.
+    ///
+    /// # Errors
+    ///
+    /// `SqlError::PoolClosed` once its pool was closed, the connection left
+    /// as it was.
+    fn start_statement(&mut self) -> Result<Option<State>, SqlError> {
+        let marked = self.mark_in_query();
+        let closed = self.registration.as_ref().is_some_and(Registration::closed);
+        if closed {
+            self.unmark(marked);
+            return Err(SqlError::PoolClosed);
+        }
+        Ok(marked)
+    }
+
     /// Mark the connection running a statement; the state to go back to, if
     /// it marked.
     fn mark_in_query(&mut self) -> Option<State> {
@@ -544,7 +570,9 @@ impl Connection {
 
     fn set_state(&mut self, state: State) {
         self.state = state;
-        self.running.store(state.is_running(), Ordering::Release);
+        // HAZARD: `SeqCst`, paired with the pool's `closed` flag: see
+        // `Sockets::close`.
+        self.running.store(state.is_running(), Ordering::SeqCst);
     }
 
     fn client(&self) -> Result<&Client, SqlError> {
@@ -658,7 +686,7 @@ pub(crate) struct Canceller {
 impl Canceller {
     /// Whether the connection is running a statement now.
     pub(crate) fn is_running(&self) -> bool {
-        self.running.load(Ordering::Acquire)
+        self.running.load(Ordering::SeqCst)
     }
 
     /// The server's process for the connection.
@@ -773,7 +801,7 @@ impl Transaction<'_> {
     /// [`commit`](Self::commit) or [`rollback`](Self::rollback).
     pub(crate) async fn batch_execute(&mut self, sql: &str) -> Result<(), SqlError> {
         refuse_transaction_control(sql)?;
-        let marked = self.connection.mark_in_query();
+        let marked = self.connection.start_statement()?;
         let ran = self.connection.batch(sql).await;
         self.connection.unmark(marked);
         ran
@@ -823,7 +851,10 @@ impl Transaction<'_> {
     }
 
     async fn finish(self, sql: &str) -> Result<(), SqlError> {
-        self.connection.batch(sql).await?;
+        let marked = self.connection.start_statement()?;
+        let ran = self.connection.batch(sql).await;
+        self.connection.unmark(marked);
+        ran?;
         if self.connection.state == State::InTransaction {
             self.connection.set_state(State::Idle);
         }

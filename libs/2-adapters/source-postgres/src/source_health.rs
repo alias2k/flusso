@@ -13,9 +13,9 @@
 //!   silent is reported, and left running.
 //!
 //! A silence also closes every connection a pool holds ([`ConnectionHolder`]), so
-//! none waits on a dead path again. A process giving up on its stop asks the
-//! server to cancel every statement still running on them
-//! ([`SourceHealth::cancel_running`]), since a server running a query does not
+//! none waits on a dead path again. A process giving up on its stop closes
+//! them and asks the server to cancel every statement still running on them
+//! ([`SourceHealth::close`]), since a server running a query does not
 //! read its socket and would keep the query, and its snapshot, after the
 //! process is gone.
 //!
@@ -86,13 +86,16 @@ pub(crate) trait ConnectionHolder: Send + Sync + fmt::Debug {
     /// Close every connection held, lent or idle.
     fn cut(&self);
 
+    /// Refuse every statement and lend from now on.
+    fn close(&self) {}
+
     /// A canceller for each connection held that is running a statement now.
     fn running(&self) -> Vec<sql::Canceller> {
         Vec::new()
     }
 }
 
-/// What [`SourceHealth::cancel_running`] did.
+/// What [`SourceHealth::close`] cancelled.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Cancelled {
     /// Statements running when it looked.
@@ -316,18 +319,20 @@ impl SourceHealth {
         Ok(())
     }
 
-    /// Ask the server to cancel every statement running on the connections of
-    /// every pool sharing this health, all at once, waiting at most `within`
-    /// for the requests to go out. Best effort, for a process about to exit:
-    /// the statements fail, and nothing keeps their callers from running
-    /// another.
-    pub async fn cancel_running(&self, within: Duration) -> Cancelled {
-        let cancellers: Vec<sql::Canceller> = self
-            .0
-            .holders()
-            .iter()
-            .flat_map(|holder| holder.running())
-            .collect();
+    /// Close every pool sharing this health, then ask the server to cancel
+    /// every statement still running on their connections, all at once,
+    /// waiting at most `within` for the requests to go out. For a process
+    /// about to exit: once closed, no lend succeeds and no statement starts
+    /// on a connection already lent (`SqlError::PoolClosed`), so nothing
+    /// runs that the cancel didn't see. The cancelled statements fail with
+    /// `57014`.
+    pub async fn close(&self, within: Duration) -> Cancelled {
+        let holders = self.0.holders();
+        for holder in &holders {
+            holder.close();
+        }
+        let cancellers: Vec<sql::Canceller> =
+            holders.iter().flat_map(|holder| holder.running()).collect();
         let running = cancellers.len();
         if running == 0 {
             return Cancelled::default();
