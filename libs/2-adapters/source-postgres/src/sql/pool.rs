@@ -15,6 +15,8 @@
 //!   cancel its query; one left in a transaction or broken is dropped.
 //! - Every query goes through [`SourceHealth::attend`], and a silence the
 //!   heartbeat finds closes every connection the pool holds, lent or idle.
+//! - [`SourceHealth::cancel_running`] reaches every connection the pool
+//!   opened, through [`Sockets`], to cancel the statements running on them.
 //! - A connection the server refuses for a moment (a refused socket, too many
 //!   clients, a server starting up) is opened again with a growing pause
 //!   until the lend's wait ends.
@@ -39,13 +41,13 @@ use tokio_postgres::Row;
 use tokio_postgres::error::SqlState;
 
 use super::TEST_WITHIN;
-use super::connection::{Connection, Lending, Returned, expired, on_lend, on_return};
+use super::connection::{Canceller, Connection, Lending, Returned, expired, on_lend, on_return};
 use super::error::SqlError;
 use super::row::Bind;
 use super::session::Session;
 use super::statements::StatementCounters;
 use super::url::ConnectSpec;
-use crate::source_health::{CutOnSilence, Purpose, SourceHealth};
+use crate::source_health::{ConnectionHolder, Purpose, SourceHealth};
 
 /// How long a lend waits for a connection: long enough to ride out a burst
 /// that holds every connection, short enough that a stuck pool fails the
@@ -198,8 +200,9 @@ impl Pool {
             health,
             _reaper: reaper,
         });
-        let holder: Weak<dyn CutOnSilence> = Arc::downgrade(&shared) as Weak<dyn CutOnSilence>;
-        shared.health.cut_on_silence(holder);
+        let holder: Weak<dyn ConnectionHolder> =
+            Arc::downgrade(&shared) as Weak<dyn ConnectionHolder>;
+        shared.health.hold(holder);
         Ok(Self {
             shared,
             wait: options.wait,
@@ -462,7 +465,7 @@ fn from_pool(error: PoolError<SqlError>, waited: Duration) -> SqlError {
     }
 }
 
-impl CutOnSilence for Shared {
+impl ConnectionHolder for Shared {
     fn condemn(&self) {
         self.pool.manager().sockets.condemn();
     }
@@ -475,6 +478,10 @@ impl CutOnSilence for Shared {
         }
         let lent = self.pool.manager().sockets.cut_all();
         tracing::info!(lent, idle, "closed the source connections after a silence");
+    }
+
+    fn running(&self) -> Vec<Canceller> {
+        self.pool.manager().sockets.running()
     }
 }
 
@@ -608,7 +615,8 @@ impl managed::Manager for Manager {
             None => self.open().await?,
         };
         if let Some(task) = connection.abort_handle() {
-            connection.register(self.sockets.register(task));
+            let registration = self.sockets.register(task, connection.canceller());
+            connection.register(registration);
         }
         Ok(connection)
     }
@@ -671,11 +679,11 @@ fn retryable(error: &SqlError) -> bool {
 }
 
 /// The driving task of every connection a pool opened, so a silence can close
-/// the lent ones.
+/// the lent ones, and its canceller, so a stop can cancel what they run.
 #[derive(Debug, Default)]
 struct Sockets {
     next: AtomicU64,
-    tasks: Mutex<HashMap<u64, AbortHandle>>,
+    tasks: Mutex<HashMap<u64, Socket>>,
     /// How many cuts were announced ([`condemn`](Self::condemn)) or ran
     /// ([`cut_all`](Self::cut_all)): a connection registered before the last
     /// one reads as cut.
@@ -683,10 +691,10 @@ struct Sockets {
 }
 
 impl Sockets {
-    fn register(self: &Arc<Self>, task: AbortHandle) -> Registration {
+    fn register(self: &Arc<Self>, task: AbortHandle, canceller: Canceller) -> Registration {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let epoch = self.epoch.load(Ordering::Acquire);
-        self.lock().insert(id, task);
+        self.lock().insert(id, Socket { task, canceller });
         Registration {
             sockets: Arc::clone(self),
             id,
@@ -706,15 +714,31 @@ impl Sockets {
     fn cut_all(&self) -> usize {
         self.epoch.fetch_add(1, Ordering::AcqRel);
         let tasks = std::mem::take(&mut *self.lock());
-        for task in tasks.values() {
-            task.abort();
+        for socket in tasks.values() {
+            socket.task.abort();
         }
         tasks.len()
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<u64, AbortHandle>> {
+    /// The canceller of each registered connection running a statement now.
+    fn running(&self) -> Vec<Canceller> {
+        self.lock()
+            .values()
+            .filter(|socket| socket.canceller.is_running())
+            .map(|socket| socket.canceller.clone())
+            .collect()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Socket>> {
         self.tasks.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// One connection as its pool's [`Sockets`] reaches it.
+#[derive(Debug)]
+struct Socket {
+    task: AbortHandle,
+    canceller: Canceller,
 }
 
 /// A connection's entry in its pool's [`Sockets`], removed when it drops.

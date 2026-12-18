@@ -12,8 +12,12 @@
 //! - **Slow**: a query that runs past [`SLOW_QUERY`] on connections not found
 //!   silent is reported, and left running.
 //!
-//! A silence also closes every connection a pool holds ([`CutOnSilence`]), so
-//! none waits on a dead path again.
+//! A silence also closes every connection a pool holds ([`ConnectionHolder`]), so
+//! none waits on a dead path again. A process giving up on its stop asks the
+//! server to cancel every statement still running on them
+//! ([`SourceHealth::cancel_running`]), since a server running a query does not
+//! read its socket and would keep the query, and its snapshot, after the
+//! process is gone.
 //!
 //! Each pool's statement counts live here too, under the pool's name
 //! ([`SourceHealth::statement_counters`]), so the capture reports the
@@ -27,7 +31,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
@@ -71,8 +75,9 @@ const LOGIN_WARNING_REPEAT: Duration = Duration::from_secs(60);
 /// watch a cache thrash, rarely enough to stay out of the way at debug.
 const STATEMENTS_SUMMARY_EVERY: Duration = Duration::from_secs(60);
 
-/// Something holding SQL connections that a silence must close.
-pub(crate) trait CutOnSilence: Send + Sync + fmt::Debug {
+/// Something holding SQL connections: a silence must close them, and a stop
+/// that gives up cancels what they run.
+pub(crate) trait ConnectionHolder: Send + Sync + fmt::Debug {
     /// Mark every connection held as about to be cut, closing none: a query
     /// that ends on the silence before [`cut`](Self::cut) runs then discards
     /// its connection with no cancel request.
@@ -80,6 +85,21 @@ pub(crate) trait CutOnSilence: Send + Sync + fmt::Debug {
 
     /// Close every connection held, lent or idle.
     fn cut(&self);
+
+    /// A canceller for each connection held that is running a statement now.
+    fn running(&self) -> Vec<sql::Canceller> {
+        Vec::new()
+    }
+}
+
+/// What [`SourceHealth::cancel_running`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Cancelled {
+    /// Statements running when it looked.
+    pub running: usize,
+    /// `CancelRequest`s that reached the server in time. The server never
+    /// says whether it cancelled one.
+    pub sent: usize,
 }
 
 /// What a query is for, for the report that it is slow.
@@ -137,7 +157,7 @@ struct Shared {
     next_query: AtomicU64,
     watching: Mutex<Option<Watching>>,
     /// What a silence closes, while it lives.
-    cut: Mutex<Vec<Weak<dyn CutOnSilence>>>,
+    cut: Mutex<Vec<Weak<dyn ConnectionHolder>>>,
     /// Each pool's statement counts, by the pool's name. Locked only to add
     /// a pool or to read them all; a query counts through its own `Arc`.
     statements: Mutex<BTreeMap<&'static str, Arc<StatementCounters>>>,
@@ -296,8 +316,52 @@ impl SourceHealth {
         Ok(())
     }
 
+    /// Ask the server to cancel every statement running on the connections of
+    /// every pool sharing this health, all at once, waiting at most `within`
+    /// for the requests to go out. Best effort, for a process about to exit:
+    /// the statements fail, and nothing keeps their callers from running
+    /// another.
+    pub async fn cancel_running(&self, within: Duration) -> Cancelled {
+        let cancellers: Vec<sql::Canceller> = self
+            .0
+            .holders()
+            .iter()
+            .flat_map(|holder| holder.running())
+            .collect();
+        let running = cancellers.len();
+        if running == 0 {
+            return Cancelled::default();
+        }
+        let sent = AtomicUsize::new(0);
+        let requests = cancellers.into_iter().map(|canceller| {
+            let sent = &sent;
+            async move {
+                let pid = canceller.pid();
+                match canceller.send().await {
+                    Ok(()) => {
+                        sent.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(error) => {
+                        tracing::debug!(pid, %error, "could not cancel a running query");
+                    }
+                }
+            }
+        });
+        let all = timeout(within, futures::future::join_all(requests)).await;
+        if all.is_err() {
+            tracing::debug!(
+                ?within,
+                "some cancel requests did not reach the source in time"
+            );
+        }
+        Cancelled {
+            running,
+            sent: sent.into_inner(),
+        }
+    }
+
     /// Close `holder`'s connections on every silence, while it lives.
-    pub(crate) fn cut_on_silence(&self, holder: Weak<dyn CutOnSilence>) {
+    pub(crate) fn hold(&self, holder: Weak<dyn ConnectionHolder>) {
         let mut cut = self.0.lock_cut();
         cut.retain(|holder| holder.strong_count() > 0);
         cut.push(holder);
@@ -341,11 +405,7 @@ impl Shared {
         if pulse != Pulse::Silent {
             return;
         }
-        let holders: Vec<_> = {
-            let mut cut = self.lock_cut();
-            cut.retain(|holder| holder.strong_count() > 0);
-            cut.iter().filter_map(Weak::upgrade).collect()
-        };
+        let holders = self.holders();
         // HAZARD: condemn, then move the silence counter, then cut. A query
         // woken by the counter drops its connection at once, on another
         // worker: condemned first, that connection is discarded instead of
@@ -361,7 +421,14 @@ impl Shared {
         }
     }
 
-    fn lock_cut(&self) -> MutexGuard<'_, Vec<Weak<dyn CutOnSilence>>> {
+    /// Every holder still alive.
+    fn holders(&self) -> Vec<Arc<dyn ConnectionHolder>> {
+        let mut cut = self.lock_cut();
+        cut.retain(|holder| holder.strong_count() > 0);
+        cut.iter().filter_map(Weak::upgrade).collect()
+    }
+
+    fn lock_cut(&self) -> MutexGuard<'_, Vec<Weak<dyn ConnectionHolder>>> {
         self.cut.lock().unwrap_or_else(PoisonError::into_inner)
     }
 

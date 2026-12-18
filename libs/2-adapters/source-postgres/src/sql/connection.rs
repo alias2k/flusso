@@ -19,8 +19,8 @@
 use std::fmt;
 use std::future::{Future, poll_fn};
 use std::io;
-use std::mem;
 use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -66,6 +66,10 @@ pub(crate) struct Connection {
     tested_at: Option<Instant>,
     returned_at: Instant,
     state: State,
+    /// Whether `state` is running a statement, for a [`Canceller`] to read
+    /// from outside: written beside `state` by
+    /// [`set_state`](Connection::set_state).
+    running: Arc<AtomicBool>,
     /// Whether dropping it aborts its task, whatever its state.
     cut: bool,
     #[cfg(test)]
@@ -83,6 +87,13 @@ pub(super) enum State {
     /// The server lost a statement tokio-postgres keeps itself (its type
     /// lookups), out of flusso's reach: never lent again.
     Broken,
+}
+
+impl State {
+    /// Whether a statement is running: what a `CancelRequest` would stop.
+    fn is_running(self) -> bool {
+        matches!(self, Self::InQuery | Self::InTransactionQuery)
+    }
 }
 
 /// How the driving task ended, kept for the queries that only see
@@ -214,6 +225,7 @@ impl Connection {
             tested_at: Some(now),
             returned_at: now,
             state: State::InQuery,
+            running: Arc::new(AtomicBool::new(true)),
             cut: false,
             #[cfg(test)]
             tests_run: 0,
@@ -228,7 +240,7 @@ impl Connection {
                 if let Some(pid) = pid {
                     let _set = opened.ended.pid.set(pid);
                 }
-                opened.state = State::Idle;
+                opened.set_state(State::Idle);
                 Ok(opened)
             }
             Err(error) => Err(opened.failure(error).await),
@@ -262,7 +274,7 @@ impl Connection {
         {
             self.tests_run += 1;
         }
-        self.state = State::InQuery;
+        self.set_state(State::InQuery);
         let checked = match self.client() {
             Ok(client) => timeout(TEST_WITHIN, client.check_connection()).await,
             Err(error) => return Err(error),
@@ -274,7 +286,7 @@ impl Connection {
                 within: TEST_WITHIN,
             }),
         };
-        self.state = State::Idle;
+        self.set_state(State::Idle);
         self.answered(&tested);
         if tested.is_err() {
             self.cut = true;
@@ -381,7 +393,7 @@ impl Connection {
                 self.state
             )));
         }
-        self.state = State::InTransaction;
+        self.set_state(State::InTransaction);
         self.batch("BEGIN").await?;
         Ok(Transaction { connection: self })
     }
@@ -439,7 +451,7 @@ impl Connection {
         };
         drop(self.statements.remove_stale(sql, &types, stale));
         if stale == Stale::Missing {
-            self.state = State::Broken;
+            self.set_state(State::Broken);
         }
         again
     }
@@ -478,7 +490,7 @@ impl Connection {
             Err(error) => {
                 let error = self.failure(error).await;
                 if statements::stale(&error) == Some(Stale::Missing) {
-                    self.state = State::Broken;
+                    self.set_state(State::Broken);
                 }
                 return Err(error);
             }
@@ -515,7 +527,9 @@ impl Connection {
             State::InTransaction => State::InTransactionQuery,
             State::InQuery | State::InTransactionQuery | State::Broken => return None,
         };
-        Some(mem::replace(&mut self.state, running))
+        let before = self.state;
+        self.set_state(running);
+        Some(before)
     }
 
     /// Back to the state before a statement [`mark_in_query`](Self::mark_in_query)
@@ -524,8 +538,13 @@ impl Connection {
         if let Some(before) = marked
             && matches!(self.state, State::InQuery | State::InTransactionQuery)
         {
-            self.state = before;
+            self.set_state(before);
         }
+    }
+
+    fn set_state(&mut self, state: State) {
+        self.state = state;
+        self.running.store(state.is_running(), Ordering::Release);
     }
 
     fn client(&self) -> Result<&Client, SqlError> {
@@ -599,31 +618,83 @@ impl Connection {
         self.registration = Some(registration);
     }
 
-    /// A best-effort `CancelRequest` for the query this connection was running,
-    /// on a socket of its own, within [`CONNECT_WITHIN`]. Its outcome is only
-    /// logged: the server never says whether it cancelled.
+    /// What a `CancelRequest` for this connection's statement needs, and
+    /// whether one runs, for its pool to cancel it from outside.
+    pub(super) fn canceller(&self) -> Canceller {
+        Canceller {
+            running: Arc::clone(&self.running),
+            token: self.cancel.clone(),
+            spec: Arc::clone(&self.spec),
+            pid: self.backend_pid,
+        }
+    }
+
+    /// A best-effort `CancelRequest` for the query this connection was running.
+    /// Its outcome is only logged: the server never says whether it cancelled.
     pub(super) fn cancel_request(&self) -> impl Future<Output = ()> + Send + 'static {
-        let token = self.cancel.clone();
-        let spec = Arc::clone(&self.spec);
-        let pid = self.backend_pid;
+        let canceller = self.canceller();
         async move {
-            let sent = timeout(CONNECT_WITHIN, async {
-                let socket = socket::open(spec.target()).await?;
-                let tls = TlsConnector::new(spec.tls(), spec.target().server_name());
-                token
-                    .cancel_query_raw(socket, tls)
-                    .await
-                    .map_err(SqlError::from_driver)
-            })
-            .await;
-            match sent {
-                Ok(Ok(())) => tracing::debug!(pid, "asked the source to cancel an abandoned query"),
-                Ok(Err(error)) => {
+            let pid = canceller.pid;
+            match canceller.send().await {
+                Ok(()) => tracing::debug!(pid, "asked the source to cancel an abandoned query"),
+                Err(error) => {
                     tracing::debug!(pid, %error, "could not cancel an abandoned query");
                 }
-                Err(_) => tracing::debug!(pid, "could not cancel an abandoned query in time"),
             }
         }
+    }
+}
+
+/// One connection's way to ask the server to cancel its statement, on a
+/// socket of its own, while the connection itself stays with its holder.
+#[derive(Clone)]
+pub(crate) struct Canceller {
+    running: Arc<AtomicBool>,
+    token: CancelToken,
+    spec: Arc<ConnectSpec>,
+    pid: Option<i32>,
+}
+
+impl Canceller {
+    /// Whether the connection is running a statement now.
+    pub(crate) fn is_running(&self) -> bool {
+        self.running.load(Ordering::Acquire)
+    }
+
+    /// The server's process for the connection.
+    pub(crate) fn pid(&self) -> Option<i32> {
+        self.pid
+    }
+
+    /// Send the `CancelRequest`, within [`CONNECT_WITHIN`]. Sent is all the
+    /// server confirms: it never says whether a statement was cancelled.
+    ///
+    /// # Errors
+    ///
+    /// `SqlError::ConnectTimedOut` past [`CONNECT_WITHIN`], else what opening
+    /// the socket or sending the request failed with.
+    pub(crate) async fn send(self) -> Result<(), SqlError> {
+        let sent = timeout(CONNECT_WITHIN, async {
+            let socket = socket::open(self.spec.target()).await?;
+            let tls = TlsConnector::new(self.spec.tls(), self.spec.target().server_name());
+            self.token
+                .cancel_query_raw(socket, tls)
+                .await
+                .map_err(SqlError::from_driver)
+        })
+        .await;
+        sent.unwrap_or(Err(SqlError::ConnectTimedOut {
+            within: CONNECT_WITHIN,
+        }))
+    }
+}
+
+impl fmt::Debug for Canceller {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Canceller")
+            .field("pid", &self.pid)
+            .field("running", &self.is_running())
+            .finish_non_exhaustive()
     }
 }
 
@@ -754,7 +825,7 @@ impl Transaction<'_> {
     async fn finish(self, sql: &str) -> Result<(), SqlError> {
         self.connection.batch(sql).await?;
         if self.connection.state == State::InTransaction {
-            self.connection.state = State::Idle;
+            self.connection.set_state(State::Idle);
         }
         Ok(())
     }

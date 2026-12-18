@@ -291,7 +291,7 @@ async fn a_port_nothing_listens_on_is_reported_as_refused_once_the_wait_runs_out
 #[derive(Debug, Default)]
 struct DropsOnSilence(Mutex<Option<Lent>>);
 
-impl CutOnSilence for DropsOnSilence {
+impl ConnectionHolder for DropsOnSilence {
     fn condemn(&self) {}
 
     fn cut(&self) {
@@ -307,8 +307,8 @@ async fn a_connection_dropped_as_the_silence_is_declared_sends_no_cancel() {
     let pool = bare_pool(port, Duration::from_secs(5));
     let health = pool.shared.health.clone();
     let woken = Arc::new(DropsOnSilence::default());
-    health.cut_on_silence(Arc::downgrade(&woken) as Weak<dyn CutOnSilence>);
-    health.cut_on_silence(Arc::downgrade(&pool.shared) as Weak<dyn CutOnSilence>);
+    health.hold(Arc::downgrade(&woken) as Weak<dyn ConnectionHolder>);
+    health.hold(Arc::downgrade(&pool.shared) as Weak<dyn ConnectionHolder>);
     let mut lent = pool.lend().await.unwrap();
     let abandoned =
         tokio::time::timeout(Duration::from_millis(100), lent.execute("SELECT 1", &[])).await;

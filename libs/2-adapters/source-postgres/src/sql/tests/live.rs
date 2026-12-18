@@ -705,6 +705,117 @@ async fn a_silence_closes_the_lent_connections_and_drops_the_idle_ones() {
     assert!(!pids.contains(&next.backend_pid()));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn a_cancel_of_what_runs_stops_the_running_query_and_leaves_an_idle_one_alone() {
+    let (_container, url) = postgres().await;
+    let health = SourceHealth::default();
+    let pool = Pool::connect(&url, PoolOptions::new(2, Session::Plain), health.clone())
+        .await
+        .unwrap();
+    let mut observer = open(&url, Session::Plain).await;
+    let mut idle = pool.lend().await.unwrap();
+    let idle_pid = idle.backend_pid();
+    let sleeping = pool.clone();
+    let query = tokio::spawn(async move {
+        sleeping
+            .run(TEST, |lent| {
+                Box::pin(async move {
+                    let pid = lent.backend_pid();
+                    let answer = lent.query_one("SELECT pg_sleep(60)", &[]).await;
+                    Ok((pid, answer))
+                })
+            })
+            .await
+    });
+    let sleeper = loop {
+        let row = observer
+            .query_first(
+                "SELECT pid FROM pg_stat_activity WHERE query = 'SELECT pg_sleep(60)' AND state = 'active'",
+                &[],
+            )
+            .await
+            .unwrap();
+        if let Some(row) = row {
+            break get::<i32>(&row, 0).unwrap();
+        }
+        sleep(Duration::from_millis(20)).await;
+    };
+
+    let started = Instant::now();
+    let cancelled = health.cancel_running(Duration::from_millis(500)).await;
+
+    assert!(started.elapsed() < Duration::from_millis(600));
+    assert_eq!(cancelled.running, 1);
+    assert_eq!(cancelled.sent, 1);
+    let (pid, answer) = tokio::time::timeout(Duration::from_secs(5), query)
+        .await
+        .expect("the cancelled query still runs")
+        .unwrap()
+        .unwrap();
+    assert_eq!(pid, Some(sleeper));
+    let error = answer.unwrap_err();
+    assert!(
+        matches!(&error, SqlError::Server(server) if *server.code() == SqlState::QUERY_CANCELED),
+        "{error:?}"
+    );
+    assert!(!busy(&mut observer, sleeper).await);
+    idle.query("SELECT 1", &[]).await.unwrap();
+    assert_eq!(idle.backend_pid(), idle_pid);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn a_cancel_with_nothing_running_sends_nothing() {
+    let (_container, url) = postgres().await;
+    let health = SourceHealth::default();
+    let pool = Pool::connect(&url, PoolOptions::new(2, Session::Plain), health.clone())
+        .await
+        .unwrap();
+    let mut lent = pool.lend().await.unwrap();
+
+    let cancelled = health.cancel_running(Duration::from_millis(500)).await;
+
+    assert_eq!(cancelled, crate::Cancelled::default());
+    lent.query("SELECT 1", &[]).await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn a_cancel_the_server_never_answers_ends_within_its_bound() {
+    use test_postgres::route::Route;
+
+    let (container, url_a) = postgres().await;
+    let route = Route::open(container.id()).unwrap();
+    let url_b = format!(
+        "postgres://postgres:postgres@{}:5432/postgres?sslmode=disable",
+        route.address()
+    );
+    let health = SourceHealth::default();
+    let pool = Pool::connect(&url_b, PoolOptions::new(1, Session::Plain), health.clone())
+        .await
+        .unwrap();
+    let mut observer = open(&url_a, Session::Plain).await;
+    let sleeper = pid(&pool).await;
+    let query =
+        tokio::spawn(async move { pool.query_one(TEST, "SELECT pg_sleep(600)", &[]).await });
+    while !busy(&mut observer, sleeper).await {
+        sleep(Duration::from_millis(20)).await;
+    }
+    route.silence().unwrap();
+
+    let started = Instant::now();
+    let cancelled = health.cancel_running(Duration::from_millis(500)).await;
+
+    let took = started.elapsed();
+    assert!(took >= Duration::from_millis(500), "{took:?}");
+    assert!(took < Duration::from_millis(700), "{took:?}");
+    assert_eq!(cancelled.running, 1);
+    assert_eq!(cancelled.sent, 0);
+    query.abort();
+}
+
 /// Wait until every connection `pool` holds is back and idle.
 async fn all_returned(pool: &Pool) {
     let returned_by = Instant::now() + Duration::from_secs(5);

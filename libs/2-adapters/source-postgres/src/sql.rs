@@ -44,7 +44,7 @@ mod statements;
 mod tls;
 mod url;
 
-pub(crate) use connection::{Connection, Ending, Transaction};
+pub(crate) use connection::{Canceller, Connection, Ending, Transaction};
 #[cfg(test)]
 pub(crate) use error::ServerError;
 pub(crate) use error::SqlError;
