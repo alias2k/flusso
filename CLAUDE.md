@@ -1698,8 +1698,19 @@ is the one concrete piece.
   at that moment fails (`attend`) and is retried as a failed query.
   Every query is attended (`SourceHealth::attend`) through every `sql::Pool` method (the document
   builder's queries, the capture's admin, visibility and catalog queries, the walsender check). A
-  silence also cuts every `sql::Pool` (`CutOnSilence`): idle connections dropped, lent ones' driving
-  tasks aborted. The walsender check borrows the capture's admin pool with a shorter wait
+  silence also cuts every `sql::Pool` (`ConnectionHolder`): idle connections dropped, lent ones' driving
+  tasks aborted. `SourceHealth::close(within)` (issue #628) first closes every pool sharing the health
+  (`ConnectionHolder::close`: deadpool's `close`, and the pool's `Sockets.closed`, which
+  `Connection::start_statement` reads after marking itself running, so a statement on a connection
+  already lent, `BEGIN`/`COMMIT`/`ROLLBACK` included, is `SqlError::PoolClosed`; both sides `SeqCst`,
+  so the snapshot misses none), then sends a `CancelRequest` for every connection running a
+  statement (`sql::Canceller`, kept per connection in the pool's `Sockets`; its flag is written beside
+  `Connection.state` by `set_state`), all at once, bounded as a whole, idle connections untouched
+  (guards: `sql::tests::live`'s
+  `a_close_cancels_the_running_query_and_sends_nothing_for_an_idle_one`,
+  `a_close_with_nothing_running_sends_nothing`, `a_close_whose_cancel_the_server_never_answers_ends_within_its_bound`,
+  `after_a_close_no_statement_starts_on_a_lent_connection_or_a_new_lend`,
+  `a_close_cancels_a_commit_still_running`). The walsender check borrows the capture's admin pool with a shorter wait
   (`Pool::lending_within(QUESTION_LEND)`, 7 s, asserted at compile time to leave the question 2 s of
   `ANSWER_WITHIN`); a check the server turns away out loud, or one that finds no connection to borrow
   in time, is `Asked::Refused`: warned once a minute, asked again every 5 s, never silence (guards:
@@ -3416,7 +3427,14 @@ or the parent exiting under `--exit-with-parent` (`parent_id()` polled, no `unsa
 the future handed to `RunningDaemon::run`; the whole stop (drain, then HTTP close, then telemetry flush)
 runs under `shutdown::within` (biased to the finished drain) and `--shutdown-timeout-secs` (default 30;
 `0` aborts without draining, exit 0): past it the log names the step and the sinks still holding changes
-and the process exits 1. Signals are read with `signal-hook`'s origin iterator (`extended-siginfo`, on a
+and the process exits 1. Past the deadline and on `0`, before exiting, `shutdown::cancel_source_queries`
+closes the source's SQL pools to new statements and asks Postgres to cancel every statement still
+running on them (`SourceHealth::close`, at most `CANCEL_WITHIN` = 500 ms; the CLI keeps the health from
+`FlussoBackends::source_health`, so the daemon names no backend), since Postgres runs a query whose client
+left until it writes to the socket, holding its snapshot; a forced exit cancels nothing, the replication
+stream needs nothing (issue #628; guards: the `shutdown` e2e's
+`a_stop_that_gives_up_at_its_deadline_cancels_the_query_still_running`,
+`a_stop_without_a_drain_cancels_the_query_still_running`). Signals are read with `signal-hook`'s origin iterator (`extended-siginfo`, on a
 thread; tokio's signals don't give the sender): `stop_signals::forced` forces `128 + n` on the same sender
 (pid; the kernel and outside-namespace senders are their own) twice within 500 ms, or any three within
 1 s; every other repeat logs `stop already requested …` (`Throttle`, once a second). One Ctrl-C under a
@@ -4370,7 +4388,7 @@ Two CI guards in the `designer-frontend` job enforce this and will fail the buil
 | Per-index ingest state an operator reads (slice 7: exemption, holds, walk, working) | engine `libs/2-engine/src/index_states.rs` (`IndexStates`); daemon `status.rs` (`ingest.indexes.<name>`, `index_ingest`), `stall.rs` (`backlog`); CLI `http/mod.rs` (`/indexes/{name}/status`), `telemetry/metrics.rs` (`register_index_gauges`), `telemetry/observer.rs` (`flusso.reader.waits`); alert `FlussoIndexBacklog` in `dev/prometheus/rules/` and `deploy/helm/flusso/templates/prometheusrule.yaml` |
 | Script fields (Rhai): compile, run, strip input-only fields, the `DocumentBuilder` decorator, the sandbox, value conversion, typed dates | `libs/2-script/src/` — `scripts.rs` (`Scripts`: plan + apply), `builder.rs` (`ScriptedBuilder`), `sandbox.rs`, `value.rs`, `dates.rs` + `dates/library.rs` (the date types + their Rhai registration), `view.rs` (a `map` of dates typed for scripts), `input.rs` (JSON typed by the schema); `benches/scripted.rs`; CLI `commands/script.rs` (`flusso script run`), `telemetry/script_log.rs` |
 | Daemon (domain): supervisor, `DaemonControl`, per-sink `Status`, `StatusObserver`, lag poll, the fence | `libs/3-daemon/src/` — `lib.rs` (`Daemon`/`RunningDaemon`/`DaemonOptions`), `supervise.rs` (stage → spawn → restart with backoff; `DaemonControl::reindex`, `detached` for a transport's tests), `backends.rs` (`Backends` trait + `SourceParts`/`SinkParts` seam), `observer.rs`, `status.rs` (incl. `ingest.indexes.<name>`, slice 7), `lag.rs`, `stall.rs` (stall age, WAL behind, `pinned_by`, an index's backlog age), `fence.rs` (`Fence`/`FenceRequest`/`FenceOutcome`/`FenceObserver`) |
-| Silent connections and slow source queries (issue #376) | `libs/2-adapters/source-postgres/src/source_health.rs` (`SourceHealth`: heartbeat, running queries, `CutOnSilence`), `sql/` (the tokio-postgres layer, every SQL connection of the source: `pool.rs` lend/return tests and the cut, `connection.rs`, `socket.rs` keepalive, `tls.rs`, `statements.rs`, `url.rs`, `error.rs`; live tests in `sql/tests/live.rs`), `cdc/attentive.rs` (silence on the stream), `cdc/capture.rs` (`open_client`); `libs/3-daemon/src/status.rs` (`slow_query`); CLI `telemetry/metrics.rs` (`register_slow_query_gauge`); e2e `apps/cli/tests/silent_source.rs` |
+| Silent connections and slow source queries (issue #376) | `libs/2-adapters/source-postgres/src/source_health.rs` (`SourceHealth`: heartbeat, running queries, `ConnectionHolder`, `close`), `sql/` (the tokio-postgres layer, every SQL connection of the source: `pool.rs` lend/return tests and the cut, `connection.rs`, `socket.rs` keepalive, `tls.rs`, `statements.rs`, `url.rs`, `error.rs`; live tests in `sql/tests/live.rs`), `cdc/attentive.rs` (silence on the stream), `cdc/capture.rs` (`open_client`); `libs/3-daemon/src/status.rs` (`slow_query`); CLI `telemetry/metrics.rs` (`register_slow_query_gauge`); e2e `apps/cli/tests/silent_source.rs` |
 | Read-after-visible (issue #343): holding a change until its transaction is visible, the stall warning, the synchronous-standby refusal | `libs/2-adapters/source-postgres/src/cdc/stream.rs` (the hold in `pending`, the snapshot read on its own task), `cdc/visibility.rs` (`Snapshot`, `widen`, `poll_delay`, `refuse_standby`, `standby_listing`, `PgVisibility`), `cdc/capture.rs` (`check_server`, `with_read_ahead`, `readable_wait`); `libs/3-daemon/src/status.rs` (`with_source`); CLI `telemetry/metrics.rs` (`register_visibility_wait_gauge`); e2e `libs/2-engine/tests/visibility.rs`; scenario `dev/bench/src/standby.rs` (`sync-standby`) |
 | Read-your-writes (fences), end to end | source: `libs/1-ports/source/src/cdc/capture.rs` (`SourcePosition`, `reached`, `on_advance`), `libs/2-adapters/source-postgres/src/cdc/ack.rs` (`Positions`: stamps + horizon, no map) and `stream.rs` (who moves the horizon); sink: `libs/1-ports/sink/src/sink.rs` (`Visibility`), `libs/2-adapters/sink-opensearch/src/sink_impl.rs` (`settle_visibility`); engine: `libs/2-engine/src/progress.rs` (`Progress`: what each lane landed), `sink_engine/writes.rs` (`write_returned` reports to it), `sink_engine/fences.rs` (the searchable queue); daemon: `libs/3-daemon/src/fence.rs`; CLI: `apps/cli/src/http/mod.rs` (`wait`); client: `sdk/query/src/fence.rs`, `position.rs`; e2e: `libs/3-daemon/tests/fence.rs` |
 | Adapter registry (the one place that names adapters): `type` → config struct, `validate`, descriptions | `libs/3-adapters/src/lib.rs` (`flusso-adapters`); the CLI's flag overrides: `apps/cli/src/overrides.rs`; two sinks on one cluster: `apps/cli/src/clusters.rs` |

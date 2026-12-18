@@ -8,7 +8,7 @@
 //! environment. The daemon and the engines never see an adapter's name.
 
 use std::io::Write;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Context, ensure};
 use async_trait::async_trait;
@@ -41,6 +41,30 @@ pub(crate) struct FlussoBackends {
     /// Refuse to start on any error `flusso check` reports, not only on the
     /// kinds that stop every start (`run --strict`).
     pub(crate) strict: bool,
+    /// The health the source's pools share, once the source is built, for a
+    /// stop that gives up to cancel what they run.
+    source_health: Mutex<Option<SourceHealth>>,
+}
+
+impl FlussoBackends {
+    /// Backends that refuse to start on any error `flusso check` reports when
+    /// `strict`.
+    #[must_use]
+    pub(crate) fn new(strict: bool) -> Self {
+        Self {
+            strict,
+            source_health: Mutex::default(),
+        }
+    }
+
+    /// The health of the source's SQL pools, once [`Backends::source`] built
+    /// them.
+    pub(crate) fn source_health(&self) -> Option<SourceHealth> {
+        self.source_health
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
 }
 
 #[async_trait]
@@ -67,6 +91,10 @@ impl Backends for FlussoBackends {
 
         let spec = source_spec(&config);
         let (documents, resolver, shared, schema) = build_documents(&sql_url, &config).await?;
+        *self
+            .source_health
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(shared.health.clone());
         let capture = WalChangeCapture::new(replication, sql_url.clone())
             .with_publication_management(spec.all_tables(), postgres.manage_publication)
             .with_pre_image_management(spec.pre_images(), postgres.manage_replica_identity)

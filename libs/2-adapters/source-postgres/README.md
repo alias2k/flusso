@@ -97,7 +97,9 @@ the [Postgres source reference](https://alias2k.github.io/flusso/reference/sourc
   publication, and snapshots tables for backfill.
 - `source_health.rs` — the heartbeat and the slow-query report: every query on
   every pool is attended, and a silence fails it and cuts the `sql/` pools'
-  connections.
+  connections. `SourceHealth::close` closes them, so no statement starts again,
+  and asks the server to cancel every statement still running on them, for a
+  process that gives up on its stop.
 - `sql/` — the SQL connection layer on tokio-postgres and deadpool: the
   connection URL read by flusso, sockets with TCP keepalive and
   `TCP_USER_TIMEOUT`, TLS for every `sslmode`, the session settings, a

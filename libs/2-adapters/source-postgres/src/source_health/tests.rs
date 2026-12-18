@@ -367,7 +367,7 @@ async fn a_url_flusso_cannot_read_fails_the_caller() {
 #[derive(Debug, Default)]
 struct Counting(AtomicU64);
 
-impl CutOnSilence for Counting {
+impl ConnectionHolder for Counting {
     fn condemn(&self) {}
 
     fn cut(&self) {
@@ -377,8 +377,8 @@ impl CutOnSilence for Counting {
 
 fn hold(health: &SourceHealth) -> Arc<Counting> {
     let holder = Arc::new(Counting::default());
-    let weak: Weak<dyn CutOnSilence> = Arc::downgrade(&holder) as Weak<dyn CutOnSilence>;
-    health.cut_on_silence(weak);
+    let weak: Weak<dyn ConnectionHolder> = Arc::downgrade(&holder) as Weak<dyn ConnectionHolder>;
+    health.hold(weak);
     holder
 }
 

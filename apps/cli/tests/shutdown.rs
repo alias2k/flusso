@@ -521,6 +521,123 @@ async fn a_stop_with_a_write_blocked_lane_gives_up_at_the_deadline_naming_the_la
     );
 }
 
+/// A stop that gives up at its deadline asks the source to cancel the
+/// document query it left running, so the server holds nothing of it a second
+/// after the exit (issue #628).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn a_stop_that_gives_up_at_its_deadline_cancels_the_query_still_running() {
+    let (status, stderr) = stop_with_a_query_waiting_on_u("cancel", "2").await;
+
+    assert_eq!(status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("shutdown deadline of 2s passed while draining the pipeline"),
+        "{stderr}"
+    );
+}
+
+/// `--shutdown-timeout-secs 0` drains nothing, and still cancels the query it
+/// leaves running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn a_stop_without_a_drain_cancels_the_query_still_running() {
+    let (status, stderr) = stop_with_a_query_waiting_on_u("cancel0", "0").await;
+
+    assert_eq!(status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("stopped without draining"), "{stderr}");
+}
+
+/// Start flusso over `t`, whose documents count the rows of `u`; hold a lock
+/// on `u` so the document query of a new row waits; stop flusso with
+/// `--shutdown-timeout-secs <timeout>`; and assert that the waiting query, and
+/// every other query flusso ran, is gone from the server within a second of
+/// the exit and that the log says it was cancelled. The exit status and the log, for the caller's own checks.
+async fn stop_with_a_query_waiting_on_u(name: &str, timeout: &str) -> (ExitStatus, String) {
+    let (_postgres, url) = common::start_postgres(&format!(
+        "{TABLE}; CREATE TABLE u (id int PRIMARY KEY, t_id int)"
+    ))
+    .await;
+    let dir = project(&url, name);
+    std::fs::write(
+        dir.join("t.schema.yml"),
+        "version: 1\ntable: t\nprimary_key: id\nfields:\n  - integer: id\n    required: true\n  \
+         - keyword: name\n    required: false\n  - count: us\n    table: u\n    foreign_key: t_id\n",
+    )
+    .unwrap();
+    let mut flusso = Flusso::start(&dir, &["--shutdown-timeout-secs", timeout]);
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
+    let lock = pool.begin().await.unwrap();
+    sql::query("LOCK TABLE u IN ACCESS EXCLUSIVE MODE")
+        .execute(&lock)
+        .await
+        .unwrap();
+    insert(&pool, 1..=1).await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while waiting_on_u(&pool).await == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "no document query ever waited on the lock: {}",
+            flusso.stderr()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    flusso.signal("TERM");
+    let status = flusso.exit_within(Duration::from_secs(15));
+    let exited = Instant::now();
+
+    let mut left = (waiting_on_u(&pool).await, active_elsewhere(&pool).await);
+    while left != (0, 0) && exited.elapsed() < Duration::from_secs(1) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        left = (waiting_on_u(&pool).await, active_elsewhere(&pool).await);
+    }
+    let stderr = flusso.stderr();
+    assert_eq!(
+        left,
+        (0, 0),
+        "(waiting on the lock, running) a second after the exit: {stderr}"
+    );
+    let said = stderr
+        .lines()
+        .find(|line| line.contains("asked the source to cancel"))
+        .unwrap_or_else(|| panic!("the log says nothing of a cancel: {stderr}"));
+    let (running, sent) = (field(said, "running"), field(said, "sent"));
+    assert!(running >= 1, "{said}");
+    assert_eq!(sent, running, "{said}");
+    lock.rollback().await.unwrap();
+    (status, stderr)
+}
+
+/// The number a log line gives `name`, as `name=<n>`.
+fn field(line: &str, name: &str) -> usize {
+    let prefix = format!("{name}=");
+    line.split_whitespace()
+        .find_map(|word| word.strip_prefix(prefix.as_str()))
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_else(|| panic!("no {name} in {line}"))
+}
+
+/// How many client sessions but the asking one run a statement.
+async fn active_elsewhere(pool: &Pool) -> i64 {
+    sql::query_scalar(
+        "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend' \
+         AND state = 'active' AND pid <> pg_backend_pid()",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// How many queries wait for a lock on `u`.
+async fn waiting_on_u(pool: &Pool) -> i64 {
+    sql::query_scalar(
+        "SELECT count(*) FROM pg_locks WHERE relation = 'u'::regclass AND NOT granted",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
 /// Set or lift `index.blocks.write` on `index`.
 async fn block_writes(os_url: &str, index: &str, on: bool) {
     let value = if on {

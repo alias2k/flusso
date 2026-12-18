@@ -17,14 +17,25 @@
 //! ```text
 //! first signal ─▶ drain the pipeline ─▶ close HTTP ─▶ flush telemetry ─▶ exit 0
 //!                 └──────────── at most --shutdown-timeout-secs ─────┘
-//!                     deadline passed ─▶ log the step and the sinks ─▶ exit 1
+//!                     deadline passed ─▶ log the step and the sinks ─▶ cancel ─▶ exit 1
 //!                     forced          ─▶ exit 128 + n, at once
 //! ```
+//!
+//! - **What giving up leaves on the source.** Postgres keeps running a query
+//!   whose client is gone until it next writes to the socket, holding its
+//!   snapshot and `xmin`. So a stop that gives up at its deadline, or a
+//!   `--shutdown-timeout-secs 0` stop, closes the source's SQL pools, so no
+//!   statement starts on them again, and asks the server to cancel every
+//!   statement still running on them ([`cancel_source_queries`]), all at
+//!   once, waiting at most [`CANCEL_WITHIN`]. A forced exit cancels nothing: it was asked for at
+//!   once. The replication stream needs nothing: its walsender ends when it
+//!   next writes to the closed socket.
 
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use source_postgres::SourceHealth;
 use stop_signals::{Sender, Signals, StopSignal};
 
 /// How long a stop may take when `--shutdown-timeout-secs` isn't given. A
@@ -38,6 +49,11 @@ pub(crate) const DRAINING: &str = "draining the pipeline";
 /// what is left of the deadline. Neither is the data path: giving up on one
 /// is logged and the stop still ends with exit 0.
 pub(crate) const SIDE_STEP: Duration = Duration::from_secs(5);
+
+/// How long a stop that gives up waits for its cancel requests to reach the
+/// source: one round trip to a server that answers, short beside the deadline
+/// a supervisor allows past `--shutdown-timeout-secs`.
+pub(crate) const CANCEL_WITHIN: Duration = Duration::from_millis(500);
 
 /// How often `--exit-with-parent` checks the parent process.
 const PARENT_POLL: Duration = Duration::from_millis(500);
@@ -156,6 +172,27 @@ pub(crate) async fn side_step(
         .unwrap_or(deadline);
     let until = before_deadline.min(tokio::time::Instant::now() + SIDE_STEP);
     tokio::time::timeout_at(until, step).await.is_ok()
+}
+
+/// Close the source's SQL pools, so no statement starts on them again, then
+/// ask the source to cancel every statement still running on them, waiting at
+/// most [`CANCEL_WITHIN`], and say how many when one was. Nothing when the
+/// source was never built.
+pub(crate) async fn cancel_source_queries(health: Option<SourceHealth>) {
+    let Some(health) = health else {
+        return;
+    };
+    let cancelled = health.close(CANCEL_WITHIN).await;
+    if cancelled.running == 0 {
+        return;
+    }
+    tracing::info!(
+        running = cancelled.running,
+        sent = cancelled.sent,
+        "asked the source to cancel {} of {} queries still running",
+        cancelled.sent,
+        cancelled.running,
+    );
 }
 
 /// Lets a message through at most once a second.
