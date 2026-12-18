@@ -944,7 +944,10 @@ fields:
         "fars 1, 11 and 21 link parents 2 and 12"
     );
 
-    let plans = logged_plans(&container, 2, |text| text.contains("= ANY(")).await;
+    let plans = logged_plans(&container, 2, |text| {
+        text.contains("= ANY(") && (text.contains("\"by_far\"") || text.contains("\"by_parent\""))
+    })
+    .await;
     let plan = |junction: &str| {
         plans
             .iter()
