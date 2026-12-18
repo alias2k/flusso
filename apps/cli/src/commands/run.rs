@@ -357,9 +357,8 @@ pub(crate) async fn execute(args: RunArgs) -> anyhow::Result<()> {
         lag_poll_interval: Duration::from_secs(args.lag_poll_secs),
     };
 
-    let backends: Arc<dyn daemon::Backends> = Arc::new(FlussoBackends {
-        strict: args.strict,
-    });
+    let flusso_backends = Arc::new(FlussoBackends::new(args.strict));
+    let backends: Arc<dyn daemon::Backends> = Arc::clone(&flusso_backends) as _;
     let otel_observer: Arc<dyn daemon::Observer> = Arc::new(OtelObserver::new(started));
     let running = Daemon::new(config, Arc::clone(&backends))
         .with_options(options)
@@ -443,6 +442,7 @@ pub(crate) async fn execute(args: RunArgs) -> anyhow::Result<()> {
             "stopped without draining, as asked (--shutdown-timeout-secs 0): whatever was not \
              confirmed is read again on the next start"
         );
+        shutdown::cancel_source_queries(flusso_backends.source_health()).await;
         waits.end_before_exit().await;
         return Ok(());
     }
@@ -537,6 +537,7 @@ pub(crate) async fn execute(args: RunArgs) -> anyhow::Result<()> {
                     String::new()
                 },
             );
+            shutdown::cancel_source_queries(flusso_backends.source_health()).await;
             waits.end_before_exit().await;
             std::process::exit(1);
         }
