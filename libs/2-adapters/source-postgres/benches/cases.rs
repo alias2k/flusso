@@ -13,18 +13,16 @@
 //! | `hit_ratio` | 0, 50, 100 % of 1000 ids exist |
 //! | `key` | `int`, `uuid`, `varchar`, `numeric`, `float8`, `char(n)`, `citext` |
 //! | `root` | hash- and range-partitioned on the key, composite key (also hash-partitioned on `tenant` and range-partitioned on `id`), keyless, wide unread column, wide with a composite key, never analysed (see [`Shape`]); read them against `key/int`, the plain 1,000-row root |
-//! | `partitioned_batch` | 512 ids of an `int` root hash-partitioned on its key, built in statements of 2, 4, 16, 64 and 512 ids over 64 partitions (`p64_by_<n>`) and of 2 and 512 over 512 (`p512_by_<n>`) |
+//! | `partitioned_batch` | 512 ids of an `int` root hash-partitioned on its key, built in statements of `<n>` ids over `<p>` partitions (`p<p>_by_<n>`): 4 partitions by 8, 64, 512; 16 by 2, 8, 64, 512; 64 by 2, 4, 8, 16, 64, 512; 512 by 2, 16, 64, 128, 512 |
 //!
 //! `partitioned_batch` measures what a batch on a partitioned root costs by
-//! its size: each case builds the same 512 documents, so its time divides by
-//! the statements it took. Its roots hold 128,000 rows. It is seeded and
-//! checked after every other case, runs last and on a builder of its own, so
-//! it shares no connection with the groups before it.
-//!
-//! Every root has a `has_many` child keyed by the root's key type, two rows
-//! per root, ordered by `id`. Before measuring, each case is built once and checked: a case
-//! whose build returns another number of documents than its rows is skipped
-//! with a message, so an A/B comparison lists it on one side only.
+//! its size and the root's partitions: each case builds the same 512
+//! documents, so its time divides by the statements it took. A partition
+//! holds 2,000 rows or more (128,000 rows a root, 1,024,000 over 512
+//! partitions). Its roots are created only once every other group has been
+//! measured, and it runs on a builder of its own, so it shares neither a
+//! connection nor a table with the groups before it. Its iterations are
+//! long (256 statements at `by_2`), so it takes 10 samples over 3 s.
 //!
 //! Not part of the PR gate nor the `main` history: `just bench-components` and
 //! `just review-ab` run it. Requires Docker; `just review-ab` instead hands it a
@@ -70,15 +68,43 @@ const PLAIN_ROWS: i32 = 10_000;
 /// Rows in every other root.
 const ROWS: i32 = 1_000;
 const BATCHES: &[usize] = &[1, 10, 100, 1_000, 10_000];
-/// Rows in each `partitioned_batch` root.
-const PARTITIONED_ROWS: i32 = 128_000;
 /// The ids every `partitioned_batch` case builds.
 const PARTITIONED_IDS: usize = 512;
-/// Each `partitioned_batch` root: its table, its partitions, and the ids a
-/// statement takes in each of its cases.
-const PARTITIONED: &[(&str, i32, &[usize])] = &[
-    ("p_hash_64", 64, &[2, 4, 16, 64, 512]),
-    ("p_hash_512", 512, &[2, 512]),
+
+/// A `partitioned_batch` root and the ids a statement takes in each of its
+/// cases.
+struct Partitioned {
+    table: &'static str,
+    partitions: i32,
+    rows: i32,
+    statements: &'static [usize],
+}
+
+const PARTITIONED: &[Partitioned] = &[
+    Partitioned {
+        table: "p_hash_4",
+        partitions: 4,
+        rows: 128_000,
+        statements: &[8, 64, 512],
+    },
+    Partitioned {
+        table: "p_hash_16",
+        partitions: 16,
+        rows: 128_000,
+        statements: &[2, 8, 64, 512],
+    },
+    Partitioned {
+        table: "p_hash_64",
+        partitions: 64,
+        rows: 128_000,
+        statements: &[2, 4, 8, 16, 64, 512],
+    },
+    Partitioned {
+        table: "p_hash_512",
+        partitions: 512,
+        rows: 1_024_000,
+        statements: &[2, 16, 64, 128, 512],
+    },
 ];
 const HIT_PERCENTS: &[usize] = &[0, 50, 100];
 
@@ -344,11 +370,11 @@ pub(crate) fn roots() -> Vec<Root> {
 fn partitioned_roots() -> Vec<Root> {
     PARTITIONED
         .iter()
-        .map(|&(table, partitions, _)| Root {
+        .map(|root| Root {
             case: None,
-            rows: PARTITIONED_ROWS,
-            partitions,
-            ..Root::new(table, ("", ""), Shape::HashPartitioned)
+            rows: root.rows,
+            partitions: root.partitions,
+            ..Root::new(root.table, ("", ""), Shape::HashPartitioned)
         })
         .collect()
 }
@@ -525,27 +551,30 @@ impl Chunked {
 
 /// Seeds the `partitioned_batch` roots and plans their cases on a builder of
 /// their own; a case that doesn't build every id is skipped with a message.
-async fn setup_partitioned(client: &Client, url: &str) -> (PgDocumentBuilder, Vec<Chunked>) {
+async fn setup_partitioned(url: &str) -> (PgDocumentBuilder, Vec<Chunked>) {
+    let client = test_postgres::sql::connect(url).await.unwrap();
     let roots = partitioned_roots();
-    seed(client, &roots).await;
+    seed(&client, &roots).await;
     let builder = PgDocumentBuilder::connect(url, Arc::new(spec(&roots)))
         .await
         .unwrap();
     let mut cases = Vec::new();
-    for (root, &(table, partitions, statements)) in roots.iter().zip(PARTITIONED) {
-        let keys = wal_keys(client, root).await;
-        // Evenly spread over the key range, so over the partitions.
-        let wanted: Vec<RowKey> = keys
-            .into_iter()
-            .step_by(PARTITIONED_ROWS as usize / PARTITIONED_IDS)
-            .take(PARTITIONED_IDS)
+    for root in PARTITIONED {
+        // Evenly spread over the key range, so over the partitions. The keys
+        // are 1 to `rows`, as `seed` writes them.
+        let step = root.rows as usize / PARTITIONED_IDS;
+        let wanted: Vec<RowKey> = (0..PARTITIONED_IDS)
+            .map(|n| {
+                let id = i32::try_from(n * step + 1).unwrap();
+                RowKey(vec![(column("id"), GenericValue::Int(id))])
+            })
             .collect();
-        let Some(ids) = resolve(&builder, table, &wanted).await else {
+        let Some(ids) = resolve(&builder, root.table, &wanted).await else {
             continue;
         };
-        for &statement in statements {
+        for &statement in root.statements {
             let case = Chunked {
-                name: format!("p{partitions}_by_{statement}"),
+                name: format!("p{}_by_{statement}", root.partitions),
                 ids: ids.clone(),
                 statement,
             };
@@ -575,9 +604,9 @@ async fn setup_partitioned(client: &Client, url: &str) -> (PgDocumentBuilder, Ve
 
 async fn setup() -> (
     Option<test_postgres::Container>,
+    String,
     PgDocumentBuilder,
     Vec<Case>,
-    (PgDocumentBuilder, Vec<Chunked>),
 ) {
     let (container, url) = connect().await;
     let client = test_postgres::sql::connect(&url).await.unwrap();
@@ -642,15 +671,14 @@ async fn setup() -> (
             cases.push(case);
         }
     }
-    let partitioned = setup_partitioned(&client, &url).await;
-    (container, builder, cases, partitioned)
+    (container, url, builder, cases)
 }
 
 fn bench(c: &mut Criterion) {
     let rt = runtime();
     // Keep the runtime entered so the container's async teardown has one.
     let _guard = rt.enter();
-    let (_container, builder, cases, (partitioned_builder, partitioned)) = rt.block_on(setup());
+    let (_container, url, builder, cases) = rt.block_on(setup());
 
     for group_name in ["batch", "hit_ratio", "key", "root"] {
         let mut group = c.benchmark_group(group_name);
@@ -671,10 +699,13 @@ fn bench(c: &mut Criterion) {
         group.finish();
     }
 
+    // Seeded here, after the groups above were measured, so its tables and
+    // their writes take no part in those measurements.
+    let (partitioned_builder, partitioned) = rt.block_on(setup_partitioned(&url));
     let mut group = c.benchmark_group("partitioned_batch");
-    group.sample_size(20);
+    group.sample_size(10);
     group.warm_up_time(Duration::from_secs(1));
-    group.measurement_time(Duration::from_secs(4));
+    group.measurement_time(Duration::from_secs(3));
     group.throughput(Throughput::Elements(PARTITIONED_IDS as u64));
     for case in &partitioned {
         group.bench_with_input(BenchmarkId::from_parameter(&case.name), case, |b, case| {
