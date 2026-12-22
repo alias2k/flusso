@@ -319,7 +319,7 @@ It's `review-ab.sh --plans`. Postgres starts with `shared_preload_libraries = pg
 
 A cell reads `base → head` when the sides differ.
 
-- **statements, calls, plans**: from `pg_stat_statements`, summed over every statement naming the case's root. Summed, because Postgres 18 merges `ARRAY[…]` lists of different lengths into one entry. A composite-key or keyless root makes 1 call per batch of 10, as a plain root does; a partitioned root keyed by several columns makes 10, since each of its ids builds alone.
+- **statements, calls, plans**: from `pg_stat_statements`, summed over every statement naming the case's root. Summed, because Postgres 18 merges `ARRAY[…]` lists of different lengths into one entry. A composite-key or keyless root makes 1 call per batch of 10, as a plain root does, and so does a partitioned root keyed by several columns, which looks each key up on its own inside the statement.
 - **plans per call**: over the second 10 calls, so the first 5 custom plans under `auto` don't count. 0.00 is a cached plan; 1.00 is a plan made on every call.
 - **root scan**: the first node of the case's last logged plan that scans the root (or one of its partitions) and ran, with its index.
 - **partitions**: for a partitioned root, the partitions scanned in that plan and `Subplans Removed` (pruning when the plan starts, under a generic plan). A scan counts only when it ran (`Actual Loops` above 0): a partition skipped by run-time pruning below a join counts as pruned, though the plan lists it. A custom plan prunes while planning, so it shows fewer partitions and nothing removed.
