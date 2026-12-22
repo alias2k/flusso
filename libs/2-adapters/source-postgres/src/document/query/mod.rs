@@ -57,8 +57,9 @@ pub(super) const DOC_KEY: &str = "doc_key";
 /// The batched build's names one level out from the root: the built rows,
 /// the rows paired with positions, the numbered list of requested keys, and
 /// its columns. The document and its raw filters are built a level in, where
-/// the root table is the only relation in scope, so no name here can meet one
-/// of the user's.
+/// the root table is the only `FROM` item, so no name here can meet one of
+/// the user's: a batch looking each key up ([`Pairing::PerKey`]) has the
+/// requested keys in scope there too, behind the root's own names.
 const BUILT: &str = "flusso_built";
 const PAIRED: &str = "flusso_paired";
 const NUMBERED: &str = "flusso_numbered";

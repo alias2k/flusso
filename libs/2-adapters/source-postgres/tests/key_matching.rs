@@ -27,7 +27,8 @@
 //! the row that builds shows. Every table has twins hash-partitioned on `a`,
 //! and on `b` for a few types; every index declares `a` as its key or no key.
 //! Each id is built alone, in batches of eight, among seventeen of its kinds,
-//! and beside every other id.
+//! and beside every other id; on a partitioned twin, where a batch looks each
+//! key up on its own, also in batches of 2, 15, 16 and 17.
 //!
 //! Requires Docker. Ignored by default; run with:
 //!
@@ -916,6 +917,25 @@ async fn the_batched_build_serves_composite_and_keyless_ids_a_single_build_serve
                     )
                     .await;
                 }
+                // A partitioned root looks each key of a batch up on its own:
+                // at two ids, and on either side of the size its keys turn
+                // from a constructor into array parameters at.
+                let per_key_sizes: &[usize] = match table.partition_on {
+                    Some(_) => &[2, 15, 16, 17],
+                    None => &[],
+                };
+                for &size in per_key_sizes {
+                    for batch in built.chunks(size) {
+                        compare_batch(
+                            &builder,
+                            batch,
+                            &form(&format!("in a batch of {size}")),
+                            &singles,
+                            &mut disagreements,
+                        )
+                        .await;
+                    }
+                }
                 let mut by_kinds: Vec<(Vec<_>, Vec<DocumentId>)> = Vec::new();
                 for id in &built {
                     let kinds = kinds(id);
@@ -991,8 +1011,8 @@ async fn document_statements(
 /// Ids keyed by several columns are batched: a statement per chunk of 512 on
 /// a table keyed by `(a, b)` and on ones with no primary key, keyed by their
 /// whole row (of `int4` columns, and of `numeric`, `uuid` and `timestamptz`
-/// ones). On a partitioned root every id builds alone: a batch there can't
-/// be pruned to the partitions its keys name.
+/// ones), and on a partitioned root too, where each key of the statement is
+/// looked up on its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires docker"]
 async fn a_batch_of_ids_keyed_by_several_columns_takes_a_statement_per_chunk() {
@@ -1018,7 +1038,7 @@ async fn a_batch_of_ids_keyed_by_several_columns_takes_a_statement_per_chunk() {
         "CREATE TABLE bulk_p_1 PARTITION OF bulk_p FOR VALUES WITH (MODULUS 2, REMAINDER 1)",
         "INSERT INTO bulk_c SELECT g, g % 7, 'n' || g FROM generate_series(1, 1000) g",
         "INSERT INTO bulk_l SELECT g, g % 7, 'n' || g FROM generate_series(1, 1000) g",
-        "INSERT INTO bulk_p SELECT g, g % 7, 'n' || g FROM generate_series(1, 100) g",
+        "INSERT INTO bulk_p SELECT g, g % 7, 'n' || g FROM generate_series(1, 1000) g",
         "CREATE TABLE bulk_t (a numeric, b uuid, c timestamptz, name text)",
         "INSERT INTO bulk_t SELECT g, ('00000000-0000-0000-0000-' || lpad(to_hex(g), 12, '0'))::uuid, \
          to_timestamp(g), 'n' || g FROM generate_series(1, 1000) g",
@@ -1069,8 +1089,15 @@ async fn a_batch_of_ids_keyed_by_several_columns_takes_a_statement_per_chunk() {
             2,
             "1,000 ids keyed by the whole row",
         ),
-        (&tables[2], 10, false, 10, "10 ids on a partitioned root"),
-        (&tables[2], 100, false, 100, "100 ids on a partitioned root"),
+        (&tables[2], 10, false, 1, "10 ids on a partitioned root"),
+        (&tables[2], 100, false, 1, "100 ids on a partitioned root"),
+        (
+            &tables[2],
+            1000,
+            false,
+            2,
+            "1,000 ids on a partitioned root",
+        ),
     ];
     for (table, rows, whole_row, statements, case) in cases {
         let ids = ids(table, rows, whole_row);

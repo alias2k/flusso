@@ -14,7 +14,8 @@
 //! null key that addresses no document, while a child's old row still rebuilds
 //! its parent when the partitioned table is `FULL`.
 //! A batch of ids keyed by several columns reads a large unpartitioned root
-//! through its primary key index under a generic plan.
+//! through its primary key index under a generic plan, and a partitioned one
+//! by a probe per key of the key's own partition (issue #633).
 //! A reverse lookup over several keys is pruned to their partitions on a table
 //! partitioned by the column it compares, under a generic plan (issue #623).
 //!
