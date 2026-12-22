@@ -14,10 +14,12 @@
 //! reach both ways a batch sends its keys: a batch under sixteen keys is
 //! written as an array constructor, one of [`PARAMETERS`] passes them as
 //! array parameters. A hash-partitioned twin of every table (four
-//! partitions) looks eight keys or more up one by one, so its batches of 8,
-//! 15, 16 and [`PARAMETERS`] keys of one kind reach that form with a
-//! constructor and with parameters, and its batches of 1, 2 and 7 the joined
-//! constructor.
+//! partitions) is built by two builders: one that read it as the few-row
+//! table it is and so joins its batches at every size, and one that read its
+//! leaves as 64 pages each and so looks eight keys or more up one by one.
+//! Their batches of 2, 7, 8, 15, 16 and [`PARAMETERS`] keys of one kind reach
+//! the joined constructor at every size and the lookup per key with a
+//! constructor and with parameters.
 //! The database's own `TimeZone` is not UTC, so a `timestamp` ↔
 //! `timestamptz` cast shows the builder's session zone.
 //!
@@ -356,9 +358,32 @@ async fn the_batched_build_serves_the_ids_a_single_build_serves() {
         stored_keys.insert(table.clone(), keys);
         schemas.insert(index_name(&table), schema(&table));
     }
-    let builder = PgDocumentBuilder::connect(&url, Arc::new(SourceSpec::new(schemas)))
+    let spec = Arc::new(SourceSpec::new(schemas));
+    let builder = PgDocumentBuilder::connect(&url, Arc::clone(&spec))
         .await
         .unwrap();
+    // A builder reads a root's partitions once. `builder` reads the twins
+    // here, as the few-row tables they are, so it joins their batches at
+    // every size; `sized` reads them once their leaves are on record as 64
+    // pages each, so it looks a batch of eight keys or more up one by one.
+    // The catalog is written directly: only the recorded size matters to the
+    // form a batch takes, and rows of every key type to fill real pages
+    // would add nothing the differential reads.
+    for (table, _) in tables().filter(|(table, _)| table.starts_with('p')) {
+        let any = id(&table, GenericValue::String(stored_keys[&table][0].clone()));
+        let _ = builder.build(&any).await;
+        let _ = builder.build_many(&[any.clone(), any]).await;
+        execute(
+            &pool,
+            &format!(
+                "UPDATE pg_class SET relpages = 64 WHERE oid IN \
+                 (SELECT relid FROM pg_partition_tree('{table}') WHERE isleaf)"
+            ),
+        )
+        .await
+        .unwrap();
+    }
+    let sized = PgDocumentBuilder::connect(&url, spec).await.unwrap();
 
     let mut disagreements = Vec::new();
     let mut pairs = 0;
@@ -431,7 +456,10 @@ async fn the_batched_build_serves_the_ids_a_single_build_serves() {
             if !table.starts_with('p') {
                 continue;
             }
-            for size in PER_KEY_SIZES {
+            let sizes = PER_KEY_SIZES.iter().chain(std::iter::once(&PARAMETERS));
+            for (size, (form, builder)) in
+                sizes.flat_map(|size| [(size, ("joined", &builder)), (size, ("per key", &sized))])
+            {
                 let batch = same_kind.get(..*size).unwrap();
                 let among = match builder.build_many(batch).await {
                     Ok(documents) => documents
@@ -446,7 +474,7 @@ async fn the_batched_build_serves_the_ids_a_single_build_serves() {
                 if single != among {
                     disagreements.push(format!(
                         "{key:?} ({}) against a {key_type} key in {table}: build {single}, \
-                         among {size} keys of its kind {among}",
+                         among {size} keys of its kind ({form} from eight) {among}",
                         bound_type(&key),
                     ));
                 }

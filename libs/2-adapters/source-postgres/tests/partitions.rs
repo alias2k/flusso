@@ -1084,6 +1084,164 @@ async fn a_large_batch_of_one_column_is_a_probe_per_key_under_a_custom_plan() {
     }
 }
 
+/// A database for the one-column guards below: its sessions forced to
+/// generic plans, `auto_explain` logging each executed plan as JSON.
+async fn explained(setup: &[&str]) -> (test_postgres::Container, String) {
+    let container = test_postgres::image().start().await.unwrap();
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
+    let settings = [
+        "ALTER DATABASE postgres SET plan_cache_mode = force_generic_plan",
+        "ALTER DATABASE postgres SET session_preload_libraries = 'auto_explain'",
+        "ALTER DATABASE postgres SET auto_explain.log_min_duration = 0",
+        "ALTER DATABASE postgres SET auto_explain.log_analyze = on",
+        "ALTER DATABASE postgres SET auto_explain.log_format = 'json'",
+    ];
+    for statement in setup.iter().chain(&settings) {
+        sql::query(*statement).execute(&pool).await.unwrap();
+    }
+    (container, url)
+}
+
+/// A builder over `table`, keyed by `id`, reading `name`.
+async fn named_builder(url: &str, table: &str) -> PgDocumentBuilder {
+    let schema = IndexSchema::try_from(
+        SchemaYaml::try_parse(
+            format!(
+                "version: 1\ntable: {table}\nprimary_key: id\nfields:\n  - keyword: name\n    required: false\n"
+            )
+            .as_str(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let spec = SourceSpec::new(BTreeMap::from([(index_name(table), schema)]));
+    PgDocumentBuilder::connect(url, Arc::new(spec))
+        .await
+        .unwrap()
+}
+
+/// Builds `keys` of `table` as one batch and asserts each document is the
+/// one a single build of its id gives.
+async fn build_as_alone(builder: &PgDocumentBuilder, table: &str, keys: &[i32]) {
+    let ids: Vec<DocumentId> = keys
+        .iter()
+        .map(|key| DocumentId {
+            index: index_name(table),
+            key: RowKey(vec![(column("id"), GenericValue::Int(*key))]),
+        })
+        .collect();
+    let batch = builder.build_many(&ids).await.unwrap();
+    assert_eq!(batch.len(), ids.len());
+    for (id, built) in ids.iter().zip(&batch) {
+        let single = builder.build(id).await.unwrap();
+        assert!(
+            matches!(built, source::document::Document::Upsert { .. }),
+            "{id:?} names a row: {built:?}"
+        );
+        assert_eq!(format!("{built:?}"), format!("{single:?}"), "{id:?}");
+    }
+}
+
+/// The batched statements over `table` the server logged, in order: the
+/// single builds beside them compare the key with one placeholder.
+async fn batch_plans(
+    container: &test_postgres::Container,
+    table: &str,
+    expected: usize,
+) -> Vec<serde_json::Value> {
+    let plans = logged_plans(container, expected, |text| {
+        text.contains(&format!("\"public\".\"{table}\""))
+            && ["= ANY(", "LATERAL"].iter().any(|part| text.contains(part))
+    })
+    .await;
+    assert_eq!(plans.len(), expected, "a statement a batch: {plans:#?}");
+    plans
+}
+
+fn is_joined(plan: &serde_json::Value) -> bool {
+    let text = plan["Query Text"].as_str().unwrap();
+    text.contains("= ANY(ARRAY[") && !text.contains("LATERAL")
+}
+
+/// A root whose partitions hold a few pages is joined at every size (issue
+/// #641): a probe of a partition that small is planned as a sequential scan
+/// of it, so a lookup per key would filter the whole partition for every id.
+/// A builder reads a root's partitions and their size once: the builder that
+/// found the root small keeps joining it after it has grown and been
+/// analysed, and a builder started then looks the same batch up per key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn a_root_of_small_partitions_is_joined_until_a_builder_finds_it_grown() {
+    let (container, url) = explained(&[
+        "CREATE TABLE small (id int PRIMARY KEY, name text) PARTITION BY HASH (id)",
+        "DO $$ BEGIN FOR i IN 0..3 LOOP EXECUTE format('CREATE TABLE small_%s PARTITION OF \
+         small FOR VALUES WITH (MODULUS 4, REMAINDER %s)', i, i); END LOOP; END $$",
+        "INSERT INTO small SELECT g, 'n' || g FROM generate_series(0, 999) g",
+        "ANALYZE",
+    ])
+    .await;
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
+    // 64 ids: past the eight from which four partitions are looked up per key.
+    let keys: Vec<i32> = (0..64).map(|n| n * 15).collect();
+
+    let early = named_builder(&url, "small").await;
+    build_as_alone(&early, "small", &keys).await;
+    for statement in [
+        "INSERT INTO small SELECT g, 'n' || g FROM generate_series(1000, 39999) g",
+        "ANALYZE",
+    ] {
+        sql::query(statement).execute(&pool).await.unwrap();
+    }
+    build_as_alone(&early, "small", &keys).await;
+    let late = named_builder(&url, "small").await;
+    build_as_alone(&late, "small", &keys).await;
+
+    let plans = batch_plans(&container, "small", 3).await;
+    for (plan, case) in plans.iter().zip(["while small", "grown, the same builder"]) {
+        assert!(is_joined(plan), "{case}: {}", plan["Query Text"]);
+    }
+    assert_looked_up_per_key(
+        &plans[2],
+        "small",
+        keys.len(),
+        (4, 4),
+        "grown, a new builder",
+    );
+}
+
+/// A root partitioned on two levels counts its leaves (issue #641): two
+/// ranges of twenty hash partitions each are forty partitions, so a batch is
+/// looked up per key from ten ids. Counted as its two ranges it would be
+/// from eight, and with the two ranges beside the leaves from eleven.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn a_root_partitioned_on_two_levels_is_cut_by_its_leaves() {
+    let (container, url) = explained(&[
+        "CREATE TABLE nested (id int PRIMARY KEY, name text) PARTITION BY RANGE (id)",
+        "DO $$ BEGIN FOR r IN 0..1 LOOP \
+         EXECUTE format('CREATE TABLE nested_%s PARTITION OF nested FOR VALUES FROM (%s) TO (%s) \
+         PARTITION BY HASH (id)', r, r * 60000, (r + 1) * 60000); \
+         FOR h IN 0..19 LOOP EXECUTE format('CREATE TABLE nested_%s_%s PARTITION OF nested_%s \
+         FOR VALUES WITH (MODULUS 20, REMAINDER %s)', r, h, r, h); END LOOP; \
+         END LOOP; END $$",
+        "INSERT INTO nested SELECT g, 'n' || g FROM generate_series(0, 119999) g",
+        "ANALYZE",
+    ])
+    .await;
+    let builder = named_builder(&url, "nested").await;
+    // Ids of both ranges.
+    let keys = |ids: i32| -> Vec<i32> { (0..ids).map(|n| n * 12_347).collect() };
+    for ids in [9, 10] {
+        build_as_alone(&builder, "nested", &keys(ids)).await;
+    }
+
+    let plans = batch_plans(&container, "nested", 2).await;
+    assert!(is_joined(&plans[0]), "9 ids: {}", plans[0]["Query Text"]);
+    assert_looked_up_per_key(&plans[1], "nested", 10, (10, 40), "10 ids");
+}
+
 /// A partitioned root keyed by one column it isn't partitioned by keeps the
 /// joined form at every size (issue #641): no key names a partition, so a
 /// lookup per key would probe every partition once per key. Its batches are
