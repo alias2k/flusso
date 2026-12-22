@@ -429,7 +429,7 @@ proptest! {
         ),
     ) {
         let pk = ColumnName::try_new("id").unwrap();
-        let shape = Shape { root_key: &RootKey::Unique, form };
+        let shape = Shape { root_key: &RootKey::Unique, form, pairing: Pairing::Join };
         let result = documents_query(&schema, std::slice::from_ref(&pk), &keys, &pk_map(), &col_type_map(), &ValueColumns::default(), shape);
         prop_assert!(result.is_ok(), "builder errored: {:?}", result.err());
         let (sql, params) = result.unwrap();
@@ -439,6 +439,40 @@ proptest! {
             form == KeyForm::Constructor,
             "{:?} keys written in another form: {}", form, sql.as_str()
         );
+    }
+
+    #[test]
+    fn a_batch_looked_up_per_key_is_structurally_valid(
+        schema in index_schema(),
+        form in prop_oneof![Just(KeyForm::Constructor), Just(KeyForm::Parameters)],
+        root_key in prop_oneof![
+            Just(RootKey::Unique),
+            Just(RootKey::Shared(TieBreak::whole_row())),
+            Just(RootKey::Shared(TieBreak::read_columns(std::iter::empty::<&ColumnName>()))),
+        ],
+        ids in prop::collection::vec(
+            (
+                prop_oneof![
+                    any::<i32>().prop_map(GenericValue::Int),
+                    any::<i64>().prop_map(GenericValue::BigInt),
+                ],
+                any::<i32>().prop_map(GenericValue::Int),
+            ),
+            2..20,
+        ),
+    ) {
+        let columns = [ColumnName::try_new("id").unwrap(), ColumnName::try_new("user_id").unwrap()];
+        let keys: Vec<GenericValue> = ids.into_iter().flat_map(|(a, b)| [a, b]).collect();
+        let shape = Shape { root_key: &root_key, form, pairing: Pairing::PerKey };
+        let result = documents_query(&schema, &columns, &keys, &pk_map(), &col_type_map(), &ValueColumns::default(), shape);
+        prop_assert!(result.is_ok(), "builder errored: {:?}", result.err());
+        let (sql, params) = result.unwrap();
+        assert_valid(sql.as_str(), params.len())?;
+        let sql = sql.as_str();
+        prop_assert!(sql.contains("CROSS JOIN LATERAL ("), "not looked up per key: {}", sql);
+        prop_assert!(!sql.contains("FULL JOIN") && !sql.contains(" IN (SELECT * FROM unnest"), "joined: {}", sql);
+        let fenced = sql.ends_with(" OFFSET 0) AS \"flusso_built\"") || sql.ends_with(" LIMIT 1) AS \"flusso_built\"");
+        prop_assert!(fenced, "no fence: {}", sql);
     }
 
     #[test]

@@ -1139,12 +1139,15 @@ fields:
 /// batched build, whatever the batched query names its own relations and
 /// columns (issue #335). The names are read off the batched statements
 /// themselves, one pairing rows by key and one by position (`bigint` ids for
-/// an `int` key), for a key of one column and of two: first roots build once
-/// each way and `pg_stat_statements` gives the statements, then a second
-/// root, keyed by two columns, carries a column named after every quoted
-/// identifier in them. Raw filters on the root, a `has_many` and a `count`
-/// name all of them unqualified, and `build_many` must give what `build`
-/// gives, both ways, by one key column and by both.
+/// an `int` key), for a key of one column and of two, and one looking each
+/// key up in a lateral subquery (a partitioned root keyed by two columns,
+/// where the requested keys' names are in scope beside the root's): first
+/// roots build once each way and `pg_stat_statements` gives the statements,
+/// then a second root, keyed by two columns, and its partitioned twin carry a
+/// column named after every quoted identifier in them. Raw filters on the
+/// root, a `has_many` and a `count` name all of them unqualified, and
+/// `build_many` must give what `build` gives, both ways, by one key column
+/// and by both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires docker"]
 async fn a_raw_filter_names_the_root_rows_columns_whatever_the_batched_query_names() {
@@ -1164,9 +1167,13 @@ async fn a_raw_filter_names_the_root_rows_columns_whatever_the_batched_query_nam
         "CREATE EXTENSION pg_stat_statements",
         "CREATE TABLE plain (id int PRIMARY KEY)",
         "CREATE TABLE pair (id int, sub int, PRIMARY KEY (id, sub))",
+        "CREATE TABLE parted (id int, sub int, PRIMARY KEY (id, sub)) PARTITION BY HASH (id)",
+        "CREATE TABLE parted_0 PARTITION OF parted FOR VALUES WITH (MODULUS 2, REMAINDER 0)",
+        "CREATE TABLE parted_1 PARTITION OF parted FOR VALUES WITH (MODULUS 2, REMAINDER 1)",
         "CREATE TABLE notes (id int PRIMARY KEY, item_id int NOT NULL, rank int NOT NULL)",
         "INSERT INTO plain VALUES (1), (2)",
         "INSERT INTO pair VALUES (1, 1), (2, 0)",
+        "INSERT INTO parted VALUES (1, 1), (2, 0)",
         "INSERT INTO notes SELECT g, g % 6 + 1, g % 5 FROM generate_series(1, 60) g",
     ] {
         sql::query(statement).execute(&pool).await.unwrap();
@@ -1180,6 +1187,10 @@ async fn a_raw_filter_names_the_root_rows_columns_whatever_the_batched_query_nam
         (
             index_name("pair"),
             schema_from(&scoped_schema("pair", "true", "true", "true")),
+        ),
+        (
+            index_name("parted"),
+            schema_from(&scoped_schema("parted", "true", "true", "true")),
         ),
     ]));
     let builder = PgDocumentBuilder::connect(&url, Arc::new(spec))
@@ -1200,9 +1211,17 @@ async fn a_raw_filter_names_the_root_rows_columns_whatever_the_batched_query_nam
         }))
         .await
         .unwrap();
+    for kind in [GenericValue::Int, |key: i32| {
+        GenericValue::BigInt(key.into())
+    }] {
+        builder
+            .build_many(&pair_ids("parted", [1, 2], kind))
+            .await
+            .unwrap();
+    }
     let statements: Vec<(String,)> = sql::query_as(
         "SELECT query FROM pg_stat_statements \
-         WHERE (query LIKE '%\"plain\"%' OR query LIKE '%\"pair\"%') \
+         WHERE (query LIKE '%\"plain\"%' OR query LIKE '%\"pair\"%' OR query LIKE '%\"parted\"%') \
          AND query NOT LIKE '%pg_stat_statements%'",
     )
     .fetch_all(&pool)
@@ -1222,14 +1241,26 @@ async fn a_raw_filter_names_the_root_rows_columns_whatever_the_batched_query_nam
             "{name} in {names:?}"
         );
     }
+    assert!(
+        statements
+            .iter()
+            .any(|(text,)| text.contains("\"parted\"") && text.contains("LATERAL")),
+        "a statement looking each key up: {statements:?}"
+    );
 
     let columns: Vec<String> = names
         .iter()
         .map(|name| format!("\"{name}\" int NOT NULL"))
         .collect();
     sql::raw_sql(format!(
-        "CREATE TABLE items (id int, sub int, {}, PRIMARY KEY (id, sub))",
-        columns.join(", ")
+        "CREATE TABLE items (id int, sub int, {columns}, PRIMARY KEY (id, sub)); \
+         CREATE TABLE parted_items (id int, sub int, {columns}, PRIMARY KEY (id, sub)) \
+         PARTITION BY HASH (id); \
+         CREATE TABLE parted_items_0 PARTITION OF parted_items \
+         FOR VALUES WITH (MODULUS 2, REMAINDER 0); \
+         CREATE TABLE parted_items_1 PARTITION OF parted_items \
+         FOR VALUES WITH (MODULUS 2, REMAINDER 1)",
+        columns = columns.join(", ")
     ))
     .execute(&pool)
     .await
@@ -1238,13 +1269,15 @@ async fn a_raw_filter_names_the_root_rows_columns_whatever_the_batched_query_nam
         let values: Vec<String> = (0..names.len())
             .map(|position| ((row * 7 + position * 3) % 11).to_string())
             .collect();
-        sql::raw_sql(format!(
-            "INSERT INTO items VALUES ({row}, {row} % 2, {})",
-            values.join(", ")
-        ))
-        .execute(&pool)
-        .await
-        .unwrap();
+        for table in ["items", "parted_items"] {
+            sql::raw_sql(format!(
+                "INSERT INTO {table} VALUES ({row}, {row} % 2, {})",
+                values.join(", ")
+            ))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
     }
 
     let sum = names
@@ -1252,16 +1285,18 @@ async fn a_raw_filter_names_the_root_rows_columns_whatever_the_batched_query_nam
         .map(|name| format!("\"{name}\""))
         .collect::<Vec<_>>()
         .join(" + ");
-    let schema = scoped_schema(
-        "items",
-        &format!("({sum}) % 3 <> 0"),
-        &format!("rank <= ({sum}) % 5"),
-        &format!("rank > ({sum}) % 5"),
-    );
-    let spec = SourceSpec::new(BTreeMap::from([(
-        index_name("items"),
-        schema_from(&schema),
-    )]));
+    let schema = |table: &str| {
+        schema_from(&scoped_schema(
+            table,
+            &format!("({sum}) % 3 <> 0"),
+            &format!("rank <= ({sum}) % 5"),
+            &format!("rank > ({sum}) % 5"),
+        ))
+    };
+    let spec = SourceSpec::new(BTreeMap::from([
+        (index_name("items"), schema("items")),
+        (index_name("parted_items"), schema("parted_items")),
+    ]));
     let builder = PgDocumentBuilder::connect(&url, Arc::new(spec))
         .await
         .unwrap();
@@ -1274,14 +1309,46 @@ async fn a_raw_filter_names_the_root_rows_columns_whatever_the_batched_query_nam
     .await;
     let built =
         assert_both_builds_agree(&builder, &pair_ids("items", 1..=6, GenericValue::Int)).await;
-    let upserts = built
-        .iter()
-        .filter(|document| matches!(document, Document::Upsert { .. }))
-        .count();
+    let upserts = |built: &[Document]| {
+        built
+            .iter()
+            .filter(|document| matches!(document, Document::Upsert { .. }))
+            .count()
+    };
     assert!(
-        (1..6).contains(&upserts),
+        (1..6).contains(&upserts(&built)),
         "the root filter keeps some rows and drops others: {built:?}"
     );
+
+    sql::query("SELECT pg_stat_statements_reset()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_both_builds_agree(
+        &builder,
+        &pair_ids("parted_items", 1..=6, |key| {
+            GenericValue::BigInt(key.into())
+        }),
+    )
+    .await;
+    let per_key = assert_both_builds_agree(
+        &builder,
+        &pair_ids("parted_items", 1..=6, GenericValue::Int),
+    )
+    .await;
+    assert_eq!(
+        upserts(&per_key),
+        upserts(&built),
+        "the partitioned twin keeps the rows its twin keeps: {per_key:?}"
+    );
+    let (lateral,): (i64,) = sql::query_as(
+        "SELECT coalesce(sum(calls), 0)::int8 FROM pg_stat_statements \
+         WHERE query LIKE '%\"parted_items\"%' AND query LIKE '%LATERAL%'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(lateral, 2, "each batch on the twin looked its keys up");
 }
 
 /// The builder's own sessions run with `jit = off` (issue #335): flusso's

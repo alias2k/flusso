@@ -314,8 +314,16 @@ The documents of one batch of changes are built with one statement per index and
 Some batches are still built one statement per document, because a batch wouldn't plan as well or isn't proven to pick the same rows:
 
 - **One document keyed by several columns.**
-- **A partitioned root keyed by several columns.** Each lookup uses the key's index and is pruned to one partition. A batch's row-value lookup prunes nothing, so on a table of many partitions Postgres scans every one of them in full.
 - **A keyless table with a column whose type isn't a [key type](#key-types)** (an array, `json`, an enum, a range): its documents are keyed by the whole row, that column included.
+
+### A partitioned root keyed by several columns
+
+Such a root's batch is still one statement, but it looks each key up on its own inside that statement: a probe of the key's index in the one partition the key falls in, so it reads what one statement per document would read. A lookup of all keys at once would scan every partition in full.
+
+Postgres can only skip partitions here while the statement runs, not while it plans it. That has two costs on a table of many partitions:
+
+- **A connection's first batches plan over every partition.** Under the default `plan_cache_mode`, Postgres plans a statement about five times on a connection before it keeps the plan, and a batch's statement differs by its size (under 16 documents) and by the kinds of its keys. So each connection plans a handful of statements five times each, then reuses them. A batch of two to seven documents is sent padded to eight keys, because Postgres never keeps the plan of a smaller one.
+- **Each batch locks every partition**, though it reads only the ones its keys name. A single document's lookup, planned for its key, locks one.
 
 ## Key types
 

@@ -14,7 +14,8 @@
 //! null key that addresses no document, while a child's old row still rebuilds
 //! its parent when the partitioned table is `FULL`.
 //! A batch of ids keyed by several columns reads a large unpartitioned root
-//! through its primary key index under a generic plan.
+//! through its primary key index under a generic plan, and a partitioned one
+//! by a probe per key of the key's own partition (issue #633).
 //! A reverse lookup over several keys is pruned to their partitions on a table
 //! partitioned by the column it compares, under a generic plan (issue #623).
 //!
@@ -984,31 +985,281 @@ fields:
     );
 }
 
-/// Ids keyed by several columns over a root partitioned on one of them, in
-/// batches of 16 and more, run only plans that prune to the partitions their
-/// keys name under a generic plan: never one scanning every partition.
+/// Ids keyed by several columns over a root partitioned on one of them are
+/// built in one statement per chunk that looks each key up on its own
+/// (issue #633): a nested loop from the requested keys into the partitions'
+/// primary key indexes, one probe per id, the partitions no key names never
+/// executed. Under custom plans (`auto`, each statement text run once) and
+/// generic ones alike, with the keys as a constructor (15 ids) and as array
+/// parameters, of one kind and of two, from many tenants and from four, on a
+/// root whose key is unique and on one whose rows share it.
+///
+/// The roots hold about 3,000 rows a partition: on partitions of a few pages
+/// the planner reads some sequentially, in a single build too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires docker"]
 async fn ids_of_several_columns_on_a_partitioned_root_are_pruned_under_a_generic_plan() {
-    let container = test_postgres::image().start().await.unwrap();
+    const PARTITIONS: usize = 64;
+    const TENANTS: i32 = 500;
+    let container = test_postgres::image()
+        .with_cmd([
+            "postgres",
+            "-c",
+            "shared_preload_libraries=pg_stat_statements,auto_explain",
+        ])
+        .start()
+        .await
+        .unwrap();
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
     let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
+        "CREATE EXTENSION pg_stat_statements",
         "CREATE TABLE tenanted (tenant int, id int, name text, PRIMARY KEY (tenant, id)) \
          PARTITION BY HASH (tenant)",
-        "DO $$ BEGIN FOR i IN 0..63 LOOP EXECUTE format('CREATE TABLE tenanted_%s PARTITION OF \
-         tenanted FOR VALUES WITH (MODULUS 64, REMAINDER %s)', i, i); END LOOP; END $$",
-        "INSERT INTO tenanted SELECT g % 500, g, 'n' || g FROM generate_series(0, 49999) g",
+        "CREATE TABLE versioned (tenant int, id int, seq int, name text, \
+         PRIMARY KEY (tenant, id, seq)) PARTITION BY HASH (tenant)",
+        "DO $$ BEGIN FOR i IN 0..63 LOOP \
+         EXECUTE format('CREATE TABLE tenanted_%s PARTITION OF tenanted \
+         FOR VALUES WITH (MODULUS 64, REMAINDER %s)', i, i); \
+         EXECUTE format('CREATE TABLE versioned_%s PARTITION OF versioned \
+         FOR VALUES WITH (MODULUS 64, REMAINDER %s)', i, i); \
+         END LOOP; END $$",
+        "INSERT INTO tenanted SELECT g % 500, g, 'n' || g || 's0' \
+         FROM generate_series(0, 199999) g",
+        "INSERT INTO versioned SELECT g % 500, g, seq, 'n' || g || 's' || seq \
+         FROM generate_series(0, 99999) g, generate_series(0, 1) seq",
         "ANALYZE",
-        "ALTER DATABASE postgres SET plan_cache_mode = force_generic_plan",
-        "ALTER DATABASE postgres SET session_preload_libraries = 'auto_explain'",
         "ALTER DATABASE postgres SET auto_explain.log_min_duration = 0",
         "ALTER DATABASE postgres SET auto_explain.log_analyze = on",
         "ALTER DATABASE postgres SET auto_explain.log_format = 'json'",
     ] {
         sql::query(statement).execute(&pool).await.unwrap();
     }
+
+    struct Batch {
+        name: &'static str,
+        keys: Vec<(GenericValue, i32)>,
+        /// The most partitions its tenants live in.
+        partitions: usize,
+    }
+    let of = |g: i32| (GenericValue::Int(g % TENANTS), g);
+    let two_kinds = |g: i32| match g % 2 {
+        0 => of(g),
+        _ => (GenericValue::BigInt(i64::from(g % TENANTS)), g),
+    };
+    let batches = [
+        Batch {
+            name: "15 ids of two kinds, as a constructor",
+            keys: (0..15).map(|n| two_kinds(n * 1_237)).collect(),
+            partitions: 15,
+        },
+        Batch {
+            name: "16 ids, as parameters",
+            keys: (0..16).map(|n| of(n * 1_237)).collect(),
+            partitions: 16,
+        },
+        Batch {
+            name: "40 ids of two kinds, as parameters",
+            keys: (0..40).map(|n| two_kinds(n * 1_237)).collect(),
+            partitions: 40,
+        },
+        Batch {
+            name: "512 ids of many tenants",
+            keys: (0..512).map(|n| of(n * 193)).collect(),
+            partitions: PARTITIONS,
+        },
+        Batch {
+            name: "512 ids of four tenants",
+            keys: (0..512).map(|n| of(n % 4 + TENANTS * (n / 4))).collect(),
+            partitions: 4,
+        },
+    ];
+
+    let schema = |table: &str| {
+        IndexSchema::try_from(
+            SchemaYaml::try_parse(&format!(
+                "version: 1\ntable: {table}\nprimary_key: id\nfields:\n  - keyword: name\n    required: false\n"
+            ))
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    let tables = ["tenanted", "versioned"];
+    let spec = Arc::new(SourceSpec::new(
+        tables
+            .iter()
+            .map(|table| (index_name(table), schema(table)))
+            .collect::<BTreeMap<_, _>>(),
+    ));
+
+    let mut expected = Vec::new();
+    for mode in ["auto", "force_generic_plan"] {
+        sql::query(format!(
+            "ALTER DATABASE postgres SET plan_cache_mode = {mode}"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let builder = PgDocumentBuilder::connect(&url, Arc::clone(&spec))
+            .await
+            .unwrap();
+        for table in tables {
+            for batch in &batches {
+                let ids: Vec<DocumentId> = batch
+                    .keys
+                    .iter()
+                    .map(|(tenant, id)| DocumentId {
+                        index: index_name(table),
+                        key: RowKey(vec![
+                            (column("tenant"), tenant.clone()),
+                            (column("id"), GenericValue::Int(*id)),
+                        ]),
+                    })
+                    .collect();
+                sql::query("SELECT pg_stat_statements_reset()")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+
+                let built = builder.build_many(&ids).await.unwrap();
+
+                let case = format!("{table}, {mode}, {}", batch.name);
+                assert_eq!(built.len(), ids.len(), "{case}");
+                for (document, (_, id)) in built.iter().zip(&batch.keys) {
+                    let source::document::Document::Upsert { body, .. } = document else {
+                        panic!("{case}: id {id} names a row: {document:?}");
+                    };
+                    assert!(
+                        format!("{body:?}").contains(&format!("\"n{id}s0\"")),
+                        "{case}: id {id} builds its first row: {body:?}"
+                    );
+                }
+                let statements: i64 = sql::query_scalar(format!(
+                    "SELECT coalesce(sum(calls), 0)::int8 FROM pg_stat_statements \
+                     WHERE query LIKE '%\"public\".\"{table}\"%' \
+                     AND query LIKE '%json_build_object%'"
+                ))
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!(statements, 1, "{case}: one statement for the chunk");
+                expected.push((case, table, ids.len(), batch.partitions));
+            }
+        }
+    }
+
+    let plans = logged_plans(&container, expected.len(), |text| {
+        text.contains("json_build_object")
+    })
+    .await;
+    assert_eq!(plans.len(), expected.len(), "a plan for each batch");
+    fn nodes<'p>(plan: &'p serde_json::Value, found: &mut Vec<&'p serde_json::Value>) {
+        found.push(plan);
+        for child in plan["Plans"].as_array().into_iter().flatten() {
+            nodes(child, found);
+        }
+    }
+    for (plan, (case, table, ids, partitions)) in plans.iter().zip(expected) {
+        let text = plan["Query Text"].as_str().unwrap();
+        assert!(
+            text.contains(&format!("\"public\".\"{table}\"")) && text.contains("LATERAL"),
+            "{case}: not the batch's statement: {text}"
+        );
+        let mut all = Vec::new();
+        nodes(&plan["Plan"], &mut all);
+        assert!(
+            all.iter().any(|node| node["Node Type"] == "Nested Loop")
+                && !all.iter().any(|node| {
+                    matches!(node["Node Type"].as_str(), Some("Hash Join" | "Merge Join"))
+                }),
+            "{case}: not a nested loop from the keys: {:#}",
+            plan["Plan"]
+        );
+        let loops = |scan: &serde_json::Value| scan["Actual Loops"].as_u64().unwrap();
+        let (executed, never): (Vec<&serde_json::Value>, Vec<&serde_json::Value>) = all
+            .iter()
+            .copied()
+            .filter(|node| {
+                node["Relation Name"]
+                    .as_str()
+                    .is_some_and(|name| name.starts_with(table))
+            })
+            .partition(|scan| loops(scan) > 0);
+        for scan in &executed {
+            let through_the_key = scan["Node Type"] == "Index Scan"
+                && scan["Index Name"]
+                    .as_str()
+                    .is_some_and(|name| name.ends_with("_pkey"));
+            assert!(
+                through_the_key,
+                "{case}: a partition read past its primary key: {scan:#}"
+            );
+        }
+        assert_eq!(
+            executed.iter().map(|scan| loops(scan)).sum::<u64>(),
+            u64::try_from(ids).unwrap(),
+            "{case}: one probe per id: {:#}",
+            plan["Plan"]
+        );
+        assert!(
+            executed.len() <= partitions && never.len() >= PARTITIONS - partitions,
+            "{case}: {} partitions read, {} never executed: {:#}",
+            executed.len(),
+            never.len(),
+            plan["Plan"]
+        );
+    }
+}
+
+/// A batch of two or three ids keyed by several columns on a partitioned root
+/// keeps its plan under `plan_cache_mode = auto` (issue #633). Postgres plans
+/// a statement about five times, then keeps a generic plan only if it looks
+/// no costlier than those: with the keys written as they are, a small batch
+/// always looked cheaper planned for its values, so every call planned over
+/// every partition. Each kind of keys is padded to eight instead.
+///
+/// The builder gets one connection, so every call runs on the session that
+/// holds the plan. `pg_stat_statements` counts plans and calls, summed over
+/// the entries, which Postgres 18 groups differently.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn a_small_batch_looked_up_per_key_reuses_its_plan() {
+    const CALLS: i32 = 20;
+    let container = test_postgres::image()
+        .with_cmd([
+            "postgres",
+            "-c",
+            "shared_preload_libraries=pg_stat_statements",
+            "-c",
+            "pg_stat_statements.track_planning=on",
+        ])
+        .start()
+        .await
+        .unwrap();
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
+    for statement in [
+        "CREATE EXTENSION pg_stat_statements",
+        "CREATE TABLE tenanted (tenant int, id int, name text, PRIMARY KEY (tenant, id)) \
+         PARTITION BY HASH (tenant)",
+        "DO $$ BEGIN FOR i IN 0..63 LOOP EXECUTE format('CREATE TABLE tenanted_%s PARTITION OF \
+         tenanted FOR VALUES WITH (MODULUS 64, REMAINDER %s)', i, i); END LOOP; END $$",
+        "INSERT INTO tenanted SELECT g % 500, g, 'n' || g FROM generate_series(0, 199999) g",
+        "ANALYZE",
+    ] {
+        sql::query(statement).execute(&pool).await.unwrap();
+    }
+    let (track_planning, plan_cache_mode): (String, String) = sql::query_as(
+        "SELECT current_setting('pg_stat_statements.track_planning'), \
+         current_setting('plan_cache_mode')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(track_planning, "on", "without it every plan count reads 0");
+    assert_eq!(plan_cache_mode, "auto");
     let schema = IndexSchema::try_from(
         SchemaYaml::try_parse(
             "version: 1\ntable: tenanted\nprimary_key: id\nfields:\n  - keyword: name\n    required: false\n",
@@ -1018,44 +1269,59 @@ async fn ids_of_several_columns_on_a_partitioned_root_are_pruned_under_a_generic
     .unwrap();
     let index = index_name("tenanted");
     let spec = SourceSpec::new(BTreeMap::from([(index.clone(), schema)]));
-    let builder = PgDocumentBuilder::connect(&url, Arc::new(spec))
+    let builder = PgDocumentBuilder::connect_with_max_connections(&url, Arc::new(spec), 1)
         .await
         .unwrap();
-    let mut documents = 0;
-    for count in [16, 40] {
-        let ids: Vec<DocumentId> = (0..count)
-            .map(|g| DocumentId {
-                index: index.clone(),
-                key: RowKey(vec![
-                    (column("tenant"), GenericValue::Int(g % 500)),
-                    (column("id"), GenericValue::Int(g)),
-                ]),
-            })
-            .collect();
-        let built = builder.build_many(&ids).await.unwrap();
-        assert_eq!(built.len(), ids.len());
-        documents += ids.len();
-    }
 
-    let plans = logged_plans(&container, documents, |text| {
-        text.contains("tenanted") && text.contains("json_build_object")
-    })
-    .await;
-    assert!(!plans.is_empty(), "no document plan logged");
-    fn removed(plan: &serde_json::Value) -> i64 {
-        plan["Subplans Removed"].as_i64().unwrap_or(0)
-            + plan["Plans"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(removed)
-                .sum::<i64>()
-    }
-    for plan in &plans {
+    let int = |tenant: i32| GenericValue::Int(tenant);
+    let bigint = |tenant: i32| GenericValue::BigInt(tenant.into());
+    let cases: [(&str, Vec<fn(i32) -> GenericValue>); 3] = [
+        ("2 ids", vec![int, int]),
+        ("3 ids", vec![int, int, int]),
+        ("2 ids of two kinds", vec![int, bigint]),
+    ];
+    for (case, kinds) in cases {
+        sql::query("SELECT pg_stat_statements_reset()")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        for call in 0..CALLS {
+            let ids: Vec<DocumentId> = kinds
+                .iter()
+                .zip(0..)
+                .map(|(kind, n)| {
+                    let g = call * 1_237 + n * 389;
+                    DocumentId {
+                        index: index.clone(),
+                        key: RowKey(vec![
+                            (column("tenant"), kind(g % 500)),
+                            (column("id"), GenericValue::Int(g)),
+                        ]),
+                    }
+                })
+                .collect();
+            let built = builder.build_many(&ids).await.unwrap();
+            assert!(
+                built
+                    .iter()
+                    .all(|document| matches!(document, source::document::Document::Upsert { .. })),
+                "{case}: every id names a row: {built:?}"
+            );
+        }
+
+        let (plans, calls): (i64, i64) = sql::query_as(
+            "SELECT coalesce(sum(plans), 0)::int8, coalesce(sum(calls), 0)::int8 \
+             FROM pg_stat_statements \
+             WHERE query LIKE '%\"tenanted\"%' AND query LIKE '%LATERAL%'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(calls, i64::from(CALLS), "{case}: one statement a batch");
         assert!(
-            removed(&plan["Plan"]) > 0,
-            "no partition pruned: {:#}",
-            plan["Plan"]
+            plans * 2 <= calls,
+            "{case}: planned {plans} times in {calls} calls"
         );
     }
 }
