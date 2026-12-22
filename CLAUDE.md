@@ -87,7 +87,7 @@ cargo +nightly fuzz run pgoutput_decode    # fuzz the WAL decoder (from libs/2-a
   moved in ADR 0012 stage 8a slice 3). (2) **Docker-backed component
   benches** (`postgres`, `opensearch`, `engine`'s `pipeline` — attribution only; its backfill group
   is gone; plus `source-postgres`'s `cases`, `build_many` over batch sizes, hit ratios, key types and
-  root shapes, run only by `just bench-components` and `just review-ab`, never by `bench.yml`, so the
+  root shapes, plus `partitioned_batch`: 512 ids of a root hash-partitioned on its one key column, in statements of 2 to 512 ids over 64 partitions and of 2 and 512 over 512, seeded and run last on a builder of its own; run only by `just bench-components` and `just review-ab`, never by `bench.yml`, so the
   history has no `cases` series). `postgres`, `cases` and `pipeline` read `REVIEW_AB_PG_URL`/`REVIEW_AB_OS_URL`,
   which only `review-ab` sets (so `flusso-bench`'s `BENCH_PG_URL` never reaches them), and start
   testcontainers without them. **`just review-ab [base]`** (`review-ab.sh`, issue #340) is the
@@ -3722,22 +3722,36 @@ pads at position 0 and dropped before the lateral: padded to 2 or 4, Postgres ex
 from the values than its generic plan's ten and plans every call (21 plans in 20 calls), so
 `key_params` counts 8 placeholders per key and column there and `chunk_len` shrinks a chunk of more
 than 546 key columns (1,600: 4); guard `partitions`' `a_small_batch_looked_up_per_key_reuses_its_plan`
-(2 ids, 3 ids, 2 ids of two kinds, `pg_stat_statements` plans at most half the calls); no `FULL JOIN`, an unanswered position is no row,
+(2 ids, 3 ids, 2 ids of two kinds, and a root of one key column, `pg_stat_statements` plans at most half the calls); no `FULL JOIN`, an unanswered position is no row,
 never by key; guards `partitions`' `ids_of_several_columns_on_a_partitioned_root_are_pruned_under_a_generic_plan`
 (`auto` and `force_generic_plan`, both key forms, one and two kinds, a unique and a shared key:
 nested loop, key index scans only, loops equal to the ids, unread partitions never executed, one
 statement per chunk), `key_matching`'s partitioned twins at 2/15/16/17 ids and `integration`'s
-raw-filter test on a partitioned twin; a partitioned root of one key column is unchanged, #641; for one column: a partitioned root or fewer
-than 16 keys get `key_constructor`), the constructor being an
+raw-filter test on a partitioned twin; for one column: a partitioned root whose key is `RootKey::Unique`
+(`query::RootLayout`; its whole primary key, so the column it is partitioned by) takes `Pairing::PerKey`
+from `PER_KEY_FROM` (2) ids, a constructor under 16 and parameters from 16 (issue #641): the joined
+`= ANY(…)` there searches every partition it keeps with the whole list, about 14 root buffers per id at
+64 partitions and 512 ids against 3 per key, and under `auto` is planned on every call until the batch
+names nearly every partition; one id keeps the joined constructor, whose plan is pruned to one partition
+and locks one, and a `Shared` key on a partitioned root keeps it at every size (its column needn't be
+the partition's, so a per-key probe would search every partition per id: measured up to 36 times the
+buffers); guards `query::tests`' `a_batch_of_one_column_is_looked_up_per_key_on_a_root_partitioned_by_it`
+and `a_shared_key_of_one_column_on_a_partitioned_root_is_joined_at_every_size`, `partitions`'
+`a_shared_key_of_one_column_on_a_partitioned_root_is_joined` and
+`a_batch_is_pruned_to_its_keys_partitions_under_a_generic_plan` (1 id joined and pruned at plan time; 3
+and 24 ids per key, as #633's guard reads the plan), `key_matching`'s one-column partitioned twins at
+2/15/16/17 ids; any other partitioned root or fewer than 16 keys get `key_constructor`), the constructor being an
 `ARRAY[$n::<bound>::<key type>, …]` per key column, ids grouped by the tuple of their parts' bound
 types (`KindGroup`), each group padded to a power of two by repeating its last key (Postgres sees every key: a generic plan knows the length and is cached for a
-batch of one — `a_small_batch_reuses_its_plan` — and run-time pruning works on a root partitioned by
-its key — `a_batch_is_pruned_to_its_keys_partitions_under_a_generic_plan`; the position form unnests it
+batch of one — `a_small_batch_reuses_its_plan` — and plan-time pruning works for one id on a root
+partitioned by its key; the position form unnests it
 beside a `bigint[]` of positions, `0` for a pad, dropped before the join); any other batch gets
 `key_arrays`, one `$n::<bound>[]::<key type>[]` parameter per kind group and column (declared by `document/query/params.rs`'s `Param` as `sql::array_of` of the kind's bound type), which
 binds and plans a large batch cheaper but which Postgres sizes at ten elements and can't prune by; at
-most six statement texts per kind over all batch sizes on an unpartitioned root, ten on a partitioned one,
-whose every size up to the 512-key chunk is a padded constructor; a chunk is the largest power of two
+most six statement texts per kind over all batch sizes on an unpartitioned root, four on a root
+partitioned by its one unique key column (one id, per key padded to 8 and to 16, per key by parameters),
+ten on a partitioned root whose one key column is shared, whose every size up to the 512-key chunk is a
+padded constructor; a chunk is the largest power of two
 up to 512 whose keys fit a statement's 65,535 parameters in the form a chunk of that size takes, and a
 remainder under 16 in the constructor, `query::chunk_len`, 32 at 1,600 columns), the root the only `FROM` item there (a per-key batch, below, also has the requested keys' `flusso_key`,
 `flusso_key_2`, …, `flusso_position` in scope behind the root's own names, so a raw filter naming one
