@@ -19,9 +19,12 @@
 //! its size and the root's partitions: each case builds the same 512
 //! documents, so its time divides by the statements it took. A partition
 //! holds 2,000 rows or more (128,000 rows a root, 1,024,000 over 512
-//! partitions). Its roots are created only once every other group has been
-//! measured, and it runs on a builder of its own, so it shares neither a
-//! connection nor a table with the groups before it. Its iterations are
+//! partitions). Its roots are created when its first case runs, so after
+//! every other group was measured and not at all when a filter leaves the
+//! group out, and it runs on a builder of its own: it shares neither a
+//! connection nor a table with the groups before it. A case that doesn't
+//! build its documents stops the run there, since by then its measurement
+//! has begun. Its iterations are
 //! long (256 statements at `by_2`), so it takes 10 samples over 3 s.
 //!
 //! Not part of the PR gate nor the `main` history: `just bench-components` and
@@ -540,6 +543,10 @@ struct Chunked {
 }
 
 impl Chunked {
+    fn name(root: &Partitioned, statement: usize) -> String {
+        format!("p{}_by_{statement}", root.partitions)
+    }
+
     async fn build(&self, builder: &PgDocumentBuilder) -> source::Result<Vec<Document>> {
         let mut documents = Vec::with_capacity(self.ids.len());
         for batch in self.ids.chunks(self.statement) {
@@ -574,7 +581,7 @@ async fn setup_partitioned(url: &str) -> (PgDocumentBuilder, Vec<Chunked>) {
         };
         for &statement in root.statements {
             let case = Chunked {
-                name: format!("p{}_by_{statement}", root.partitions),
+                name: Chunked::name(root, statement),
                 ids: ids.clone(),
                 statement,
             };
@@ -699,19 +706,28 @@ fn bench(c: &mut Criterion) {
         group.finish();
     }
 
-    // Seeded here, after the groups above were measured, so its tables and
-    // their writes take no part in those measurements.
-    let (partitioned_builder, partitioned) = rt.block_on(setup_partitioned(&url));
+    // Seeded by the first case Criterion runs: after the groups above were
+    // measured, and never when the filter selects none of this group.
+    let partitioned = std::cell::OnceCell::new();
     let mut group = c.benchmark_group("partitioned_batch");
     group.sample_size(10);
     group.warm_up_time(Duration::from_secs(1));
     group.measurement_time(Duration::from_secs(3));
     group.throughput(Throughput::Elements(PARTITIONED_IDS as u64));
-    for case in &partitioned {
-        group.bench_with_input(BenchmarkId::from_parameter(&case.name), case, |b, case| {
-            b.to_async(&rt)
-                .iter(|| async { case.build(&partitioned_builder).await.unwrap() });
-        });
+    for root in PARTITIONED {
+        for &statement in root.statements {
+            let name = Chunked::name(root, statement);
+            group.bench_function(BenchmarkId::from_parameter(&name), |b| {
+                let (builder, cases): &(PgDocumentBuilder, Vec<Chunked>) =
+                    partitioned.get_or_init(|| rt.block_on(setup_partitioned(&url)));
+                let case = cases
+                    .iter()
+                    .find(|case| case.name == name)
+                    .unwrap_or_else(|| panic!("`partitioned_batch/{name}` was skipped"));
+                b.to_async(&rt)
+                    .iter(|| async { case.build(builder).await.unwrap() });
+            });
+        }
     }
     group.finish();
 }
