@@ -367,7 +367,8 @@ struct BatchCatalog {
     root_key: query::RootKey,
     /// Each key column's catalog facts, in the ids' column order.
     keys: Vec<Arc<ColumnMeta>>,
-    partitioned: bool,
+    /// The root's leaf partitions, `None` when it isn't partitioned.
+    partitions: Option<usize>,
     /// The parameters the document query binds besides its keys.
     fixed_params: usize,
 }
@@ -521,7 +522,8 @@ pub struct PgDocumentBuilder {
     plans: Arc<HashMap<IndexName, value::DocumentPlan>>,
     /// Cache of each `(schema, table)`'s single-column primary key.
     pk_cache: Arc<Mutex<HashMap<(String, String), ColumnName>>>,
-    /// Cache of each root table's primary key and whether it is partitioned.
+    /// Cache of each root table's primary key and its leaf partitions, kept
+    /// for the builder's life.
     root_key_cache: Arc<Mutex<RootKeys>>,
     /// Root columns found missing, each with the column-type cache's
     /// generation it was found at: a missing column is never cached as a
@@ -568,9 +570,10 @@ type MissingColumns = HashMap<(String, String, String), u64>;
 struct RootTable {
     /// Its primary key columns, any number of them.
     primary_key: Arc<[ColumnName]>,
-    /// Whether it is partitioned, so a batch writes its keys, or looks each
-    /// up, where run-time pruning reads them ([`query::KeyForm::for_batch`]).
-    partitioned: bool,
+    /// How many leaf partitions it has, `None` when it isn't partitioned:
+    /// what decides how a batch writes its keys and finds their rows
+    /// ([`query::KeyForm::for_batch`]).
+    partitions: Option<usize>,
 }
 
 /// How many connections a builder holds when the caller names no number
@@ -907,11 +910,11 @@ impl PgDocumentBuilder {
                     .await?,
             );
         }
-        let partitioned = self.root_table(schema).await?.partitioned;
-        // A chunk of `BUILD_CHUNK` keys of one column goes as array
-        // parameters, and a constructor holds fewer than sixteen keys (at
-        // most eight placeholders each when looked up per key), so either
-        // fits beside any document and its query isn't built twice.
+        let partitions = self.root_table(schema).await?.partitions;
+        // One column binds two placeholders per key at most in a joined
+        // constructor, and eight only for fewer than sixteen keys looked up
+        // per key: a chunk of `BUILD_CHUNK` fits beside any document, so
+        // its query isn't built twice.
         let fixed_params = match columns {
             [_] => 0,
             _ => query::document_query(schema, &[], &pks, &col_types, &values)?
@@ -924,7 +927,7 @@ impl PgDocumentBuilder {
             values,
             root_key,
             keys,
-            partitioned,
+            partitions,
             fixed_params,
         })
     }
@@ -1064,7 +1067,7 @@ impl PgDocumentBuilder {
             );
             return self.build_each(ids, out).await;
         }
-        let root = query::RootLayout::new(catalog.partitioned, &catalog.root_key);
+        let root = query::RootLayout::new(catalog.partitions, &catalog.root_key);
         let chunk_len = query::chunk_len(BUILD_CHUNK, root, columns.len(), catalog.fixed_params);
         for ids in ids.chunks(chunk_len) {
             let Some((form, pairing)) = query::KeyForm::for_batch(root, ids.len(), columns.len())
@@ -1147,7 +1150,7 @@ impl PgDocumentBuilder {
     }
 
     /// What the catalog says of the root table: its primary key columns, any
-    /// number of them, and whether it is partitioned (cached).
+    /// number of them, and its leaf partitions (cached).
     async fn root_table(&self, schema: &kernel::IndexSchema) -> Result<RootTable> {
         let cache_key = (schema.db_schema.to_string(), schema.table.to_string());
         if let Some(root) = self
@@ -1163,7 +1166,7 @@ impl PgDocumentBuilder {
                 .fetch_primary_key(&schema.db_schema, &schema.table)
                 .await?
                 .into(),
-            partitioned: is_partitioned(
+            partitions: leaf_partitions(
                 &self.pool,
                 &format!("{}.{}", schema.db_schema, schema.table),
             )
@@ -2166,6 +2169,14 @@ pub(crate) const PRIMARY_KEY_SQL: &str = "SELECT a.attname AS name \
 pub(crate) const IS_PARTITIONED_SQL: &str =
     "SELECT relkind = 'p' FROM pg_class WHERE oid = $1::regclass";
 
+/// A partitioned table's leaf partitions, through every level of
+/// sub-partitioning; no row for a table that isn't partitioned. `$1` binds
+/// the qualified `schema.table` (cast to `regclass`).
+const LEAF_PARTITIONS_SQL: &str = "SELECT count(*) FILTER (WHERE t.isleaf) \
+     FROM pg_class c, pg_partition_tree(c.oid) t \
+     WHERE c.oid = $1::regclass AND c.relkind = 'p' \
+     GROUP BY c.oid";
+
 /// Fetch the raw primary-key column-name strings for the table `qualified`
 /// names: `schema.table` as the builder holds it, or `"schema"."table"` as
 /// the replication stream quotes it, both read by `::regclass`. Callers apply
@@ -2198,6 +2209,24 @@ pub(crate) async fn is_partitioned(pool: &Pool, qualified: &str) -> Result<bool>
         .await
         .map_err(query_err)?;
     sql::get(&row, 0).map_err(query_err)
+}
+
+/// How many leaf partitions the table `qualified` names has, `None` when it
+/// isn't partitioned.
+async fn leaf_partitions(pool: &Pool, qualified: &str) -> Result<Option<usize>> {
+    let rows = pool
+        .query(
+            Purpose::CATALOG,
+            LEAF_PARTITIONS_SQL,
+            &[(&qualified, Type::TEXT)],
+        )
+        .await
+        .map_err(query_err)?;
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    let leaves: i64 = sql::get(row, 0).map_err(query_err)?;
+    Ok(Some(usize::try_from(leaves).unwrap_or(0)))
 }
 
 /// The type of an array column's elements, as a transform probe casts to:

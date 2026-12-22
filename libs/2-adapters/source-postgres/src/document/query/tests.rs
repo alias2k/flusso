@@ -29,10 +29,20 @@ fn per_key(root_key: &RootKey, form: KeyForm) -> Shape<'_> {
     }
 }
 
-/// A root whose batch key is its whole primary key, partitioned or not.
+/// A root whose batch key is its whole primary key: unpartitioned, or of
+/// four partitions.
 fn keyed(partitioned: bool) -> RootLayout {
     RootLayout {
-        partitioned,
+        partitions: partitioned.then_some(4),
+        unique_key: true,
+    }
+}
+
+/// A root of `partitions` partitions whose batch key is its whole primary
+/// key.
+fn partitioned_by_key(partitions: usize) -> RootLayout {
+    RootLayout {
+        partitions: Some(partitions),
         unique_key: true,
     }
 }
@@ -41,7 +51,7 @@ fn keyed(partitioned: bool) -> RootLayout {
 /// partitioned by another column.
 fn shared_partitioned() -> RootLayout {
     RootLayout {
-        partitioned: true,
+        partitions: Some(4),
         unique_key: false,
     }
 }
@@ -1910,17 +1920,40 @@ fn a_batch_writes_its_keys_in_the_form_its_root_and_size_need() {
     assert_eq!(one(keyed(true), 1), joined(KeyForm::Constructor));
 }
 
-/// On a root partitioned by its one key column, one id is joined, pruned to
-/// its partition when it is planned; two or more are looked up per key, a
-/// constructor under sixteen ids and parameters from there on.
+/// On a root partitioned by its one key column a batch is looked up per key
+/// from eight ids, or from a quarter of the root's partitions where that is
+/// more: a constructor under sixteen ids and parameters from there on. A
+/// smaller batch is joined, its keys a constructor at every size.
 #[test]
 fn a_batch_of_one_column_is_looked_up_per_key_on_a_root_partitioned_by_it() {
-    let one = |keys| KeyForm::for_batch(keyed(true), keys, 1);
-    assert_eq!(one(1), Some((KeyForm::Constructor, Pairing::Join)));
-    assert_eq!(one(2), Some((KeyForm::Constructor, Pairing::PerKey)));
-    assert_eq!(one(15), Some((KeyForm::Constructor, Pairing::PerKey)));
-    assert_eq!(one(16), Some((KeyForm::Parameters, Pairing::PerKey)));
-    assert_eq!(one(512), Some((KeyForm::Parameters, Pairing::PerKey)));
+    let joined = Some((KeyForm::Constructor, Pairing::Join));
+    // Each root's partitions and the fewest ids it looks up per key.
+    for (partitions, from) in [
+        (0, 8),
+        (1, 8),
+        (4, 8),
+        (32, 8),
+        (33, 9),
+        (64, 16),
+        (65, 17),
+        (512, 128),
+        (4_096, 1_024),
+    ] {
+        let one = |keys| KeyForm::for_batch(partitioned_by_key(partitions), keys, 1);
+        let per_key = |keys: usize| {
+            let form = if keys < 16 {
+                KeyForm::Constructor
+            } else {
+                KeyForm::Parameters
+            };
+            Some((form, Pairing::PerKey))
+        };
+        assert_eq!(one(1), joined, "{partitions} partitions");
+        assert_eq!(one(from - 1), joined, "{partitions} partitions");
+        assert_eq!(one(from), per_key(from), "{partitions} partitions");
+        assert_eq!(one(from + 1), per_key(from + 1), "{partitions} partitions");
+        assert_eq!(one(2_048), per_key(2_048), "{partitions} partitions");
+    }
 }
 
 /// A partitioned root keyed by one column it isn't partitioned by, so several
@@ -1928,7 +1961,7 @@ fn a_batch_of_one_column_is_looked_up_per_key_on_a_root_partitioned_by_it() {
 /// lookup per key would probe every partition once per key.
 #[test]
 fn a_shared_key_of_one_column_on_a_partitioned_root_is_joined_at_every_size() {
-    for keys in [1, 2, 15, 16, 17, 512] {
+    for keys in [1, 2, 7, 8, 15, 16, 17, 512] {
         assert_eq!(
             KeyForm::for_batch(shared_partitioned(), keys, 1),
             Some((KeyForm::Constructor, Pairing::Join)),
@@ -1936,7 +1969,7 @@ fn a_shared_key_of_one_column_on_a_partitioned_root_is_joined_at_every_size() {
         );
     }
     let unpartitioned = RootLayout {
-        partitioned: false,
+        partitions: None,
         unique_key: false,
     };
     assert_eq!(
@@ -2553,6 +2586,10 @@ fn a_chunk_is_as_large_as_its_parameters_allow() {
     assert_eq!(chunk_len(512, keyed(true), 1, 64_600), 256);
     assert_eq!(chunk_len(512, shared_partitioned(), 1, 64_600), 256);
     assert_eq!(chunk_len(512, shared_partitioned(), 1, 0), 512);
+    // A chunk below the root's cut is a joined constructor: two placeholders
+    // a key.
+    assert_eq!(chunk_len(512, partitioned_by_key(4_096), 1, 0), 512);
+    assert_eq!(chunk_len(512, partitioned_by_key(4_096), 1, 64_600), 256);
 }
 
 /// A chunk looked up per key leaves room for a remainder under sixteen whose

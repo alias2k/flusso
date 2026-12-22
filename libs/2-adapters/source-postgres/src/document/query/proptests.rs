@@ -483,10 +483,10 @@ proptest! {
                 any::<i32>().prop_map(GenericValue::Int),
                 any::<i64>().prop_map(GenericValue::BigInt),
             ],
-            2..40,
+            8..40,
         ),
     ) {
-        let root = RootLayout { partitioned: true, unique_key: true };
+        let root = RootLayout { partitions: Some(4), unique_key: true };
         let (form, pairing) = KeyForm::for_batch(root, ids.len(), 1).unwrap();
         prop_assert_eq!(pairing, Pairing::PerKey);
         let columns = [ColumnName::try_new("id").unwrap()];
@@ -502,14 +502,16 @@ proptest! {
     }
 
     #[test]
-    fn only_a_root_partitioned_by_its_one_key_column_looks_two_ids_or_more_up_per_key(
-        partitioned in any::<bool>(),
+    fn only_a_root_partitioned_by_its_one_key_column_looks_a_batch_up_per_key(
+        partitions in prop::option::of(0usize..3_000),
         unique_key in any::<bool>(),
-        keys in 1usize..600,
+        keys in 1usize..800,
     ) {
-        let found = KeyForm::for_batch(RootLayout { partitioned, unique_key }, keys, 1);
+        let found = KeyForm::for_batch(RootLayout { partitions, unique_key }, keys, 1);
         let per_key = matches!(found, Some((_, Pairing::PerKey)));
-        prop_assert_eq!(per_key, partitioned && unique_key && keys >= 2, "{:?}", found);
+        let expected = unique_key
+            && partitions.is_some_and(|partitions| keys >= 8 && keys * 4 >= partitions);
+        prop_assert_eq!(per_key, expected, "{:?}", found);
     }
 
     #[test]

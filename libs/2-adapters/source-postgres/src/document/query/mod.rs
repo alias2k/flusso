@@ -147,20 +147,30 @@ const SMALL_BATCH: usize = 16;
 const PER_KEY_LEAST: usize = 8;
 
 /// The fewest ids of one key column a batch looks up per key
-/// ([`Pairing::PerKey`]) on a root partitioned by that key. A statement
-/// looking keys up per key opens and locks every partition of the root each
-/// time it runs, and each of its plans covers them all; joined, a batch is
-/// pruned to its keys' partitions when it is planned, and reads as many
-/// buffers for one id. From two ids on the join reads more, by the ids times
-/// the partitions they reach.
-const PER_KEY_FROM: usize = 2;
+/// ([`Pairing::PerKey`]), whatever the root's partitions. Below it the
+/// statement's fixed cost (it opens and locks every partition, and each of
+/// its plans covers them all) outweighs what the probes save: measured on
+/// Postgres 16 and 18 over 4 and 16 partitions, a batch of 8 ids is where
+/// per key first ties or wins.
+const PER_KEY_FLOOR: usize = 8;
+
+/// How many partitions one id of a batch pays for: a batch of one key column
+/// is looked up per key from a quarter as many ids as the root has
+/// partitions. The fixed cost above grows with the partitions; measured on
+/// Postgres 16 and 18, per key first ties or wins at 16 ids over 64
+/// partitions and at 128 over 512.
+const PER_KEY_PARTITIONS_PER_ID: usize = 4;
 
 /// How a batch's root table is laid out, as far as the form of a batch
 /// depends on it ([`KeyForm::for_batch`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct RootLayout {
-    /// Whether the root table is partitioned.
-    pub(super) partitioned: bool,
+    /// How many leaf partitions the root table has, `None` for a table that
+    /// isn't partitioned. The count is the one the catalog gave when the
+    /// root was first read: partitions added since only shift where
+    /// [`per_key_from`](Self::per_key_from) cuts, never which rows a batch
+    /// finds.
+    pub(super) partitions: Option<usize>,
     /// Whether the batch's key columns are the root's whole primary key
     /// ([`RootKey::Unique`]). On a partitioned root they then hold every
     /// column it is partitioned by, at every level: Postgres takes no other
@@ -169,11 +179,24 @@ pub(super) struct RootLayout {
 }
 
 impl RootLayout {
-    pub(super) fn new(partitioned: bool, root_key: &RootKey) -> Self {
+    pub(super) fn new(partitions: Option<usize>, root_key: &RootKey) -> Self {
         Self {
-            partitioned,
+            partitions,
             unique_key: *root_key == RootKey::Unique,
         }
+    }
+
+    fn partitioned(self) -> bool {
+        self.partitions.is_some()
+    }
+
+    /// The fewest ids of one key column this root looks up per key, `None`
+    /// where it never does: an unpartitioned root, or one whose key several
+    /// rows share (no key names a partition, so a lookup per key would probe
+    /// every partition once per key).
+    fn per_key_from(self) -> Option<usize> {
+        let partitions = self.partitions.filter(|_| self.unique_key)?;
+        Some(PER_KEY_FLOOR.max(partitions.div_ceil(PER_KEY_PARTITIONS_PER_ID)))
     }
 }
 
@@ -187,30 +210,27 @@ impl KeyForm {
     /// the batch would plan.
     ///
     /// - One column, on a partitioned root whose whole primary key it is
-    ///   (so the root is partitioned by it), from [`PER_KEY_FROM`] ids:
-    ///   looked up per key, a constructor under [`SMALL_BATCH`] keys and
-    ///   parameters from there on.
+    ///   (so the root is partitioned by it), from
+    ///   [`RootLayout::per_key_from`] ids (8, or a quarter of the root's
+    ///   partitions where that is more): looked up per key, a constructor
+    ///   under [`SMALL_BATCH`] keys and parameters from there on.
     /// - One column otherwise: joined; a constructor for a partitioned root
-    ///   (its run-time pruning reads keys one by one) and for fewer than
+    ///   (pruning reads its keys one by one) and for fewer than
     ///   [`SMALL_BATCH`] keys, parameters otherwise. A partitioned root
     ///   keyed by a column it isn't partitioned by stays here at every
-    ///   size: no key names a partition, so a lookup per key would probe
-    ///   every partition once per key.
+    ///   size.
     /// - Several columns: one id builds alone, its plan pruned to one
     ///   partition when it is planned. More are a constructor under
     ///   [`SMALL_BATCH`] keys and parameters from there on: joined on an
     ///   unpartitioned root, looked up per key on a partitioned one, where
     ///   the join's row-value `IN` would scan every partition.
     pub(super) fn for_batch(
-        RootLayout {
-            partitioned,
-            unique_key,
-        }: RootLayout,
+        root: RootLayout,
         keys: usize,
         columns: usize,
     ) -> Option<(Self, Pairing)> {
         if columns <= 1 {
-            if partitioned && unique_key && keys >= PER_KEY_FROM {
+            if root.per_key_from().is_some_and(|from| keys >= from) {
                 let form = if keys < SMALL_BATCH {
                     Self::Constructor
                 } else {
@@ -218,7 +238,7 @@ impl KeyForm {
                 };
                 return Some((form, Pairing::PerKey));
             }
-            let form = if partitioned || keys < SMALL_BATCH {
+            let form = if root.partitioned() || keys < SMALL_BATCH {
                 Self::Constructor
             } else {
                 Self::Parameters
@@ -233,7 +253,7 @@ impl KeyForm {
         } else {
             Self::Parameters
         };
-        let pairing = if partitioned {
+        let pairing = if root.partitioned() {
             Pairing::PerKey
         } else {
             Pairing::Join
