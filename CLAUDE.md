@@ -3715,8 +3715,14 @@ positions `CROSS JOIN LATERAL` the single build's query comparing each root key 
 `flusso_requested`'s, fenced by `OFFSET 0`, or `ORDER BY <tie-break> LIMIT 1` / `LIMIT 1` for a
 `Shared` key; **the fence is load-bearing**, without it Postgres pulls the subquery up into a hash
 join over every partition; the plan is a nested loop into the partitions' key indexes, one probe per
-id, pruned per probe, so partitions are pruned only at run time: a connection's first plan opens
-every partition and each execution locks them all; no `FULL JOIN`, an unanswered position is no row,
+id, pruned per probe, so partitions are pruned only at run time: every plan opens every partition
+(under `auto` about five per statement text and connection before the generic plan is kept) and each
+execution locks them all; a constructor pads each kind group to at least `PER_KEY_LEAST` (8) keys,
+pads at position 0 and dropped before the lateral: padded to 2 or 4, Postgres expects fewer probes
+from the values than its generic plan's ten and plans every call (21 plans in 20 calls), so
+`key_params` counts 8 placeholders per key and column there and `chunk_len` shrinks a chunk of more
+than 546 key columns (1,600: 4); guard `partitions`' `a_small_batch_looked_up_per_key_reuses_its_plan`
+(2 ids, 3 ids, 2 ids of two kinds, `pg_stat_statements` plans at most half the calls); no `FULL JOIN`, an unanswered position is no row,
 never by key; guards `partitions`' `ids_of_several_columns_on_a_partitioned_root_are_pruned_under_a_generic_plan`
 (`auto` and `force_generic_plan`, both key forms, one and two kinds, a unique and a shared key:
 nested loop, key index scans only, loops equal to the ids, unread partitions never executed, one
@@ -3733,7 +3739,9 @@ binds and plans a large batch cheaper but which Postgres sizes at ten elements a
 most six statement texts per kind over all batch sizes on an unpartitioned root, ten on a partitioned one,
 whose every size up to the 512-key chunk is a padded constructor; a chunk is the largest power of two
 up to 512 whose keys fit a statement's 65,535 parameters in the form a chunk of that size takes, and a
-remainder under 16 in the constructor, `query::chunk_len`, 32 at 1,600 columns), the root the only relation in scope there,
+remainder under 16 in the constructor, `query::chunk_len`, 32 at 1,600 columns), the root the only `FROM` item there (a per-key batch, below, also has the requested keys' `flusso_key`,
+`flusso_key_2`, …, `flusso_position` in scope behind the root's own names, so a raw filter naming one
+that the root lacks fails a single build and resolves in such a batch),
 so a raw filter's unqualified name resolves as in a single build — `integration`'s
 `a_raw_filter_names_the_root_rows_columns_whatever_the_batched_query_names`, which reads the names off
 the statement itself), and one level out joins it to the same keys unnested `WITH ORDINALITY` on the

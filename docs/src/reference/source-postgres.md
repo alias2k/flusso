@@ -322,7 +322,7 @@ Such a root's batch is still one statement, but it looks each key up on its own 
 
 Postgres can only skip partitions here while the statement runs, not while it plans it. That has two costs on a table of many partitions:
 
-- **The first batch on each connection plans over every partition.** Later batches reuse the plan.
+- **A connection's first batches plan over every partition.** Under the default `plan_cache_mode`, Postgres plans a statement about five times on a connection before it keeps the plan, and a batch's statement differs by its size (under 16 documents) and by the kinds of its keys. So each connection plans a handful of statements five times each, then reuses them. A batch of two to seven documents is sent padded to eight keys, because Postgres never keeps the plan of a smaller one.
 - **Each batch locks every partition**, though it reads only the ones its keys name. A single document's lookup, planned for its key, locks one.
 
 ## Key types
