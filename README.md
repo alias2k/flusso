@@ -5,7 +5,7 @@
 Describe a search document in YAML. flusso derives the index mapping, seeds the index from existing rows, then follows Postgres logical replication so the index stays current. No cron job, no nightly reindex, no hand-rolled sync script.
 
 [![crates.io](https://img.shields.io/crates/v/flusso-cli.svg)](https://crates.io/crates/flusso-cli)
-[![docs](https://img.shields.io/badge/manual-alias2k.github.io%2Fflusso-blue)](https://alias2k.github.io/flusso/)
+[![docs](https://img.shields.io/badge/manual-alias2k.github.io%2Fflusso-blue)](https://alias2k.github.io/flusso/introduction.html)
 
 > [!IMPORTANT]
 > **Generative AI was used in this project to produce boilerplate and documentation.** Every line of code has been reviewed and revised by a human developer who can be blamed accordingly.
@@ -63,7 +63,7 @@ The guided version, with what each step did, is the manual's [Quickstart](https:
 
 ## The manual
 
-Everything else lives at **[alias2k.github.io/flusso](https://alias2k.github.io/flusso/)**, the manual for the latest release. The manual for unreleased `main` is at [alias2k.github.io/flusso/main](https://alias2k.github.io/flusso/main/).
+Everything else lives at **[the manual](https://alias2k.github.io/flusso/introduction.html)**, which describes the latest release. The manual for unreleased `main` is at [alias2k.github.io/flusso/main](https://alias2k.github.io/flusso/main/).
 
 | Part | For |
 | --- | --- |

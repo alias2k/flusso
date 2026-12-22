@@ -9,7 +9,7 @@ cargo install flusso-cli
 
 flusso keeps OpenSearch in sync with Postgres from declarative config. For the full
 story — the two config files, the pipeline, deploying — see the
-[manual](https://alias2k.github.io/flusso/).
+[manual](https://alias2k.github.io/flusso/introduction.html).
 
 ## Subcommands
 

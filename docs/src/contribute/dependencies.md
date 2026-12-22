@@ -17,6 +17,7 @@ Every Monday, at most five open PRs per ecosystem, each titled `chore(deps): …
 | --- | --- | --- |
 | cargo (root workspace) | `cargo-compatible`: every semver-compatible update, touching only `Cargo.lock` | each breaking update, rewriting its requirement in `Cargo.toml` (`"0.12.*"` becomes `"0.13.*"`) |
 | cargo | `opentelemetry`: the `opentelemetry*` crates and `tracing-opentelemetry`, any update type, so they move in lockstep | — |
+| npm (`/website`, the website's own package) | `website-compatible`: minor and patch | each major |
 | npm (`/`, the root workspace: the designer and dashboard frontends and `packages/ui`) | `npm-compatible`: minor and patch | each major |
 | GitHub Actions | `github-actions`: everything | — |
 

@@ -18,3 +18,5 @@ Dockerfile
 # page built there; never send a host install or build.
 **/node_modules/
 apps/dashboard/dist/
+# The website: no image holds it.
+website/

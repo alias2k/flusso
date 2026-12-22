@@ -51,6 +51,7 @@ It finds code blocks as mdBook does: any fence, inside lists and quotes, `rust` 
 
 The Pages site serves the book twice. The root, `alias2k.github.io/flusso/`, is `docs/` as of the newest release tag of the highest released `major.minor` (a patch of an older line never moves it); `/main/` is `docs/` as of `main`, with a banner saying it is unreleased and `noindex`. A docs change shows up under `/main/` when it merges and at the root once it's cherry-picked to the newest release line and that line releases.
 
+- The root's `index.html` is the project's website, not the book: `.github/scripts/add-website.sh` lays the build of `website/` (as of `main`) over the released manual. The book's first chapter is at `introduction.html`, and every other page keeps its address. A new top-level page can't take a name the website uses (`it/`, `pl/`, `de/`, `es/`, `fr/`, `site-assets/`).
 - `.github/scripts/build-manuals.sh` builds both, each from a `git archive` of its ref.
 - `docs/channels/` holds the two `head.hbs` overlays (the banner, the link between the two), passed as the theme directory at build time. They come from `main`, so an old tag builds unchanged. The book itself must not have a `theme/` directory or a `theme` key; the script refuses one.
 - Deep links in crate READMEs and Rust docs point at the root: they reach readers through crates.io at release, when the root has caught up. Until then a link to a page newer than the last release is broken for someone reading the README on GitHub.

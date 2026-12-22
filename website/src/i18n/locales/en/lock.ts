@@ -1,0 +1,37 @@
+export default {
+  title: "Every sink at its own pace. *Nothing skipped.*",
+  body: "Each document is built once and sent to every sink, and each sink writes on its own. If one stops, its documents wait in memory and the others keep writing, until that memory is full. The replication slot waits for the slowest, so after a crash a change may be written again, but it is never skipped.",
+  drawing:
+    "Changes from three Postgres tables meet at one point, where each document is built once. From there three lanes carry the same documents to three sinks. When a sink is stopped, its documents pile up in front of it while the other lanes keep moving.",
+  build: "Built once",
+  sinks: {
+    primary: { name: "OpenSearch", note: "The cluster your search reads" },
+    backup: { name: "OpenSearch, second cluster", note: "A live copy, kept as a backup" },
+    stdout: { name: "stdout", note: "JSON to pipe wherever you like" },
+  },
+  stop: "Stop",
+  start: "Start again",
+  stopNamed: "Stop {sink}",
+  startNamed: "Start again: {sink}",
+  landed: "Landed",
+  waiting: "Waiting",
+  read: "Last change read",
+  confirmed: "Slot confirmed at",
+  state: {
+    flowing: "Every sink is keeping up, and the slot follows right behind.",
+    stopped: "The slot waits for {sink}. Every running sink keeps writing.",
+    draining: "{sink} is catching up in batches, and the slot follows.",
+    allStopped: "Every sink is stopped, so the slot stays where it is.",
+  },
+  points: {
+    fenceTitle: "Read your own writes",
+    fence: "Commit, then ask flusso to wait until a search can see it. No sleeps, no guessing.",
+    fenceLink: "How to wait for a commit",
+    seedTitle: "The first load picks up where it stopped",
+    seed: "While flusso copies your existing rows, it records how far it got. A restart goes on from there.",
+    seedLink: "How an index is first loaded",
+    reindexTitle: "Reindex while serving",
+    reindex: "The new index is built beside the live one, then an alias moves to it in one step.",
+    reindexLink: "How to reindex",
+  },
+};

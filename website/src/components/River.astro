@@ -1,0 +1,222 @@
+---
+/** The section rail on very wide screens: three strands that fill as the page scrolls. */
+import type { Catalog } from "../i18n";
+import { bundle, path, type Band } from "../scripts/strands/strands";
+
+interface Props {
+  t: Catalog;
+}
+
+const { t } = Astro.props;
+const names = t.common.river;
+
+/** The page's sections in reading order, evenly spaced along the rail. */
+const STATIONS = [
+  { id: "hero", name: names.source },
+  { id: "confluence", name: names.confluence },
+  { id: "chart", name: names.chart },
+  { id: "lock", name: names.lock },
+  { id: "soundings", name: names.soundings },
+  { id: "crossing", name: names.crossing },
+  { id: "harbour", name: names.harbour },
+  { id: "launch", name: names.launch },
+];
+
+const HEIGHT = 420;
+const BANDS: Band[] = [
+  { x: 0, y: 20, spread: 22 },
+  { x: HEIGHT * 0.3, y: 20, spread: 8 },
+  { x: HEIGHT * 0.7, y: 20, spread: 8 },
+  { x: HEIGHT, y: 20, spread: 22 },
+];
+const strands = bundle(BANDS, 3).map(path);
+---
+
+<nav class="river" aria-label={names.label} style={`--height: ${HEIGHT}px`}>
+  <svg viewBox={`0 0 40 ${HEIGHT}`} width="40" height={HEIGHT} aria-hidden="true">
+    {/* Strands run along x, so the drawing is turned to run down the page. */}
+    <g transform="matrix(0 1 1 0 0 0)">
+      {strands.map((d) => (
+        <>
+          <path class="bed" d={d} />
+          <path class="filled" d={d} pathLength="1" />
+        </>
+      ))}
+    </g>
+  </svg>
+  <span class="marker" aria-hidden="true"></span>
+  <ol>
+    {STATIONS.map((station, index) => (
+      <li style={`--at: ${index / (STATIONS.length - 1)}`}>
+        <a href={`#${station.id}`} data-station={station.id}>
+          <span>{station.name}</span>
+        </a>
+      </li>
+    ))}
+  </ol>
+</nav>
+
+<script>
+  const links = new Map(
+    [...document.querySelectorAll<HTMLAnchorElement>("[data-station]")].map((link) => [link.dataset["station"], link]),
+  );
+  // A band across the middle of the viewport: whichever section crosses it is the current one.
+  const watcher = new IntersectionObserver(
+    (entries) => {
+      const current = entries.find((entry) => entry.isIntersecting);
+      if (!current) return;
+      links.forEach((link, id) => {
+        if (id === current.target.id) link.setAttribute("aria-current", "location");
+        else link.removeAttribute("aria-current");
+      });
+    },
+    { rootMargin: "-50% 0px -50% 0px" },
+  );
+  links.forEach((_, id) => {
+    const section = id && document.getElementById(id);
+    if (section) watcher.observe(section);
+  });
+
+  // These sections' own strands run out over the right edge, where the rail is, so it steps aside for them.
+  const rail = document.querySelector<HTMLElement>(".river");
+  const crossing = new Set<Element>();
+  const clearance = new IntersectionObserver(
+    (entries) => {
+      entries.forEach(({ target, isIntersecting }) =>
+        isIntersecting ? crossing.add(target) : crossing.delete(target),
+      );
+      rail?.toggleAttribute("data-aside", crossing.size > 0);
+    },
+    { rootMargin: "-25% 0px -25% 0px" },
+  );
+  ["hero", "soundings", "launch"].forEach((id) => {
+    const section = document.getElementById(id);
+    if (section) clearance.observe(section);
+  });
+</script>
+
+<style>
+  .river {
+    display: none;
+  }
+
+  /* Only where the page leaves a margin wide enough for it. */
+  @media (width >= 92rem) and (height >= 36rem) {
+    .river {
+      display: block;
+      position: fixed;
+      z-index: 5;
+      right: 1.5rem;
+      top: calc(50% + 1.875rem - var(--height) / 2);
+      width: 40px;
+      height: var(--height);
+      transition:
+        opacity 240ms,
+        visibility 240ms;
+    }
+
+    .river[data-aside] {
+      opacity: 0;
+      visibility: hidden;
+    }
+  }
+
+  path {
+    fill: none;
+    stroke-linecap: round;
+  }
+
+  .bed {
+    stroke: var(--rule-strong);
+    stroke-opacity: 0.5;
+    stroke-width: 1.25;
+  }
+
+  .filled {
+    stroke: var(--water-bright);
+    stroke-width: 1.75;
+    stroke-dasharray: 1;
+    stroke-dashoffset: 1;
+  }
+
+  .marker {
+    position: absolute;
+    top: -4.5px;
+    left: 15.5px;
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: var(--water);
+  }
+
+  @supports (animation-timeline: scroll()) {
+    .filled {
+      animation: fill linear both;
+      animation-timeline: scroll(root);
+    }
+
+    .marker {
+      animation: drift linear both;
+      animation-timeline: scroll(root);
+    }
+  }
+
+  @keyframes fill {
+    to {
+      stroke-dashoffset: 0;
+    }
+  }
+
+  @keyframes drift {
+    to {
+      translate: 0 var(--height);
+    }
+  }
+
+  ol {
+    position: absolute;
+    inset: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  li {
+    position: absolute;
+    top: calc(var(--at) * 100%);
+    right: 0;
+  }
+
+  a {
+    display: flex;
+    align-items: center;
+    height: 2rem;
+    padding-right: 48px;
+    margin-top: -1rem;
+    color: var(--ink);
+    font-size: var(--step-label);
+    font-weight: 600;
+    text-decoration: none;
+  }
+
+  a span {
+    padding: 0.1rem 0.5rem;
+    background: var(--paper);
+    white-space: nowrap;
+    opacity: 0;
+    translate: 0.5rem 0;
+    transition:
+      opacity 160ms,
+      translate 160ms;
+  }
+
+  .river:hover a span,
+  a:focus-visible span,
+  a[aria-current] span {
+    opacity: 1;
+    translate: 0;
+  }
+
+  a[aria-current] {
+    color: var(--water);
+  }
+</style>

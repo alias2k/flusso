@@ -1,0 +1,64 @@
+---
+/** Typed queries: one program three ways, each with what the Rust compiler really says about it. */
+import CompiledProgram from "./CompiledProgram.astro";
+import Tabs from "./Tabs.astro";
+import { rich, type Catalog } from "../i18n";
+import { manual } from "../links";
+import { PROGRAMS } from "../scripts/crossing/programs";
+
+interface Props {
+  t: Catalog;
+}
+
+const { t } = Astro.props;
+const { tabs, compiler, passes } = t.crossing;
+---
+
+<section class="section wrap" id="crossing">
+  <div class="claim">
+    <h2 set:html={rich(t.crossing.title)} />
+    <p set:html={rich(t.crossing.body)} />
+    <a href={manual("query/overview.html")}>{t.crossing.more}</a>
+  </div>
+  <Tabs
+    id="crossing"
+    label={tabs.label}
+    tabs={[
+      { slot: "works", name: tabs.works },
+      { slot: "field", name: tabs.field },
+      { slot: "operator", name: tabs.operator },
+    ]}
+  >
+    <CompiledProgram slot="works" program={PROGRAMS.works} heading={compiler} verdict={passes} />
+    <CompiledProgram slot="field" program={PROGRAMS.field} heading={compiler} />
+    <CompiledProgram slot="operator" program={PROGRAMS.operator} heading={compiler} />
+  </Tabs>
+</section>
+
+<style>
+  section {
+    display: grid;
+    gap: 2.5rem clamp(2rem, 5vw, 5rem);
+  }
+
+  .claim p {
+    max-width: 38rem;
+    margin-block: 1.5rem 0.75rem;
+    color: var(--ink-soft);
+    font-size: var(--step-lede);
+    line-height: 1.55;
+  }
+
+  .claim a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 2.75rem;
+  }
+
+  @media (width >= 68rem) {
+    section {
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1.55fr);
+      align-items: start;
+    }
+  }
+</style>

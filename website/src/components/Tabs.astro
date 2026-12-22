@@ -1,0 +1,106 @@
+---
+/** A tab set over named slots, one per tab. With JS off it is a stack of headed panels; `scripts/tabs.ts` runs it. */
+interface Props {
+  id: string;
+  label: string;
+  tabs: readonly { readonly slot: string; readonly name: string }[];
+}
+
+const { id, label, tabs } = Astro.props;
+const panels = await Promise.all(tabs.map(async (tab) => ({ ...tab, html: await Astro.slots.render(tab.slot) })));
+---
+
+<div class="tabs" data-tabs>
+  <div class="list" role="tablist" aria-label={label}>
+    {panels.map((panel, index) => (
+      <button
+        type="button"
+        role="tab"
+        id={`${id}-tab-${panel.slot}`}
+        aria-controls={`${id}-panel-${panel.slot}`}
+        aria-selected={index === 0 ? "true" : "false"}
+        tabindex={index === 0 ? 0 : -1}
+      >
+        {panel.name}
+      </button>
+    ))}
+  </div>
+  <div class="panels sheet">
+    {panels.map((panel, index) => (
+      <div
+        class="panel"
+        role="tabpanel"
+        id={`${id}-panel-${panel.slot}`}
+        aria-labelledby={`${id}-tab-${panel.slot}`}
+        data-open={index === 0 ? "" : undefined}
+      >
+        <h3 class="name">{panel.name}</h3>
+        <Fragment set:html={panel.html} />
+      </div>
+    ))}
+  </div>
+</div>
+
+<style>
+  .tabs {
+    min-width: 0;
+  }
+
+  .list {
+    display: none;
+  }
+
+  .name {
+    padding: 1rem 1.25rem 0;
+  }
+
+  .panel + .panel {
+    border-top: 1px solid var(--rule);
+  }
+
+  @media (scripting: enabled) {
+    .list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0 1.5rem;
+      margin-bottom: 0.875rem;
+    }
+
+    .panel:not([data-open]),
+    .name {
+      display: none;
+    }
+
+    .panel + .panel {
+      border-top: 0;
+    }
+  }
+
+  button {
+    min-height: 2.75rem;
+    padding: 0.375rem 0;
+    border: 0;
+    border-bottom: 2px solid transparent;
+    background: none;
+    color: var(--ink-soft);
+    font-weight: 550;
+    text-align: start;
+    transition:
+      color 160ms,
+      border-color 160ms;
+  }
+
+  button:hover {
+    color: var(--ink);
+  }
+
+  button[aria-selected="true"] {
+    border-color: var(--water);
+    color: var(--ink);
+  }
+</style>
+
+<script>
+  import { startTabs } from "../scripts/tabs";
+  startTabs();
+</script>

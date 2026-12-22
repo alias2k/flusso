@@ -2,13 +2,20 @@ name: pages
 
 # Publish the GitHub Pages site at https://alias2k.github.io/flusso/. Its parts:
 #
-#   /            the mdBook user manual as of the newest release of the highest line
+#   /            the website (website/, as of main): index.html, a folder per
+#                translation (/it/ /pl/ /de/ /es/ /fr/) and /site-assets/
+#   /<page>      the mdBook user manual as of the newest release of the highest
+#                line, from introduction.html on
 #   /main/       the same manual as of main's tip: unreleased, banner + noindex
 #   /schemas/    the editor-assist JSON Schemas, one immutable directory per release
 #   /bench/      the benchmark history dashboards, from the `benchmarks` data branch
 #
 # Every run rebuilds the whole site, whatever fired it (GitHub Pages deploys one
-# artifact). The two manuals come from .github/scripts/build-manuals.sh: the root
+# artifact). The website is laid over the root manual by
+# .github/scripts/add-website.sh, which replaces index.html and fails on any
+# other file the two share; the manual's first chapter stays at introduction.html,
+# where mdBook writes it too. The two manuals come from
+# .github/scripts/build-manuals.sh: the root
 # from `docs/` at the newest stable `flusso-{config,cli,query}-v*` tag of the
 # highest released `major.minor` (a patch of an older line never moves it),
 # `/main/` from `docs/` at origin/main. The overlays that add the banner and
@@ -114,7 +121,7 @@ jobs:
             printf '<!doctype html><meta charset=utf-8><meta http-equiv="refresh" content="0; url=%s"><link rel=canonical href="%s"><title>flusso</title><p>Moved to <a href="%s">%s</a>.</p>\n' \
               "$2" "$2" "$2" "$2" > "site/docs/$1"
           }
-          stub index.html                    ../index.html
+          stub index.html                    ../introduction.html
           stub introduction.html             ../introduction.html
           stub getting-started.html          ../start/quickstart.html
           stub guides/schema-authoring.html  ../../author/first-schema.html
@@ -122,6 +129,23 @@ jobs:
           stub guides/configuration.html     ../../deploy/flusso-toml.html
           stub guides/querying.html          ../../query/overview.html
           stub guides/deploying.html         ../../deploy/docker.html
+
+      # From main's checkout, unlike the manual below it: the website describes
+      # the project, not one release.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: website/package-lock.json
+
+      - name: Build the website
+        working-directory: website
+        run: |
+          npm ci
+          npm run build
+
+      - name: Lay the website over the root
+        run: .github/scripts/add-website.sh site website/dist
 
       # The `benchmarks` branch is written by .github/workflows/bench.yml
       # (github-action-benchmark): `smaller/` and `bigger/` each hold a
@@ -191,7 +215,7 @@ jobs:
             echo "<h1>flusso editor-assist schemas</h1>"
             echo "<p>Pin a <code># yaml-language-server: \$schema=…</code> modeline (or a <code>.taplo.toml</code> rule) at"
             echo "<code>schemas/&lt;ref&gt;/…</code> — <code>latest</code>, a minor like <code>v0.3</code>"
-            echo "(newest patch, recommended), or an exact <code>v0.3.0</code>. The <a href=\"../\">manual</a> explains each key.</p><ul>"
+            echo "(newest patch, recommended), or an exact <code>v0.3.0</code>. The <a href=\"../introduction.html\">manual</a> explains each key.</p><ul>"
             for d in $(ls -1 site/schemas | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -rV); do
               echo "<li>${d}: <a href=\"${d}/index.schema.yml\">index</a> · <a href=\"${d}/config.schema.json\">config</a></li>"
             done

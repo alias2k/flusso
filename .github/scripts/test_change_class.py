@@ -119,6 +119,11 @@ class Placement(unittest.TestCase):
     def test_a_dashboard_frontend_change_runs_only_the_dashboard_job(self) -> None:
         self.assertEqual(ran(classify(m("apps/dashboard/frontend/src/model/health.ts"))), {"dashboard"})
 
+    def test_a_website_change_runs_only_the_website_job(self) -> None:
+        for path in ("website/src/links.ts", "website/package-lock.json", "website/public/site-assets/icon.svg"):
+            with self.subTest(path):
+                self.assertEqual(ran(classify(m(path))), {"website"})
+
     def test_files_no_crate_reads(self) -> None:
         for path in ("LICENSE", ".gitignore", "dev/load.sql", "Dockerfile", "justfile",
                      ".github/scripts/test_change_class.py", "scripts/tombstone-crates.sh"):
@@ -181,6 +186,7 @@ class PathRules(unittest.TestCase):
         ("dashboard", "eslint.config.js"): "eslint.config.js",
         ("dashboard", ".prettierrc.json"): ".prettierrc.json",
         ("dashboard", ".prettierignore"): ".prettierignore",
+        ("website", "website/**"): "website/astro.config.ts",
         ("manual", "docs/**"): "docs/src/SUMMARY.md",
         ("manual", "**.md"): "plugin/README.md",
         ("manual", "**.rs"): "libs/0-kernel/src/lib.rs",
@@ -277,6 +283,7 @@ class Jobs(unittest.TestCase):
         "bench": ("libs/2-script/src/lib.rs", "sdk/query/src/lib.rs"),
         "designer": ("apps/design/frontend/src/App.tsx", "apps/design/Cargo.toml"),
         "dashboard": ("apps/dashboard/frontend/src/App.tsx", "apps/design/frontend/src/App.tsx"),
+        "website": ("website/src/links.ts", "package.json"),
         "manual": ("docs/src/SUMMARY.md", "apps/design/frontend/src/App.tsx"),
         "scripts": (".github/scripts/test_change_class.py", "docs/src/SUMMARY.md"),
         "alerts": ("dev/prometheus/rules/flusso.rules.yml", "libs/0-kernel/src/lib.rs"),

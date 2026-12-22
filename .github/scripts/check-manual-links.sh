@@ -3,7 +3,9 @@
 # sources must resolve to a page in the freshly built book (docs/book), and a
 # `#fragment` must be an element id on that page. The `/schemas/` tree (from
 # release tags) and `/bench/` (from the `benchmarks` data branch) are assembled
-# by pages.yml, not by mdbook, so they are skipped.
+# by pages.yml, not by mdbook, so they are skipped; so are the website's own
+# paths (its translations and /site-assets/, from website/). Its index.html takes
+# the root over from the manual's, so the bare root URL resolves either way.
 #
 # The site root serves the newest release's manual and /main/ serves main's
 # (pages.yml). This checks against the book built from this checkout, so a
@@ -25,6 +27,7 @@ while IFS= read -r line; do
   path="${url#https://alias2k.github.io/flusso}"
   path="${path#/}"
   case "$path" in schemas/*|bench|bench/*) continue ;; esac
+  case "$path" in it|it/*|pl|pl/*|de|de/*|es|es/*|fr|fr/*|site-assets/*) continue ;; esac
   case "$path" in main|main/*) path="${path#main}"; path="${path#/}" ;; esac
   fragment=""
   case "$path" in *'#'*) fragment="${path#*#}"; path="${path%%#*}" ;; esac

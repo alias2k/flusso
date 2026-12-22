@@ -720,3 +720,57 @@ jobs:
       - name: Build the SPA
         if: steps.change.outputs.run != 'false'
         run: npm run build -w apps/dashboard/frontend
+
+  website:
+    name: website (types + tests + build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+
+      # Runs only when what it checks changed (change_class.py); otherwise
+      # every step below is skipped and the job is green, with why in its
+      # summary.
+      - name: Changed?
+        id: change
+        uses: ./.github/actions/change-class
+        with:
+          job: website
+
+      - name: Install Node
+        if: steps.change.outputs.run != 'false'
+        uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: website/package-lock.json
+
+      # A package of its own, outside the npm workspace at the repo root: its
+      # dependencies never move the designer's committed dist.
+      - name: Install deps
+        if: steps.change.outputs.run != 'false'
+        working-directory: website
+        run: npm ci
+
+      - name: Format check
+        if: steps.change.outputs.run != 'false'
+        working-directory: website
+        run: npm run format:check
+
+      # Also the translations' check: every language is typed as the English
+      # catalog, so a missing or extra key is a type error.
+      - name: Type-check
+        if: steps.change.outputs.run != 'false'
+        working-directory: website
+        run: npm run typecheck
+
+      - name: Test
+        if: steps.change.outputs.run != 'false'
+        working-directory: website
+        run: npm test
+
+      - name: Build the website
+        if: steps.change.outputs.run != 'false'
+        working-directory: website
+        run: npm run build

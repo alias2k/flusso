@@ -1,0 +1,407 @@
+---
+/** The opening: changes from three tables run together into documents, and the documents fan out to every sink. */
+import { rich, type Catalog } from "../i18n";
+import { manual } from "../links";
+import { course, SINKS, TABLES } from "../scripts/hero/course";
+import { path } from "../scripts/strands/strands";
+
+interface Props {
+  t: Catalog;
+}
+
+const { t } = Astro.props;
+const hero = t.hero;
+
+/** Drawn at build time: what shows before the canvas starts, and instead of it where nothing should move. */
+const stills = (["wide", "narrow"] as const).map((shape) => {
+  const { strands, document } = course(shape);
+  return {
+    shape,
+    rows: TABLES.map((table, index) => ({
+      table,
+      d: strands
+        .filter((strand) => strand.table === index)
+        .map(({ stops }) => path(stops.slice(0, document + 1)))
+        .join(""),
+    })),
+    documents: strands.map(({ stops }) => path(stops.slice(document))).join(""),
+  };
+});
+---
+
+<section id="hero" data-hero>
+  <div class="stream" data-stream>
+    <div class="drawing" role="img" aria-label={hero.stream.label}>
+      {stills.map(({ shape, rows, documents }) => (
+        <svg class:list={["still", shape]} viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-hidden="true">
+          {rows.map(({ table, d }) => (
+            <path d={d} style={`stroke: var(--stream-${table})`} />
+          ))}
+          <path d={documents} />
+        </svg>
+      ))}
+      <canvas></canvas>
+    </div>
+    <ul class="tables" aria-hidden="true">
+      {TABLES.map((table) => (
+        <li style={`color: var(--stream-${table})`}>{table}</li>
+      ))}
+    </ul>
+    <p class="documents" data-documents aria-hidden="true">
+      {hero.stream.documents}
+    </p>
+    <ul class="sinks">
+      {SINKS.map((sink) => (
+        <li>
+          <button type="button" data-sink={sink} data-hold={hero.stream.hold} data-release={hero.stream.release}>
+            <svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true">
+              <path class="hold" d="M3 1.5v9M9 1.5v9"></path>
+              <path class="release" d="M3 1.2 10.5 6 3 10.8z"></path>
+            </svg>
+            <span>{hero.stream.sinks[sink]}</span>
+            <span class="visually-hidden" data-action>
+              {hero.stream.hold}
+            </span>
+          </button>
+        </li>
+      ))}
+    </ul>
+  </div>
+
+  <div class="text">
+    <h1 set:html={rich(hero.title)} />
+    <p class="lede" set:html={rich(hero.lede)} />
+    <p class="actions">
+      <a class="button primary" href={manual("start/quickstart.html")} hreflang="en">
+        {hero.start}
+      </a>
+      <a class="button" href="#confluence">
+        {hero.how}
+      </a>
+    </p>
+  </div>
+
+  <div class="controls">
+    <p>{hero.stream.hint}</p>
+    <button type="button" class="button" data-commit>
+      {hero.stream.commit}
+    </button>
+    <button type="button" class="quiet" data-motion data-play={hero.stream.play} data-pause={hero.stream.pause}>
+      {hero.stream.pause}
+    </button>
+  </div>
+</section>
+
+<script>
+  import { mountHero } from "../scripts/hero/page";
+
+  const root = document.querySelector<HTMLElement>("[data-hero]");
+  if (root) mountHero(root);
+</script>
+
+<style>
+  section {
+    position: relative;
+    overflow: clip;
+  }
+
+  .stream {
+    position: relative;
+    height: 21rem;
+    background: var(--paper);
+  }
+
+  .drawing,
+  .still,
+  canvas {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+  }
+
+  .still path {
+    fill: none;
+    stroke: var(--water);
+    stroke-opacity: 0.38;
+    vector-effect: non-scaling-stroke;
+  }
+
+  .still,
+  canvas {
+    transition: opacity 600ms;
+  }
+
+  .still.wide,
+  canvas {
+    opacity: 0;
+  }
+
+  [data-live] canvas {
+    opacity: 1;
+  }
+
+  [data-live] .still.still {
+    opacity: 0;
+  }
+
+  ul {
+    padding: 0;
+    list-style: none;
+  }
+
+  .tables li {
+    position: absolute;
+    left: var(--gutter);
+    padding: 0.05rem 0.4rem;
+    border-radius: 4px;
+    background: var(--paper);
+    font-family: var(--font-mono);
+    font-size: var(--step-label);
+    line-height: 1.5;
+    translate: 0 -50%;
+  }
+
+  .tables li:nth-child(1) {
+    top: 19%;
+  }
+
+  .tables li:nth-child(2) {
+    top: 50%;
+  }
+
+  .tables li:nth-child(3) {
+    top: 81%;
+  }
+
+  .documents {
+    display: none;
+  }
+
+  .sinks li {
+    position: absolute;
+    right: var(--gutter);
+    translate: 0 -50%;
+  }
+
+  .sinks li:nth-child(1) {
+    top: 17%;
+  }
+
+  .sinks li:nth-child(2) {
+    top: 50%;
+  }
+
+  .sinks li:nth-child(3) {
+    top: 83%;
+  }
+
+  .sinks button {
+    display: flex;
+    align-items: center;
+    gap: 0.625rem;
+    max-width: 9.5rem;
+    min-height: 2.75rem;
+    padding: 0.375rem 0.75rem;
+    border: 1px solid var(--water);
+    border-radius: 6px;
+    background: var(--paper);
+    font-size: var(--step-label);
+    font-weight: 600;
+    line-height: 1.2;
+    text-align: left;
+    transition:
+      background-color 160ms,
+      border-color 160ms;
+  }
+
+  .sinks button:hover {
+    background: var(--water-surface);
+  }
+
+  .sinks svg {
+    flex: none;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2;
+  }
+
+  .sinks .release {
+    display: none;
+    fill: currentColor;
+    stroke: none;
+  }
+
+  .sinks [data-paused] {
+    border-color: var(--alarm);
+    background: var(--alarm-surface);
+  }
+
+  .sinks [data-paused] .hold {
+    display: none;
+  }
+
+  .sinks [data-paused] .release {
+    display: block;
+  }
+
+  .text {
+    padding: 2rem var(--gutter) 0;
+  }
+
+  .lede {
+    max-width: 36rem;
+    margin-top: 1.25rem;
+    color: var(--ink-soft);
+    font-size: var(--step-lede);
+    line-height: 1.5;
+  }
+
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    margin-top: 1.75rem;
+  }
+
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.75rem 1.25rem;
+    padding: 2rem var(--gutter) 2.5rem;
+    font-size: var(--step-small);
+    line-height: 1.45;
+  }
+
+  .controls p {
+    flex-basis: 100%;
+    max-width: 26rem;
+    color: var(--ink-soft);
+  }
+
+  .quiet {
+    min-height: 2.75rem;
+    padding: 0;
+    border: 0;
+    background: none;
+    text-decoration: underline;
+    text-decoration-color: var(--water);
+    text-underline-offset: 0.2em;
+  }
+
+  .quiet:hover {
+    color: var(--water);
+  }
+
+  /* The controls act on the moving strands, so they show up with them. */
+  section:not([data-live]) .controls,
+  section:not([data-live]) .sinks svg {
+    display: none;
+  }
+
+  section:not([data-live]) .sinks button {
+    pointer-events: none;
+  }
+
+  @media (width >= 72rem) {
+    section {
+      display: flex;
+      flex-direction: column;
+      min-height: clamp(44rem, calc(100svh - 3.75rem), 62rem);
+      padding: clamp(3.5rem, 9vh, 6.5rem) var(--gutter) 1.75rem;
+    }
+
+    .stream {
+      position: absolute;
+      inset: 0;
+      height: auto;
+    }
+
+    .still.narrow {
+      display: none;
+    }
+
+    .still.wide {
+      opacity: 1;
+    }
+
+    .text {
+      position: relative;
+      max-width: min(47rem, 50vw);
+      padding: 0;
+    }
+
+    h1 {
+      font-size: clamp(3.5rem, 1rem + 4.2vw, 6.25rem);
+    }
+
+    .tables li:nth-child(1) {
+      top: 73%;
+    }
+
+    .tables li:nth-child(2) {
+      top: 83.6%;
+    }
+
+    .tables li:nth-child(3) {
+      top: 94.2%;
+    }
+
+    .documents {
+      position: absolute;
+      display: block;
+      left: 48%;
+      top: 85.5%;
+      color: var(--water);
+      font-size: var(--step-small);
+      font-weight: 600;
+      translate: -50% 0;
+    }
+
+    .sinks li:nth-child(1) {
+      top: 19%;
+    }
+
+    .sinks li:nth-child(2) {
+      top: 45.5%;
+    }
+
+    .sinks li:nth-child(3) {
+      top: 72%;
+    }
+
+    .sinks button {
+      max-width: none;
+      font-size: var(--step-small);
+    }
+
+    .controls {
+      position: relative;
+      justify-content: flex-end;
+      margin-top: auto;
+      padding: 0;
+      pointer-events: none;
+    }
+
+    .controls > * {
+      pointer-events: auto;
+    }
+
+    .controls p {
+      flex-basis: auto;
+      max-width: 21rem;
+      text-align: right;
+    }
+  }
+
+  @media (width < 72rem) {
+    .still.narrow {
+      opacity: 1;
+    }
+
+    .still.wide {
+      display: none;
+    }
+  }
+</style>

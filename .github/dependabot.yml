@@ -78,6 +78,22 @@ updates:
         versions:
           - ">=6.1.0"
 
+  # The website: a package of its own, outside the workspace above.
+  - package-ecosystem: npm
+    directory: /website
+    schedule:
+      interval: weekly
+      day: monday
+    commit-message:
+      prefix: chore(deps)
+    groups:
+      website-compatible:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+
   - package-ecosystem: github-actions
     directory: /
     schedule:

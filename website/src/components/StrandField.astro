@@ -1,0 +1,128 @@
+---
+/**
+ * A still or moving picture of the pipeline: one bundle of strands per table comes in, they braid into one bundle of
+ * documents, and that bundle can split again. The colour turns from the table's to emerald where documents are built.
+ *
+ * Coordinates run along the flow. `down` turns the picture so it flows from the top to the bottom.
+ */
+import { path, within, type Band, type Stop } from "../scripts/strands/strands";
+
+interface Props {
+  id: string;
+  /** Length and breadth of the drawing, along and across the flow. */
+  size: readonly [number, number];
+  /** Three series of bands, one for each table's own bundle. */
+  tables: readonly (readonly Band[])[];
+  /** The bands every strand passes once they have joined. */
+  joined: readonly Band[];
+  /** One series of bands for each bundle the joined one splits into. */
+  sinks?: readonly (readonly Band[])[];
+  /** Strands per table. */
+  strands: number;
+  /** Seconds a packet takes from end to end, before each one's own variation. */
+  seconds: number;
+  /** Where along the flow the colour starts and ends its turn to emerald. */
+  turn: readonly [number, number];
+  down?: boolean;
+  class?: string;
+}
+
+const { id, size, tables, joined, sinks = [], strands, seconds, turn, down = false, class: className } = Astro.props;
+const COLOURS = ["users", "orders", "addresses"];
+const [length, breadth] = size;
+const total = tables.length * strands;
+
+function course(table: number, strand: number): Stop[] {
+  const place = strand * tables.length + table;
+  const own = (tables[table] ?? []).map((band) => within(band, strand, strands));
+  const together = joined.map((band) => within(band, place, total));
+  if (sinks.length === 0) return [...own, ...together];
+  const perSink = Math.ceil(total / sinks.length);
+  const sink = sinks[Math.floor(place / perSink)] ?? [];
+  return [...own, ...together, ...sink.map((band) => within(band, place % perSink, perSink))];
+}
+
+const lines = tables.flatMap((_, table) =>
+  Array.from({ length: strands }, (_, strand) => ({
+    d: path(course(table, strand)),
+    stroke: `url(#${id}-${COLOURS[table]})`,
+    place: strand * tables.length + table,
+  })),
+);
+
+/** Spreads packets over the strands without a visible order, and the same way in every build. */
+const packets = lines
+  .filter(({ place }) => place % 2 === 0)
+  .map(({ d, stroke, place }) => ({
+    d,
+    stroke,
+    style: `--at: ${-((place * 37) % 100)}; --lap: ${(seconds * (0.8 + ((place * 7) % 10) / 16)).toFixed(2)}s`,
+  }));
+---
+
+<svg
+  class:list={["strands", className]}
+  viewBox={down ? `0 0 ${breadth} ${length}` : `0 0 ${length} ${breadth}`}
+  preserveAspectRatio="xMidYMid slice"
+  aria-hidden="true"
+  data-strands
+>
+  <defs>
+    {COLOURS.map((name) => (
+      <linearGradient id={`${id}-${name}`} gradientUnits="userSpaceOnUse" x1={turn[0]} x2={turn[1]} y1="0" y2="0">
+        <stop offset="0" style={`stop-color: var(--stream-${name})`} />
+        <stop offset="1" style="stop-color: var(--water-bright)" />
+      </linearGradient>
+    ))}
+  </defs>
+  <g transform={down ? "matrix(0 1 1 0 0 0)" : undefined}>
+    {lines.map(({ d, stroke }) => (
+      <path class="strand" d={d} stroke={stroke} />
+    ))}
+    {packets.map(({ d, stroke, style }) => (
+      <path class="packet" d={d} stroke={stroke} style={style} pathLength="100" />
+    ))}
+  </g>
+</svg>
+
+<script>
+  import { whileVisible } from "../scripts/motion";
+
+  for (const field of document.querySelectorAll("[data-strands]")) {
+    whileVisible(
+      field,
+      () => field.toggleAttribute("data-moving", true),
+      () => field.toggleAttribute("data-moving", false),
+    );
+  }
+</script>
+
+<style>
+  .strands {
+    fill: none;
+    stroke-linecap: round;
+    max-width: none;
+  }
+
+  .strand {
+    stroke-width: calc(1.2px * var(--weight, 1));
+    stroke-opacity: 0.38;
+  }
+
+  .packet {
+    stroke-width: calc(2.6px * var(--weight, 1));
+    stroke-dasharray: 2 98;
+    stroke-dashoffset: var(--at);
+    animation: run var(--lap) linear infinite paused;
+  }
+
+  .strands[data-moving] .packet {
+    animation-play-state: running;
+  }
+
+  @keyframes run {
+    to {
+      stroke-dashoffset: calc(var(--at) - 100);
+    }
+  }
+</style>

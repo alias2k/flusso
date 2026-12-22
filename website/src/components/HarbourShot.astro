@@ -1,0 +1,111 @@
+---
+/**
+ * A product screenshot in the day and night versions, each with a crop that stays readable on a phone.
+ *
+ * Both versions are in the page and CSS shows one. The hidden one is lazy and `display: none`, so it is never fetched.
+ */
+import type { ImageMetadata } from "astro";
+import { getImage } from "astro:assets";
+
+interface Version {
+  wide: ImageMetadata;
+  narrow: ImageMetadata;
+}
+
+interface Props {
+  light: Version;
+  dark: Version;
+  alt: string;
+  widths: number[];
+  sizes: string;
+}
+
+const { light, dark, alt, widths, sizes } = Astro.props;
+
+const PHONE = "(width < 40rem)";
+const NARROW_WIDTHS = [400, 700];
+const QUALITY = { avif: 64, webp: 80 } as const;
+
+type Format = keyof typeof QUALITY;
+
+async function source(src: ImageMetadata, format: Format, at: number[]) {
+  const image = await getImage({ src, format, quality: QUALITY[format], widths: at });
+  return image.srcSet.attribute;
+}
+
+async function render(theme: "light" | "dark", { wide, narrow }: Version) {
+  const fallback = await getImage({ src: wide, format: "webp", quality: QUALITY.webp, width: widths[0] ?? wide.width });
+  return {
+    theme,
+    wide,
+    narrow,
+    fallback: fallback.src,
+    narrowAvif: await source(narrow, "avif", NARROW_WIDTHS),
+    narrowWebp: await source(narrow, "webp", NARROW_WIDTHS),
+    wideAvif: await source(wide, "avif", widths),
+    wideWebp: await source(wide, "webp", widths),
+  };
+}
+
+const versions = [await render("light", light), await render("dark", dark)];
+---
+
+{versions.map((version) => (
+  <picture class:list={["shot", version.theme]}>
+    <source
+      media={PHONE}
+      type="image/avif"
+      srcset={version.narrowAvif}
+      sizes="100vw"
+      width={version.narrow.width}
+      height={version.narrow.height}
+    />
+    <source
+      media={PHONE}
+      type="image/webp"
+      srcset={version.narrowWebp}
+      sizes="100vw"
+      width={version.narrow.width}
+      height={version.narrow.height}
+    />
+    <source type="image/avif" srcset={version.wideAvif} sizes={sizes} />
+    <source type="image/webp" srcset={version.wideWebp} sizes={sizes} />
+    <img
+      src={version.fallback}
+      alt={alt}
+      width={version.wide.width}
+      height={version.wide.height}
+      loading="lazy"
+      decoding="async"
+    />
+  </picture>
+))}
+
+<style>
+  .shot img {
+    width: 100%;
+    height: auto;
+  }
+
+  .dark {
+    display: none;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :global(:root:not([data-theme="light"])) .light {
+      display: none;
+    }
+
+    :global(:root:not([data-theme="light"])) .dark {
+      display: block;
+    }
+  }
+
+  :global(:root[data-theme="dark"]) .light {
+    display: none;
+  }
+
+  :global(:root[data-theme="dark"]) .dark {
+    display: block;
+  }
+</style>

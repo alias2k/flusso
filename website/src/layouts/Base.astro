@@ -1,0 +1,88 @@
+---
+import "../styles/tokens.css";
+import "../styles/base.css";
+import { Font, fontData } from "astro:assets";
+import Header from "../components/Header.astro";
+import Footer from "../components/Footer.astro";
+import { DEFAULT_LOCALE, LOCALES, catalog, localePath, type Locale } from "../i18n";
+
+interface Props {
+  locale: Locale;
+}
+
+const { locale } = Astro.props;
+const t = catalog(locale);
+const absolute = (path: string): string => new URL(path, Astro.site).href;
+// The first file of each face is its Latin half, which every language on the site needs at once.
+const openingFonts = [fontData["--font-display"][0], fontData["--font-sans"][0]].flatMap(
+  (face) => face?.src[0]?.url ?? [],
+);
+const base = import.meta.env.BASE_URL.replace(/\/?$/, "/");
+---
+
+<!doctype html>
+<html lang={locale}>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>{t.common.meta.title}</title>
+    <meta name="description" content={t.common.meta.description} />
+    <link rel="canonical" href={absolute(localePath(locale))} />
+    {LOCALES.map((other) => (
+      <link rel="alternate" hreflang={other} href={absolute(localePath(other))} />
+    ))}
+    <link rel="alternate" hreflang="x-default" href={absolute(localePath(DEFAULT_LOCALE))} />
+    <link rel="icon" href={`${base}site-assets/icon.svg`} type="image/svg+xml" />
+    <meta name="theme-color" content="#f5f8f6" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#080d0f" media="(prefers-color-scheme: dark)" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="flusso" />
+    <meta property="og:title" content={t.common.meta.title} />
+    <meta property="og:description" content={t.common.meta.description} />
+    <meta property="og:url" content={absolute(localePath(locale))} />
+    <meta property="og:image" content={absolute(`${base}site-assets/share.png`)} />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:locale" content={locale} />
+    <meta name="twitter:card" content="summary_large_image" />
+    {openingFonts.map((href) => (
+      <link rel="preload" href={href} as="font" type="font/woff2" crossorigin />
+    ))}
+    <Font cssVariable="--font-display" />
+    <Font cssVariable="--font-sans" />
+    <Font cssVariable="--font-mono" />
+    <script is:inline>
+      // Runs before the first paint, so a chosen theme never flashes the other one.
+      try {
+        const theme = localStorage.getItem("flusso-site-theme");
+        if (theme === "light" || theme === "dark") document.documentElement.dataset.theme = theme;
+      } catch {}
+    </script>
+  </head>
+  <body>
+    <a class="skip" href="#main">
+      {t.common.skip}
+    </a>
+    <Header locale={locale} t={t} />
+    <main id="main">
+      <slot />
+    </main>
+    <Footer locale={locale} t={t} />
+  </body>
+</html>
+
+<style>
+  .skip {
+    position: fixed;
+    inset: 0.5rem auto auto 0.5rem;
+    z-index: 20;
+    padding: 0.5rem 1rem;
+    background: var(--water);
+    color: var(--on-water);
+    transform: translateY(-200%);
+  }
+
+  .skip:focus {
+    transform: none;
+  }
+</style>

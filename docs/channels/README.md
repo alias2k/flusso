@@ -4,7 +4,7 @@ The site publishes the manual twice (`.github/workflows/pages.yml`, issue #209):
 
 | Path | Built from | Overlay |
 | --- | --- | --- |
-| `/flusso/` | `docs/` at the newest release tag of the highest released line | `release/` |
+| `/flusso/` (first chapter: `introduction.html`) | `docs/` at the newest release tag of the highest released line | `release/` |
 | `/flusso/main/` | `docs/` at `main`'s tip | `main/` |
 
 Each directory here is an mdBook theme override holding only `head.hbs`.
@@ -14,7 +14,8 @@ defaults. The overlay comes from `main`, never from the tag, so an old release
 needs no change to get it.
 
 - `main/head.hbs`: `noindex`, plus a banner on every page saying the page
-  documents unreleased `main`, linking to the released manual.
+  documents unreleased `main`, linking to the released manual at
+  `introduction.html`, since the root `index.html` is the website's.
 - `release/head.hbs`: a small link to `/main/`.
 
 `docs/book.toml` must not set its own `theme`, and `docs/theme/` must not

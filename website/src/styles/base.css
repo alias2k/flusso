@@ -1,0 +1,217 @@
+@layer base {
+  *,
+  *::before,
+  *::after {
+    box-sizing: border-box;
+    margin: 0;
+  }
+
+  html {
+    scroll-behavior: smooth;
+    scroll-padding-top: 5rem;
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+  }
+
+  body {
+    background: var(--paper);
+    color: var(--ink);
+    font-family: var(--font-sans);
+    font-size: var(--step-body);
+    line-height: 1.6;
+    overflow-x: clip;
+  }
+
+  h1,
+  h2 {
+    font-family: var(--font-display);
+    font-weight: 500;
+    line-height: 1.02;
+    letter-spacing: -0.035em;
+    text-wrap: balance;
+  }
+
+  h1 {
+    font-size: var(--step-hero);
+  }
+
+  h2 {
+    font-size: var(--step-title);
+  }
+
+  em {
+    font-style: normal;
+    font-weight: 600;
+  }
+
+  h1 em,
+  h2 em {
+    font-weight: inherit;
+    color: var(--water);
+  }
+
+  h3 {
+    font-size: 1.1875rem;
+    font-weight: 650;
+    line-height: 1.3;
+  }
+
+  p {
+    text-wrap: pretty;
+  }
+
+  a {
+    color: inherit;
+    text-decoration-color: var(--water);
+    text-decoration-thickness: 0.09em;
+    text-underline-offset: 0.2em;
+  }
+
+  a:hover {
+    color: var(--water);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--water);
+    outline-offset: 3px;
+  }
+
+  code,
+  pre {
+    font-family: var(--font-mono);
+    font-size: 0.9em;
+    font-variant-ligatures: none;
+  }
+
+  button {
+    font: inherit;
+    color: inherit;
+    cursor: pointer;
+  }
+
+  img,
+  svg,
+  canvas {
+    display: block;
+    max-width: 100%;
+  }
+
+  ::selection {
+    background: var(--water);
+    color: var(--on-water);
+  }
+}
+
+@layer components {
+  .wrap {
+    width: min(100% - 2 * var(--gutter), var(--page));
+    margin-inline: auto;
+  }
+
+  .section {
+    padding-block: var(--section);
+  }
+
+  /* A section's opening: the claim beside the paragraph that explains it. */
+  .opening {
+    display: grid;
+    gap: 1.25rem clamp(2rem, 6vw, 6rem);
+    margin-bottom: clamp(2.5rem, 5vw, 4.5rem);
+  }
+
+  .opening p {
+    font-size: var(--step-lede);
+    line-height: 1.55;
+    color: var(--ink-soft);
+    max-width: 38rem;
+  }
+
+  @media (width >= 60rem) {
+    .opening {
+      grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
+      align-items: end;
+    }
+  }
+
+  .button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.5rem;
+    min-height: 2.875rem;
+    padding: 0.5rem 1.25rem;
+    border: 1px solid var(--rule-strong);
+    border-radius: 6px;
+    background: var(--paper);
+    color: var(--ink);
+    font-size: 1rem;
+    font-weight: 550;
+    line-height: 1.25;
+    text-decoration: none;
+    transition:
+      background-color 160ms,
+      border-color 160ms,
+      color 160ms;
+  }
+
+  .button:hover {
+    border-color: var(--water);
+    color: var(--water);
+  }
+
+  .button.primary {
+    background: var(--water);
+    border-color: var(--water);
+    color: var(--on-water);
+  }
+
+  .button.primary:hover {
+    background: var(--ink);
+    border-color: var(--ink);
+    color: var(--paper);
+  }
+
+  /* A panel that holds code or a demo. */
+  .sheet {
+    border: 1px solid var(--rule);
+    border-radius: 6px;
+    background: var(--paper-raised);
+  }
+
+  .label {
+    font-size: var(--step-label);
+    font-weight: 600;
+    line-height: 1.35;
+    color: var(--ink-soft);
+  }
+
+  .visually-hidden {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  .astro-code {
+    margin: 0;
+    line-height: 1.65;
+    overflow-x: auto;
+    tab-size: 2;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

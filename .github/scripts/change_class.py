@@ -47,8 +47,8 @@ resolved through `[workspace.dependencies]`).
 crates, which `test-parts.py` scopes the parts to) runs on any affected crate or selected test;
 `other-platforms` on `flusso-cli` or `flusso-design`; `fuzz` on `flusso-source-postgres` (its `fuzz/` tree is in that
 crate's directory), both through non-dev dependencies only; `bench` on a crate with an in-process bench or a bench script; `scenarios` on
-`flusso-cli` or `flusso-bench`, or a script of that job; `designer`, `dashboard`, `manual`, `scripts`
-and `alerts` on their path rules (`PATH_JOBS`) or a script of their job. `lock_check` (`cargo metadata
+`flusso-cli` or `flusso-bench`, or a script of that job; `designer`, `dashboard`, `website`, `manual`,
+`scripts` and `alerts` on their path rules (`PATH_JOBS`) or a script of their job. `lock_check` (`cargo metadata
 --locked`) is set whenever a `Cargo.toml` or `Cargo.lock` changed. The `Release` workflow's
 `plan` job keeps its own `paths:` filter (gating dist's generated job by step would leave the
 outputs its downstream conditions read empty).
@@ -223,6 +223,9 @@ NOTHING_RUST = (
     # The dashboard's page: its crate serves the built `dist` from disk and reads no source; the
     # dashboard job's (PATH_JOBS).
     "apps/dashboard/frontend/**",
+    # The website: an npm package of its own, outside the root workspace, published by pages.yml; the
+    # website job's (PATH_JOBS).
+    "website/**",
 )
 
 # Jobs a path starts on its own, beyond the crates it affects.
@@ -250,6 +253,8 @@ PATH_JOBS = {
         ".prettierrc.json",
         ".prettierignore",
     ),
+    # The website builds from its own directory alone, lockfile included.
+    "website": ("website/**",),
     # What the manual job's link check greps for deep links into the manual.
     "manual": ("docs/**", "**.md", "**.rs", "**.toml", "**.yml", "**.yaml"),
     "scripts": (
@@ -285,6 +290,7 @@ WORKFLOW_JOBS = {
     ("ci.yml", "other-platforms"): "other-platforms",
     ("ci.yml", "designer-frontend"): "designer",
     ("ci.yml", "dashboard-frontend"): "dashboard",
+    ("ci.yml", "website"): "website",
     ("ci.yml", "docs"): "manual",
     ("ci.yml", "scripts"): "scripts",
     ("ci.yml", "alerts"): "alerts",
@@ -313,6 +319,7 @@ SKIPPED = {
     "fuzz": "the 60 s pgoutput fuzz run",
     "designer": "npm ci, format, lint, i18n, frontend tests, the SPA build and its drift check",
     "dashboard": "npm ci, the dashboard frontend's format, lint, i18n, tests, type check and build",
+    "website": "npm ci, the website's format, type check (its translations' keys included) and build",
     "bench": "the in-process A/B against the base",
     "other-platforms": "the `flusso` and `flusso-design` check on this platform",
     "manual": "the book build, its link check and the repo's deep links into it",

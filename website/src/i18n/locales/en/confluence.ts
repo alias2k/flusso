@@ -1,0 +1,31 @@
+export default {
+  title: "Change one row. Only its documents *move*.",
+  body: "A document isn't a row. Here it's a customer with their orders, their address and the totals over them. When a row changes, flusso finds the documents that read it and builds each one again, once. That one build goes to every sink.",
+  try: "Commit a change",
+  tables: { label: "Postgres tables", unread: "No document reads the `note` column." },
+  documents: { label: "Documents, built when a row changes" },
+  sinks: {
+    label: "Sinks, all sent the same build",
+    primary: { name: "OpenSearch", note: "main cluster" },
+    backup: { name: "OpenSearch", note: "second cluster" },
+    stdout: { name: "stdout", note: "JSON lines" },
+  },
+  actions: {
+    pay: "Raise the total of order 11",
+    insert: "Add an order for Grace",
+    move: "Move order 12 from Grace to Ada",
+    moveBack: "Move order 12 back to Grace",
+    remove: "Delete order 10",
+    rename: "Rename Ada",
+    relocate: "Move Grace to another city",
+    unread: "Change a column no document reads",
+  },
+  outcome: {
+    idle: "Pick a change to see which documents it reaches, and where they go.",
+    one: "1 document built once and sent to 3 sinks: {documents}.",
+    moved: "2 documents built once each and sent to 3 sinks: the one the order left and the one it joined.",
+    none: "Nothing built and nothing sent. No document reads that column.",
+    reset: "Every table is back to where it started.",
+  },
+  reset: "Start over",
+};

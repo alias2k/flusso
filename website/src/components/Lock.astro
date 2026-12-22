@@ -1,0 +1,361 @@
+---
+import { rich, type Catalog } from "../i18n";
+import { manual } from "../links";
+import { formatPosition, startedSimulation, TABLES } from "../scripts/lock/simulation";
+import type { Words } from "../scripts/lock";
+
+interface Props {
+  t: Catalog;
+}
+
+const { t } = Astro.props;
+const { lock } = t;
+
+const readings = startedSimulation().readings();
+const number = new Intl.NumberFormat(Astro.currentLocale);
+const sinks = [lock.sinks.primary, lock.sinks.backup, lock.sinks.stdout];
+const words: Words = {
+  sinks: sinks.map(({ name }) => name),
+  stop: lock.stop,
+  start: lock.start,
+  stopNamed: lock.stopNamed,
+  startNamed: lock.startNamed,
+  state: lock.state,
+};
+const wordsJson = JSON.stringify(words).replaceAll("<", "\\u003c");
+
+const points = [
+  {
+    title: lock.points.fenceTitle,
+    text: lock.points.fence,
+    link: lock.points.fenceLink,
+    href: manual("operate/read-your-writes.html"),
+  },
+  {
+    title: lock.points.seedTitle,
+    text: lock.points.seed,
+    link: lock.points.seedLink,
+    href: manual("start/how-it-works.html#seeding-and-continuity"),
+  },
+  {
+    title: lock.points.reindexTitle,
+    text: lock.points.reindex,
+    link: lock.points.reindexLink,
+    href: manual("operate/reindex.html"),
+  },
+];
+---
+
+<section class="section wrap" id="lock">
+  <div class="opening">
+    <h2 set:html={rich(lock.title)} />
+    <p set:html={rich(lock.body)} />
+  </div>
+
+  <div class="sheet" id="lock-demo">
+    <div class="lanes">
+      <canvas role="img" aria-label={lock.drawing}></canvas>
+
+      <div class="tables" aria-hidden="true">
+        {TABLES.map((table) => (
+          <code data-lock="table" style={`color:var(--stream-${table})`}>
+            {table}
+          </code>
+        ))}
+      </div>
+      <p class="build">
+        <span class="label">{lock.build}</span>
+        <span class="node" data-lock="build"></span>
+      </p>
+
+      {sinks.map(({ name, note }, index) => (
+        <div class="lane" data-lock="sink" data-mode="flowing">
+          <div class="track" data-lock="track" />
+          <div class="sink">
+            <h3>{name}</h3>
+            <p>{note}</p>
+            <dl>
+              <div>
+                <dt>{lock.landed}</dt>
+                <dd data-lock="landed">{number.format(readings.sinks[index]?.landed ?? 0)}</dd>
+              </div>
+              <div class="waiting">
+                <dt>{lock.waiting}</dt>
+                <dd data-lock="waiting">{number.format(readings.sinks[index]?.waiting ?? 0)}</dd>
+              </div>
+            </dl>
+            <button class="button" type="button" data-lock="button" aria-label={lock.stopNamed.replace("{sink}", name)}>
+              {lock.stop}
+            </button>
+          </div>
+        </div>
+      ))}
+    </div>
+
+    <div class="slot">
+      <dl>
+        <div>
+          <dt>{lock.read}</dt>
+          <dd data-lock="read">{formatPosition(readings.read)}</dd>
+        </div>
+        <div>
+          <dt>{lock.confirmed}</dt>
+          <dd data-lock="confirmed">{formatPosition(readings.confirmed)}</dd>
+        </div>
+      </dl>
+      <p data-lock="state" aria-live="polite">
+        {lock.state.flowing}
+      </p>
+    </div>
+    <script type="application/json" data-lock="words" is:inline set:html={wordsJson} />
+  </div>
+
+  <div class="points">
+    {points.map(({ title, text, link, href }) => (
+      <div>
+        <h3>{title}</h3>
+        <p set:html={rich(text)} />
+        <a href={href}>{link}</a>
+      </div>
+    ))}
+  </div>
+</section>
+
+<script>
+  import { startLock } from "../scripts/lock";
+
+  const demo = document.getElementById("lock-demo");
+  if (demo) startLock(demo);
+</script>
+
+<style>
+  .lanes {
+    --fan: 6rem;
+    --build: 3.25rem;
+    position: relative;
+    padding-left: var(--fan);
+  }
+
+  canvas {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+  }
+
+  .tables {
+    position: absolute;
+    top: 50%;
+    left: 0;
+    display: grid;
+    gap: 1.75rem;
+    width: 0;
+    overflow: hidden;
+    translate: 0 -50%;
+    font-size: var(--step-small);
+    line-height: 1.5;
+  }
+
+  .tables code {
+    min-width: 0;
+    overflow: hidden;
+  }
+
+  .build {
+    position: absolute;
+    top: 50%;
+    left: var(--build);
+  }
+
+  .build .label {
+    position: absolute;
+    right: 0.5rem;
+    bottom: 3.75rem;
+    width: 2.5rem;
+    text-align: right;
+    line-height: 1.2;
+    hyphens: auto;
+    color: var(--ink);
+  }
+
+  .node {
+    position: absolute;
+    width: 3px;
+    height: 1.75rem;
+    border-radius: 2px;
+    background: var(--water);
+    translate: -50% -50%;
+  }
+
+  .lane {
+    display: flex;
+    flex-direction: column-reverse;
+  }
+
+  .track {
+    height: 4.5rem;
+    margin-right: 1.25rem;
+  }
+
+  .sink {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.125rem 1rem;
+    padding: 1.25rem 1.25rem 0 0;
+  }
+
+  .lane + .lane .sink {
+    border-top: 1px solid var(--rule);
+  }
+
+  .sink p {
+    font-size: var(--step-small);
+    line-height: 1.4;
+    color: var(--ink-soft);
+  }
+
+  dl {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem 1.75rem;
+  }
+
+  .sink dl {
+    margin-block: 0.625rem;
+  }
+
+  dt {
+    font-size: var(--step-label);
+    line-height: 1.35;
+    color: var(--ink-soft);
+  }
+
+  dd {
+    margin: 0;
+    font-size: 1.1875rem;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    line-height: 1.3;
+  }
+
+  .sink dl > div {
+    min-width: 4rem;
+  }
+
+  .sink .button {
+    justify-self: start;
+    min-width: 7.5rem;
+  }
+
+  [data-mode="stopped"] .waiting dd {
+    color: var(--alarm);
+  }
+
+  [data-mode="stopped"] .button {
+    background: var(--water);
+    border-color: var(--water);
+    color: var(--on-water);
+  }
+
+  .slot {
+    display: grid;
+    gap: 1rem 3rem;
+    padding: 1.25rem;
+    border-top: 1px solid var(--rule);
+  }
+
+  .slot dl {
+    gap: 0.75rem 2.5rem;
+  }
+
+  .slot dd {
+    min-width: 8.5rem;
+    font-family: var(--font-mono);
+    font-size: 1.125rem;
+    font-weight: 500;
+  }
+
+  .slot p {
+    min-height: 3.2em;
+    color: var(--ink-soft);
+  }
+
+  .points {
+    display: grid;
+    gap: 2rem clamp(2rem, 5vw, 4rem);
+    margin-top: clamp(2.5rem, 5vw, 4rem);
+  }
+
+  .points p {
+    margin-block: 0.5rem 0.75rem;
+    color: var(--ink-soft);
+  }
+
+  @media (width >= 48rem) {
+    .points {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+
+    .slot {
+      grid-template-columns: auto minmax(0, 1fr);
+      align-items: center;
+      padding: 1.25rem 1.75rem;
+    }
+
+    .slot p {
+      min-height: 0;
+      text-align: right;
+    }
+  }
+
+  @media (width >= 60rem) {
+    .lanes {
+      --fan: 27rem;
+      --build: 16rem;
+    }
+
+    .tables {
+      left: 1.75rem;
+      gap: 2.75rem;
+      width: 6rem;
+    }
+
+    .build .label {
+      right: auto;
+      left: 0;
+      width: 9rem;
+      text-align: center;
+      translate: -50% 0;
+    }
+
+    .lane {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 23rem;
+    }
+
+    .track {
+      height: auto;
+      margin-right: 1.75rem;
+    }
+
+    .sink {
+      grid-template-columns: minmax(0, 1fr) auto;
+      padding: 1.5rem 1.75rem 1.5rem 0;
+    }
+
+    .sink h3,
+    .sink p {
+      grid-column: 1 / -1;
+    }
+
+    .sink dl {
+      margin-block: 0.75rem 0;
+    }
+
+    .sink .button {
+      align-self: end;
+      min-width: 8.5rem;
+    }
+  }
+</style>

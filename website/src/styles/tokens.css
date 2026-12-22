@@ -1,0 +1,141 @@
+/* One bright green for finished documents, a signal colour per table that feeds them, and quiet ground for both.
+   Day is the default. Night follows the system, and `html[data-theme]` overrides both. */
+:root {
+  color-scheme: light;
+  --paper: #f5f8f6;
+  --paper-raised: #ffffff;
+  --paper-sunk: #e9efeb;
+  --ink: #15211d;
+  --ink-soft: #4a5a53;
+  --rule: #d3ddd7;
+  --rule-strong: #7f8f87;
+
+  --water: #047857;
+  --water-bright: #10b981;
+  --water-surface: #d1efe2;
+  --on-water: #ffffff;
+
+  --stream-users: #2563d4;
+  --stream-orders: #d9572b;
+  --stream-addresses: #8b4fd1;
+
+  --alarm: #b0321f;
+  --alarm-surface: #f8dfd8;
+
+  --band-sage: #b4c8a0;
+  --band-salmon: #eaa893;
+  --band-ochre: #e7c56f;
+  --band-mist: #a2c7d2;
+  --band-lilac: #c5b4d3;
+  --band-clay: #d28a6c;
+  --band-moss: #94aa70;
+
+  --code-key: #04664a;
+  --code-string: #9a4a12;
+  --code-number: #7a3f9d;
+  --code-comment: #64746c;
+  --code-type: #1b6078;
+
+  --step-hero: clamp(2.75rem, 1.4rem + 5vw, 5.75rem);
+  --step-title: clamp(2.125rem, 1.4rem + 2.7vw, 3.75rem);
+  --step-lede: clamp(1.125rem, 1.05rem + 0.35vw, 1.3125rem);
+  --step-body: 1.0625rem;
+  --step-small: 0.9375rem;
+  --step-label: 0.8125rem;
+
+  --gutter: clamp(1.25rem, 4vw, 4rem);
+  --page: 78rem;
+  --section: clamp(4rem, 8vw, 7.5rem);
+  --ease-water: cubic-bezier(0.22, 0.8, 0.24, 1);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --paper: #080d0f;
+    --paper-raised: #12191d;
+    --paper-sunk: #060a0c;
+    --ink: #e6ece7;
+    --ink-soft: #9caaa4;
+    --rule: #28343a;
+    --rule-strong: #5b6c70;
+
+    --water: #34d399;
+    --water-bright: #34d399;
+    --water-surface: #0d3a2c;
+    --on-water: #04130d;
+
+    --stream-users: #7fb0ff;
+    --stream-orders: #ff9a70;
+    --stream-addresses: #c79bff;
+
+    --alarm: #ff8f78;
+    --alarm-surface: #40190f;
+
+    --band-sage: #36573f;
+    --band-salmon: #7b4238;
+    --band-ochre: #7f6526;
+    --band-mist: #2a5b6b;
+    --band-lilac: #55426d;
+    --band-clay: #8c5836;
+    --band-moss: #566a31;
+
+    --code-key: #6ee7b7;
+    --code-string: #f2b880;
+    --code-number: #d3b1ec;
+    --code-comment: #8b9a94;
+    --code-type: #8fcfe4;
+  }
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --paper: #080d0f;
+  --paper-raised: #12191d;
+  --paper-sunk: #060a0c;
+  --ink: #e6ece7;
+  --ink-soft: #9caaa4;
+  --rule: #28343a;
+  --rule-strong: #5b6c70;
+
+  --water: #34d399;
+  --water-bright: #34d399;
+  --water-surface: #0d3a2c;
+  --on-water: #04130d;
+
+  --stream-users: #7fb0ff;
+  --stream-orders: #ff9a70;
+  --stream-addresses: #c79bff;
+
+  --alarm: #ff8f78;
+  --alarm-surface: #40190f;
+
+  --band-sage: #36573f;
+  --band-salmon: #7b4238;
+  --band-ochre: #7f6526;
+  --band-mist: #2a5b6b;
+  --band-lilac: #55426d;
+  --band-clay: #8c5836;
+  --band-moss: #566a31;
+
+  --code-key: #6ee7b7;
+  --code-string: #f2b880;
+  --code-number: #d3b1ec;
+  --code-comment: #8b9a94;
+  --code-type: #8fcfe4;
+}
+
+/* Shiki's `css-variables` theme, on the site's own colours. */
+:root {
+  --astro-code-foreground: var(--ink);
+  --astro-code-background: transparent;
+  --astro-code-token-constant: var(--code-number);
+  --astro-code-token-string: var(--code-string);
+  --astro-code-token-string-expression: var(--code-string);
+  --astro-code-token-comment: var(--code-comment);
+  --astro-code-token-keyword: var(--code-key);
+  --astro-code-token-parameter: var(--ink);
+  --astro-code-token-function: var(--code-type);
+  --astro-code-token-punctuation: var(--ink-soft);
+  --astro-code-token-link: var(--water);
+}

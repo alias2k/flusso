@@ -136,6 +136,14 @@ dashboard:
     npm run build -w apps/dashboard/frontend
     cargo run -p flusso-dashboard -- --config apps/dashboard/dashboard.example.toml
 
+# Hot-reload dev for the website (website/): http://localhost:4321/flusso/.
+site:
+    cd website && npm install && npm run dev
+
+# Build the website into website/dist (never committed), as the Pages workflow does.
+site-build:
+    cd website && npm ci && npm run build
+
 # Measure the designer's backend test coverage (unit + integration + property).
 # Needs cargo-llvm-cov: `cargo install cargo-llvm-cov` + `rustup component add llvm-tools-preview`.
 coverage:

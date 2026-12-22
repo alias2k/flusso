@@ -1,0 +1,78 @@
+---
+import { DEFAULT_LOCALE, rich, type Catalog, type Locale } from "../i18n";
+import { CRATE, GITHUB, manual } from "../links";
+
+interface Props {
+  t: Catalog;
+  locale: Locale;
+}
+
+const { t, locale } = Astro.props;
+const footer = t.common.footer;
+---
+
+<footer>
+  <div class="wrap">
+    <p class="line" set:html={rich(footer.line)} />
+    <ul>
+      <li>
+        <a href={manual("introduction.html")} hreflang="en">
+          {footer.manual}
+        </a>
+      </li>
+      <li>
+        <a href={manual("main/introduction.html")} hreflang="en" set:html={rich(footer.main)} />
+      </li>
+      <li>
+        <a href={GITHUB}>{footer.source}</a>
+      </li>
+      <li>
+        <a href={CRATE}>{footer.crates}</a>
+      </li>
+      <li>
+        <a href={manual("bench/")} hreflang="en">
+          {footer.benchmarks}
+        </a>
+      </li>
+      {locale !== DEFAULT_LOCALE && (
+        <li>
+          <a href={`${GITHUB}/tree/main/website/src/i18n/locales/${locale}`}>{footer.translate}</a>
+        </li>
+      )}
+    </ul>
+    <p class="label">
+      <a href={`${GITHUB}/blob/main/LICENSE`}>{footer.licence}</a>
+    </p>
+  </div>
+</footer>
+
+<style>
+  footer {
+    border-top: 1px solid var(--rule);
+    padding-block: 3rem max(3rem, env(safe-area-inset-bottom));
+  }
+
+  .wrap {
+    display: grid;
+    gap: 2rem;
+  }
+
+  .line {
+    font-family: var(--font-display);
+    font-size: 1.625rem;
+    line-height: 1.2;
+  }
+
+  ul {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem 2rem;
+    padding: 0;
+    list-style: none;
+  }
+
+  li a {
+    display: inline-block;
+    padding-block: 0.5rem;
+  }
+</style>
