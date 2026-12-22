@@ -161,16 +161,36 @@ const PER_KEY_FLOOR: usize = 8;
 /// partitions and at 128 over 512.
 const PER_KEY_PARTITIONS_PER_ID: usize = 4;
 
+/// How many pages the average leaf partition must exceed for a batch of one
+/// key column to be looked up per key ([`Pairing::PerKey`]). A probe of a
+/// smaller partition is planned as a sequential scan of it, so every id
+/// filters the whole partition where the join reads it once. With default
+/// cost settings Postgres 14, 16 and 18 alike take the index from about 450
+/// rows in 3 pages (narrow rows) to 8 pages (rows of a quarter page, where a
+/// scan filters under forty rows), so past 8 pages a narrow-row leaf is three
+/// times the size where the choice flips. A root never analysed or vacuumed
+/// has no pages on record and stays joined.
+const PER_KEY_LEAF_PAGES: u64 = 8;
+
+/// A partitioned root's leaf partitions, as the catalog had them when the
+/// root was first read: partitions added and rows written since only shift
+/// where [`RootLayout::per_key_from`] cuts, never which rows a batch finds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Leaves {
+    /// How many there are, through every level of sub-partitioning.
+    pub(super) count: usize,
+    /// Their pages together (`pg_class.relpages`, so as of the last
+    /// `VACUUM` or `ANALYZE`; 0 before any).
+    pub(super) pages: u64,
+}
+
 /// How a batch's root table is laid out, as far as the form of a batch
 /// depends on it ([`KeyForm::for_batch`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct RootLayout {
-    /// How many leaf partitions the root table has, `None` for a table that
-    /// isn't partitioned. The count is the one the catalog gave when the
-    /// root was first read: partitions added since only shift where
-    /// [`per_key_from`](Self::per_key_from) cuts, never which rows a batch
-    /// finds.
-    pub(super) partitions: Option<usize>,
+    /// The root table's leaf partitions, `None` for a table that isn't
+    /// partitioned.
+    pub(super) partitions: Option<Leaves>,
     /// Whether the batch's key columns are the root's whole primary key
     /// ([`RootKey::Unique`]). On a partitioned root they then hold every
     /// column it is partitioned by, at every level: Postgres takes no other
@@ -179,7 +199,7 @@ pub(super) struct RootLayout {
 }
 
 impl RootLayout {
-    pub(super) fn new(partitions: Option<usize>, root_key: &RootKey) -> Self {
+    pub(super) fn new(partitions: Option<Leaves>, root_key: &RootKey) -> Self {
         Self {
             partitions,
             unique_key: *root_key == RootKey::Unique,
@@ -191,12 +211,17 @@ impl RootLayout {
     }
 
     /// The fewest ids of one key column this root looks up per key, `None`
-    /// where it never does: an unpartitioned root, or one whose key several
+    /// where it never does: an unpartitioned root, one whose key several
     /// rows share (no key names a partition, so a lookup per key would probe
-    /// every partition once per key).
+    /// every partition once per key), or one whose average leaf is within
+    /// [`PER_KEY_LEAF_PAGES`].
     fn per_key_from(self) -> Option<usize> {
-        let partitions = self.partitions.filter(|_| self.unique_key)?;
-        Some(PER_KEY_FLOOR.max(partitions.div_ceil(PER_KEY_PARTITIONS_PER_ID)))
+        let leaves = self.partitions.filter(|_| self.unique_key)?;
+        let count = u64::try_from(leaves.count).unwrap_or(u64::MAX);
+        if leaves.pages <= PER_KEY_LEAF_PAGES.saturating_mul(count) {
+            return None;
+        }
+        Some(PER_KEY_FLOOR.max(leaves.count.div_ceil(PER_KEY_PARTITIONS_PER_ID)))
     }
 }
 
@@ -210,9 +235,10 @@ impl KeyForm {
     /// the batch would plan.
     ///
     /// - One column, on a partitioned root whose whole primary key it is
-    ///   (so the root is partitioned by it), from
-    ///   [`RootLayout::per_key_from`] ids (8, or a quarter of the root's
-    ///   partitions where that is more): looked up per key, a constructor
+    ///   (so the root is partitioned by it) and whose average leaf is past
+    ///   [`PER_KEY_LEAF_PAGES`], from [`RootLayout::per_key_from`] ids (8,
+    ///   or a quarter of the root's partitions where that is more): looked
+    ///   up per key, a constructor
     ///   under [`SMALL_BATCH`] keys and parameters from there on.
     /// - One column otherwise: joined; a constructor for a partitioned root
     ///   (pruning reads its keys one by one) and for fewer than

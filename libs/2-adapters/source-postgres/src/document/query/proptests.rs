@@ -486,7 +486,7 @@ proptest! {
             8..40,
         ),
     ) {
-        let root = RootLayout { partitions: Some(4), unique_key: true };
+        let root = RootLayout { partitions: Some(Leaves { count: 4, pages: 400 }), unique_key: true };
         let (form, pairing) = KeyForm::for_batch(root, ids.len(), 1).unwrap();
         prop_assert_eq!(pairing, Pairing::PerKey);
         let columns = [ColumnName::try_new("id").unwrap()];
@@ -503,14 +503,18 @@ proptest! {
 
     #[test]
     fn only_a_root_partitioned_by_its_one_key_column_looks_a_batch_up_per_key(
-        partitions in prop::option::of(0usize..3_000),
+        partitions in prop::option::of((0usize..3_000, 0u64..40)),
         unique_key in any::<bool>(),
         keys in 1usize..800,
     ) {
+        // Leaves of `per_leaf` pages each.
+        let partitions = partitions.map(|(count, per_leaf)| Leaves { count, pages: per_leaf * count as u64 });
         let found = KeyForm::for_batch(RootLayout { partitions, unique_key }, keys, 1);
         let per_key = matches!(found, Some((_, Pairing::PerKey)));
         let expected = unique_key
-            && partitions.is_some_and(|partitions| keys >= 8 && keys * 4 >= partitions);
+            && partitions.is_some_and(|leaves| {
+                keys >= 8 && keys * 4 >= leaves.count && leaves.pages > 8 * leaves.count as u64
+            });
         prop_assert_eq!(per_key, expected, "{:?}", found);
     }
 

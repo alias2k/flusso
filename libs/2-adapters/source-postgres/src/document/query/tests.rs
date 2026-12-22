@@ -29,11 +29,20 @@ fn per_key(root_key: &RootKey, form: KeyForm) -> Shape<'_> {
     }
 }
 
+/// `count` leaf partitions of 64 pages each, large enough for a lookup per
+/// key.
+fn leaves(count: usize) -> Leaves {
+    Leaves {
+        count,
+        pages: 64 * count as u64,
+    }
+}
+
 /// A root whose batch key is its whole primary key: unpartitioned, or of
 /// four partitions.
 fn keyed(partitioned: bool) -> RootLayout {
     RootLayout {
-        partitions: partitioned.then_some(4),
+        partitions: partitioned.then_some(leaves(4)),
         unique_key: true,
     }
 }
@@ -42,7 +51,7 @@ fn keyed(partitioned: bool) -> RootLayout {
 /// key.
 fn partitioned_by_key(partitions: usize) -> RootLayout {
     RootLayout {
-        partitions: Some(partitions),
+        partitions: Some(leaves(partitions)),
         unique_key: true,
     }
 }
@@ -51,7 +60,7 @@ fn partitioned_by_key(partitions: usize) -> RootLayout {
 /// partitioned by another column.
 fn shared_partitioned() -> RootLayout {
     RootLayout {
-        partitions: Some(4),
+        partitions: Some(leaves(4)),
         unique_key: false,
     }
 }
@@ -1929,7 +1938,6 @@ fn a_batch_of_one_column_is_looked_up_per_key_on_a_root_partitioned_by_it() {
     let joined = Some((KeyForm::Constructor, Pairing::Join));
     // Each root's partitions and the fewest ids it looks up per key.
     for (partitions, from) in [
-        (0, 8),
         (1, 8),
         (4, 8),
         (32, 8),
@@ -1954,6 +1962,46 @@ fn a_batch_of_one_column_is_looked_up_per_key_on_a_root_partitioned_by_it() {
         assert_eq!(one(from + 1), per_key(from + 1), "{partitions} partitions");
         assert_eq!(one(2_048), per_key(2_048), "{partitions} partitions");
     }
+}
+
+/// A root whose average leaf is within eight pages is joined at every size: a
+/// probe of a partition that small is a sequential scan of it. One page more
+/// and it is looked up per key; a root with no pages on record (never
+/// analysed) or no partition is joined.
+#[test]
+fn a_root_of_small_partitions_is_joined_at_every_size() {
+    let sized = |count, pages| RootLayout {
+        partitions: Some(Leaves { count, pages }),
+        unique_key: true,
+    };
+    let joined = Some((KeyForm::Constructor, Pairing::Join));
+    for root in [
+        sized(4, 0),
+        sized(4, 8),
+        sized(4, 32),
+        sized(64, 512),
+        sized(0, 0),
+    ] {
+        for keys in [1, 8, 16, 512] {
+            assert_eq!(
+                KeyForm::for_batch(root, keys, 1),
+                joined,
+                "{root:?}, {keys} keys"
+            );
+        }
+    }
+    for root in [sized(4, 33), sized(64, 513)] {
+        assert_eq!(
+            KeyForm::for_batch(root, 512, 1),
+            Some((KeyForm::Parameters, Pairing::PerKey)),
+            "{root:?}"
+        );
+    }
+    // Several key columns have no cheaper form to fall back on.
+    assert_eq!(
+        KeyForm::for_batch(sized(4, 0), 512, 2),
+        Some((KeyForm::Parameters, Pairing::PerKey))
+    );
 }
 
 /// A partitioned root keyed by one column it isn't partitioned by, so several

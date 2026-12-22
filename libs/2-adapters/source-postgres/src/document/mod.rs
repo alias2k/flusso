@@ -368,7 +368,7 @@ struct BatchCatalog {
     /// Each key column's catalog facts, in the ids' column order.
     keys: Vec<Arc<ColumnMeta>>,
     /// The root's leaf partitions, `None` when it isn't partitioned.
-    partitions: Option<usize>,
+    partitions: Option<query::Leaves>,
     /// The parameters the document query binds besides its keys.
     fixed_params: usize,
 }
@@ -522,8 +522,8 @@ pub struct PgDocumentBuilder {
     plans: Arc<HashMap<IndexName, value::DocumentPlan>>,
     /// Cache of each `(schema, table)`'s single-column primary key.
     pk_cache: Arc<Mutex<HashMap<(String, String), ColumnName>>>,
-    /// Cache of each root table's primary key and its leaf partitions, kept
-    /// for the builder's life.
+    /// Cache of each root table's primary key and its leaf partitions (how
+    /// many, and their pages), kept for the builder's life.
     root_key_cache: Arc<Mutex<RootKeys>>,
     /// Root columns found missing, each with the column-type cache's
     /// generation it was found at: a missing column is never cached as a
@@ -570,10 +570,10 @@ type MissingColumns = HashMap<(String, String, String), u64>;
 struct RootTable {
     /// Its primary key columns, any number of them.
     primary_key: Arc<[ColumnName]>,
-    /// How many leaf partitions it has, `None` when it isn't partitioned:
-    /// what decides how a batch writes its keys and finds their rows
+    /// Its leaf partitions, `None` when it isn't partitioned: what decides
+    /// how a batch writes its keys and finds their rows
     /// ([`query::KeyForm::for_batch`]).
-    partitions: Option<usize>,
+    partitions: Option<query::Leaves>,
 }
 
 /// How many connections a builder holds when the caller names no number
@@ -2170,10 +2170,13 @@ pub(crate) const IS_PARTITIONED_SQL: &str =
     "SELECT relkind = 'p' FROM pg_class WHERE oid = $1::regclass";
 
 /// A partitioned table's leaf partitions, through every level of
-/// sub-partitioning; no row for a table that isn't partitioned. `$1` binds
-/// the qualified `schema.table` (cast to `regclass`).
-const LEAF_PARTITIONS_SQL: &str = "SELECT count(*) FILTER (WHERE t.isleaf) \
-     FROM pg_class c, pg_partition_tree(c.oid) t \
+/// sub-partitioning, and the pages they hold together; no row for a table
+/// that isn't partitioned. `$1` binds the qualified `schema.table` (cast to
+/// `regclass`).
+const LEAF_PARTITIONS_SQL: &str = "SELECT count(l.oid), coalesce(sum(greatest(l.relpages, 0)), 0)::int8 \
+     FROM pg_class c \
+     LEFT JOIN LATERAL pg_partition_tree(c.oid) t ON t.isleaf \
+     LEFT JOIN pg_class l ON l.oid = t.relid \
      WHERE c.oid = $1::regclass AND c.relkind = 'p' \
      GROUP BY c.oid";
 
@@ -2211,9 +2214,9 @@ pub(crate) async fn is_partitioned(pool: &Pool, qualified: &str) -> Result<bool>
     sql::get(&row, 0).map_err(query_err)
 }
 
-/// How many leaf partitions the table `qualified` names has, `None` when it
-/// isn't partitioned.
-async fn leaf_partitions(pool: &Pool, qualified: &str) -> Result<Option<usize>> {
+/// The leaf partitions of the table `qualified` names, `None` when it isn't
+/// partitioned.
+async fn leaf_partitions(pool: &Pool, qualified: &str) -> Result<Option<query::Leaves>> {
     let rows = pool
         .query(
             Purpose::CATALOG,
@@ -2225,8 +2228,12 @@ async fn leaf_partitions(pool: &Pool, qualified: &str) -> Result<Option<usize>> 
     let Some(row) = rows.first() else {
         return Ok(None);
     };
-    let leaves: i64 = sql::get(row, 0).map_err(query_err)?;
-    Ok(Some(usize::try_from(leaves).unwrap_or(0)))
+    let count: i64 = sql::get(row, 0).map_err(query_err)?;
+    let pages: i64 = sql::get(row, 1).map_err(query_err)?;
+    Ok(Some(query::Leaves {
+        count: usize::try_from(count).unwrap_or(0),
+        pages: u64::try_from(pages).unwrap_or(0),
+    }))
 }
 
 /// The type of an array column's elements, as a transform probe casts to:
