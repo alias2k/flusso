@@ -954,6 +954,100 @@ fn assert_looked_up_per_key(
     );
 }
 
+/// A batch on a root partitioned by its one key column stays a probe per id
+/// when Postgres plans it for its keys (issue #641): under `auto` a
+/// statement's first plans are custom ones, which see how many keys the
+/// array holds. With 512 keys against 30,000 rows the planner would rather
+/// read every partition once and hash it against the keys; the lateral's
+/// `OFFSET 0` is what stops it, and for one key column this is the guard
+/// that fails without it (the generic-plan guards above don't: a generic
+/// plan takes an array for ten keys and probes either way).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn a_large_batch_of_one_column_is_a_probe_per_key_under_a_custom_plan() {
+    let container = test_postgres::image().start().await.unwrap();
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
+    for statement in [
+        "CREATE TABLE ranged (id int PRIMARY KEY, name text) PARTITION BY RANGE (id)",
+        "DO $$ BEGIN FOR i IN 0..9 LOOP EXECUTE format('CREATE TABLE ranged_%s PARTITION OF \
+         ranged FOR VALUES FROM (%s) TO (%s)', i, i * 3000, (i + 1) * 3000); END LOOP; END $$",
+        "CREATE TABLE hashed (id int PRIMARY KEY, name text) PARTITION BY HASH (id)",
+        "DO $$ BEGIN FOR i IN 0..7 LOOP EXECUTE format('CREATE TABLE hashed_%s PARTITION OF \
+         hashed FOR VALUES WITH (MODULUS 8, REMAINDER %s)', i, i); END LOOP; END $$",
+        "INSERT INTO ranged SELECT g, 'n' || g FROM generate_series(0, 29999) g",
+        "INSERT INTO hashed SELECT g, 'n' || g FROM generate_series(0, 29999) g",
+        "ANALYZE",
+        "ALTER DATABASE postgres SET plan_cache_mode = auto",
+        "ALTER DATABASE postgres SET session_preload_libraries = 'auto_explain'",
+        "ALTER DATABASE postgres SET auto_explain.log_min_duration = 0",
+        "ALTER DATABASE postgres SET auto_explain.log_analyze = on",
+        "ALTER DATABASE postgres SET auto_explain.log_format = 'json'",
+    ] {
+        sql::query(statement).execute(&pool).await.unwrap();
+    }
+    let schema = |table: &str| {
+        IndexSchema::try_from(
+            SchemaYaml::try_parse(
+                format!(
+                    "version: 1\ntable: {table}\nprimary_key: id\nfields:\n  - keyword: name\n    required: false\n"
+                )
+                .as_str(),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    let spec = SourceSpec::new(BTreeMap::from([
+        (index_name("ranged"), schema("ranged")),
+        (index_name("hashed"), schema("hashed")),
+    ]));
+    let builder = PgDocumentBuilder::connect(&url, Arc::new(spec))
+        .await
+        .unwrap();
+    let mut expected = Vec::new();
+    for (table, partitions) in [("ranged", 10), ("hashed", 8)] {
+        for size in [64, 512] {
+            // Spread over the whole key range, so over every partition.
+            let keys: Vec<i32> = (0..size).map(|n| n * (30_000 / size)).collect();
+            let ids: Vec<DocumentId> = keys
+                .iter()
+                .map(|key| DocumentId {
+                    index: index_name(table),
+                    key: RowKey(vec![(column("id"), GenericValue::Int(*key))]),
+                })
+                .collect();
+            let built = builder.build_many(&ids).await.unwrap();
+            assert_eq!(built.len(), ids.len());
+            for (document, key) in built.iter().zip(&keys) {
+                let source::document::Document::Upsert { body, .. } = document else {
+                    panic!("{table}: id {key} names a row: {document:?}");
+                };
+                assert!(
+                    format!("{body:?}").contains(&format!("\"n{key}\"")),
+                    "{table}: id {key} builds its row: {body:?}"
+                );
+            }
+            expected.push((table, partitions, ids.len()));
+        }
+    }
+
+    let plans = logged_plans(&container, expected.len(), |text| {
+        text.contains("json_build_object")
+    })
+    .await;
+    assert_eq!(
+        plans.len(),
+        expected.len(),
+        "every batch's plan: {plans:#?}"
+    );
+    for (plan, (table, partitions, ids)) in plans.iter().zip(expected) {
+        let case = format!("{table}, {ids} ids, a custom plan");
+        assert_looked_up_per_key(plan, table, ids, (partitions, partitions), &case);
+    }
+}
+
 /// A partitioned root keyed by one column it isn't partitioned by keeps the
 /// joined form at every size (issue #641): no key names a partition, so a
 /// lookup per key would probe every partition once per key. Its batches are

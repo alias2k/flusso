@@ -908,9 +908,10 @@ impl PgDocumentBuilder {
             );
         }
         let partitioned = self.root_table(schema).await?.partitioned;
-        // One column binds two parameters per key at most: a chunk of
-        // `BUILD_CHUNK` fits beside any document, so its query isn't built
-        // twice.
+        // A chunk of `BUILD_CHUNK` keys of one column goes as array
+        // parameters, and a constructor holds fewer than sixteen keys (at
+        // most eight placeholders each when looked up per key), so either
+        // fits beside any document and its query isn't built twice.
         let fixed_params = match columns {
             [_] => 0,
             _ => query::document_query(schema, &[], &pks, &col_types, &values)?
