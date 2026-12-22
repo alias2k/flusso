@@ -114,10 +114,35 @@ pub(super) enum Pairing {
     PerKey,
 }
 
+impl Pairing {
+    /// The fewest keys a constructor's kind group is padded to.
+    fn least_group(self) -> usize {
+        match self {
+            Self::Join => 1,
+            Self::PerKey => PER_KEY_LEAST,
+        }
+    }
+
+    /// The most placeholders a constructor writes per key and column: a
+    /// group of one key padded to [`least_group`](Self::least_group), or any
+    /// group doubled by its padding to a power of two.
+    fn most_pad(self) -> usize {
+        self.least_group().max(2)
+    }
+}
+
 /// Below this many keys a batch writes them as a constructor: Postgres takes
 /// an array parameter for ten elements, so a smaller batch would look cheaper
 /// planned afresh every call.
 const SMALL_BATCH: usize = 16;
+
+/// The fewest keys a kind group of a constructor holds, pads included, where
+/// each key is looked up on its own ([`Pairing::PerKey`]). Postgres keeps a
+/// statement's plan only once a generic one looks no costlier than the plans
+/// made for the values sent, and it takes the positions' array parameter for
+/// ten elements: with fewer than eight it expects fewer probes from the
+/// values, so it plans the statement over every partition on every call.
+const PER_KEY_LEAST: usize = 8;
 
 /// The most parameters one statement binds: the protocol counts them in an
 /// unsigned 16-bit field.
@@ -166,16 +191,16 @@ impl KeyForm {
     }
 
     /// The most parameters a batch of `keys` ids of `columns` key columns
-    /// binds for its keys in this form, under either [`Pairing`]. A
-    /// constructor binds at most two placeholders per key and column (each
-    /// kind group padded to a power of two) and one array of positions;
-    /// parameters bind one array per kind group and column, and one of
-    /// positions per group when there are several, so at worst a group per
-    /// key.
-    fn key_params(self, keys: usize, columns: usize) -> usize {
+    /// binds for its keys in this form. A constructor binds at most two
+    /// placeholders per key and column (each kind group padded to a power of
+    /// two), or [`PER_KEY_LEAST`] where every key is a kind group of its own
+    /// padded to that many, and one array of positions; parameters bind one
+    /// array per kind group and column, and one of positions per group when
+    /// there are several, so at worst a group per key.
+    fn key_params(self, pairing: Pairing, keys: usize, columns: usize) -> usize {
         let columns = columns.max(1);
         match self {
-            Self::Constructor => 2 * keys * columns + 1,
+            Self::Constructor => pairing.most_pad() * keys * columns + 1,
             Self::Parameters => keys * (columns + 1),
         }
     }
@@ -188,8 +213,9 @@ impl KeyForm {
 /// the constructor a remainder under [`SMALL_BATCH`] takes.
 pub(super) fn chunk_len(most: usize, partitioned: bool, columns: usize, fixed: usize) -> usize {
     let within = |keys: usize| {
-        KeyForm::for_batch(partitioned, keys, columns)
-            .is_none_or(|(form, _)| form.key_params(keys, columns) + fixed <= MAX_PARAMS)
+        KeyForm::for_batch(partitioned, keys, columns).is_none_or(|(form, pairing)| {
+            form.key_params(pairing, keys, columns) + fixed <= MAX_PARAMS
+        })
     };
     let fits = |keys: usize| within(keys) && within(keys.min(SMALL_BATCH) - 1);
     let mut keys = most.max(1).next_power_of_two();
@@ -676,7 +702,8 @@ fn batched(
     let groups = KindGroup::of(keys, columns.len())?;
     let requested = match form {
         KeyForm::Constructor => {
-            key_constructor(&mut builder, groups, &schema.table, columns, with_positions)?
+            let padding = (pairing.least_group(), with_positions);
+            key_constructor(&mut builder, groups, &schema.table, columns, padding)?
         }
         KeyForm::Parameters => {
             key_arrays(&mut builder, groups, &schema.table, columns, with_positions)?
@@ -894,8 +921,8 @@ impl<'k> KindGroup<'k> {
 /// root partitioned by its key under either plan.
 ///
 /// The ids are grouped by the types their values are bound as
-/// ([`KindGroup`]), and each group is padded to the next power of two by
-/// repeating its last id. A statement's text so depends on the kinds of keys
+/// ([`KindGroup`]), and each group is padded to the next power of two, and to
+/// at least `least` ids, by repeating its last id. A statement's text so depends on the kinds of keys
 /// and on at most ten sizes per kind, never on the exact count, and every
 /// placeholder keeps its type from one batch to the next (a prepared
 /// statement keeps the types of its first use). A repeated key changes
@@ -908,7 +935,7 @@ fn key_constructor(
     groups: Vec<KindGroup<'_>>,
     table: &TableName,
     columns: &[ColumnName],
-    with_positions: bool,
+    (least, with_positions): (usize, bool),
 ) -> Result<KeyList> {
     let mut placeholders: Vec<Vec<String>> = vec![Vec::new(); columns.len()];
     let mut positions = Vec::new();
@@ -918,7 +945,7 @@ fn key_constructor(
             .last()
             .copied()
             .ok_or_else(|| SourceError::Query("internal: an empty key group".into()))?;
-        let padded = group.keys.len().next_power_of_two();
+        let padded = group.keys.len().next_power_of_two().max(least);
         let pads = std::iter::repeat_n((last, 0), padded - group.keys.len());
         for (key, position) in group.keys.into_iter().zip(group.positions).chain(pads) {
             for ((value, column), column_placeholders) in

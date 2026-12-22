@@ -2282,7 +2282,8 @@ fn per_key_sql(schema: &IndexSchema, keys: &[(GenericValue, &str)], shape: Shape
 
 /// Looked up per key, the requested keys are unnested with their positions
 /// and each is read in a lateral subquery comparing every key column, behind
-/// an `OFFSET 0`; no join back, no outer level.
+/// an `OFFSET 0`; no join back, no outer level. A constructor holds at least
+/// eight keys, pads included, so Postgres keeps the plan of a small batch.
 #[test]
 fn a_batch_looked_up_per_key_reads_each_key_in_a_fenced_lateral() {
     let schema = index(None, None, vec![col_field("id", "id")]);
@@ -2302,19 +2303,26 @@ fn a_batch_looked_up_per_key_reads_each_key_in_a_fenced_lateral() {
     .unwrap();
     assert_eq!(
         sql.as_str(),
-        r#"SELECT "flusso_requested"."flusso_position" AS "doc_position", "flusso_built"."document" FROM (SELECT * FROM unnest(ARRAY[$1::int4::pg_catalog.int4, $3::int4::pg_catalog.int4, $5::int4::pg_catalog.int4, $7::int4::pg_catalog.int4], ARRAY[$2::text::pg_catalog.text, $4::text::pg_catalog.text, $6::text::pg_catalog.text, $8::text::pg_catalog.text], $9::int8[]) AS "flusso_numbered"("flusso_key", "flusso_key_2", "flusso_position") WHERE "flusso_numbered"."flusso_position" > 0) AS "flusso_requested"("flusso_key", "flusso_key_2", "flusso_position") CROSS JOIN LATERAL (SELECT json_build_object('id', "root"."id") AS "document" FROM "public"."users" AS "root" WHERE "root"."tenant" = "flusso_requested"."flusso_key" AND "root"."id" = "flusso_requested"."flusso_key_2" OFFSET 0) AS "flusso_built""#
+        r#"SELECT "flusso_requested"."flusso_position" AS "doc_position", "flusso_built"."document" FROM (SELECT * FROM unnest(ARRAY[$1::int4::pg_catalog.int4, $3::int4::pg_catalog.int4, $5::int4::pg_catalog.int4, $7::int4::pg_catalog.int4, $9::int4::pg_catalog.int4, $11::int4::pg_catalog.int4, $13::int4::pg_catalog.int4, $15::int4::pg_catalog.int4], ARRAY[$2::text::pg_catalog.text, $4::text::pg_catalog.text, $6::text::pg_catalog.text, $8::text::pg_catalog.text, $10::text::pg_catalog.text, $12::text::pg_catalog.text, $14::text::pg_catalog.text, $16::text::pg_catalog.text], $17::int8[]) AS "flusso_numbered"("flusso_key", "flusso_key_2", "flusso_position") WHERE "flusso_numbered"."flusso_position" > 0) AS "flusso_requested"("flusso_key", "flusso_key_2", "flusso_position") CROSS JOIN LATERAL (SELECT json_build_object('id', "root"."id") AS "document" FROM "public"."users" AS "root" WHERE "root"."tenant" = "flusso_requested"."flusso_key" AND "root"."id" = "flusso_requested"."flusso_key_2" OFFSET 0) AS "flusso_built""#
     );
-    assert_eq!(params.len(), 9, "three ids padded to four, then positions");
+    assert_eq!(
+        params.len(),
+        17,
+        "three ids padded to eight, then positions"
+    );
     assert_eq!(
         params.last(),
         Some(&GenericValue::Array(
-            [1, 2, 3, 0].into_iter().map(GenericValue::BigInt).collect()
+            [1, 2, 3, 0, 0, 0, 0, 0]
+                .into_iter()
+                .map(GenericValue::BigInt)
+                .collect()
         ))
     );
 }
 
 /// Keys of two kinds share one constructor per column, each kind padded on
-/// its own, the pads at position 0.
+/// its own to at least eight, the pads at position 0.
 #[test]
 fn a_per_key_constructor_pads_each_kind_of_keys_apart() {
     let schema = index(None, None, vec![col_field("id", "id")]);
@@ -2335,14 +2343,14 @@ fn a_per_key_constructor_pads_each_kind_of_keys_apart() {
     .unwrap();
     assert!(
         sql.as_str().contains(
-            r#"FROM (SELECT * FROM unnest(ARRAY[$1::int4::pg_catalog.int4, $3::int4::pg_catalog.int4, $5::int4::pg_catalog.int4, $7::int4::pg_catalog.int4, $9::int8::pg_catalog.int4], ARRAY[$2::text::pg_catalog.text, $4::text::pg_catalog.text, $6::text::pg_catalog.text, $8::text::pg_catalog.text, $10::text::pg_catalog.text], $11::int8[]) AS "flusso_numbered""#
+            r#"FROM (SELECT * FROM unnest(ARRAY[$1::int4::pg_catalog.int4, $3::int4::pg_catalog.int4, $5::int4::pg_catalog.int4, $7::int4::pg_catalog.int4, $9::int4::pg_catalog.int4, $11::int4::pg_catalog.int4, $13::int4::pg_catalog.int4, $15::int4::pg_catalog.int4, $17::int8::pg_catalog.int4, $19::int8::pg_catalog.int4, $21::int8::pg_catalog.int4, $23::int8::pg_catalog.int4, $25::int8::pg_catalog.int4, $27::int8::pg_catalog.int4, $29::int8::pg_catalog.int4, $31::int8::pg_catalog.int4], ARRAY[$2::text::pg_catalog.text, $4::text::pg_catalog.text, $6::text::pg_catalog.text, $8::text::pg_catalog.text, $10::text::pg_catalog.text, $12::text::pg_catalog.text, $14::text::pg_catalog.text, $16::text::pg_catalog.text, $18::text::pg_catalog.text, $20::text::pg_catalog.text, $22::text::pg_catalog.text, $24::text::pg_catalog.text, $26::text::pg_catalog.text, $28::text::pg_catalog.text, $30::text::pg_catalog.text, $32::text::pg_catalog.text], $33::int8[]) AS "flusso_numbered""#
         ),
         "{sql:?}"
     );
     assert_eq!(
         params.last(),
         Some(&GenericValue::Array(
-            [2, 3, 4, 0, 1]
+            [2, 3, 4, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]
                 .into_iter()
                 .map(GenericValue::BigInt)
                 .collect()
@@ -2444,12 +2452,12 @@ fn a_per_key_lookup_folds_soft_delete_and_root_filters_into_the_lateral() {
     .unwrap();
     assert!(
         sql.as_str().ends_with(
-            r#"WHERE "root"."tenant" = "flusso_requested"."flusso_key" AND "root"."id" = "flusso_requested"."flusso_key_2" AND NOT ((CASE WHEN "root"."deleted_at" IS NULL THEN false WHEN pg_typeof("root"."deleted_at") = 'boolean'::regtype THEN "root"."deleted_at"::text::boolean ELSE true END)) AND ("root"."status" = $6::pg_catalog.text) OFFSET 0) AS "flusso_built""#
+            r#"WHERE "root"."tenant" = "flusso_requested"."flusso_key" AND "root"."id" = "flusso_requested"."flusso_key_2" AND NOT ((CASE WHEN "root"."deleted_at" IS NULL THEN false WHEN pg_typeof("root"."deleted_at") = 'boolean'::regtype THEN "root"."deleted_at"::text::boolean ELSE true END)) AND ("root"."status" = $18::pg_catalog.text) OFFSET 0) AS "flusso_built""#
         ),
         "{}",
         sql.as_str()
     );
-    assert_eq!(params.len(), 6);
+    assert_eq!(params.len(), 18);
 }
 
 /// A batch looked up per key has no by-key form: its inner level alone is
@@ -2487,14 +2495,25 @@ fn a_chunk_is_as_large_as_its_parameters_allow() {
     assert_eq!(chunk_len(500, false, 1, 0), 256);
     assert_eq!(chunk_len(512, false, 1, MAX_PARAMS), 1);
     assert_eq!(chunk_len(512, true, 1, 64_600), 256);
+}
+
+/// A chunk looked up per key leaves room for a remainder under sixteen whose
+/// every key is a kind of its own, padded to eight.
+#[test]
+fn a_chunk_looked_up_per_key_fits_its_padded_constructor() {
     assert_eq!(chunk_len(512, true, 2, 0), 512);
     assert_eq!(chunk_len(512, true, 200, 0), 256);
+    assert_eq!(chunk_len(512, true, 546, 0), 64);
+    assert_eq!(chunk_len(512, true, 547, 0), 8);
+    assert_eq!(chunk_len(512, true, 1_600, 0), 4);
     assert_eq!(chunk_len(512, true, 2, 65_000), 128);
+    assert_eq!(chunk_len(512, true, 2, 65_400), 8);
 }
 
 /// A batch of 1,600 columns binds no more parameters than a statement takes
 /// in either form at the most ids it is used for: parameters at its chunk's
-/// size, a constructor at fifteen; keys of two kinds padded apart.
+/// size, a constructor at fifteen, or at its chunk's size where each key is
+/// looked up on its own; keys of two kinds padded apart.
 #[test]
 fn the_widest_batch_stays_within_a_statements_parameters() {
     let columns: Vec<ColumnName> = (0..1_600).map(|n| c(&format!("c{n}"))).collect();
@@ -2509,15 +2528,17 @@ fn the_widest_batch_stays_within_a_statements_parameters() {
         .collect();
     let schema = index(None, None, vec![col_field("c0", "c0")]);
     let chunk = chunk_len(512, false, columns.len(), 0);
-    assert_eq!(chunk_len(512, true, columns.len(), 0), chunk);
-    for (form, ids) in [(KeyForm::Constructor, 15), (KeyForm::Parameters, chunk)] {
+    let per_key_chunk = chunk_len(512, true, columns.len(), 0);
+    let cases = [
+        (KeyForm::Constructor, Pairing::Join, 15),
+        (KeyForm::Parameters, Pairing::Join, chunk),
+        (KeyForm::Constructor, Pairing::PerKey, per_key_chunk),
+        (KeyForm::Constructor, Pairing::PerKey, per_key_chunk - 1),
+    ];
+    for (form, pairing, ids) in cases {
         assert_eq!(
-            KeyForm::for_batch(false, ids, columns.len()),
-            Some((form, Pairing::Join))
-        );
-        assert_eq!(
-            KeyForm::for_batch(true, ids, columns.len()),
-            Some((form, Pairing::PerKey))
+            KeyForm::for_batch(pairing == Pairing::PerKey, ids, columns.len()),
+            Some((form, pairing))
         );
         let keys: Vec<GenericValue> = (0..ids)
             .flat_map(|id| {
@@ -2532,7 +2553,7 @@ fn the_widest_batch_stays_within_a_statements_parameters() {
         let shape = Shape {
             root_key: &RootKey::Unique,
             form,
-            pairing: Pairing::Join,
+            pairing,
         };
         let (_, params) = documents_query(
             &schema,
@@ -2544,6 +2565,10 @@ fn the_widest_batch_stays_within_a_statements_parameters() {
             shape,
         )
         .unwrap();
-        assert!(params.len() <= MAX_PARAMS, "{form:?}: {}", params.len());
+        assert!(
+            params.len() <= MAX_PARAMS,
+            "{form:?} {pairing:?}: {}",
+            params.len()
+        );
     }
 }

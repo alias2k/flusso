@@ -1212,6 +1212,120 @@ async fn ids_of_several_columns_on_a_partitioned_root_are_pruned_under_a_generic
     }
 }
 
+/// A batch of two or three ids keyed by several columns on a partitioned root
+/// keeps its plan under `plan_cache_mode = auto` (issue #633). Postgres plans
+/// a statement about five times, then keeps a generic plan only if it looks
+/// no costlier than those: with the keys written as they are, a small batch
+/// always looked cheaper planned for its values, so every call planned over
+/// every partition. Each kind of keys is padded to eight instead.
+///
+/// The builder gets one connection, so every call runs on the session that
+/// holds the plan. `pg_stat_statements` counts plans and calls, summed over
+/// the entries, which Postgres 18 groups differently.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn a_small_batch_looked_up_per_key_reuses_its_plan() {
+    const CALLS: i32 = 20;
+    let container = test_postgres::image()
+        .with_cmd([
+            "postgres",
+            "-c",
+            "shared_preload_libraries=pg_stat_statements",
+            "-c",
+            "pg_stat_statements.track_planning=on",
+        ])
+        .start()
+        .await
+        .unwrap();
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
+    for statement in [
+        "CREATE EXTENSION pg_stat_statements",
+        "CREATE TABLE tenanted (tenant int, id int, name text, PRIMARY KEY (tenant, id)) \
+         PARTITION BY HASH (tenant)",
+        "DO $$ BEGIN FOR i IN 0..63 LOOP EXECUTE format('CREATE TABLE tenanted_%s PARTITION OF \
+         tenanted FOR VALUES WITH (MODULUS 64, REMAINDER %s)', i, i); END LOOP; END $$",
+        "INSERT INTO tenanted SELECT g % 500, g, 'n' || g FROM generate_series(0, 199999) g",
+        "ANALYZE",
+    ] {
+        sql::query(statement).execute(&pool).await.unwrap();
+    }
+    let (track_planning, plan_cache_mode): (String, String) = sql::query_as(
+        "SELECT current_setting('pg_stat_statements.track_planning'), \
+         current_setting('plan_cache_mode')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(track_planning, "on", "without it every plan count reads 0");
+    assert_eq!(plan_cache_mode, "auto");
+    let schema = IndexSchema::try_from(
+        SchemaYaml::try_parse(
+            "version: 1\ntable: tenanted\nprimary_key: id\nfields:\n  - keyword: name\n    required: false\n",
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let index = index_name("tenanted");
+    let spec = SourceSpec::new(BTreeMap::from([(index.clone(), schema)]));
+    let builder = PgDocumentBuilder::connect_with_max_connections(&url, Arc::new(spec), 1)
+        .await
+        .unwrap();
+
+    let int = |tenant: i32| GenericValue::Int(tenant);
+    let bigint = |tenant: i32| GenericValue::BigInt(tenant.into());
+    let cases: [(&str, Vec<fn(i32) -> GenericValue>); 3] = [
+        ("2 ids", vec![int, int]),
+        ("3 ids", vec![int, int, int]),
+        ("2 ids of two kinds", vec![int, bigint]),
+    ];
+    for (case, kinds) in cases {
+        sql::query("SELECT pg_stat_statements_reset()")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        for call in 0..CALLS {
+            let ids: Vec<DocumentId> = kinds
+                .iter()
+                .zip(0..)
+                .map(|(kind, n)| {
+                    let g = call * 1_237 + n * 389;
+                    DocumentId {
+                        index: index.clone(),
+                        key: RowKey(vec![
+                            (column("tenant"), kind(g % 500)),
+                            (column("id"), GenericValue::Int(g)),
+                        ]),
+                    }
+                })
+                .collect();
+            let built = builder.build_many(&ids).await.unwrap();
+            assert!(
+                built
+                    .iter()
+                    .all(|document| matches!(document, source::document::Document::Upsert { .. })),
+                "{case}: every id names a row: {built:?}"
+            );
+        }
+
+        let (plans, calls): (i64, i64) = sql::query_as(
+            "SELECT coalesce(sum(plans), 0)::int8, coalesce(sum(calls), 0)::int8 \
+             FROM pg_stat_statements \
+             WHERE query LIKE '%\"tenanted\"%' AND query LIKE '%LATERAL%'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(calls, i64::from(CALLS), "{case}: one statement a batch");
+        assert!(
+            plans * 2 <= calls,
+            "{case}: planned {plans} times in {calls} calls"
+        );
+    }
+}
+
 /// Ids keyed by several columns of mixed types on a large unpartitioned root,
 /// in batches of 10 (keys written as a constructor) and 100 (keys bound as
 /// arrays), are read through the root's primary key index under a generic
