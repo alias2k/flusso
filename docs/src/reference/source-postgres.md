@@ -328,7 +328,7 @@ One document is looked up alone, planned for its key. A one-column `primary_key`
 Postgres can only skip partitions here while the statement runs, not while it plans it. That has two costs on a table of many partitions:
 
 - **A connection's first batches plan over every partition.** Under the default `plan_cache_mode`, Postgres plans a statement about five times on a connection before it keeps the plan, and a batch's statement differs by its size (under 16 documents) and by the kinds of its keys. So each connection plans a handful of statements five times each, then reuses them. A batch of two to seven documents is sent padded to eight keys, because Postgres never keeps the plan of a smaller one.
-- **Each batch locks every partition**, from two documents on, though it reads only the ones its keys name. A single document's lookup, planned for its key, locks one.
+- **Each batch locks every partition and every partition's key index**, from two documents on, though it reads only the ones its keys name: about twice the root's partitions in locks, held until the statement ends. A single document's lookup, planned for its key, locks one partition. Batches run at once, up to [`[concurrency] builds`](config-toml.md) (4 by default), so on a root of several thousand partitions they can fill Postgres's lock table: the build fails with `out of shared memory`, seen at 6,000 partitions with four sessions. Raise `max_locks_per_transaction` on the server (it needs a restart) so that it holds `2 × partitions × builds` locks beside everyone else's.
 
 ## Key types
 

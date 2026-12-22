@@ -87,7 +87,7 @@ cargo +nightly fuzz run pgoutput_decode    # fuzz the WAL decoder (from libs/2-a
   moved in ADR 0012 stage 8a slice 3). (2) **Docker-backed component
   benches** (`postgres`, `opensearch`, `engine`'s `pipeline` — attribution only; its backfill group
   is gone; plus `source-postgres`'s `cases`, `build_many` over batch sizes, hit ratios, key types and
-  root shapes, plus `partitioned_batch`: 512 ids of a root hash-partitioned on its one key column, in statements of 2 to 512 ids over 64 partitions and of 2 and 512 over 512, seeded and run last on a builder of its own; run only by `just bench-components` and `just review-ab`, never by `bench.yml`, so the
+  root shapes, plus `partitioned_batch`: 512 ids of a root hash-partitioned on its one key column, in statements of 2 to 512 ids over 4, 16, 64 and 512 partitions of 2,000 rows or more, its roots created once the other groups were measured, on a builder of its own, 10 samples over 3 s; run only by `just bench-components` and `just review-ab`, never by `bench.yml`, so the
   history has no `cases` series). `postgres`, `cases` and `pipeline` read `REVIEW_AB_PG_URL`/`REVIEW_AB_OS_URL`,
   which only `review-ab` sets (so `flusso-bench`'s `BENCH_PG_URL` never reaches them), and start
   testcontainers without them. **`just review-ab [base]`** (`review-ab.sh`, issue #340) is the
@@ -116,7 +116,8 @@ cargo +nightly fuzz run pgoutput_decode    # fuzz the WAL decoder (from libs/2-a
   `target/review-ab/<timestamp>` dirs; `--clean` deletes the cache, `--clean-results` the results. On CI, the
   `review-ab` label on a PR runs `--digest`, `--plans` and the bench A/B on one runner
   (`.github/workflows/review-ab.yml`: merge commit vs its first parent, tables in the job summary,
-  advisory, restores the `bench` cache, never saves; `change_class.py`'s `UNGATED_WORKFLOWS`). Tests: `test_review_ab.py` (the script
+  advisory, restores the `bench` cache, never saves; `change_class.py`'s `UNGATED_WORKFLOWS`; the
+  `review-ab-pg18` label runs the bench A/B alone with `--pg 18`, a second job of that workflow). Tests: `test_review_ab.py` (the script
   end to end over fake `cargo`/`docker`/bench executables in a throwaway repo). Two **modes** (issue #347) swap
   the measuring step and keep the rest: they run `source-postgres`'s `review` bench target (`benches/review.rs`,
   not a benchmark), which includes `cases.rs` as a `#[path]` module for its roots, laid over the base with it and
@@ -3717,7 +3718,9 @@ positions `CROSS JOIN LATERAL` the single build's query comparing each root key 
 join over every partition; the plan is a nested loop into the partitions' key indexes, one probe per
 id, pruned per probe, so partitions are pruned only at run time: every plan opens every partition
 (under `auto` about five per statement text and connection before the generic plan is kept) and each
-execution locks them all; a constructor pads each kind group to at least `PER_KEY_LEAST` (8) keys,
+execution locks them all and their key indexes, about 2 × partitions locks per build times `builds`,
+which on several thousand partitions exhausts the lock table (`out of shared memory`, reproduced at
+6,000 partitions with four sessions; the manual says to raise `max_locks_per_transaction`); a constructor pads each kind group to at least `PER_KEY_LEAST` (8) keys,
 pads at position 0 and dropped before the lateral: padded to 2 or 4, Postgres expects fewer probes
 from the values than its generic plan's ten and plans every call (21 plans in 20 calls), so
 `key_params` counts 8 placeholders per key and column there and `chunk_len` shrinks a chunk of more
@@ -3739,7 +3742,9 @@ buffers); guards `query::tests`' `a_batch_of_one_column_is_looked_up_per_key_on_
 and `a_shared_key_of_one_column_on_a_partitioned_root_is_joined_at_every_size`, `partitions`'
 `a_shared_key_of_one_column_on_a_partitioned_root_is_joined` and
 `a_batch_is_pruned_to_its_keys_partitions_under_a_generic_plan` (1 id joined and pruned at plan time; 3
-and 24 ids per key, as #633's guard reads the plan), `key_matching`'s one-column partitioned twins at
+and 24 ids per key, as #633's guard reads the plan) and
+`a_large_batch_of_one_column_is_a_probe_per_key_under_a_custom_plan` (64 and 512 ids under `auto`: the
+one-column guard that fails without the `OFFSET 0`), `key_matching`'s one-column partitioned twins at
 2/15/16/17 ids; any other partitioned root or fewer than 16 keys get `key_constructor`), the constructor being an
 `ARRAY[$n::<bound>::<key type>, …]` per key column, ids grouped by the tuple of their parts' bound
 types (`KindGroup`), each group padded to a power of two by repeating its last key (Postgres sees every key: a generic plan knows the length and is cached for a
