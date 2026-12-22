@@ -17,6 +17,9 @@ name: review-ab
 # Each mode step reads its exit status through `|| status=...`: GitHub runs a
 # step under `bash -e`, which would stop at a failing pipeline before the
 # summary is written.
+# The `review-ab-pg18` label runs the bench A/B alone, on Postgres 18, as a
+# job of its own: the default server is the tests' (review-ab.sh's `--pg`
+# default), and a plan that differs by server version shows only there.
 # A 4-vCPU runner leaves CPU pinning off (review-ab.sh says so), on a shared
 # host: the rounds and the control-spread rule are what keep noise out.
 
@@ -141,4 +144,69 @@ jobs:
           path: target/review-ab/**
           if-no-files-found: ignore
           # A re-run of failed jobs is the same run; replace its earlier upload.
+          overwrite: true
+
+  review-ab-pg18:
+    name: review-ab on Postgres 18 (Docker benches)
+    # As above, for the `review-ab-pg18` label.
+    if: >-
+      contains(github.event.pull_request.labels.*.name, 'review-ab-pg18') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'review-ab-pg18')
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    concurrency:
+      group: review-ab-pg18-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: bench
+          save-if: "false"
+
+      - name: Pick the base
+        run: |
+          set -euo pipefail
+          base=$(git rev-parse HEAD^1)
+          echo "REVIEW_AB_BASE=$base" >>"$GITHUB_ENV"
+          echo "Base: \`$base\` (the merge commit's first parent); head: the merge commit \`$(git rev-parse HEAD)\`." >>"$GITHUB_STEP_SUMMARY"
+
+      - name: review-ab on Postgres 18 (postgres, cases, pipeline)
+        run: |
+          set -uo pipefail
+          log=$RUNNER_TEMP/bench.log
+          status=0
+          .github/scripts/review-ab.sh "$REVIEW_AB_BASE" --pg 18 2>&1 | tee "$log" || status=${PIPESTATUS[0]}
+          out=$(sed -n 's/^Criterion output: //p' "$log" | tail -1)
+          {
+            echo "# review-ab on Postgres 18 (exit $status)"
+            if [ -n "$out" ] && compgen -G "$out/pg*/table.md" >/dev/null; then
+              cat "$out"/pg*/table.md | grep -v '^status '
+            else
+              echo '```'; tail -40 "$log"; echo '```'
+            fi
+          } >>"$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+      - name: Upload the results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: review-ab-pg18
+          path: target/review-ab/**
+          if-no-files-found: ignore
           overwrite: true
