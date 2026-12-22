@@ -16,7 +16,8 @@
 //! A batch of ids keyed by several columns reads a large unpartitioned root
 //! through its primary key index under a generic plan, and a partitioned one
 //! by a probe per key of the key's own partition (issue #633), as is a root
-//! partitioned by its one key column from two ids on (issue #641); a
+//! partitioned by its one key column from eight ids, or a quarter of its
+//! partitions, on (issue #641); a
 //! partitioned root keyed by one column it isn't partitioned by keeps the
 //! joined form.
 //! A reverse lookup over several keys is pruned to their partitions on a table
@@ -758,13 +759,18 @@ fields:
 /// sessions are forced to generic plans and `auto_explain` logs each executed
 /// plan.
 ///
-/// - One id is joined: Postgres prunes at run time for a key list it can see
+/// - A batch under eight ids, or under a quarter of the root's partitions,
+///   is joined: Postgres prunes at run time for a key list it can see
 ///   element by element, so the plan reports the partitions it left out.
-/// - Two ids or more are looked up per key: a nested loop from the keys into
-///   the partitions' primary key indexes, one probe per id, the partitions
-///   no key names never executed. Three ids are written as a constructor, 24
-///   (three distinct, so most partitions hold none) as array parameters;
-///   each as keys of the column's kind and of another.
+///   One, three and seven ids on roots of ten and eight partitions, 15 on
+///   one of 64.
+/// - From there on each id is looked up per key: a nested loop from the keys
+///   into the partitions' primary key indexes, one probe per id, the
+///   partitions no key names never executed. Eight ids are written as a
+///   constructor, 16 and 24 as array parameters (three distinct keys, so
+///   most partitions hold none).
+///
+/// Each batch is sent as keys of the column's kind and of another.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires docker"]
 async fn a_batch_is_pruned_to_its_keys_partitions_under_a_generic_plan() {
@@ -781,6 +787,10 @@ async fn a_batch_is_pruned_to_its_keys_partitions_under_a_generic_plan() {
          hashed FOR VALUES WITH (MODULUS 8, REMAINDER %s)', i, i); END LOOP; END $$",
         "INSERT INTO ranged SELECT g, 'n' || g FROM generate_series(0, 29999) g",
         "INSERT INTO hashed SELECT g, 'n' || g FROM generate_series(0, 29999) g",
+        "CREATE TABLE wide (id int PRIMARY KEY, name text) PARTITION BY HASH (id)",
+        "DO $$ BEGIN FOR i IN 0..63 LOOP EXECUTE format('CREATE TABLE wide_%s PARTITION OF \
+         wide FOR VALUES WITH (MODULUS 64, REMAINDER %s)', i, i); END LOOP; END $$",
+        "INSERT INTO wide SELECT g, 'n' || g FROM generate_series(0, 199999) g",
         "ANALYZE",
         "ALTER DATABASE postgres SET plan_cache_mode = force_generic_plan",
         "ALTER DATABASE postgres SET session_preload_libraries = 'auto_explain'",
@@ -805,20 +815,46 @@ async fn a_batch_is_pruned_to_its_keys_partitions_under_a_generic_plan() {
     let spec = SourceSpec::new(BTreeMap::from([
         (index_name("ranged"), schema("ranged")),
         (index_name("hashed"), schema("hashed")),
+        (index_name("wide"), schema("wide")),
     ]));
     let builder = PgDocumentBuilder::connect(&url, Arc::new(spec))
         .await
         .unwrap();
     let one = [5];
     let small = [3, 5, 8];
-    let large: Vec<i32> = small.iter().copied().cycle().take(24).collect();
+    let seven: Vec<i32> = (1..=7).collect();
+    let fifteen: Vec<i32> = (1..=15).collect();
+    let repeated = |ids: usize| -> Vec<i32> { small.iter().copied().cycle().take(ids).collect() };
+    let (eight, sixteen, large) = (repeated(8), repeated(16), repeated(24));
     let int = |key: i32| GenericValue::Int(key);
     let bigint = |key: i32| GenericValue::BigInt(i64::from(key));
     let kinds: [fn(i32) -> GenericValue; 2] = [int, bigint];
-    // Each batch's table, ids, and the most partitions its keys live in.
+    // Each table's partitions, the batches joined on it and the ones looked
+    // up per key.
+    let tables: [(&str, usize, Vec<&[i32]>, Vec<&[i32]>); 3] = [
+        (
+            "ranged",
+            10,
+            vec![&one, &small, &seven],
+            vec![&eight, &large],
+        ),
+        (
+            "hashed",
+            8,
+            vec![&one, &small, &seven],
+            vec![&eight, &large],
+        ),
+        ("wide", 64, vec![&one, &fifteen], vec![&sixteen, &large]),
+    ];
+    // Each batch's table, partitions, ids, and the most partitions its keys
+    // live in when it is looked up per key.
     let mut expected = Vec::new();
-    for (table, partitions) in [("ranged", 10), ("hashed", 8)] {
-        for keys in [&one[..], &small[..], &large[..]] {
+    for (table, partitions, joined, per_key) in &tables {
+        let batches = joined
+            .iter()
+            .map(|keys| (*keys, None))
+            .chain(per_key.iter().map(|keys| (*keys, Some(small.len()))));
+        for (keys, holding) in batches {
             for kind in kinds {
                 let ids: Vec<DocumentId> = keys
                     .iter()
@@ -839,7 +875,7 @@ async fn a_batch_is_pruned_to_its_keys_partitions_under_a_generic_plan() {
                             "{table}: id {key} builds its row: {body:?}"
                         );
                     }
-                    expected.push((table, partitions, ids.len(), keys.len().min(3)));
+                    expected.push((*table, *partitions, ids.len(), holding));
                 }
             }
         }
@@ -870,19 +906,19 @@ async fn a_batch_is_pruned_to_its_keys_partitions_under_a_generic_plan() {
             text.contains(&format!("\"public\".\"{table}\"")),
             "{case}: not the batch's statement: {text}"
         );
-        if ids == 1 {
+        let Some(holding) = holding else {
             assert!(
                 text.contains("= ANY(ARRAY[") && !text.contains("LATERAL"),
-                "{case}: one id is joined: {text}"
+                "{case}: a batch this small is joined: {text}"
             );
             assert!(
                 removed(&plan["Plan"]) > 0,
                 "{case}: no partition pruned: {:#}",
                 plan["Plan"]
             );
-        } else {
-            assert_looked_up_per_key(plan, table, ids, (holding, partitions), &case);
-        }
+            continue;
+        };
+        assert_looked_up_per_key(plan, table, ids, (holding, partitions), &case);
     }
 }
 
@@ -1464,9 +1500,10 @@ async fn ids_of_several_columns_on_a_partitioned_root_are_pruned_under_a_generic
     }
 }
 
-/// A batch of two or three ids looked up per key on a partitioned root, keyed
-/// by several columns (issue #633) or by the one column the root is
-/// partitioned by (issue #641), keeps its plan under `plan_cache_mode = auto`. Postgres plans
+/// A small batch looked up per key on a partitioned root keeps its plan under
+/// `plan_cache_mode = auto`: two or three ids keyed by several columns (issue
+/// #633), eight or twelve keyed by the one column the root is partitioned by
+/// (issue #641; a smaller one is joined there). Postgres plans
 /// a statement about five times, then keeps a generic plan only if it looks
 /// no costlier than those: with the keys written as they are, a small batch
 /// always looked cheaper planned for its values, so every call planned over
@@ -1501,8 +1538,8 @@ async fn a_small_batch_looked_up_per_key_reuses_its_plan() {
          tenanted FOR VALUES WITH (MODULUS 64, REMAINDER %s)', i, i); END LOOP; END $$",
         "INSERT INTO tenanted SELECT g % 500, g, 'n' || g FROM generate_series(0, 199999) g",
         "CREATE TABLE hashed (id int PRIMARY KEY, name text) PARTITION BY HASH (id)",
-        "DO $$ BEGIN FOR i IN 0..63 LOOP EXECUTE format('CREATE TABLE hashed_%s PARTITION OF \
-         hashed FOR VALUES WITH (MODULUS 64, REMAINDER %s)', i, i); END LOOP; END $$",
+        "DO $$ BEGIN FOR i IN 0..31 LOOP EXECUTE format('CREATE TABLE hashed_%s PARTITION OF \
+         hashed FOR VALUES WITH (MODULUS 32, REMAINDER %s)', i, i); END LOOP; END $$",
         "INSERT INTO hashed SELECT g, 'n' || g FROM generate_series(0, 199999) g",
         "ANALYZE",
     ] {
@@ -1545,7 +1582,12 @@ async fn a_small_batch_looked_up_per_key_reuses_its_plan() {
         ("2 ids of two kinds", vec![int, bigint]),
     ];
     for table in tables {
+        // One key column is looked up per key from eight ids: each case four
+        // times over.
+        let times = if table == "hashed" { 4 } else { 1 };
         for (case, kinds) in &cases {
+            let case = format!("{case}, {times} times over");
+            let kinds: Vec<_> = kinds.iter().cycle().take(kinds.len() * times).collect();
             sql::query("SELECT pg_stat_statements_reset()")
                 .execute(&pool)
                 .await

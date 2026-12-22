@@ -13,10 +13,11 @@
 //! same upsert, tombstone or error, and the same document body. The batches
 //! reach both ways a batch sends its keys: a batch under sixteen keys is
 //! written as an array constructor, one of [`PARAMETERS`] passes them as
-//! array parameters. A hash-partitioned twin of every table looks two keys
-//! or more up one by one, so its batches of 2, 15, 16 and [`PARAMETERS`] keys
-//! of one kind reach that form with a constructor and with parameters, and
-//! its batch of one the joined constructor.
+//! array parameters. A hash-partitioned twin of every table (four
+//! partitions) looks eight keys or more up one by one, so its batches of 8,
+//! 15, 16 and [`PARAMETERS`] keys of one kind reach that form with a
+//! constructor and with parameters, and its batches of 1, 2 and 7 the joined
+//! constructor.
 //! The database's own `TimeZone` is not UTC, so a `timestamp` ↔
 //! `timestamptz` cast shows the builder's session zone.
 //!
@@ -85,9 +86,10 @@ const KEY_TYPES: &[&str] = &[
 const PARAMETERS: usize = 17;
 
 /// The batch sizes a partitioned twin is also built in, besides one key and
-/// [`PARAMETERS`]: the fewest keys looked up one by one, and both sides of
-/// the size from which they are passed as array parameters.
-const PER_KEY_SIZES: &[usize] = &[2, 15, 16];
+/// [`PARAMETERS`]: both sides of the size from which its keys are looked up
+/// one by one, and of the size from which they are passed as array
+/// parameters.
+const PER_KEY_SIZES: &[usize] = &[2, 7, 8, 15, 16];
 
 /// Past `name`'s 63 bytes: a cast to `name` cuts it.
 const LONG: &str = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqr";
