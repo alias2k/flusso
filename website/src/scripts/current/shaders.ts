@@ -1,10 +1,10 @@
 /**
- * The water, as WebGL2 shaders. Positions are CSS pixels of the viewport with y growing downwards, and velocities are
+ * The smoke, as WebGL2 shaders. Positions are CSS pixels of the viewport with y growing downwards, and velocities are
  * pixels per second relative to the page, so an eddy stays with the paragraph it formed beside while the page scrolls.
  */
 import { SAMPLES } from "./route.ts";
 
-/** Waves the shaders follow at once; `water.ts` drops the oldest past this. */
+/** Waves the shaders follow at once; `smoke.ts` drops the oldest past this. */
 export const WAVES = 6;
 
 const HEAD = `#version 300 es
@@ -40,7 +40,7 @@ float closedAt(float strand) {
   int sink = int(mod(strand, 3.0));
   return sink == 0 ? u_closed.x : sink == 1 ? u_closed.y : u_closed.z;
 }
-/** 1 where water runs, 0 where the front hasn't come yet or a stopped sink holds it back. */
+/** 1 where smoke runs, 0 where the front hasn't come yet or a stopped sink holds it back. */
 float wet(float strand, float u) {
   float dry = closedAt(strand) * step(u_gate, u) * step(u, u_heroEnd);
   return smoothstep(u_front + 0.001, u_front - 0.006, u) * (1.0 - dry);
@@ -60,7 +60,7 @@ void main() {
   gl_Position = vec4(v_uv.x * 2.0 - 1.0, (v_uv.y * 2.0 - 1.0) * u_flip, 0.0, 1.0);
 }`;
 
-/** Carries a field along with the water, and with the page as it scrolls. */
+/** Carries a field along with the smoke, and with the page as it scrolls. */
 export const ADVECT = `${HEAD}
 in vec2 v_uv;
 out vec4 o;
@@ -126,7 +126,7 @@ void main() {
 export const FORCE = `${HEAD}
 in vec2 v_uv;
 out vec4 o;
-uniform sampler2D u_velocity, u_guide, u_solid, u_curl;
+uniform sampler2D u_velocity, u_guide, u_solid, u_curl, u_ink;
 uniform vec2 u_size, u_texel;
 uniform float u_dt, u_slosh, u_time;
 uniform vec4 u_pointer, u_waves[${WAVES}];
@@ -140,13 +140,19 @@ void main() {
   float c = texture(u_curl, v_uv).x;
   vec2 ridge = vec2(abs(r) - abs(l), abs(b) - abs(t));
   ridge /= length(ridge) + 0.0001;
-  v += vec2(ridge.y, -ridge.x) * c * 9.0 * u_dt;
+  v += vec2(ridge.y, -ridge.x) * c * 20.0 * u_dt;
 
   vec4 guide = texture(u_guide, v_uv);
   float held = min(guide.w, 1.0);
   vec2 wanted = guide.xy / max(guide.w, 0.001);
   v = mix(v, wanted, (1.0 - exp(-u_dt * 3.4)) * held);
   v.y += u_slosh * held * (0.7 + 0.6 * sin(at.x * 0.021 + u_time * 1.7));
+
+  // Smoke is warm: it rises, and breaks into billows where it is thick.
+  float thick = min(texture(u_ink, v_uv).a, 1.0);
+  vec2 page = at * 0.016 + vec2(0.0, u_time * 0.5);
+  vec2 billow = vec2(sin(page.y * 1.7 + sin(page.x * 1.3 + u_time)), sin(page.x * 1.9 + sin(page.y * 1.1 - u_time * 0.8)));
+  v += (billow * 330.0 + vec2(0.0, -150.0)) * thick * (1.0 - held * 0.5) * u_dt;
 
   vec2 d = at - u_pointer.xy;
   v += u_pointer.zw * exp(-dot(d, d) / 5200.0);
@@ -198,7 +204,7 @@ void main() {
   o = vec4((l + r + t + b - texture(u_divergence, v_uv).x) * 0.25, 0.0, 0.0, 1.0);
 }`;
 
-/** Water can't be squeezed: taking the pressure's slope out is what makes it part around a panel and curl behind it. */
+/** Air this slow can't be squeezed: taking the pressure's slope out is what makes it part around a panel and curl behind it. */
 export const PROJECT = `${HEAD}
 in vec2 v_uv;
 out vec4 o;
@@ -210,7 +216,7 @@ void main() {
   o = vec4(texture(u_velocity, v_uv).xy - 0.5 * vec2(r - l, b - t), 0.0, 1.0);
 }`;
 
-/** How far the water has pushed each strand off its line. A strand springs back when the push ends. */
+/** How far the smoke has pushed each strand off its line. A strand springs back when the push ends. */
 export const STRETCH = `${HEAD}
 in vec2 v_uv;
 out vec4 o;
@@ -254,7 +260,7 @@ void main() {
   o = vec4(smoothstep(26.0, 0.0, length(out_)) * v_hard);
 }`;
 
-/** One step of a packet: it rides its strand, the water carries it off, and a spring brings it back. */
+/** One step of a packet: it rides its strand, the smoke carries it off, and a spring brings it back. */
 export const PACKET_STEP = `${HEAD}${ROUTE}${NOISE}
 layout(location = 0) in vec4 a_motion;
 layout(location = 1) in vec4 a_ride;
@@ -311,8 +317,8 @@ void main() {
   float side = sin(age * (2.0 + 3.0 * seed) + seed * 40.0);
   vec2 target = p.xy + vec2(-heading.y, heading.x) * side * (3.0 + 34.0 * head * seed);
   vec2 uv = clamp(at / u_size, 0.0, 1.0);
-  vec2 water = texture(u_velocity, uv).xy;
-  vec2 pull = (target - at) * (waits ? 60.0 : 22.0) - (v - heading * pace) * 5.0 + (water - v) * 6.5;
+  vec2 air = texture(u_velocity, uv).xy;
+  vec2 pull = (target - at) * (waits ? 60.0 : 22.0) - (v - heading * pace) * 5.0 + (air - v) * 6.5;
   v += pull * min(u_dt, 0.033);
   at += v * u_dt;
   v_motion = vec4(at, v);
@@ -391,35 +397,45 @@ in vec4 v_colour;
 out vec4 o;
 void main() { o = vec4(v_colour.rgb * v_colour.a, v_colour.a); }`;
 
-/** The ink as a liquid: lit from the top left by its own slope, clear of text, with the rim of each wave on it. */
-export const SURFACE = `${HEAD}
+/** The ink as smoke: soft where it is thin, shaded by its own thickness towards the light, and clear of text. */
+export const SURFACE = `${HEAD}${NOISE}
 in vec2 v_uv;
 out vec4 o;
 uniform sampler2D u_ink, u_solid;
-uniform vec2 u_size, u_texel;
+uniform vec2 u_size;
 uniform vec3 u_colours[${WAVES}];
 uniform vec4 u_waves[${WAVES}];
-uniform float u_ages[${WAVES}], u_body, u_glow;
+uniform float u_ages[${WAVES}], u_body, u_glow, u_time, u_scroll;
+float grain(vec2 p) {
+  vec2 i = floor(p), f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  float a = hash(i.x + i.y * 57.0), b = hash(i.x + 1.0 + i.y * 57.0);
+  float c = hash(i.x + (i.y + 1.0) * 57.0), d = hash(i.x + 1.0 + (i.y + 1.0) * 57.0);
+  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
 void main() {
-  vec4 ink = texture(u_ink, v_uv);
-  float l = texture(u_ink, v_uv - vec2(u_texel.x, 0.0)).a, r = texture(u_ink, v_uv + vec2(u_texel.x, 0.0)).a;
-  float t = texture(u_ink, v_uv - vec2(0.0, u_texel.y)).a, b = texture(u_ink, v_uv + vec2(0.0, u_texel.y)).a;
-  vec3 normal = normalize(vec3((l - r) * 3.0, (t - b) * 3.0, 0.5));
-  float light = dot(normal, normalize(vec3(-0.45, -0.6, 0.65)));
-  float shine = pow(max(light, 0.0), 14.0) * smoothstep(0.05, 0.4, ink.a);
-  float solid = texture(u_solid, v_uv).x;
-  float clear = 1.0 - solid * 0.88;
-  float a = min(ink.a, 1.0);
-  vec3 c = ink.rgb / max(ink.a, 0.001);
-  float body = smoothstep(0.0, 0.75, a) * u_body * (0.72 + 0.45 * light) * clear;
-  vec3 lit = mix(c, vec3(1.0), shine * (0.25 + 0.35 * u_glow));
-  o = vec4(lit * body, body * (1.0 - 0.35 * u_glow));
   vec2 at = v_uv * u_size;
+  vec4 ink = texture(u_ink, v_uv);
+  float solid = texture(u_solid, v_uv).x;
+  float clear = 1.0 - solid * 0.9;
+  vec2 page = vec2(at.x, at.y + u_scroll);
+  vec2 drift = ink.rg * 1.4 + vec2(0.0, u_time * 0.16);
+  float wisp = grain(page / 74.0 + drift) * 0.55 + grain(page / 31.0 + drift * 1.8) * 0.3 + grain(page / 13.0 + drift * 2.6) * 0.15;
+  float thick = ink.a * mix(1.0, 0.35 + 1.3 * wisp, smoothstep(0.95, 0.1, ink.a));
+
+  float above = 0.0;
+  for (int i = 1; i <= 5; i++) above += texture(u_ink, v_uv + vec2(-6.0, -10.0) * float(i) / u_size).a;
+  float lit = exp(-above * 0.42);
+  vec3 c = ink.rgb / max(ink.a, 0.001);
+  vec3 shade = mix(c * mix(0.66, 0.5, u_glow), mix(c, vec3(1.0), 0.14 + 0.16 * u_glow), lit);
+  float body = (1.0 - exp(-thick * 1.7)) * u_body * clear;
+  o = vec4(shade * body, body);
+
   for (int i = 0; i < ${WAVES}; i++) {
     vec4 wave = u_waves[i];
     if (wave.z <= 0.0) continue;
-    float rim = abs(length(at - wave.xy) - 20.0 - u_ages[i] * 520.0);
-    float ring = exp(-rim * rim / 14.0) * exp(-u_ages[i] * 3.4) * min(wave.z, 2.0) * 0.4 * clear;
+    float rim = length(at - wave.xy) - 20.0 - u_ages[i] * 520.0;
+    float ring = exp(-rim * rim / 900.0) * exp(-u_ages[i] * 3.4) * min(wave.z, 2.0) * 0.16 * clear;
     o += vec4(u_colours[i] * ring, ring);
   }
 }`;

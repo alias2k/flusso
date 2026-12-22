@@ -1,11 +1,11 @@
-/** Lays the water under the page: measures where it may run, feeds it every push, and works the hero's controls. */
+/** Lays the smoke under the page: measures where it may run, feeds it every push, and works the hero's controls. */
 import { course } from "../hero/course";
 import { motionIsReduced, onMotionChange } from "../motion";
 import { darkIsOn, onThemeChange, token } from "../theme";
 import { Front, Pacer, Scrolling, Valve, Waves } from "./motion";
 import { reach, route, type Box, type Ground, type Route } from "./route";
 import { onSplash, splashAt } from "./splash";
-import { QUALITIES, Water, type Colour, type Palette } from "./water";
+import { QUALITIES, Smoke, type Colour, type Palette } from "./smoke";
 
 /** `Hero.astro` changes its layout at the same width. */
 const WIDE = 1152;
@@ -15,7 +15,7 @@ const LONGEST_STEP = 1 / 30;
 const LEAD = 0.9;
 /** The simulation goes a little past the edges, so nothing pops in at them. */
 const OVERLAP = 160;
-/** What the water parts around. Text inside a panel is covered by the panel. */
+/** What the smoke parts around. Text inside a panel is covered by the panel. */
 const SOLID =
   "main .panel-box, main .program, main .output, main .controls .actions, main h1, main h2, main h3, main p, main dl > div, main pre, main .button, main [role=tablist], footer p, footer ul";
 
@@ -39,7 +39,7 @@ class Current {
   readonly #pacer = new Pacer();
   readonly valves = [new Valve(), new Valve(), new Valve()] as const;
   #palette = palette();
-  #water: Water | null = null;
+  #smoke: Smoke | null = null;
   #route: Route | null = null;
   #quality = Math.min(innerWidth, innerHeight) < 600 || navigator.hardwareConcurrency <= 4 ? 2 : 0;
   #request = 0;
@@ -56,7 +56,7 @@ class Current {
     canvas.addEventListener("webglcontextlost", (event) => {
       // Without this the browser never offers the context again.
       event.preventDefault();
-      this.#water = null;
+      this.#smoke = null;
       this.#show();
     });
     canvas.addEventListener("webglcontextrestored", () => this.settle());
@@ -73,8 +73,8 @@ class Current {
   }
 
   settle(): void {
-    if (!motionIsReduced() && !this.#water) {
-      this.#water = Water.open(this.#canvas, quality(this.#quality), this.#palette);
+    if (!motionIsReduced() && !this.#smoke) {
+      this.#smoke = Smoke.open(this.#canvas, quality(this.#quality), this.#palette);
       this.#fit();
     }
     this.#show();
@@ -87,7 +87,7 @@ class Current {
 
   recolour(): void {
     this.#palette = palette();
-    this.#water?.recolour(this.#palette);
+    this.#smoke?.recolour(this.#palette);
   }
 
   /** The whole stream speeds up for a moment. */
@@ -97,7 +97,7 @@ class Current {
 
   #show(): void {
     cancelAnimationFrame(this.#request);
-    const able = this.#water !== null && !this.#tooSlow && !motionIsReduced();
+    const able = this.#smoke !== null && !this.#tooSlow && !motionIsReduced();
     this.#hero.toggleAttribute("data-live", able);
     this.#hero.querySelectorAll<HTMLButtonElement>("[data-sink]").forEach((button) => {
       button.disabled = !able;
@@ -111,27 +111,27 @@ class Current {
   }
 
   #fit(): void {
-    this.#water?.resize(this.#canvas.clientWidth, this.#canvas.clientHeight, quality(this.#quality));
+    this.#smoke?.resize(this.#canvas.clientWidth, this.#canvas.clientHeight, quality(this.#quality));
     this.#measure();
   }
 
   #measure(): void {
-    if (!this.#water) return;
+    if (!this.#smoke) return;
     this.#route = route(ground(this.#hero));
-    this.#water.lay(this.#route);
-    this.#water.build(solids());
+    this.#smoke.lay(this.#route);
+    this.#smoke.build(solids());
   }
 
   readonly #tick = (now: number): void => {
     this.#request = requestAnimationFrame(this.#tick);
     const between = (now - this.#last) / 1000;
     this.#last = now;
-    if (this.#route && this.#water) this.#step(Math.min(LONGEST_STEP, Math.max(0, between)), this.#route, this.#water);
+    if (this.#route && this.#smoke) this.#step(Math.min(LONGEST_STEP, Math.max(0, between)), this.#route, this.#smoke);
     const verdict = this.#pacer.judge(between);
     if (verdict === "fine") return;
     const cheapest = QUALITIES.length - 1;
     if (this.#quality === cheapest) {
-      // A phone saving power draws 30 frames a second whatever it is asked, and that is still water.
+      // A phone saving power draws 30 frames a second whatever it is asked, and that is enough to follow.
       if (verdict !== "hopeless") return;
       this.#tooSlow = true;
       this.#show();
@@ -141,7 +141,7 @@ class Current {
     this.#fit();
   };
 
-  #step(seconds: number, way: Route, water: Water): void {
+  #step(seconds: number, way: Route, smoke: Smoke): void {
     const scroll = scrollY;
     const height = this.#canvas.clientHeight;
     const atEnd = scroll + innerHeight >= document.documentElement.scrollHeight - 8;
@@ -154,7 +154,7 @@ class Current {
     const heroIsGone = scroll > this.#hero.offsetTop + this.#hero.offsetHeight;
     const from = heroIsGone ? reach(way, scroll - OVERLAP) : 0;
     this.#front.tick(seconds, atEnd ? 1 : reach(way, scroll + height * LEAD), from);
-    water.draw({
+    smoke.draw({
       seconds,
       scroll,
       from,
@@ -283,7 +283,7 @@ function pageBox(element: Element): Box {
 
 function quality(level: number): (typeof QUALITIES)[number] {
   const chosen = QUALITIES[level] ?? QUALITIES[0];
-  if (!chosen) throw new Error("the water has no quality to run at");
+  if (!chosen) throw new Error("the smoke has no quality to run at");
   return chosen;
 }
 

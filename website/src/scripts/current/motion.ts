@@ -1,4 +1,4 @@
-/** What moves the water: how far the stream has come, how the page is scrolled, and the waves still spreading. */
+/** What moves the smoke: how far the stream has come, how the page is scrolled, and the waves still spreading. */
 import { WAVES } from "./shaders.ts";
 
 const STIFF = 11;
@@ -17,7 +17,7 @@ export class Front {
   }
 }
 
-/** The page's scrolling, as the water feels it. */
+/** The page's scrolling, as the smoke feels it. */
 export class Scrolling {
   #last: number | null = null;
   #speed = 0;

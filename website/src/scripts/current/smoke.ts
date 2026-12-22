@@ -1,5 +1,5 @@
 /**
- * The water behind the page: a small fluid simulation, the strands that sway in it, and the packets that ride them.
+ * The smoke behind the page: a small fluid simulation, the strands that sway in it, and the packets that ride them.
  *
  * One step: carry the flow along, push it (`FORCE`), and take out what would squeeze it (`PRESSURE`, `PROJECT`). The
  * ink, the strands and the packets then all read the same flow. `page.ts` decides what pushes and when.
@@ -59,7 +59,7 @@ export interface Frame {
 /** Renderers that run on the processor, which some browsers don't own up to when asked to refuse them. */
 const SOFTWARE = /swiftshader|llvmpipe|softpipe|software|basic render/i;
 const PACKET_FLOATS = 8;
-const PACKETS_PER_PIXEL = 1.1;
+const PACKETS_PER_PIXEL = 0.85;
 /** Points along each strand and ribbon on screen. */
 const STRAND_STEPS = 300;
 const RIBBON_STEPS = 180;
@@ -68,7 +68,7 @@ const PACE = 300;
 /** Documents waiting for a stopped sink reach back this share of the hero's way. */
 const QUEUE = 0.2;
 
-export class Water {
+export class Smoke {
   readonly #gl: WebGL2RenderingContext;
   readonly #programs;
   readonly #routeTexture: WebGLTexture;
@@ -95,7 +95,7 @@ export class Water {
   #curl: Sheet | null = null;
 
   /** `null` where the browser can't draw into half-float textures, which the flow needs. */
-  static open(canvas: HTMLCanvasElement, quality: Quality, palette: Palette): Water | null {
+  static open(canvas: HTMLCanvasElement, quality: Quality, palette: Palette): Smoke | null {
     const gl = canvas.getContext("webgl2", {
       alpha: true,
       antialias: false,
@@ -107,7 +107,7 @@ export class Water {
     if (!gl || SOFTWARE.test(renderer(gl))) return null;
     if (!gl.getExtension("EXT_color_buffer_float") && !gl.getExtension("EXT_color_buffer_half_float")) return null;
     try {
-      return new Water(gl, quality, palette);
+      return new Smoke(gl, quality, palette);
     } catch (error) {
       // A driver that refuses a shader leaves the visitor with the still strands, as no WebGL2 does.
       console.warn(error);
@@ -158,7 +158,7 @@ export class Water {
     this.#tables = new Float32Array(palette.tables.flat());
   }
 
-  /** Lays the stream along a new route, keeping the water that is already moving. */
+  /** Lays the stream along a new route, keeping the smoke that is already moving. */
   lay(route: Route): void {
     const gl = this.#gl;
     this.#route = route;
@@ -168,7 +168,7 @@ export class Water {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
   }
 
-  /** What the water parts around: left, top, width, height and hardness (0 to 1) of each, in page pixels. */
+  /** What the smoke parts around: left, top, width, height and hardness (0 to 1) of each, in page pixels. */
   build(boxes: Float32Array): void {
     const gl = this.#gl;
     gl.bindBuffer(gl.ARRAY_BUFFER, this.#boxes);
@@ -180,7 +180,7 @@ export class Water {
     const gl = this.#gl;
     const canvas = gl.canvas;
     const same = width === this.#width && height === this.#height && quality === this.#quality;
-    // A phone fires resize whenever its address bar slides, and new sheets would wipe the water each time.
+    // A phone fires resize whenever its address bar slides, and new sheets would wipe the smoke each time.
     if (same && this.#flow && devicePixelRatio === this.#screen) return;
     this.#screen = devicePixelRatio;
     this.#width = width;
@@ -229,7 +229,8 @@ export class Water {
       this.#stretch,
       this.#pressure,
     ];
-    if (!flow || !guided || !solids || !curls || !off || !squeeze) return;
+    const ink = this.#ink;
+    if (!flow || !guided || !solids || !curls || !off || !squeeze || !ink) return;
     const { seconds } = frame;
     const texel = [1 / flow.read.width, 1 / flow.read.height] as const;
     gl.disable(gl.BLEND);
@@ -278,7 +279,8 @@ export class Water {
       .texture("u_velocity", 0, flow.read.texture)
       .texture("u_guide", 1, guided.texture)
       .texture("u_solid", 2, solids.texture)
-      .texture("u_curl", 3, curls.texture);
+      .texture("u_curl", 3, curls.texture)
+      .texture("u_ink", 4, ink.read.texture);
     this.#over(flow.write);
     flow.swap();
 
@@ -326,7 +328,7 @@ export class Water {
       .set("u_size", this.#width, this.#height)
       .set("u_dt", frame.seconds)
       .set("u_shift", shift)
-      .set("u_keep", Math.exp(-frame.seconds * 0.85))
+      .set("u_keep", Math.exp(-frame.seconds * 0.5))
       .texture("u_velocity", 0, flow.read.texture)
       .texture("u_field", 1, ink.read.texture);
     this.#over(ink.write);
@@ -334,10 +336,10 @@ export class Water {
 
     this.#lay(inkIn.use(), frame)
       .set("u_time", this.#time)
-      .set("u_rate", Math.min(0.5, frame.seconds * 3.2 * frame.pace));
+      .set("u_rate", Math.min(0.4, frame.seconds * 1.9 * frame.pace));
     this.#into(ink.read, false);
     gl.enable(gl.BLEND);
-    this.#ribbons(inkIn, frame, 3, 9);
+    this.#ribbons(inkIn, frame, 3, 13);
     gl.disable(gl.BLEND);
   }
 
@@ -389,9 +391,10 @@ export class Water {
       .use()
       .set("u_flip", -1)
       .set("u_size", this.#width, this.#height)
-      .set("u_texel", 1 / ink.read.width, 1 / ink.read.height)
+      .set("u_time", this.#time)
+      .set("u_scroll", frame.scroll)
       .list("u_colours", 3, frame.colours)
-      .set("u_body", dark ? 0.62 : 0.5)
+      .set("u_body", dark ? 0.95 : 0.7)
       .set("u_glow", glow)
       .list("u_waves", 4, frame.waves)
       .list("u_ages", 1, frame.ages)
@@ -403,7 +406,7 @@ export class Water {
     this.#lay(strand.use(), frame)
       .set("u_size", this.#width, this.#height)
       .set("u_span", frame.from, frame.to)
-      .set("u_line", dark ? 0.42 : 0.5)
+      .set("u_line", dark ? 0.16 : 0.2)
       .whole("u_steps", STRAND_STEPS)
       .texture("u_stretch", 1, off.read.texture)
       .texture("u_solid", 2, solid.texture);
@@ -412,7 +415,7 @@ export class Water {
     this.#lay(packet.use(), frame)
       .set("u_size", this.#width, this.#height)
       .set("u_glow", glow)
-      .set("u_alpha", dark ? 1 : 0.9)
+      .set("u_alpha", dark ? 0.85 : 0.75)
       .texture("u_solid", 1, solid.texture);
     gl.bindVertexArray(packets.draw);
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, this.#busy(frame));
