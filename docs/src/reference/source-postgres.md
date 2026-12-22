@@ -318,17 +318,29 @@ Some batches are still built one statement per document, because a batch wouldn'
 
 ### A partitioned root
 
-A batch of two documents or more on a partitioned root is still one statement, but it looks each key up on its own inside that statement, in two cases:
+A batch on a partitioned root is one statement, read in one of two ways:
 
-- **The root is keyed by its one-column primary key.** That column is then the one the table is partitioned by. Each key is a probe of the key's index in the one partition it falls in: about three pages of the root per document, whatever the batch size and the number of partitions. A lookup of all keys at once searches every partition the batch names with the whole list: at 64 partitions and 512 documents it read about 14 pages of the root per document.
-- **The root is keyed by several columns.** A lookup of all keys at once would scan every partition in full.
+- **All keys at once**: `key = ANY(…)`. Postgres skips the partitions no key falls in, then searches each of the others with the whole list.
+- **Each key on its own**, inside the one statement: a probe of the key's index in the one partition the key falls in, about three pages of the root per document whatever the batch size and the number of partitions. The statement itself opens and locks every partition (see below), a cost that grows with the partitions and not with the batch.
 
-One document is looked up alone, planned for its key. A one-column `primary_key` that isn't the table's whole primary key (a composite one, as partitioning by another column needs) is looked up all keys at once at every size: its column needn't decide the partition, so a probe per key would search every partition for each one.
+Which one a batch takes:
 
-Postgres can only skip partitions here while the statement runs, not while it plans it. That has two costs on a table of many partitions:
+| Root key | Documents in the batch | Read |
+| --- | --- | --- |
+| The table's one-column primary key (so the column it is partitioned by) | fewer than 8, or fewer than a quarter of the root's partitions | all keys at once |
+| The same | 8 or more, and at least a quarter of the root's partitions | each key on its own |
+| One column that isn't the whole primary key (a composite one, as partitioning by another column needs) | any | all keys at once: the column doesn't decide the partition, so a probe per key would search every partition for each one |
+| Several columns | 2 or more | each key on its own: all keys at once would scan every partition in full |
+| Several columns | 1 | alone, planned for its key |
 
-- **A connection's first batches plan over every partition.** Under the default `plan_cache_mode`, Postgres plans a statement about five times on a connection before it keeps the plan, and a batch's statement differs by its size (under 16 documents) and by the kinds of its keys. So each connection plans a handful of statements five times each, then reuses them. A batch of two to seven documents is sent padded to eight keys, because Postgres never keeps the plan of a smaller one.
-- **Each batch locks every partition and every partition's key index**, from two documents on, though it reads only the ones its keys name: about twice the root's partitions in locks, held until the statement ends. A single document's lookup, planned for its key, locks one partition. Batches run at once, up to [`[concurrency] builds`](config-toml.md) (4 by default), so on a root of several thousand partitions they can fill Postgres's lock table: the build fails with `out of shared memory`, seen at 6,000 partitions with four sessions. Raise `max_locks_per_transaction` on the server (it needs a restart) so that it holds `2 × partitions × builds` locks beside everyone else's.
+So a root of 64 partitions switches at 16 documents and one of 512 at 128. The cut is where each key on its own first ties or wins, measured on Postgres 16 and 18: at 512 documents a statement over 64 partitions or more it took a quarter to two fifths of the time, and below the cut up to 16 times as long (2 documents a statement over 512 partitions). The partitions counted are the leaf ones, read when flusso first builds a document of the root; partitions added later move the cut only after a restart, and never change which rows a batch finds.
+
+One case is still slower each key on its own, above the cut: partitions of a few pages (a few hundred rows), where Postgres reads the whole partition for each probe. It measured about a third slower at 4 partitions of 250 rows.
+
+When each key is looked up on its own, Postgres can only skip partitions while the statement runs, not while it plans it. That has two costs on a table of many partitions:
+
+- **A connection's first batches plan over every partition.** Under the default `plan_cache_mode`, Postgres plans a statement about five times on a connection before it keeps the plan, and a batch's statement differs by its size (under 16 documents) and by the kinds of its keys. So each connection plans a handful of statements five times each, then reuses them. A batch of two to seven documents keyed by several columns is sent padded to eight keys, because Postgres never keeps the plan of a smaller one.
+- **Each batch that looks its keys up on their own locks every partition and every partition's key index**, though it reads only the ones its keys name: about twice the root's partitions in locks, held until the statement ends. A lookup of all keys at once locks the partitions its keys fall in, a single document's one. Batches run at once, up to [`[concurrency] builds`](config-toml.md) (4 by default), so on a root of several thousand partitions they can fill Postgres's lock table: the build fails with `out of shared memory`, seen at 6,000 partitions with four sessions. Raise `max_locks_per_transaction` on the server (it needs a restart) so that it holds `2 × partitions × builds` locks beside everyone else's.
 
 ## Key types
 
