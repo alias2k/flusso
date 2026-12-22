@@ -1,0 +1,37 @@
+export default {
+  title: "Jeder Sink im eigenen\u00a0Tempo. *Nichts geht\u00a0verloren.*",
+  body: "Jedes Dokument wird einmal gebaut und geht an alle Sinks, und jeder Sink schreibt für sich. Fällt einer aus, warten seine Dokumente im Arbeitsspeicher, und die anderen schreiben weiter, bis dieser Speicher voll ist. Der Replication Slot wartet auf den langsamsten Sink. Nach einem Absturz wird eine Änderung deshalb vielleicht ein zweites Mal geschrieben, aber nie übersprungen.",
+  drawing:
+    "Änderungen aus drei Postgres-Tabellen treffen sich an einem Punkt, an dem jedes Dokument einmal gebaut wird. Von dort führen drei Bahnen mit denselben Dokumenten zu drei Sinks. Ist ein Sink gestoppt, stauen sich seine Dokumente davor, während es auf den anderen Bahnen weitergeht.",
+  build: "Einmal gebaut",
+  sinks: {
+    primary: { name: "OpenSearch", note: "Der Cluster, den deine Suche abfragt" },
+    backup: { name: "OpenSearch, zweiter Cluster", note: "Eine Live-Kopie als Backup" },
+    stdout: { name: "stdout", note: "JSON, das du beliebig weiterleitest" },
+  },
+  stop: "Stoppen",
+  start: "Wieder starten",
+  stopNamed: "{sink} stoppen",
+  startNamed: "{sink} wieder starten",
+  landed: "Angekommen",
+  waiting: "Ausstehend",
+  read: "Zuletzt gelesene Änderung",
+  confirmed: "Slot bestätigt bis",
+  state: {
+    flowing: "Alle Sinks kommen mit, und der Slot folgt dicht dahinter.",
+    stopped: "Der Slot wartet auf {sink}. Alle laufenden Sinks schreiben weiter.",
+    draining: "{sink} holt in Batches auf, und der Slot zieht nach.",
+    allStopped: "Alle Sinks sind gestoppt, also bleibt der Slot, wo er ist.",
+  },
+  points: {
+    fenceTitle: "Lies, was du gerade geschrieben hast",
+    fence: "Nach dem Commit wartet flusso auf Wunsch, bis eine Suche die Änderung sieht. Kein Sleep, kein Raten.",
+    fenceLink: "So wartest du auf einen Commit",
+    seedTitle: "Der erste Backfill macht da weiter, wo\u00a0er\u00a0aufgehört hat",
+    seed: "Während flusso deine vorhandenen Zeilen kopiert, merkt es sich, wie weit es ist. Ein Neustart beginnt also nicht wieder bei null.",
+    seedLink: "So wird ein Index zum ersten Mal gefüllt",
+    reindexTitle: "Reindex im laufenden Betrieb",
+    reindex: "Der neue Index entsteht neben dem aktiven, dann schaltet ein Alias in einem Schritt auf ihn um.",
+    reindexLink: "So läuft ein Reindex",
+  },
+};

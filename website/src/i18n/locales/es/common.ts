@@ -1,6 +1,6 @@
 export default {
   meta: {
-    title: "flusso: un origen, todos los sinks al instante",
+    title: "flusso: un origen, todos los sinks al día",
     description:
       "flusso sigue cada cambio en Postgres, reconstruye los documentos afectados y los envía al momento a todos tus sinks. Se declara en YAML y está escrito en Rust.",
   },
@@ -13,16 +13,16 @@ export default {
     theme: "Cambiar entre modo claro y oscuro",
     home: "flusso, inicio",
   },
-  river: {
+  sections: {
     label: "Secciones",
     source: "Origen",
-    confluence: "Documentos",
-    chart: "Esquema",
-    lock: "Entrega",
-    soundings: "Velocidad",
-    crossing: "Consultas",
-    harbour: "Herramientas",
-    launch: "Primeros pasos",
+    documents: "Documentos",
+    schema: "Esquema",
+    delivery: "Entrega",
+    speed: "Velocidad",
+    queries: "Consultas",
+    tools: "Herramientas",
+    start: "Primeros pasos",
   },
   copy: "Copiar",
   copied: "Copiado",

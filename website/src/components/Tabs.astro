@@ -25,7 +25,7 @@ const panels = await Promise.all(tabs.map(async (tab) => ({ ...tab, html: await 
       </button>
     ))}
   </div>
-  <div class="panels sheet">
+  <div class="panels panel-box">
     {panels.map((panel, index) => (
       <div
         class="panel"

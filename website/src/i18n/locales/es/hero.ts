@@ -1,5 +1,5 @@
 export default {
-  title: "Un origen. Todos los sinks, *al instante*.",
+  title: "Un origen. Todos los sinks, *al día*.",
   lede: "flusso sigue cada cambio en Postgres, reconstruye los documentos afectados y los envía al momento a todos tus sinks. Tú describes los documentos en YAML y te ahorras el código de sincronización.",
   start: "Empezar con la guía rápida",
   how: "Ver cómo funciona",

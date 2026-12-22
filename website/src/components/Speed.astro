@@ -1,0 +1,212 @@
+---
+/** How fast flusso is: four measured numbers, with the data racing between them. */
+import StrandField from "./StrandField.astro";
+import { rich, type Catalog, type Locale } from "../i18n";
+import { manual } from "../links";
+
+interface Props {
+  t: Catalog;
+  locale: Locale;
+}
+
+const { t, locale } = Astro.props;
+const text = t.speed;
+const format = new Intl.NumberFormat(locale, { useGrouping: "always" });
+const latency = { value: 15, unit: text.units.latency, what: text.latency };
+const others = [
+  { value: 5400, unit: "", what: text.backfill },
+  { value: 868, unit: "", what: text.burst },
+  { value: 226, unit: text.units.memory, what: text.memory },
+];
+---
+
+<section class="section" id="speed">
+  <header class="wrap opening">
+    <h2 set:html={rich(text.title)} />
+    <p set:html={rich(text.body)} />
+  </header>
+
+  <div class="stage">
+    <StrandField
+      id="speed"
+      class="race"
+      size={[2560, 544]}
+      strands={9}
+      seconds={2}
+      turn={[900, 1400]}
+      tables={[264, 328, 392].map((y) => [
+        { x: -40, y, spread: 38 },
+        { x: 640, y, spread: 38 },
+      ])}
+      joined={[
+        { x: 940, y: 328, spread: 76 },
+        { x: 1400, y: 118, spread: 60 },
+        { x: 2600, y: 118, spread: 170 },
+      ]}
+    />
+    <dl class="first">
+      <div>
+        <dt>{latency.what}</dt>
+        <dd>
+          {format.format(latency.value)}
+          <span class="unit">{latency.unit}</span>
+        </dd>
+      </div>
+    </dl>
+    <dl class="others">
+      {others.map(({ value, unit, what }) => (
+        <div>
+          <dt>{what}</dt>
+          <dd>
+            {format.format(value)}
+            {unit && <span class="unit">{unit}</span>}
+          </dd>
+        </div>
+      ))}
+    </dl>
+    <div class="caption">
+      <p>{text.caption}</p>
+      <a href={manual("bench/")}>{text.history}</a>
+    </div>
+  </div>
+</section>
+
+<style>
+  section {
+    overflow: clip;
+  }
+
+  .stage {
+    position: relative;
+    display: grid;
+    gap: 2rem;
+    padding-inline: max(var(--gutter), (100% - var(--page)) / 2);
+  }
+
+  .stage > :global(.race) {
+    --weight: 2.6;
+    order: 1;
+    width: 100vw;
+    height: 10rem;
+    margin-inline: calc(-1 * var(--gutter));
+  }
+
+  /* At this size all of them would run together, so each table keeps three, spread evenly over the bundle. */
+  @media (width < 60rem) {
+    .stage > :global(.race .strand:nth-child(-n + 9):not(:nth-child(3n + 1))),
+    .stage > :global(.race .strand:nth-child(n + 10):nth-child(-n + 18):not(:nth-child(3n + 2))),
+    .stage > :global(.race .strand:nth-child(n + 19):not(:nth-child(3n))) {
+      display: none;
+    }
+  }
+
+  .others,
+  .caption {
+    order: 2;
+  }
+
+  .others {
+    display: grid;
+    gap: 1.75rem;
+  }
+
+  dl > div {
+    display: flex;
+    flex-direction: column-reverse;
+    justify-content: flex-end;
+    gap: 0.625rem;
+  }
+
+  dt {
+    max-width: 17rem;
+    color: var(--ink-soft);
+    font-size: var(--step-small);
+    line-height: 1.4;
+  }
+
+  dd {
+    font-family: var(--font-display);
+    font-size: clamp(3.25rem, 2.4rem + 2.4vw, 4.75rem);
+    font-weight: 500;
+    line-height: 0.9;
+    letter-spacing: -0.045em;
+    font-variant-numeric: lining-nums tabular-nums;
+    white-space: nowrap;
+  }
+
+  .first dd {
+    font-size: clamp(7rem, 5rem + 8vw, 12rem);
+    line-height: 0.78;
+  }
+
+  .first dt {
+    max-width: 22rem;
+    margin-top: 0.5rem;
+    font-size: var(--step-body);
+  }
+
+  .unit {
+    margin-inline-start: 0.1em;
+    color: var(--water);
+    font-size: 0.42em;
+    letter-spacing: -0.02em;
+  }
+
+  .caption {
+    max-width: 34rem;
+    font-size: var(--step-small);
+    line-height: 1.5;
+    color: var(--ink-soft);
+  }
+
+  .caption a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 2.75rem;
+    color: var(--ink);
+  }
+
+  /* The strands cross from under the first number to above the other three, so they never run behind a word. */
+  @media (width >= 60rem) {
+    .stage {
+      grid-template: minmax(27.5rem, auto) auto / minmax(0, 5fr) minmax(0, 7fr);
+      gap: 0 clamp(2rem, 4vw, 4rem);
+    }
+
+    .stage > :global(.race) {
+      --weight: 1;
+      position: absolute;
+      top: 0;
+      left: 50%;
+      width: 2560px;
+      height: 544px;
+      margin: 0;
+      translate: -50% 0;
+    }
+
+    .first {
+      grid-area: 1 / 1;
+    }
+
+    .others {
+      grid-area: 1 / 2 / span 2;
+      grid-template-columns: repeat(3, auto);
+      justify-content: space-between;
+      align-content: start;
+      gap: 1.25rem;
+      padding-top: 17rem;
+    }
+
+    .others dd {
+      font-size: clamp(2.75rem, 1rem + 3.8vw, 4.75rem);
+    }
+
+    .others dt {
+      max-width: 11rem;
+    }
+
+    .caption {
+      grid-area: 2 / 1;
+    }
+  }
+</style>

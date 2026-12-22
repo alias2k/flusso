@@ -44,7 +44,7 @@ CI's `website (types + tests + build)` job runs the format check, the type check
 
 ## Where the facts come from
 
-- **Benchmark numbers** are in `src/i18n/locales/*/soundings.ts` and `src/components/Soundings.astro`. Update every language together, from the published [benchmark history](https://alias2k.github.io/flusso/bench/).
+- **Benchmark numbers** are in `src/i18n/locales/*/speed.ts` and `src/components/Speed.astro`. Update every language together, from the published [benchmark history](https://alias2k.github.io/flusso/bench/).
 - **Screenshots** are in `src/assets/`. Retake them when the designer or the dashboard changes what they show.
 - **What flusso does** is the manual's to say. The page summarises it and links there; a change in behaviour that makes the summary wrong updates it too.
 

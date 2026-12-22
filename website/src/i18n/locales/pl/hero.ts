@@ -7,7 +7,7 @@ export default {
     label:
       "Animacja pokazująca dane w\u00a0ruchu. Zmiany z\u00a0trzech tabel w\u00a0Postgresie łączą się w\u00a0dokumenty, a\u00a0każdy dokument trafia do trzech sinków.",
     documents: "Dokumenty budowane po zmianie wiersza",
-    sinks: { search: "OpenSearch", backup: "OpenSearch (drugi klaster)", pipe: "stdout, np. do kolejki" },
+    sinks: { search: "OpenSearch", backup: "OpenSearch (drugi\u00a0klaster)", pipe: "stdout, np. do kolejki" },
     hold: "Wstrzymaj ten sink",
     release: "Wznów ten sink",
     commit: "Zatwierdź zmianę",

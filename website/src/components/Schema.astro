@@ -1,0 +1,413 @@
+---
+import { rich, type Catalog } from "../i18n";
+import { renderCode, renderSelectable } from "../scripts/schema/render";
+import { CONFIG, FIELDS, MAPPING, SCHEMA, linesOf } from "../scripts/schema/samples";
+
+interface Props {
+  t: Catalog;
+}
+
+const { t } = Astro.props;
+const SELECTED = "orders";
+---
+
+<section class="section wrap" id="schema">
+  <header class="opening">
+    <h2 set:html={rich(t.schema.title)} />
+    <p set:html={rich(t.schema.body)} />
+  </header>
+
+  <div class="stage" data-schema>
+    <figure class="panel-box schema" data-part="schema">
+      <figcaption>
+        <span class="label">{t.schema.schema}</span>
+        <code>users.schema.yml</code>
+      </figcaption>
+      <pre><code set:html={renderSelectable(SCHEMA, "yaml", SELECTED)} /></pre>
+    </figure>
+
+    <svg class="links" data-part="links" aria-hidden="true">
+      {FIELDS.map((field) => (
+        <g data-link={field} data-on={field === SELECTED ? "" : undefined} />
+      ))}
+      <defs>
+        {["users", "orders"].map((table) => (
+          <linearGradient id={`schema-${table}`} gradientUnits="userSpaceOnUse" x1="15%" x2="85%" y1="0" y2="0">
+            <stop offset="0" style={`stop-color: var(--stream-${table})`} />
+            <stop offset="1" style="stop-color: var(--water-bright)" />
+          </linearGradient>
+        ))}
+      </defs>
+    </svg>
+
+    <div class="reading">
+      <div class="note" data-part="note" aria-live="polite">
+        {FIELDS.map((field) => (
+          <p data-note={field} hidden={field !== SELECTED}>
+            <code class="subject">{field}</code>
+            <span set:html={rich(t.schema.notes[field])} />
+          </p>
+        ))}
+      </div>
+      <pre
+        class="excerpt"
+        aria-hidden="true"
+      ><code data-part="excerpt" set:html={renderCode(linesOf(MAPPING, SELECTED), "json", SELECTED)} /></pre>
+      <p class="label hint">
+        <span class="by-pointer">{t.schema.hint}</span>
+        <span class="by-touch">{t.schema.hintTouch}</span>
+      </p>
+    </div>
+
+    <figure class="panel-box mapping" data-part="mapping">
+      <figcaption>
+        <span class="label">{t.schema.mapping}</span>
+        <code>users</code>
+      </figcaption>
+      <pre><code set:html={renderCode(MAPPING, "json", SELECTED)} /></pre>
+      <p class="label trimmed">{t.schema.trimmed}</p>
+    </figure>
+  </div>
+
+  <div class="deployment">
+    <div>
+      <h3>{t.schema.config}</h3>
+      <p set:html={rich(t.schema.configBody)} />
+    </div>
+    <figure class="panel-box">
+      <figcaption>
+        <code>flusso.toml</code>
+      </figcaption>
+      <pre><code set:html={renderCode(CONFIG, "toml")} /></pre>
+    </figure>
+  </div>
+</section>
+
+<script>
+  import "../scripts/schema/links";
+</script>
+
+<style>
+  .stage {
+    display: grid;
+    gap: 1.5rem;
+  }
+
+  .panel-box {
+    min-width: 0;
+    padding-bottom: 0.75rem;
+  }
+
+  figcaption {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0.25rem 1rem;
+    padding: 0.75rem var(--inset);
+    margin-bottom: 0.75rem;
+    border-bottom: 1px solid var(--rule);
+  }
+
+  figcaption code {
+    font-size: var(--step-label);
+    color: var(--ink-soft);
+  }
+
+  #schema {
+    --inset: clamp(0.75rem, 2vw, 1.375rem);
+  }
+
+  pre {
+    font-size: 0.8125rem;
+    line-height: 1.7;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  pre code {
+    display: block;
+    font-size: inherit;
+  }
+
+  .links {
+    display: none;
+  }
+
+  .trimmed {
+    padding: 0.75rem var(--inset) 0;
+    font-weight: 400;
+  }
+
+  .note p {
+    display: grid;
+    gap: 0.25rem;
+    line-height: 1.5;
+  }
+
+  .note p[hidden] {
+    display: none;
+  }
+
+  .subject {
+    color: var(--water);
+  }
+
+  .by-touch {
+    display: none;
+  }
+
+  @media (hover: none) {
+    .by-pointer {
+      display: none;
+    }
+
+    .by-touch {
+      display: inline;
+    }
+  }
+
+  @media (scripting: none) {
+    .hint {
+      display: none;
+    }
+  }
+
+  @media (width < 60rem) {
+    /* Stays at the foot of the screen while the schema scrolls by, so a tap shows its answer where the reader is. */
+    .reading {
+      display: grid;
+      gap: 0.625rem;
+      padding: 0.875rem var(--inset) 0.75rem;
+      border-top: 2px solid var(--water);
+      border-bottom: 1px solid var(--rule);
+      background: var(--paper);
+      z-index: 2;
+    }
+
+    .excerpt {
+      margin-inline: calc(-1 * var(--inset));
+      overflow: clip;
+    }
+
+    /* The block keeps its indentation from the full mapping, which a lone excerpt has no use for. */
+    .excerpt code {
+      margin-inline-start: -4ch;
+    }
+  }
+
+  @media (width < 60rem) and (height >= 40rem) {
+    .reading {
+      position: sticky;
+      bottom: 0;
+    }
+  }
+
+  @media (width >= 60rem) {
+    .stage {
+      grid-template:
+        "schema links mapping"
+        "reading reading reading" / minmax(0, 1fr) clamp(6rem, 15vw, 13rem) minmax(0, 1.12fr);
+      gap: 2rem 0;
+    }
+
+    .schema {
+      grid-area: schema;
+    }
+
+    .mapping {
+      grid-area: mapping;
+    }
+
+    .links {
+      display: block;
+      grid-area: links;
+      width: 100%;
+      height: 100%;
+      overflow: visible;
+      position: relative;
+      z-index: 1;
+    }
+
+    .reading {
+      grid-area: reading;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 0.5rem 2rem;
+    }
+
+    .note p {
+      display: block;
+      font-size: var(--step-lede);
+    }
+
+    .subject {
+      margin-inline-end: 0.75rem;
+    }
+
+    .excerpt {
+      display: none;
+    }
+  }
+
+  .deployment {
+    display: grid;
+    gap: 1.75rem clamp(2rem, 6vw, 6rem);
+    margin-top: clamp(3rem, 6vw, 5rem);
+  }
+
+  .deployment p {
+    max-width: 34rem;
+    margin-top: 0.625rem;
+    color: var(--ink-soft);
+  }
+
+  @media (width >= 48rem) {
+    .deployment {
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+      align-items: center;
+    }
+  }
+</style>
+
+<style is:global>
+  /* The code and the strands are written as strings, so Astro cannot scope these. */
+  #schema .line {
+    display: block;
+    min-height: 1lh;
+    padding-inline: calc(var(--inset) + (var(--indent) + 2) * 1ch) var(--inset);
+    text-indent: calc((var(--indent) + 2) * -1ch);
+  }
+
+  #schema .block {
+    display: block;
+    position: relative;
+    transition: background-color 200ms;
+  }
+
+  #schema .block[data-on] {
+    background: var(--water-surface);
+  }
+
+  #schema .schema .block {
+    cursor: pointer;
+  }
+
+  #schema .handle {
+    display: block;
+    width: 100%;
+    padding: 0;
+    border: 0;
+    background: none;
+    text-align: start;
+    white-space: inherit;
+    overflow-wrap: inherit;
+  }
+
+  /* The whole block is the button's target, a finger's height even for the shortest field. */
+  #schema .handle::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+  }
+
+  /* Keeps a field reached with the keyboard clear of the header and of the note that sits at the foot of the screen. */
+  @media (width < 60rem) {
+    #schema .handle {
+      scroll-margin-block: 5rem 21rem;
+    }
+  }
+
+  #schema .handle:focus-visible {
+    outline: none;
+  }
+
+  #schema .handle:focus-visible::after {
+    outline: 2px solid var(--water);
+    outline-offset: -2px;
+  }
+
+  #schema .handle:hover .tok-name,
+  #schema .handle[aria-pressed="true"] .tok-name {
+    text-decoration: underline;
+    text-decoration-color: var(--water);
+    text-underline-offset: 0.25em;
+  }
+
+  #schema .tok-key {
+    color: var(--ink-soft);
+  }
+
+  #schema .tok-type {
+    color: var(--code-key);
+  }
+
+  #schema .tok-value {
+    color: var(--code-string);
+  }
+
+  #schema .tok-literal {
+    color: var(--code-number);
+  }
+
+  /* Each strand leaves in the colour of the table its field is read from and arrives as part of the document. */
+  #schema .links {
+    --strand: url("#schema-users");
+  }
+
+  #schema .links :is([data-link="orders"], [data-link="total"], [data-link="orderCount"]) {
+    --strand: url("#schema-orders");
+  }
+
+  #schema .links path {
+    fill: none;
+    stroke: var(--strand);
+    stroke-width: 1.25;
+    transition: opacity 240ms;
+  }
+
+  #schema .links .fan {
+    opacity: 0;
+  }
+
+  #schema .links .thread {
+    opacity: 0.55;
+  }
+
+  #schema .links [data-on] .fan {
+    opacity: 0.55;
+  }
+
+  #schema .links [data-on] .thread {
+    stroke-width: 2.5;
+    stroke-dasharray: 1 1;
+    opacity: 1;
+    animation: schema-across 700ms var(--ease-water) backwards;
+  }
+
+  @keyframes schema-across {
+    from {
+      stroke-dashoffset: 1;
+    }
+  }
+
+  /* The mapping writes itself in line by line as it scrolls up, after the schema that is already there. */
+  @media (prefers-reduced-motion: no-preference) {
+    @supports (animation-timeline: view()) {
+      #schema .mapping .line {
+        animation: schema-written linear both;
+        animation-timeline: view();
+        animation-range: entry 100% cover 22%;
+      }
+    }
+  }
+
+  @keyframes schema-written {
+    from {
+      opacity: 0;
+      transform: translateX(-0.75rem);
+    }
+  }
+</style>

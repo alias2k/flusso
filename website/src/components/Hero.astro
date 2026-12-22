@@ -53,7 +53,13 @@ const stills = (["wide", "narrow"] as const).map((shape) => {
     <ul class="sinks">
       {SINKS.map((sink) => (
         <li>
-          <button type="button" data-sink={sink} data-hold={hero.stream.hold} data-release={hero.stream.release}>
+          <button
+            type="button"
+            disabled
+            data-sink={sink}
+            data-hold={hero.stream.hold}
+            data-release={hero.stream.release}
+          >
             <svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true">
               <path class="hold" d="M3 1.5v9M9 1.5v9"></path>
               <path class="release" d="M3 1.2 10.5 6 3 10.8z"></path>
@@ -75,7 +81,7 @@ const stills = (["wide", "narrow"] as const).map((shape) => {
       <a class="button primary" href={manual("start/quickstart.html")} hreflang="en">
         {hero.start}
       </a>
-      <a class="button" href="#confluence">
+      <a class="button" href="#documents">
         {hero.how}
       </a>
     </p>
@@ -296,12 +302,15 @@ const stills = (["wide", "narrow"] as const).map((shape) => {
 
   /* The controls act on the moving strands, so they show up with them. */
   section:not([data-live]) .controls,
-  section:not([data-live]) .sinks svg {
+  section:not([data-live]) .sinks svg,
+  section:not([data-live]) [data-action] {
     display: none;
   }
 
-  section:not([data-live]) .sinks button {
-    pointer-events: none;
+  .sinks button:disabled {
+    background: var(--paper);
+    color: inherit;
+    cursor: default;
   }
 
   @media (width >= 72rem) {

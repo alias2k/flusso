@@ -1,7 +1,7 @@
 ---
-/** One program of the Crossing: the code, the refused part underlined, and the compiler's answer under it. */
+/** One program of the queries section: the code, the refused part underlined, and the compiler's answer under it. */
 import { Code } from "astro:components";
-import type { Program } from "../scripts/crossing/programs";
+import type { Program } from "../scripts/queries/programs";
 
 interface Props {
   program: Program;
@@ -66,6 +66,10 @@ const lines = detail.split("\n").map((line) => {
     border-top: 1px solid var(--rule-strong);
     background: var(--paper-sunk);
     font-size: clamp(0.8125rem, 0.78rem + 0.15vw, 0.9375rem);
+  }
+
+  .message code {
+    white-space: inherit;
   }
 
   .message {

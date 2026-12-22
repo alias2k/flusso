@@ -67,6 +67,13 @@ const nav = t.common.nav;
     chooseTheme(darkIsOn() ? "light" : "dark");
   });
 
+  // A popover closes on Escape or a click outside, but not when the focus moves on.
+  const languages = document.getElementById("languages");
+  languages?.addEventListener("focusout", ({ relatedTarget }) => {
+    const stays = relatedTarget instanceof Element && relatedTarget.closest("#languages, .language");
+    if (relatedTarget && !stays) languages.hidePopover();
+  });
+
   // A language change keeps the reader at the section they were on.
   document.querySelectorAll<HTMLAnchorElement>("#languages a").forEach((link) => {
     link.addEventListener("click", () => {
@@ -117,6 +124,7 @@ const nav = t.common.nav;
 
   .tools {
     display: flex;
+    flex: none;
     gap: 0.25rem;
   }
 
@@ -131,6 +139,10 @@ const nav = t.common.nav;
     background: none;
     font-size: 0.875rem;
     font-weight: 600;
+  }
+
+  .tool svg {
+    flex: none;
   }
 
   .tool:hover {
@@ -185,7 +197,7 @@ const nav = t.common.nav;
   }
 
   /* The narrowest phones: the footer links to GitHub too. */
-  @media (width < 24rem) {
+  @media (width < 26rem) {
     .language .code,
     .source {
       display: none;

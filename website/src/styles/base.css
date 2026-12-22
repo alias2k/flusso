@@ -83,6 +83,11 @@
     font-variant-ligatures: none;
   }
 
+  /* A command cut inside a flag reads as another command. */
+  :not(pre) > code {
+    white-space: nowrap;
+  }
+
   button {
     font: inherit;
     color: inherit;
@@ -172,7 +177,7 @@
   }
 
   /* A panel that holds code or a demo. */
-  .sheet {
+  .panel-box {
     border: 1px solid var(--rule);
     border-radius: 6px;
     background: var(--paper-raised);

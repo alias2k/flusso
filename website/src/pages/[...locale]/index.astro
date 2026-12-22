@@ -1,15 +1,15 @@
 ---
 import type { GetStaticPaths } from "astro";
 import Base from "../../layouts/Base.astro";
-import River from "../../components/River.astro";
+import SectionRail from "../../components/SectionRail.astro";
 import Hero from "../../components/Hero.astro";
-import Confluence from "../../components/Confluence.astro";
-import Chart from "../../components/Chart.astro";
-import Lock from "../../components/Lock.astro";
-import Soundings from "../../components/Soundings.astro";
-import Crossing from "../../components/Crossing.astro";
-import Harbour from "../../components/Harbour.astro";
-import Launch from "../../components/Launch.astro";
+import Documents from "../../components/Documents.astro";
+import Schema from "../../components/Schema.astro";
+import Delivery from "../../components/Delivery.astro";
+import Speed from "../../components/Speed.astro";
+import Queries from "../../components/Queries.astro";
+import Tools from "../../components/Tools.astro";
+import Start from "../../components/Start.astro";
 import { DEFAULT_LOCALE, LOCALES, catalog, type Locale } from "../../i18n";
 
 export const getStaticPaths = (() =>
@@ -27,13 +27,13 @@ const t = catalog(locale);
 ---
 
 <Base locale={locale}>
-  <River t={t} />
+  <SectionRail t={t} />
   <Hero t={t} />
-  <Confluence t={t} />
-  <Chart t={t} />
-  <Lock t={t} />
-  <Soundings t={t} locale={locale} />
-  <Crossing t={t} />
-  <Harbour t={t} />
-  <Launch t={t} />
+  <Documents t={t} />
+  <Schema t={t} />
+  <Delivery t={t} />
+  <Speed t={t} locale={locale} />
+  <Queries t={t} />
+  <Tools t={t} />
+  <Start t={t} />
 </Base>

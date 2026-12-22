@@ -1,4 +1,4 @@
-/** The day and night sheets: which one is on, changing it, and hearing about a change. */
+/** The light and dark themes: which one is on, changing it, and hearing about a change. */
 export type Theme = "light" | "dark";
 
 const KEY = "flusso-site-theme";

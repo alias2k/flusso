@@ -1,11 +1,11 @@
 import common from "./common.ts";
 import hero from "./hero.ts";
-import confluence from "./confluence.ts";
-import chart from "./chart.ts";
-import lock from "./lock.ts";
-import soundings from "./soundings.ts";
-import crossing from "./crossing.ts";
-import harbour from "./harbour.ts";
-import launch from "./launch.ts";
+import documents from "./documents.ts";
+import schema from "./schema.ts";
+import delivery from "./delivery.ts";
+import speed from "./speed.ts";
+import queries from "./queries.ts";
+import tools from "./tools.ts";
+import start from "./start.ts";
 
-export default { common, hero, confluence, chart, lock, soundings, crossing, harbour, launch };
+export default { common, hero, documents, schema, delivery, speed, queries, tools, start };
