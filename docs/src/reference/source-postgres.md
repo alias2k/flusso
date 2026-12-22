@@ -328,14 +328,17 @@ Which one a batch takes:
 | Root key | Documents in the batch | Read |
 | --- | --- | --- |
 | The table's one-column primary key (so the column it is partitioned by) | fewer than 8, or fewer than a quarter of the root's partitions | all keys at once |
-| The same | 8 or more, and at least a quarter of the root's partitions | each key on its own |
+| The same, its partitions averaging 8 pages (64 kB) or less | any | all keys at once |
+| The same, its partitions larger | 8 or more, and at least a quarter of the root's partitions | each key on its own |
 | One column that isn't the whole primary key (a composite one, as partitioning by another column needs) | any | all keys at once: the column doesn't decide the partition, so a probe per key would search every partition for each one |
 | Several columns | 2 or more | each key on its own: all keys at once would scan every partition in full |
 | Several columns | 1 | alone, planned for its key |
 
-So a root of 64 partitions switches at 16 documents and one of 512 at 128. The cut is where each key on its own first ties or wins, measured on Postgres 16 and 18: at 512 documents a statement over 64 partitions or more it took a quarter to two fifths of the time, and below the cut up to 16 times as long (2 documents a statement over 512 partitions). The partitions counted are the leaf ones, read when flusso first builds a document of the root; partitions added later move the cut only after a restart, and never change which rows a batch finds.
+So a root of 64 partitions switches at 16 documents and one of 512 at 128. The cut is where each key on its own first ties or wins, measured on Postgres 16 and 18: at 512 documents a statement over 64 partitions or more it took a quarter to two fifths of the time, and below the cut up to 16 times as long (2 documents a statement over 512 partitions).
 
-One case is still slower each key on its own, above the cut: partitions of a few pages (a few hundred rows), where Postgres reads the whole partition for each probe. It measured about a third slower at 4 partitions of 250 rows.
+Small partitions stay on all keys at once because Postgres reads a partition of a few pages whole for each probe (it takes the index from about 450 rows in 3 pages, or 8 pages of wide rows, on Postgres 14, 16 and 18 alike), so each key on its own would filter the partition once per document. The size is what Postgres has on record (`pg_class.relpages`), so a root never analysed or vacuumed counts as empty and stays on all keys at once.
+
+**The partitions and their size are read once per process**, when flusso first builds a document of the root. They are the leaf partitions, through every level of sub-partitioning. A root that grows past either cut, in partitions or in pages, switches at flusso's next restart, and until then is read as before. Neither changes which rows a batch finds.
 
 When each key is looked up on its own, Postgres can only skip partitions while the statement runs, not while it plans it. That has two costs on a table of many partitions:
 

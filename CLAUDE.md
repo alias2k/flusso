@@ -3734,26 +3734,35 @@ raw-filter test on a partitioned twin; for one column: a partitioned root whose 
 (`query::RootLayout`; its whole primary key, so the column it is partitioned by) takes `Pairing::PerKey`
 from `max(8, ceil(partitions / 4))` ids (`RootLayout::per_key_from`: `PER_KEY_FLOOR`,
 `PER_KEY_PARTITIONS_PER_ID`), a constructor under 16 and parameters from 16 (issue #641), and the joined
-constructor below. `partitions` is the root's leaf partitions through every level
-(`LEAF_PARTITIONS_SQL`, `pg_partition_tree`), read once with the root's primary key and kept for the
-builder's life (`root_key_cache`, never refreshed: partitions added later only shift the cut until a
-restart). The cut is the measured break-even on Postgres 16 and 18 (4 → 8, 16 → 8, 64 → 16,
+constructor below, and at every size while its average leaf holds `PER_KEY_LEAF_PAGES` (8) pages or
+fewer: a probe of a leaf that small is planned as a sequential scan of it (the planner takes the index
+from about 450 rows in 3 pages, 8 pages of wide rows, on Postgres 14, 16 and 18), so every id would
+filter the whole leaf; a root never analysed has 0 pages on record and stays joined. `query::Leaves`
+(count and summed `pg_class.relpages` of the leaf partitions through every level:
+`LEAF_PARTITIONS_SQL`, `pg_partition_tree`) is read once with the root's primary key and kept for the
+builder's life (`root_key_cache`, never refreshed: a root that grows past either cut switches at the
+next restart). The several-column form has no such condition (no cheaper form to fall back on; its
+probes of a tiny leaf are sequential scans too). The cut is the measured break-even on Postgres 16 and 18 (4 → 8, 16 → 8, 64 → 16,
 512 → 128 ids): the joined `= ANY(…)` searches every partition it keeps with the whole list (about 14
 root buffers per id at 64 partitions and 512 ids against 3 per key), while a per-key statement opens
 and locks every partition, a fixed cost per statement that grows with the partitions (+1,187% at 2 ids
-over 512 partitions on 16). Still slower per key above the cut: partitions of a few pages, where each
-probe is a sequential scan (about +33% at 4 partitions of 250 rows). A `Shared` key on a partitioned
+over 512 partitions on 16). A `Shared` key on a partitioned
 root is joined at every size (its column needn't be the partition's, so a per-key probe would search
 every partition per id: measured up to 36 times the buffers); guards `query::tests`'
-`a_batch_of_one_column_is_looked_up_per_key_on_a_root_partitioned_by_it` (both sides of the cut from 0
-to 4,096 partitions) and `a_shared_key_of_one_column_on_a_partitioned_root_is_joined_at_every_size`,
+`a_batch_of_one_column_is_looked_up_per_key_on_a_root_partitioned_by_it` (both sides of the cut from 1
+to 4,096 partitions), `a_root_of_small_partitions_is_joined_at_every_size` and `a_shared_key_of_one_column_on_a_partitioned_root_is_joined_at_every_size`,
 the proptest `only_a_root_partitioned_by_its_one_key_column_looks_a_batch_up_per_key`, `partitions`'
 `a_shared_key_of_one_column_on_a_partitioned_root_is_joined` and
 `a_batch_is_pruned_to_its_keys_partitions_under_a_generic_plan` (roots of 10, 8 and 64 partitions: 1, 3
 and 7 ids, 15 on the 64, joined and pruned; 8 and 24, 16 on the 64, per key as #633's guard reads the
 plan) and `a_large_batch_of_one_column_is_a_probe_per_key_under_a_custom_plan` (64 and 512 ids under
-`auto`: the one-column guard that fails without the `OFFSET 0`), `key_matching`'s one-column
-partitioned twins at 2/7/8/15/16/17 ids; any other partitioned root or fewer than 16 keys get `key_constructor`), the constructor being an
+`auto`: the one-column guard that fails without the `OFFSET 0`),
+`a_root_of_small_partitions_is_joined_until_a_builder_finds_it_grown` (1,000 rows over 4 partitions
+joined at 64 ids; grown to 40,000 and analysed, the same builder still joins and a new one probes per
+key) and `a_root_partitioned_on_two_levels_is_cut_by_its_leaves` (2 ranges × 20 hash partitions: 9 ids
+joined, 10 per key), `key_matching`'s one-column partitioned twins at 2/7/8/15/16/17 ids through two
+builders, one that read the twins as they are (joined at every size) and one that read their leaves
+with `relpages` written to 64 (per key from eight); any other partitioned root or fewer than 16 keys get `key_constructor`), the constructor being an
 `ARRAY[$n::<bound>::<key type>, …]` per key column, ids grouped by the tuple of their parts' bound
 types (`KindGroup`), each group padded to a power of two by repeating its last key (Postgres sees every key: a generic plan knows the length and is cached for a
 batch of one — `a_small_batch_reuses_its_plan` — and plan-time pruning works for one id on a root
