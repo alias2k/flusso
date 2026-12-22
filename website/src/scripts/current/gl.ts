@@ -1,4 +1,4 @@
-/** The few WebGL2 pieces the smoke is made of: programs, textures that are read and written in turn, and drawing. */
+/** The few WebGL2 pieces the fluid is made of: programs, textures that are read and written in turn, and drawing. */
 export type Uniform = number | readonly number[] | Float32Array;
 
 export class Program {
@@ -23,7 +23,7 @@ export class Program {
     gl.linkProgram(this.#program);
     if (!gl.getProgramParameter(this.#program, gl.LINK_STATUS)) {
       const logs = gl.getAttachedShaders(this.#program)?.map((shader) => gl.getShaderInfoLog(shader)) ?? [];
-      throw new Error(`the smoke's shaders didn't link: ${[gl.getProgramInfoLog(this.#program), ...logs].join("\n")}`);
+      throw new Error(`the fluid's shaders didn't link: ${[gl.getProgramInfoLog(this.#program), ...logs].join("\n")}`);
     }
     // Sheets are drawn the way they are read. Only the last pass, onto the screen, turns the picture over.
     this.use().set("u_flip", 1);

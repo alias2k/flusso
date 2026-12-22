@@ -28,7 +28,7 @@ CI's `website (types + tests + build)` job runs the format check, the type check
 | `src/layouts/Base.astro`            | the document around it: head, fonts, language links                                        |
 | `src/components/`                   | one component per section                                                                  |
 | `src/scripts/`                      | the TypeScript a section runs in the browser; `motion.ts` and `theme.ts` are shared        |
-| `src/scripts/current/`              | the smoke behind the page: see below                                                       |
+| `src/scripts/current/`              | the fluid behind the page: see below                                                       |
 | `src/i18n/`                         | `locales.ts` lists the languages, `locales/<language>/` holds one catalog file per section |
 | `src/styles/`                       | `tokens.css` (colours, type, spacing) and `base.css`                                       |
 | `src/links.ts`                      | every address the page links to, the manual's included                                     |
@@ -43,12 +43,12 @@ CI's `website (types + tests + build)` job runs the format check, the type check
 - **No text outside the catalogs.** Every visible or spoken string is a key in `src/i18n/locales/`. Code samples, file names and SQL aren't translated. A string may hold two marks, `` `code` `` and `*emphasis*`, rendered by `rich()`.
 - **Every file but the pages goes under `site-assets/`.** The manual shares the root, and the publish step refuses a file both have.
 
-## The smoke
+## The fluid
 
 One WebGL2 canvas (`src/components/Current.astro`) sits behind the whole page and runs a small fluid simulation on the GPU.
 
 - **`route.ts`** lays the stream: the hero's three tables, its documents and sinks, then down the page, changing sides in the gap above each section. It's measured from the page, so a new section needs no change here.
-- **`shaders.ts` and `smoke.ts`** move it: the flow, the ink that is the smoke, the strands that sway in it, and the packets that ride them. Everything `SOLID` names in `page.ts` (headings, text, panels) is an obstacle the smoke parts around.
+- **`shaders.ts` and `fluid.ts`** move it: the flow, the ink it carries, the strands that sway in it, and the packets that ride them. Everything `SOLID` names in `page.ts` (headings, text, panels) is an obstacle the fluid parts around.
 - **`page.ts` and `motion.ts`** push it: scrolling, the pointer, presses, and the hero's valves. The stream's front follows the reader's scroll.
 - **`splash.ts`** is how any section disturbs it: call `splashAt(element, power)`.
 

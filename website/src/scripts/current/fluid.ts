@@ -1,5 +1,5 @@
 /**
- * The smoke behind the page: a small fluid simulation, the strands that sway in it, and the packets that ride them.
+ * The fluid behind the page: a small fluid simulation, the strands that sway in it, and the packets that ride them.
  *
  * One step: carry the flow along, push it (`FORCE`), and take out what would squeeze it (`PRESSURE`, `PROJECT`). The
  * ink, the strands and the packets then all read the same flow. `page.ts` decides what pushes and when.
@@ -27,9 +27,10 @@ export interface Quality {
 }
 
 export const QUALITIES: readonly Quality[] = [
-  { cells: 144, ink: 720, rounds: 18, packets: 5200, sharpness: 2 },
-  { cells: 112, ink: 400, rounds: 12, packets: 3000, sharpness: 1.5 },
-  { cells: 88, ink: 288, rounds: 9, packets: 1600, sharpness: 1.25 },
+  { cells: 200, ink: 900, rounds: 22, packets: 6000, sharpness: 2 },
+  { cells: 160, ink: 640, rounds: 18, packets: 4600, sharpness: 1.5 },
+  { cells: 128, ink: 440, rounds: 12, packets: 3000, sharpness: 1.5 },
+  { cells: 104, ink: 380, rounds: 9, packets: 1600, sharpness: 1.25 },
   { cells: 64, ink: 200, rounds: 7, packets: 800, sharpness: 1 },
 ];
 
@@ -61,14 +62,17 @@ const SOFTWARE = /swiftshader|llvmpipe|softpipe|software|basic render/i;
 const PACKET_FLOATS = 8;
 const PACKETS_PER_PIXEL = 0.85;
 /** Points along each strand and ribbon on screen. */
-const STRAND_STEPS = 300;
+const STRAND_STEPS = 520;
+/** One line for so many strands. All of them would lie closer together than the screen's dots, and a multiple of
+ * three would leave a sink without any. */
+const STRANDS_APART = 5;
 const RIBBON_STEPS = 180;
 /** The stream's own pace, in pixels per second. */
 const PACE = 300;
 /** Documents waiting for a stopped sink reach back this share of the hero's way. */
 const QUEUE = 0.2;
 
-export class Smoke {
+export class Fluid {
   readonly #gl: WebGL2RenderingContext;
   readonly #programs;
   readonly #routeTexture: WebGLTexture;
@@ -95,7 +99,7 @@ export class Smoke {
   #curl: Sheet | null = null;
 
   /** `null` where the browser can't draw into half-float textures, which the flow needs. */
-  static open(canvas: HTMLCanvasElement, quality: Quality, palette: Palette): Smoke | null {
+  static open(canvas: HTMLCanvasElement, quality: Quality, palette: Palette): Fluid | null {
     const gl = canvas.getContext("webgl2", {
       alpha: true,
       antialias: false,
@@ -107,7 +111,7 @@ export class Smoke {
     if (!gl || SOFTWARE.test(renderer(gl))) return null;
     if (!gl.getExtension("EXT_color_buffer_float") && !gl.getExtension("EXT_color_buffer_half_float")) return null;
     try {
-      return new Smoke(gl, quality, palette);
+      return new Fluid(gl, quality, palette);
     } catch (error) {
       // A driver that refuses a shader leaves the visitor with the still strands, as no WebGL2 does.
       console.warn(error);
@@ -122,6 +126,7 @@ export class Smoke {
     const over = (fragment: string): Program => new Program(gl, shaders.FULL, fragment);
     this.#programs = {
       advect: over(shaders.ADVECT),
+      drift: over(shaders.DRIFT),
       guide: new Program(gl, shaders.RIBBON, shaders.GUIDE),
       inkIn: new Program(gl, shaders.RIBBON, shaders.INK),
       force: over(shaders.FORCE),
@@ -158,7 +163,7 @@ export class Smoke {
     this.#tables = new Float32Array(palette.tables.flat());
   }
 
-  /** Lays the stream along a new route, keeping the smoke that is already moving. */
+  /** Lays the stream along a new route, keeping the fluid that is already moving. */
   lay(route: Route): void {
     const gl = this.#gl;
     this.#route = route;
@@ -168,7 +173,7 @@ export class Smoke {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
   }
 
-  /** What the smoke parts around: left, top, width, height and hardness (0 to 1) of each, in page pixels. */
+  /** What the fluid parts around: left, top, width, height and hardness (0 to 1) of each, in page pixels. */
   build(boxes: Float32Array): void {
     const gl = this.#gl;
     gl.bindBuffer(gl.ARRAY_BUFFER, this.#boxes);
@@ -180,7 +185,7 @@ export class Smoke {
     const gl = this.#gl;
     const canvas = gl.canvas;
     const same = width === this.#width && height === this.#height && quality === this.#quality;
-    // A phone fires resize whenever its address bar slides, and new sheets would wipe the smoke each time.
+    // A phone fires resize whenever its address bar slides, and new sheets would wipe the fluid each time.
     if (same && this.#flow && devicePixelRatio === this.#screen) return;
     this.#screen = devicePixelRatio;
     this.#width = width;
@@ -272,6 +277,7 @@ export class Smoke {
       .set("u_texel", ...texel)
       .set("u_dt", seconds)
       .set("u_time", this.#time)
+      .set("u_scroll", frame.scroll)
       .set("u_slosh", frame.slosh)
       .set("u_pointer", ...frame.pointer)
       .list("u_waves", 4, frame.waves)
@@ -322,13 +328,15 @@ export class Smoke {
     const gl = this.#gl;
     const [flow, ink] = [this.#flow, this.#ink];
     if (!flow || !ink) return;
-    const { advect, inkIn } = this.#programs;
-    advect
+    const { drift, inkIn } = this.#programs;
+    drift
       .use()
       .set("u_size", this.#width, this.#height)
       .set("u_dt", frame.seconds)
       .set("u_shift", shift)
-      .set("u_keep", Math.exp(-frame.seconds * 0.5))
+      .set("u_scroll", frame.scroll)
+      .set("u_time", this.#time)
+      .set("u_keep", Math.exp(-frame.seconds * 0.6))
       .texture("u_velocity", 0, flow.read.texture)
       .texture("u_field", 1, ink.read.texture);
     this.#over(ink.write);
@@ -336,10 +344,10 @@ export class Smoke {
 
     this.#lay(inkIn.use(), frame)
       .set("u_time", this.#time)
-      .set("u_rate", Math.min(0.4, frame.seconds * 1.9 * frame.pace));
+      .set("u_rate", Math.min(0.2, frame.seconds * 0.95 * frame.pace));
     this.#into(ink.read, false);
     gl.enable(gl.BLEND);
-    this.#ribbons(inkIn, frame, 3, 13);
+    this.#ribbons(inkIn, frame, 1, 7);
     gl.disable(gl.BLEND);
   }
 
@@ -391,10 +399,8 @@ export class Smoke {
       .use()
       .set("u_flip", -1)
       .set("u_size", this.#width, this.#height)
-      .set("u_time", this.#time)
-      .set("u_scroll", frame.scroll)
       .list("u_colours", 3, frame.colours)
-      .set("u_body", dark ? 0.95 : 0.7)
+      .set("u_body", dark ? 0.82 : 0.7)
       .set("u_glow", glow)
       .list("u_waves", 4, frame.waves)
       .list("u_ages", 1, frame.ages)
@@ -406,11 +412,18 @@ export class Smoke {
     this.#lay(strand.use(), frame)
       .set("u_size", this.#width, this.#height)
       .set("u_span", frame.from, frame.to)
-      .set("u_line", dark ? 0.16 : 0.2)
+      .set("u_line", dark ? 0.34 : 0.42)
+      .set("u_every", STRANDS_APART)
+      .set("u_dot", this.#width / gl.canvas.width)
       .whole("u_steps", STRAND_STEPS)
       .texture("u_stretch", 1, off.read.texture)
       .texture("u_solid", 2, solid.texture);
-    gl.drawArraysInstanced(gl.LINE_STRIP, 0, STRAND_STEPS, this.#route?.strands ?? 0);
+    gl.drawArraysInstanced(
+      gl.TRIANGLE_STRIP,
+      0,
+      STRAND_STEPS * 2,
+      Math.ceil((this.#route?.strands ?? 0) / STRANDS_APART),
+    );
 
     this.#lay(packet.use(), frame)
       .set("u_size", this.#width, this.#height)
@@ -451,8 +464,7 @@ export class Smoke {
       .set("u_width", width)
       .set("u_every", every)
       .whole("u_steps", RIBBON_STEPS);
-    if (every === 2) gl.blendFunc(gl.ONE, gl.ONE);
-    else gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    gl.blendFunc(gl.ONE, gl.ONE);
     gl.bindVertexArray(this.#bare);
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, RIBBON_STEPS * 2, Math.ceil((this.#route?.strands ?? 0) / every));
   }

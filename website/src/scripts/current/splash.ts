@@ -1,4 +1,4 @@
-/** How any part of the page disturbs the smoke behind it, without knowing whether that smoke is running. */
+/** How any part of the page disturbs the fluid behind it, without knowing whether that fluid is running. */
 export interface Splash {
   /** Where, in viewport pixels. */
   readonly x: number;

@@ -1,11 +1,11 @@
-/** Lays the smoke under the page: measures where it may run, feeds it every push, and works the hero's controls. */
+/** Lays the fluid under the page: measures where it may run, feeds it every push, and works the hero's controls. */
 import { course } from "../hero/course";
 import { motionIsReduced, onMotionChange } from "../motion";
 import { darkIsOn, onThemeChange, token } from "../theme";
 import { Front, Pacer, Scrolling, Valve, Waves } from "./motion";
 import { reach, route, type Box, type Ground, type Route } from "./route";
 import { onSplash, splashAt } from "./splash";
-import { QUALITIES, Smoke, type Colour, type Palette } from "./smoke";
+import { QUALITIES, Fluid, type Colour, type Palette } from "./fluid";
 
 /** `Hero.astro` changes its layout at the same width. */
 const WIDE = 1152;
@@ -15,11 +15,13 @@ const LONGEST_STEP = 1 / 30;
 const LEAD = 0.9;
 /** The simulation goes a little past the edges, so nothing pops in at them. */
 const OVERLAP = 160;
-/** What the smoke parts around. Text inside a panel is covered by the panel. */
+/** What the fluid parts around. Text inside a panel is covered by the panel. */
 const SOLID =
   "main .panel-box, main .program, main .output, main .controls .actions, main h1, main h2, main h3, main p, main dl > div, main pre, main .button, main [role=tablist], footer p, footer ul";
 
 const TABLE_COLOURS = ["--stream-users", "--stream-orders", "--stream-addresses"] as const;
+
+const PANEL = ".panel-box, .program, .output, .button";
 
 export function mountCurrent(canvas: HTMLCanvasElement, hero: HTMLElement): void {
   const current = new Current(canvas, hero);
@@ -39,9 +41,9 @@ class Current {
   readonly #pacer = new Pacer();
   readonly valves = [new Valve(), new Valve(), new Valve()] as const;
   #palette = palette();
-  #smoke: Smoke | null = null;
+  #fluid: Fluid | null = null;
   #route: Route | null = null;
-  #quality = Math.min(innerWidth, innerHeight) < 600 || navigator.hardwareConcurrency <= 4 ? 2 : 0;
+  #quality = Math.min(innerWidth, innerHeight) < 600 || navigator.hardwareConcurrency <= 4 ? 3 : 0;
   #request = 0;
   #last = 0;
   #scroll = scrollY;
@@ -56,7 +58,7 @@ class Current {
     canvas.addEventListener("webglcontextlost", (event) => {
       // Without this the browser never offers the context again.
       event.preventDefault();
-      this.#smoke = null;
+      this.#fluid = null;
       this.#show();
     });
     canvas.addEventListener("webglcontextrestored", () => this.settle());
@@ -73,8 +75,8 @@ class Current {
   }
 
   settle(): void {
-    if (!motionIsReduced() && !this.#smoke) {
-      this.#smoke = Smoke.open(this.#canvas, quality(this.#quality), this.#palette);
+    if (!motionIsReduced() && !this.#fluid) {
+      this.#fluid = Fluid.open(this.#canvas, quality(this.#quality), this.#palette);
       this.#fit();
     }
     this.#show();
@@ -87,7 +89,7 @@ class Current {
 
   recolour(): void {
     this.#palette = palette();
-    this.#smoke?.recolour(this.#palette);
+    this.#fluid?.recolour(this.#palette);
   }
 
   /** The whole stream speeds up for a moment. */
@@ -97,7 +99,7 @@ class Current {
 
   #show(): void {
     cancelAnimationFrame(this.#request);
-    const able = this.#smoke !== null && !this.#tooSlow && !motionIsReduced();
+    const able = this.#fluid !== null && !this.#tooSlow && !motionIsReduced();
     this.#hero.toggleAttribute("data-live", able);
     this.#hero.querySelectorAll<HTMLButtonElement>("[data-sink]").forEach((button) => {
       button.disabled = !able;
@@ -111,22 +113,22 @@ class Current {
   }
 
   #fit(): void {
-    this.#smoke?.resize(this.#canvas.clientWidth, this.#canvas.clientHeight, quality(this.#quality));
+    this.#fluid?.resize(this.#canvas.clientWidth, this.#canvas.clientHeight, quality(this.#quality));
     this.#measure();
   }
 
   #measure(): void {
-    if (!this.#smoke) return;
+    if (!this.#fluid) return;
     this.#route = route(ground(this.#hero));
-    this.#smoke.lay(this.#route);
-    this.#smoke.build(solids());
+    this.#fluid.lay(this.#route);
+    this.#fluid.build(solids());
   }
 
   readonly #tick = (now: number): void => {
     this.#request = requestAnimationFrame(this.#tick);
     const between = (now - this.#last) / 1000;
     this.#last = now;
-    if (this.#route && this.#smoke) this.#step(Math.min(LONGEST_STEP, Math.max(0, between)), this.#route, this.#smoke);
+    if (this.#route && this.#fluid) this.#step(Math.min(LONGEST_STEP, Math.max(0, between)), this.#route, this.#fluid);
     const verdict = this.#pacer.judge(between);
     if (verdict === "fine") return;
     const cheapest = QUALITIES.length - 1;
@@ -141,7 +143,7 @@ class Current {
     this.#fit();
   };
 
-  #step(seconds: number, way: Route, smoke: Smoke): void {
+  #step(seconds: number, way: Route, fluid: Fluid): void {
     const scroll = scrollY;
     const height = this.#canvas.clientHeight;
     const atEnd = scroll + innerHeight >= document.documentElement.scrollHeight - 8;
@@ -154,7 +156,7 @@ class Current {
     const heroIsGone = scroll > this.#hero.offsetTop + this.#hero.offsetHeight;
     const from = heroIsGone ? reach(way, scroll - OVERLAP) : 0;
     this.#front.tick(seconds, atEnd ? 1 : reach(way, scroll + height * LEAD), from);
-    smoke.draw({
+    fluid.draw({
       seconds,
       scroll,
       from,
@@ -264,14 +266,28 @@ function ground(hero: HTMLElement): Ground {
   };
 }
 
+/** Panels as boxes, and text line by line, so the fluid keeps the ragged shape of a paragraph. */
 function solids(): Float32Array {
   const found = [...document.querySelectorAll<HTMLElement>(SOLID)].filter(
     (one) => one.offsetParent !== null && !one.parentElement?.closest(".panel-box, .visually-hidden"),
   );
   return new Float32Array(
     found.flatMap((one) => {
-      const { left, top, width, height } = pageBox(one);
-      return [left, top, width, height, one.matches(".panel-box, .program, .output") ? 1 : 0.92];
+      if (one.matches(PANEL)) {
+        const { left, top, width, height } = pageBox(one);
+        return [left, top, width, height, 1];
+      }
+      const range = new Range();
+      range.selectNodeContents(one);
+      return [...range.getClientRects()]
+        .filter(({ width, height }) => width > 8 && height > 8)
+        .flatMap(({ left, top, width, height }) => [
+          left + scrollX,
+          top + scrollY + height * 0.2,
+          width,
+          height * 0.6,
+          0.85,
+        ]);
     }),
   );
 }
@@ -283,7 +299,7 @@ function pageBox(element: Element): Box {
 
 function quality(level: number): (typeof QUALITIES)[number] {
   const chosen = QUALITIES[level] ?? QUALITIES[0];
-  if (!chosen) throw new Error("the smoke has no quality to run at");
+  if (!chosen) throw new Error("the fluid has no quality to run at");
   return chosen;
 }
 
