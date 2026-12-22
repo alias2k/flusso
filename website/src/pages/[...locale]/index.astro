@@ -2,6 +2,8 @@
 import type { GetStaticPaths } from "astro";
 import Base from "../../layouts/Base.astro";
 import SectionRail from "../../components/SectionRail.astro";
+import Buoyancy from "../../components/Buoyancy.astro";
+import Current from "../../components/Current.astro";
 import Hero from "../../components/Hero.astro";
 import Documents from "../../components/Documents.astro";
 import Schema from "../../components/Schema.astro";
@@ -27,6 +29,7 @@ const t = catalog(locale);
 ---
 
 <Base locale={locale}>
+  <Current />
   <SectionRail t={t} />
   <Hero t={t} />
   <Documents t={t} />
@@ -36,4 +39,5 @@ const t = catalog(locale);
   <Queries t={t} />
   <Tools t={t} />
   <Start t={t} />
+  <Buoyancy />
 </Base>

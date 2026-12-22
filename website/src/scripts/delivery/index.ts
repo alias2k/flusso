@@ -1,7 +1,10 @@
 /** Runs the delivery demo: the simulation, the canvas, the numbers and one stop button per sink. */
+import { splashAt } from "../current/splash.ts";
 import { motionIsReduced, onMotionChange, whileVisible } from "../motion.ts";
+import { onThemeChange } from "../theme.ts";
 import { Drawing } from "./drawing.ts";
 import { formatPosition, startedSimulation, type DeliverySimulation } from "./simulation.ts";
+import type { Tank } from "./tank.ts";
 
 export interface Words {
   readonly sinks: readonly string[];
@@ -62,13 +65,26 @@ export function startDelivery(root: HTMLElement): void {
     frame = requestAnimationFrame(tick);
   };
 
+  const tracks = named(root, "track");
+  for (const [index, track] of tracks.entries()) {
+    const tank = drawing.tanks[index];
+    if (tank) followPointer(track, tank);
+  }
   for (const [index, button] of named(root, "button").entries()) {
     button.addEventListener("click", () => {
-      if (simulation.readings().sinks[index]?.mode === "stopped") simulation.start(index);
+      const release = simulation.readings().sinks[index]?.mode === "stopped";
+      if (release) simulation.start(index);
       else simulation.stop(index);
-      if (motionIsReduced()) jump(simulation, STILL_JUMP);
-      if (motionIsReduced()) still();
-      else numbers.write();
+      if (motionIsReduced()) {
+        jump(simulation, STILL_JUMP);
+        still();
+        return;
+      }
+      const tank = drawing.tanks[index];
+      if (release) tank?.release();
+      else tank?.stop();
+      splashAt(tracks[index] ?? button, release ? 3 : 2, "--water");
+      numbers.write();
     });
   }
 
@@ -77,8 +93,7 @@ export function startDelivery(root: HTMLElement): void {
     drawing.paint(simulation, 0);
   };
   new ResizeObserver(measure).observe(canvas);
-  new MutationObserver(measure).observe(document.documentElement, { attributeFilter: ["data-theme"] });
-  matchMedia("(prefers-color-scheme: dark)").addEventListener("change", measure);
+  onThemeChange(measure);
   let visible = false;
   whileVisible(
     root,
@@ -95,6 +110,26 @@ export function startDelivery(root: HTMLElement): void {
     pause();
     if (visible) resume();
   });
+}
+
+/** The track has no children, so an event's offset is its place in the tank's box. */
+function followPointer(track: HTMLElement, tank: Tank): void {
+  let from: { x: number; y: number; at: number } | undefined;
+  const forget = (): void => {
+    from = undefined;
+  };
+  track.addEventListener("pointermove", ({ offsetX: x, offsetY: y, timeStamp: at }) => {
+    const seconds = from ? (at - from.at) / 1000 : 0;
+    if (from && seconds > 0 && seconds < 0.2 && !motionIsReduced()) {
+      tank.stir(x, y, (x - from.x) / seconds, (y - from.y) / seconds);
+    }
+    from = { x, y, at };
+  });
+  track.addEventListener("pointerdown", (event) => {
+    if (!motionIsReduced()) tank.strike(event.offsetX);
+  });
+  track.addEventListener("pointerleave", forget);
+  track.addEventListener("pointercancel", forget);
 }
 
 function jump(simulation: DeliverySimulation, seconds: number): void {

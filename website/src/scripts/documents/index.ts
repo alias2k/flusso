@@ -1,27 +1,26 @@
 /** Runs the demo: commits a change, sends it into the documents it reaches, and sends each rebuilt document to every sink. */
-import { motionIsReduced, whileVisible } from "../motion";
+import { splashAt } from "../current/splash";
+import { motionIsReduced, onMotionChange, whileVisible } from "../motion";
 import { ACTIONS, commitFor, type Action, type ActionLabel } from "./actions";
-import { draw, send, type Drawing, type Progress } from "./drawing";
-import { SINKS, reachedFeeds, type Feed } from "./flow";
+import { documentPanel, draw, sinkPanel, type Drawing, type Progress, type Strand } from "./drawing";
+import { SINKS, isSameFeed, reachedFeeds, type Feed } from "./flow";
 import { DOCUMENTS, TABLES } from "./lines";
-import { START, apply, resolve, type Change } from "./model";
+import { START, apply, resolve, type Change, type Tables } from "./model";
 import { clearMarks, find, printActions, printDocument, printTable } from "./print";
+import { water } from "./water";
 
 interface Words {
   readonly actions: Record<ActionLabel, string>;
   readonly outcome: Record<"one" | "moved" | "none" | "reset", string>;
 }
 
-/** One leg of a change's way: the packets on it, and what the page shows once they are in. */
+/** One leg of a change's way: the droplets on it, and what the page shows once they are in. */
 interface Leg {
-  readonly packets: () => Animation[];
+  readonly release: (arrived: () => void) => void;
   readonly arrive: () => void;
 }
 
-const INTO_DOCUMENT = 950;
-const INTO_SINK = 900;
-const STOP_SHORT = 900;
-const STAGGER = 70;
+const DROPLETS = 52;
 const AT_REST: Progress = { feeds: [], isBuilt: false, sent: [] };
 
 export function start(root: HTMLElement): void {
@@ -32,38 +31,43 @@ export function start(root: HTMLElement): void {
 
   let tables = START;
   let progress = AT_REST;
-  let drawing = draw(stage, tables, progress);
+  let drawing: Drawing;
   let ahead: Leg[] = [];
-  let travelling: Animation[] = [];
+
+  const canvas = root.querySelector<HTMLCanvasElement>("canvas[data-water]");
+  const panels = new Map([
+    ...DOCUMENTS.map((id) => [documentPanel(id), find(stage, `[data-document="${id}"]`)] as const),
+    ...SINKS.map((sink) => [sinkPanel(sink), find(stage, `[data-sink="${sink}"]`)] as const),
+  ]);
+  const current = canvas && water(canvas, panels);
 
   const redraw = (next: Progress): void => {
     progress = next;
+    // A panel in recoil would be measured where the spring has it.
+    current?.settle();
     drawing = draw(stage, tables, progress);
+    current?.lay(drawing.strands, drawing);
   };
+  redraw(progress);
+
+  const isMoving = (): boolean => current?.isRunning() ?? false;
 
   /** Ends the change on its way, if any: every leg it still had ahead arrives at once. */
   const land = (): void => {
     const legs = ahead;
     ahead = [];
-    for (const animation of travelling) animation.cancel();
-    travelling = [];
+    current?.drain();
     for (const leg of legs) leg.arrive();
   };
 
   const travel = (): void => {
     const [leg] = ahead;
     if (!leg) return;
-    travelling = leg.packets();
-    const mine = travelling;
-    void Promise.all(mine.map((animation) => animation.finished)).then(
-      () => {
-        if (travelling !== mine) return;
-        ahead = ahead.slice(1);
-        leg.arrive();
-        travel();
-      },
-      () => undefined,
-    );
+    leg.release(() => {
+      ahead = ahead.slice(1);
+      leg.arrive();
+      travel();
+    });
   };
 
   const commit = (action: Action): void => {
@@ -79,16 +83,30 @@ export function start(root: HTMLElement): void {
     outcome.textContent = "";
     const changed = reachedFeeds(change, reached);
     redraw({ feeds: changed, isBuilt: false, sent: [] });
+    const row = find(stage, `[data-table="${change.table}"]`);
+    splashAt(row.querySelector(".changed") ?? row, 2, `--stream-${change.table}`);
+
+    const isRead = reached.length > 0;
+    const releaseAlong = (isOn: (strand: Strand) => boolean, count: number, arrived: () => void): void => {
+      const keys = new Set(drawing.strands.filter(isOn).map(({ key }) => key));
+      current?.release(keys, count, !isRead, arrived);
+    };
 
     const rebuild: Leg = {
-      packets: () => intoDocuments(stage, drawing, change, changed),
+      release: (arrived) => {
+        // A change no document reads leaves its row all the same, and gets no further.
+        const leaving = isRead ? changed : drawing.strands.flatMap(({ feed }) => feed ?? []).filter(isRowOf(change));
+        releaseAlong(isAmong(leaving), DROPLETS, arrived);
+      },
       arrive: () => {
         for (const user of reached) printDocument(stage, before, tables, user);
         redraw({ feeds: changed, isBuilt: true, sent: [] });
+        if (isMoving()) for (const user of reached) splashAt(find(stage, `[data-document="${user}"]`), 1.6);
       },
     };
     const deliver: Leg = {
-      packets: () => intoSinks(stage, drawing, reached),
+      release: (arrived) =>
+        releaseAlong(({ feed, document }) => feed === null && reached.includes(document), DROPLETS, arrived),
       arrive: () => {
         for (const user of reached) markLandings(stage, user);
         redraw({ feeds: changed, isBuilt: true, sent: reached });
@@ -96,8 +114,8 @@ export function start(root: HTMLElement): void {
       },
     };
     ahead = [rebuild, deliver];
-    if (motionIsReduced()) land();
-    else travel();
+    if (isMoving()) travel();
+    else land();
   };
 
   for (const [action, button] of buttons) button.addEventListener("click", () => commit(action));
@@ -113,7 +131,62 @@ export function start(root: HTMLElement): void {
   });
 
   new ResizeObserver(() => redraw(progress)).observe(stage);
-  whileVisible(stage, () => undefined, land);
+
+  let isVisible = false;
+  const flow = (): void => {
+    const moves = isVisible && !motionIsReduced();
+    stage.classList.toggle("live", current !== null && !motionIsReduced());
+    if (moves) current?.start();
+    else {
+      current?.stop();
+      land();
+    }
+  };
+  const see = (next: boolean) => (): void => {
+    isVisible = next;
+    flow();
+  };
+  whileVisible(stage, see(true), see(false));
+  onMotionChange(flow);
+
+  if (!current) return;
+  let origin = { x: 0, y: 0 };
+  let pointer: { readonly x: number; readonly y: number } | null = null;
+  stage.addEventListener("pointerenter", () => {
+    const box = stage.getBoundingClientRect();
+    origin = { x: box.left + scrollX, y: box.top + scrollY };
+    pointer = null;
+  });
+  stage.addEventListener("pointermove", ({ pageX, pageY }) => {
+    const next = { x: pageX - origin.x, y: pageY - origin.y };
+    if (pointer) current.pluck(pointer, next);
+    pointer = next;
+  });
+  stage.addEventListener("pointerover", ({ target }) => {
+    const row = rowOf(target);
+    row?.classList.toggle("ready", actionOn(row, tables) !== undefined);
+    current.light(strandsOf(target));
+  });
+  stage.addEventListener("pointerleave", () => current.light(() => false));
+  stage.addEventListener("click", ({ target }) => {
+    const row = rowOf(target);
+    const action = row && actionOn(row, tables);
+    if (action && getSelection()?.isCollapsed !== false) commit(action);
+  });
+
+  // A button shows the strands its change would take, for a visitor on the keyboard too.
+  for (const [action, button] of buttons) {
+    const show = (): void => {
+      const { change } = commitFor(action, tables);
+      const taken = change ? reachedFeeds(change, resolve(change)) : [];
+      current.light(isAmong(taken));
+    };
+    const hide = (): void => current.light(() => false);
+    button.addEventListener("pointerenter", show);
+    button.addEventListener("focus", show);
+    button.addEventListener("pointerleave", hide);
+    button.addEventListener("blur", hide);
+  }
 }
 
 function outcomeOf(reached: readonly number[], { outcome }: Words): string {
@@ -122,34 +195,37 @@ function outcomeOf(reached: readonly number[], { outcome }: Words): string {
   return outcome.one.replace("{documents}", `users/${reached[0]}`);
 }
 
-function intoDocuments(stage: HTMLElement, drawing: Drawing, change: Change, changed: readonly Feed[]): Animation[] {
-  if (changed.length === 0) return stopShort(stage, drawing, change);
-  return changed.flatMap((feed) =>
-    drawing
-      .intoDocument(feed)
-      .map((d, index) => send(stage, d, feed.table, { duration: INTO_DOCUMENT, delay: index * STAGGER })),
-  );
+function isAmong(feeds: readonly Feed[]): (strand: Strand) => boolean {
+  return ({ feed }) => feed !== null && feeds.some((other) => isSameFeed(other, feed));
 }
 
-/** The packets of a change no document reads: they fade out before they reach one. */
-function stopShort(stage: HTMLElement, drawing: Drawing, change: Change): Animation[] {
-  return reachedFeeds(change, [1]).flatMap((feed) =>
-    drawing
-      .intoDocument(feed)
-      .map((d, index) => send(stage, d, feed.table, { duration: STOP_SHORT, delay: index * STAGGER, reach: 0.4 })),
-  );
+function isRowOf(change: Change): (feed: Feed) => boolean {
+  const id = (change.after ?? change.before)?.id;
+  return ({ table, row }) => table === change.table && row === id;
 }
 
-/** One packet per rebuilt document to every sink, all of them at once. */
-function intoSinks(stage: HTMLElement, drawing: Drawing, reached: readonly number[]): Animation[] {
-  return reached.flatMap((id) =>
-    SINKS.flatMap((sink) =>
-      drawing
-        .intoSink(id, sink)
-        .slice(1, 2)
-        .map((d) => send(stage, d, "document", { duration: INTO_SINK })),
-    ),
-  );
+function rowOf(target: EventTarget | null): HTMLElement | null {
+  return target instanceof Element ? target.closest<HTMLElement>("[data-row]") : null;
+}
+
+function actionOn(row: HTMLElement, tables: Tables): Action | undefined {
+  const table = row.closest<HTMLElement>("[data-table]")?.dataset["table"];
+  return ACTIONS.find((action) => {
+    const { change } = commitFor(action, tables);
+    return change?.before && change.table === table && `${change.before.id}` === row.dataset["row"];
+  });
+}
+
+/** The strands of whatever the pointer is on: a row's own, or everything in and out of a document or a sink. */
+function strandsOf(target: EventTarget | null): (strand: Strand) => boolean {
+  if (!(target instanceof Element)) return () => false;
+  const row = target.closest<HTMLElement>("[data-row]");
+  const table = target.closest<HTMLElement>("[data-table]")?.dataset["table"];
+  if (row) return ({ feed }) => feed?.table === table && `${feed?.row}` === row.dataset["row"];
+  const document = target.closest<HTMLElement>("[data-document]")?.dataset["document"];
+  if (document) return (strand) => `${strand.document}` === document;
+  const sink = target.closest<HTMLElement>("[data-sink]")?.dataset["sink"];
+  return ({ to }) => sink !== undefined && to === `sink/${sink}`;
 }
 
 function markLandings(stage: HTMLElement, document: number): void {

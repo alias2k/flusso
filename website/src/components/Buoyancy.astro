@@ -1,0 +1,39 @@
+---
+/** Makes the page's own elements float: panels, headings, numbers and buttons. It adds no markup. */
+---
+
+<style is:global>
+  .surface-line {
+    display: inline-block;
+    /* Hides a word below its line, with room for descenders, side bearings and the spring's overshoot. */
+    clip-path: inset(-0.4em -0.15em -0.16em);
+  }
+
+  .surface-word {
+    display: inline-block;
+    transform-origin: 0 100%;
+  }
+
+  @media not print {
+    [data-surface] .surface-word {
+      transform: translateY(115%) rotate(7deg);
+    }
+  }
+
+  [data-count] {
+    display: inline-block;
+    text-align: end;
+  }
+</style>
+
+<script>
+  import { startHeadings } from "../scripts/buoyancy/headings";
+  import { startMagnets } from "../scripts/buoyancy/magnets";
+  import { startNumbers } from "../scripts/buoyancy/numbers";
+  import { startPanels } from "../scripts/buoyancy/panels";
+
+  startPanels();
+  startNumbers();
+  startMagnets();
+  void startHeadings();
+</script>

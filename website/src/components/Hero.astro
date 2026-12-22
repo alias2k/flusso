@@ -1,5 +1,5 @@
 ---
-/** The opening: changes from three tables run together into documents, and the documents fan out to every sink. */
+/** The opening. `Current.astro` runs the water through it and works its buttons: changes from three tables run together into documents, and the documents fan out to every sink. */
 import { rich, type Catalog } from "../i18n";
 import { manual } from "../links";
 import { course, SINKS, TABLES } from "../scripts/hero/course";
@@ -40,7 +40,6 @@ const stills = (["wide", "narrow"] as const).map((shape) => {
           <path d={documents} />
         </svg>
       ))}
-      <canvas></canvas>
     </div>
     <ul class="tables" aria-hidden="true">
       {TABLES.map((table) => (
@@ -98,13 +97,6 @@ const stills = (["wide", "narrow"] as const).map((shape) => {
   </div>
 </section>
 
-<script>
-  import { mountHero } from "../scripts/hero/page";
-
-  const root = document.querySelector<HTMLElement>("[data-hero]");
-  if (root) mountHero(root);
-</script>
-
 <style>
   section {
     position: relative;
@@ -114,12 +106,10 @@ const stills = (["wide", "narrow"] as const).map((shape) => {
   .stream {
     position: relative;
     height: 21rem;
-    background: var(--paper);
   }
 
   .drawing,
-  .still,
-  canvas {
+  .still {
     position: absolute;
     inset: 0;
     width: 100%;
@@ -133,21 +123,15 @@ const stills = (["wide", "narrow"] as const).map((shape) => {
     vector-effect: non-scaling-stroke;
   }
 
-  .still,
-  canvas {
+  .still {
     transition: opacity 600ms;
   }
 
-  .still.wide,
-  canvas {
+  .still.wide {
     opacity: 0;
   }
 
-  [data-live] canvas {
-    opacity: 1;
-  }
-
-  [data-live] .still.still {
+  :global(html[data-flowing]) .still.still {
     opacity: 0;
   }
 

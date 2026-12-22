@@ -1,11 +1,9 @@
-/** Where everything in the drawing sits: the tables' strands into the build point, and each sink's lane out of it. */
-import { bundle, path, point, type Band, type Stop } from "../strands/strands.ts";
+/** Where everything in the drawing sits: the tables' strands into the build point, and the strands out of it to each sink's tank. */
+import { bundle, path, point, type Stop } from "../strands/strands.ts";
 
-export const STRANDS_PER_LANE = 7;
+const STRANDS_PER_LANE = 7;
 const STRANDS_PER_TABLE = 3;
 const SAMPLES_PER_CURVE = 28;
-const LOOSEST_COLUMN = 13;
-const PILE_SHARE = 0.92;
 
 /** A strand measured along its length, so a packet can keep one speed through its curves. */
 export interface Track {
@@ -14,17 +12,10 @@ export interface Track {
   at(distance: number): Stop;
 }
 
-export interface Lane {
-  readonly tracks: readonly Track[];
-  readonly gate: Stop;
-  /** How far back from the sink the level part reaches: the room a pile has. */
-  readonly room: number;
-}
-
 export interface Places {
   readonly build: Stop;
   readonly tables: readonly Stop[];
-  readonly lanes: readonly { readonly from: Stop; readonly to: Stop }[];
+  readonly inlets: readonly Stop[];
 }
 
 export function tableTracks({ build, tables }: Places): Track[][] {
@@ -34,22 +25,16 @@ export function tableTracks({ build, tables }: Places): Track[][] {
   });
 }
 
-export function sinkLanes({ build, lanes }: Places): Lane[] {
-  return lanes.map(({ from, to }) => {
-    const bands: Band[] = [
-      { ...build, spread: 14 },
-      { ...from, spread: 30 },
-      { ...to, spread: 30 },
-    ];
-    return { tracks: bundle(bands, STRANDS_PER_LANE).map(measured), gate: to, room: to.x - from.x };
-  });
-}
-
-/** The gap between two columns of waiting packets: loose at first, tighter as the pile fills its room. */
-export function columnGap(columns: number, room: number): number {
-  if (columns <= 0) return LOOSEST_COLUMN;
-  const longest = room * PILE_SHARE;
-  return (longest * (1 - Math.exp((-columns * LOOSEST_COLUMN) / longest))) / columns;
+export function sinkTracks({ build, inlets }: Places): Track[][] {
+  return inlets.map((inlet) =>
+    bundle(
+      [
+        { ...build, spread: 14 },
+        { ...inlet, spread: 9 },
+      ],
+      STRANDS_PER_LANE,
+    ).map(measured),
+  );
 }
 
 function measured(stops: readonly Stop[]): Track {

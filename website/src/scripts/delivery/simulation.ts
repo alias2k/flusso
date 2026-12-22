@@ -91,10 +91,10 @@ export class DeliverySimulation {
     return sink && first ? this.#log.slice(sink.landed - first.seq + 1) : [];
   }
 
-  /** Changes read whose document is not built yet. */
-  unbuilt(): readonly Change[] {
-    const first = this.#log.findLastIndex((change) => change.readAt + BUILD_SECONDS <= this.now);
-    return this.#log.slice(first + 1);
+  /** The changes read within the last seconds, oldest first, as far as some sink still needs them. */
+  recent(seconds: number): readonly Change[] {
+    const before = this.#log.findLastIndex((change) => change.readAt + seconds <= this.now);
+    return this.#log.slice(before + 1);
   }
 
   stop(index: number): void {

@@ -1,16 +1,43 @@
-/** Draws the strands wherever the layout has put the tables, the documents and the sinks, and sends packets along them. */
+/** Draws the strands wherever the layout has put the tables, the documents and the sinks. */
 import type { Stop } from "../strands/strands";
 import { SINKS, feeds, isSameFeed, lineOf, strandsThrough, type Feed, type Sink } from "./flow";
 import { DOCUMENTS, TABLES } from "./lines";
 import type { TableName, Tables } from "./model";
 import { find } from "./print";
 
-export interface Drawing {
-  readonly intoDocument: (feed: Feed) => readonly string[];
-  readonly intoSink: (document: number, sink: Sink) => readonly string[];
+export type Colour = TableName | "document";
+
+export interface Strand {
+  /** Names the same strand across two layouts. */
+  readonly key: string;
+  readonly d: string;
+  readonly element: SVGPathElement;
+  readonly colour: Colour;
+  /** The row it leaves, or `null` for a strand between a document and a sink. */
+  readonly feed: Feed | null;
+  readonly document: number;
+  /** The panels at its ends, by `documentPanel` and `sinkPanel`. */
+  readonly from: string | null;
+  readonly to: string;
+  readonly isLit: boolean;
 }
 
-/** How far the last change has come. Its strands stay lit once its packets are through. */
+export interface Drawing {
+  readonly strands: readonly Strand[];
+  readonly width: number;
+  readonly height: number;
+  readonly isStacked: boolean;
+}
+
+export function documentPanel(id: number): string {
+  return `document/${id}`;
+}
+
+export function sinkPanel(sink: Sink): string {
+  return `sink/${sink}`;
+}
+
+/** How far the last change has come. Its strands stay lit once it is through. */
 export interface Progress {
   readonly feeds: readonly Feed[];
   readonly isBuilt: boolean;
@@ -105,57 +132,33 @@ export function draw(stage: HTMLElement, tables: Tables, progress: Progress): Dr
     ...feeds(tables),
     ...progress.feeds.filter((feed) => !feeds(tables).some((own) => isSameFeed(own, feed))),
   ];
-  find(canvas, "[data-strands]").replaceChildren(
-    ...drawn.flatMap((feed) =>
-      intoDocument(feed).map((d) =>
-        strand(d, feed.table, progress.isBuilt && progress.feeds.some((other) => isSameFeed(other, feed))),
-      ),
-    ),
-    ...DOCUMENTS.flatMap((id) =>
-      SINKS.flatMap((sink) => intoSink(id, sink).map((d) => strand(d, "document", progress.sent.includes(id)))),
-    ),
-  );
-  return { intoDocument, intoSink };
+  const strands = [
+    ...drawn.flatMap((feed) => {
+      const isLit = progress.isBuilt && progress.feeds.some((other) => isSameFeed(other, feed));
+      const { table, row, document } = feed;
+      return intoDocument(feed).map((d, index): Strand => {
+        const key = `${table}/${row}/${document}/${index}`;
+        const element = path(d, table, isLit);
+        return { key, d, element, colour: table, feed, document, from: null, to: documentPanel(document), isLit };
+      });
+    }),
+    ...DOCUMENTS.flatMap((document) => {
+      const isLit = progress.sent.includes(document);
+      const from = documentPanel(document);
+      return SINKS.flatMap((sink) =>
+        intoSink(document, sink).map((d, index): Strand => {
+          const key = `${from}/${sink}/${index}`;
+          const element = path(d, "document", isLit);
+          return { key, d, element, colour: "document", feed: null, document, from, to: sinkPanel(sink), isLit };
+        }),
+      );
+    }),
+  ];
+  find(canvas, "[data-strands]").replaceChildren(...strands.map(({ element }) => element));
+  return { strands, width: frame.width, height: frame.height, isStacked };
 }
 
-export type Colour = TableName | "document";
-
-interface Run {
-  readonly duration: number;
-  readonly delay?: number;
-  /** How far along the strand the packet gets before it fades: 1 is all the way. */
-  readonly reach?: number;
-}
-
-const PACKET = 18;
-
-/** One bright packet along a strand. It removes itself when it is done or cancelled. */
-export function send(
-  stage: HTMLElement,
-  d: string,
-  colour: Colour,
-  { duration, delay = 0, reach = 1 }: Run,
-): Animation {
-  const packet = strand(d, colour, false);
-  packet.classList.replace("strand", "packet");
-  find(stage, "[data-packets]").append(packet);
-  const length = packet.getTotalLength();
-  packet.style.strokeDasharray = `${PACKET} ${length + PACKET}`;
-  const stopsShort = reach < 1;
-  const animation = packet.animate(
-    [
-      { strokeDashoffset: PACKET, opacity: 1 },
-      { opacity: 1, offset: 0.75 },
-      { strokeDashoffset: -length * reach, opacity: stopsShort ? 0 : 1 },
-    ],
-    { duration, delay, easing: stopsShort ? "ease-out" : "cubic-bezier(0.5, 0.05, 0.4, 1)", fill: "both" },
-  );
-  const remove = (): void => packet.remove();
-  animation.finished.then(remove, remove);
-  return animation;
-}
-
-function strand(d: string, colour: Colour, isLit: boolean): SVGPathElement {
+function path(d: string, colour: Colour, isLit: boolean): SVGPathElement {
   const element = document.createElementNS(SVG, "path");
   element.setAttribute("d", d);
   element.setAttribute("class", isLit ? "strand lit" : "strand");

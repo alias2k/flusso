@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { feeds, isSameFeed, reachedFeeds, strandsThrough } from "../src/scripts/documents/flow.ts";
+import { Recoil, Swing, crossing, run, steps, type Droplet } from "../src/scripts/documents/physics.ts";
 import { START, apply, build, resolve, type Change, type Order } from "../src/scripts/documents/model.ts";
 
 function order(id: number): Order {
@@ -62,4 +63,54 @@ test("the strands of a bundle cross between their ends", () => {
   assert.ok(first && last);
   assert.ok((first[1] ?? 0) < (last[1] ?? 0));
   assert.ok((first.at(-1) ?? 0) > (last.at(-1) ?? 0));
+});
+
+test("a plucked strand swings, holds its ends, and settles", () => {
+  const swing = new Swing();
+  swing.pluck(0.5, 300);
+  steps(0.1, (dt) => swing.advance(dt));
+
+  assert.ok(Math.abs(swing.at(0.5)) > 1);
+  assert.ok(Math.abs(swing.at(0)) < 1e-9 && Math.abs(swing.at(1)) < 1e-9);
+
+  steps(6, (dt) => swing.advance(dt));
+  assert.ok(Math.abs(swing.at(0.5)) < 0.05);
+});
+
+test("a droplet waits its turn, then reaches the end of its strand", () => {
+  const droplet: Droplet = {
+    distance: 0,
+    speed: 0,
+    cruise: 300,
+    reach: 240,
+    radius: 2,
+    wait: 0.2,
+    side: 0,
+    sideSpeed: 80,
+  };
+  assert.equal(run(droplet, 0.1), false);
+  assert.equal(droplet.distance, 0);
+
+  let seconds = 0;
+  while (!run(droplet, 1 / 60) && seconds < 5) seconds += 1 / 60;
+  assert.ok(seconds < 2);
+  assert.ok(droplet.distance >= 240);
+});
+
+test("a panel that is hit comes back to where the layout has it", () => {
+  const recoil = new Recoil();
+  recoil.hit(120);
+  steps(0.05, (dt) => recoil.advance(dt));
+  assert.ok(recoil.offset > 1);
+  steps(3, (dt) => recoil.advance(dt));
+  assert.equal(recoil.offset, 0);
+});
+
+test("a pointer plucks a strand only where it crosses it", () => {
+  const line = [
+    { x: 0, y: 0 },
+    { x: 100, y: 0 },
+  ];
+  assert.equal(crossing({ x: 25, y: -5 }, { x: 25, y: 5 }, line), 0.25);
+  assert.equal(crossing({ x: 25, y: 5 }, { x: 25, y: 9 }, line), null);
 });

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { columnGap } from "../src/scripts/delivery/lanes.ts";
 import { DeliverySimulation, startedSimulation, type Readings } from "../src/scripts/delivery/simulation.ts";
+import { Surface } from "../src/scripts/delivery/surface.ts";
 
 const STEP = 0.05;
 
@@ -86,11 +86,20 @@ test("every change reaches every sink once it runs again, once and in order", ()
   }
 });
 
-test("a pile gets tighter as it grows and never outgrows its room", () => {
-  const gaps = [1, 10, 100, 1000].map((columns) => columnGap(columns, 400));
-  assert.deepEqual(
-    gaps,
-    gaps.toSorted((a, b) => b - a),
-  );
-  assert.ok((gaps[3] ?? 0) * 1000 <= 400);
+test("a disturbed surface moves, keeps its volume and comes to rest", () => {
+  const surface = new Surface(80);
+  const highest = (): number => Math.max(...surface.heights.map(Math.abs));
+  surface.push(0.3, -600);
+  surface.push(1, 400, 6);
+  surface.slosh(200);
+  surface.advance(0.1);
+  assert.ok(highest() > 1);
+
+  for (let time = 0; time < 20; time += STEP) {
+    surface.advance(STEP);
+    const volume = surface.heights.reduce((sum, height) => sum + height, 0);
+    assert.ok(Math.abs(volume) < 0.05, `the volume changed by ${volume}`);
+    assert.ok(highest() < 100, "the surface blew up");
+  }
+  assert.ok(highest() < 0.1);
 });

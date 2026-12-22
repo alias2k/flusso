@@ -1,0 +1,44 @@
+---
+/**
+ * The water behind the whole page. It follows the reader's scroll from section to section, parts around what is written,
+ * and gives way to the pointer. Without WebGL2, or with reduced motion, the sections' own still strands show instead.
+ */
+---
+
+<canvas id="current" aria-hidden="true"></canvas>
+
+<script>
+  import { mountCurrent } from "../scripts/current/page";
+
+  const canvas = document.querySelector<HTMLCanvasElement>("#current");
+  const hero = document.querySelector<HTMLElement>("[data-hero]");
+  if (canvas && hero) mountCurrent(canvas, hero);
+</script>
+
+<style>
+  canvas {
+    position: fixed;
+    inset: 0;
+    z-index: -1;
+    width: 100%;
+    /* The tallest the viewport gets, so a phone's address bar sliding away resizes nothing. */
+    height: 100lvh;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 600ms;
+  }
+
+  :global(html[data-flowing]) canvas {
+    opacity: 1;
+  }
+
+  @media print {
+    canvas {
+      display: none;
+    }
+  }
+
+  :global(html[data-flowing] [data-strands]) {
+    visibility: hidden;
+  }
+</style>

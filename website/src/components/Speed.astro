@@ -48,7 +48,7 @@ const others = [
       <div>
         <dt>{latency.what}</dt>
         <dd>
-          {format.format(latency.value)}
+          <span data-count={latency.value}>{format.format(latency.value)}</span>
           <span class="unit">{latency.unit}</span>
         </dd>
       </div>
@@ -58,7 +58,7 @@ const others = [
         <div>
           <dt>{what}</dt>
           <dd>
-            {format.format(value)}
+            <span data-count={value}>{format.format(value)}</span>
             {unit && <span class="unit">{unit}</span>}
           </dd>
         </div>
