@@ -1063,15 +1063,10 @@ impl PgDocumentBuilder {
             );
             return self.build_each(ids, out).await;
         }
-        let chunk_len = query::chunk_len(
-            BUILD_CHUNK,
-            catalog.partitioned,
-            columns.len(),
-            catalog.fixed_params,
-        );
+        let root = query::RootLayout::new(catalog.partitioned, &catalog.root_key);
+        let chunk_len = query::chunk_len(BUILD_CHUNK, root, columns.len(), catalog.fixed_params);
         for ids in ids.chunks(chunk_len) {
-            let Some((form, pairing)) =
-                query::KeyForm::for_batch(catalog.partitioned, ids.len(), columns.len())
+            let Some((form, pairing)) = query::KeyForm::for_batch(root, ids.len(), columns.len())
             else {
                 self.build_each(ids, out).await?;
                 continue;

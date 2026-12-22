@@ -476,6 +476,43 @@ proptest! {
     }
 
     #[test]
+    fn a_batch_of_one_column_looked_up_per_key_is_structurally_valid(
+        schema in index_schema(),
+        ids in prop::collection::vec(
+            prop_oneof![
+                any::<i32>().prop_map(GenericValue::Int),
+                any::<i64>().prop_map(GenericValue::BigInt),
+            ],
+            2..40,
+        ),
+    ) {
+        let root = RootLayout { partitioned: true, unique_key: true };
+        let (form, pairing) = KeyForm::for_batch(root, ids.len(), 1).unwrap();
+        prop_assert_eq!(pairing, Pairing::PerKey);
+        let columns = [ColumnName::try_new("id").unwrap()];
+        let shape = Shape { root_key: &RootKey::Unique, form, pairing };
+        let result = documents_query(&schema, &columns, &ids, &pk_map(), &col_type_map(), &ValueColumns::default(), shape);
+        prop_assert!(result.is_ok(), "builder errored: {:?}", result.err());
+        let (sql, params) = result.unwrap();
+        assert_valid(sql.as_str(), params.len())?;
+        let sql = sql.as_str();
+        prop_assert!(sql.contains("CROSS JOIN LATERAL ("), "not looked up per key: {}", sql);
+        prop_assert!(!sql.contains("FULL JOIN") && !sql.contains("= ANY("), "joined: {}", sql);
+        prop_assert!(sql.ends_with(" OFFSET 0) AS \"flusso_built\""), "no fence: {}", sql);
+    }
+
+    #[test]
+    fn only_a_root_partitioned_by_its_one_key_column_looks_two_ids_or_more_up_per_key(
+        partitioned in any::<bool>(),
+        unique_key in any::<bool>(),
+        keys in 1usize..600,
+    ) {
+        let found = KeyForm::for_batch(RootLayout { partitioned, unique_key }, keys, 1);
+        let per_key = matches!(found, Some((_, Pairing::PerKey)));
+        prop_assert_eq!(per_key, partitioned && unique_key && keys >= 2, "{:?}", found);
+    }
+
+    #[test]
     fn reverse_query_is_structurally_valid(
         table in table(),
         select_column in column(),

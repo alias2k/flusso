@@ -29,6 +29,23 @@ fn per_key(root_key: &RootKey, form: KeyForm) -> Shape<'_> {
     }
 }
 
+/// A root whose batch key is its whole primary key, partitioned or not.
+fn keyed(partitioned: bool) -> RootLayout {
+    RootLayout {
+        partitioned,
+        unique_key: true,
+    }
+}
+
+/// A partitioned root whose batch key several rows may share: it is
+/// partitioned by another column.
+fn shared_partitioned() -> RootLayout {
+    RootLayout {
+        partitioned: true,
+        unique_key: false,
+    }
+}
+
 fn db() -> DatabaseSchema {
     DatabaseSchema::try_new("public").unwrap()
 }
@@ -1880,18 +1897,52 @@ fn a_tie_break_with_nothing_to_order_by_renders_no_order() {
     );
 }
 
-/// A partitioned root and a batch of fewer than sixteen keys write their keys
-/// as a constructor; any other batch as array parameters.
+/// Joined, a partitioned root and a batch of fewer than sixteen keys write
+/// their keys as a constructor; any other batch as array parameters.
 #[test]
 fn a_batch_writes_its_keys_in_the_form_its_root_and_size_need() {
-    let one = |partitioned, keys| KeyForm::for_batch(partitioned, keys, 1);
+    let one = |root, keys| KeyForm::for_batch(root, keys, 1);
     let joined = |form| Some((form, Pairing::Join));
-    assert_eq!(one(false, 1), joined(KeyForm::Constructor));
-    assert_eq!(one(false, 15), joined(KeyForm::Constructor));
-    assert_eq!(one(false, 16), joined(KeyForm::Parameters));
-    assert_eq!(one(false, 512), joined(KeyForm::Parameters));
-    assert_eq!(one(true, 1), joined(KeyForm::Constructor));
-    assert_eq!(one(true, 512), joined(KeyForm::Constructor));
+    assert_eq!(one(keyed(false), 1), joined(KeyForm::Constructor));
+    assert_eq!(one(keyed(false), 15), joined(KeyForm::Constructor));
+    assert_eq!(one(keyed(false), 16), joined(KeyForm::Parameters));
+    assert_eq!(one(keyed(false), 512), joined(KeyForm::Parameters));
+    assert_eq!(one(keyed(true), 1), joined(KeyForm::Constructor));
+}
+
+/// On a root partitioned by its one key column, one id is joined, pruned to
+/// its partition when it is planned; two or more are looked up per key, a
+/// constructor under sixteen ids and parameters from there on.
+#[test]
+fn a_batch_of_one_column_is_looked_up_per_key_on_a_root_partitioned_by_it() {
+    let one = |keys| KeyForm::for_batch(keyed(true), keys, 1);
+    assert_eq!(one(1), Some((KeyForm::Constructor, Pairing::Join)));
+    assert_eq!(one(2), Some((KeyForm::Constructor, Pairing::PerKey)));
+    assert_eq!(one(15), Some((KeyForm::Constructor, Pairing::PerKey)));
+    assert_eq!(one(16), Some((KeyForm::Parameters, Pairing::PerKey)));
+    assert_eq!(one(512), Some((KeyForm::Parameters, Pairing::PerKey)));
+}
+
+/// A partitioned root keyed by one column it isn't partitioned by, so several
+/// rows may share a key, is joined at every size, its keys a constructor: a
+/// lookup per key would probe every partition once per key.
+#[test]
+fn a_shared_key_of_one_column_on_a_partitioned_root_is_joined_at_every_size() {
+    for keys in [1, 2, 15, 16, 17, 512] {
+        assert_eq!(
+            KeyForm::for_batch(shared_partitioned(), keys, 1),
+            Some((KeyForm::Constructor, Pairing::Join)),
+            "{keys} keys"
+        );
+    }
+    let unpartitioned = RootLayout {
+        partitioned: false,
+        unique_key: false,
+    };
+    assert_eq!(
+        KeyForm::for_batch(unpartitioned, 16, 1),
+        Some((KeyForm::Parameters, Pairing::Join))
+    );
 }
 
 /// As array parameters, one kind of keys is one parameter that both the
@@ -2238,7 +2289,7 @@ fn a_batch_of_several_columns_paired_by_key_selects_each_key_column() {
 /// root and looked up per key on a partitioned one.
 #[test]
 fn a_batch_of_several_columns_is_looked_up_per_key_on_a_partitioned_root() {
-    let pair = |partitioned, keys| KeyForm::for_batch(partitioned, keys, 2);
+    let pair = |partitioned, keys| KeyForm::for_batch(keyed(partitioned), keys, 2);
     assert_eq!(pair(false, 1), None);
     assert_eq!(pair(false, 2), Some((KeyForm::Constructor, Pairing::Join)));
     assert_eq!(pair(false, 15), Some((KeyForm::Constructor, Pairing::Join)));
@@ -2255,8 +2306,13 @@ fn a_batch_of_several_columns_is_looked_up_per_key_on_a_partitioned_root() {
         Some((KeyForm::Parameters, Pairing::PerKey))
     );
     assert_eq!(
-        KeyForm::for_batch(true, 512, 3),
+        KeyForm::for_batch(keyed(true), 512, 3),
         Some((KeyForm::Parameters, Pairing::PerKey))
+    );
+    assert_eq!(
+        KeyForm::for_batch(shared_partitioned(), 512, 2),
+        Some((KeyForm::Parameters, Pairing::PerKey)),
+        "several columns are looked up per key whether or not they are the whole key"
     );
 }
 
@@ -2485,29 +2541,31 @@ fn a_batch_looked_up_per_key_is_never_paired_by_value() {
 /// a remainder under sixteen takes, beside what the document binds.
 #[test]
 fn a_chunk_is_as_large_as_its_parameters_allow() {
-    assert_eq!(chunk_len(512, false, 1, 0), 512);
-    assert_eq!(chunk_len(512, true, 1, 0), 512);
-    assert_eq!(chunk_len(512, false, 63, 0), 512);
-    assert_eq!(chunk_len(512, false, 64, 0), 512);
-    assert_eq!(chunk_len(512, false, 200, 0), 256);
-    assert_eq!(chunk_len(512, false, 1_600, 0), 32);
-    assert_eq!(chunk_len(512, false, 2, 65_000), 128);
-    assert_eq!(chunk_len(500, false, 1, 0), 256);
-    assert_eq!(chunk_len(512, false, 1, MAX_PARAMS), 1);
-    assert_eq!(chunk_len(512, true, 1, 64_600), 256);
+    assert_eq!(chunk_len(512, keyed(false), 1, 0), 512);
+    assert_eq!(chunk_len(512, keyed(true), 1, 0), 512);
+    assert_eq!(chunk_len(512, keyed(false), 63, 0), 512);
+    assert_eq!(chunk_len(512, keyed(false), 64, 0), 512);
+    assert_eq!(chunk_len(512, keyed(false), 200, 0), 256);
+    assert_eq!(chunk_len(512, keyed(false), 1_600, 0), 32);
+    assert_eq!(chunk_len(512, keyed(false), 2, 65_000), 128);
+    assert_eq!(chunk_len(500, keyed(false), 1, 0), 256);
+    assert_eq!(chunk_len(512, keyed(false), 1, MAX_PARAMS), 1);
+    assert_eq!(chunk_len(512, keyed(true), 1, 64_600), 256);
+    assert_eq!(chunk_len(512, shared_partitioned(), 1, 64_600), 256);
+    assert_eq!(chunk_len(512, shared_partitioned(), 1, 0), 512);
 }
 
 /// A chunk looked up per key leaves room for a remainder under sixteen whose
 /// every key is a kind of its own, padded to eight.
 #[test]
 fn a_chunk_looked_up_per_key_fits_its_padded_constructor() {
-    assert_eq!(chunk_len(512, true, 2, 0), 512);
-    assert_eq!(chunk_len(512, true, 200, 0), 256);
-    assert_eq!(chunk_len(512, true, 546, 0), 64);
-    assert_eq!(chunk_len(512, true, 547, 0), 8);
-    assert_eq!(chunk_len(512, true, 1_600, 0), 4);
-    assert_eq!(chunk_len(512, true, 2, 65_000), 128);
-    assert_eq!(chunk_len(512, true, 2, 65_400), 8);
+    assert_eq!(chunk_len(512, keyed(true), 2, 0), 512);
+    assert_eq!(chunk_len(512, keyed(true), 200, 0), 256);
+    assert_eq!(chunk_len(512, keyed(true), 546, 0), 64);
+    assert_eq!(chunk_len(512, keyed(true), 547, 0), 8);
+    assert_eq!(chunk_len(512, keyed(true), 1_600, 0), 4);
+    assert_eq!(chunk_len(512, keyed(true), 2, 65_000), 128);
+    assert_eq!(chunk_len(512, keyed(true), 2, 65_400), 8);
 }
 
 /// A batch of 1,600 columns binds no more parameters than a statement takes
@@ -2527,8 +2585,8 @@ fn the_widest_batch_stays_within_a_statements_parameters() {
         })
         .collect();
     let schema = index(None, None, vec![col_field("c0", "c0")]);
-    let chunk = chunk_len(512, false, columns.len(), 0);
-    let per_key_chunk = chunk_len(512, true, columns.len(), 0);
+    let chunk = chunk_len(512, keyed(false), columns.len(), 0);
+    let per_key_chunk = chunk_len(512, keyed(true), columns.len(), 0);
     let cases = [
         (KeyForm::Constructor, Pairing::Join, 15),
         (KeyForm::Parameters, Pairing::Join, chunk),
@@ -2537,7 +2595,7 @@ fn the_widest_batch_stays_within_a_statements_parameters() {
     ];
     for (form, pairing, ids) in cases {
         assert_eq!(
-            KeyForm::for_batch(pairing == Pairing::PerKey, ids, columns.len()),
+            KeyForm::for_batch(keyed(pairing == Pairing::PerKey), ids, columns.len()),
             Some((form, pairing))
         );
         let keys: Vec<GenericValue> = (0..ids)
@@ -2571,4 +2629,85 @@ fn the_widest_batch_stays_within_a_statements_parameters() {
             params.len()
         );
     }
+}
+
+/// One key column looked up per key: the keys unnested beside their
+/// positions, a constructor padded to eight or one array parameter, and each
+/// compared with the root's key column in the fenced lateral.
+#[test]
+fn a_batch_of_one_column_looked_up_per_key_compares_it_in_the_lateral() {
+    let schema = index(Some("id"), None, vec![col_field("id", "id")]);
+    let types = types(&[("users", "id", "pg_catalog.int4")]);
+    let unique = RootKey::Unique;
+    let render = |form| {
+        documents_query(
+            &schema,
+            &[c("id")],
+            &[GenericValue::Int(1), GenericValue::Int(2)],
+            &HashMap::new(),
+            &types,
+            &ValueColumns::default(),
+            per_key(&unique, form),
+        )
+        .unwrap()
+    };
+    let lateral = r#"CROSS JOIN LATERAL (SELECT json_build_object('id', "root"."id") AS "document" FROM "public"."users" AS "root" WHERE "root"."id" = "flusso_requested"."flusso_key" OFFSET 0) AS "flusso_built""#;
+
+    let (sql, params) = render(KeyForm::Constructor);
+    assert_eq!(
+        sql.as_str(),
+        format!(
+            r#"SELECT "flusso_requested"."flusso_position" AS "doc_position", "flusso_built"."document" FROM (SELECT * FROM unnest(ARRAY[$1::int4::pg_catalog.int4, $2::int4::pg_catalog.int4, $3::int4::pg_catalog.int4, $4::int4::pg_catalog.int4, $5::int4::pg_catalog.int4, $6::int4::pg_catalog.int4, $7::int4::pg_catalog.int4, $8::int4::pg_catalog.int4], $9::int8[]) AS "flusso_numbered"("flusso_key", "flusso_position") WHERE "flusso_numbered"."flusso_position" > 0) AS "flusso_requested"("flusso_key", "flusso_position") {lateral}"#
+        )
+    );
+    assert_eq!(params.len(), 9, "two ids padded to eight, then positions");
+    assert_eq!(
+        params.last(),
+        Some(&GenericValue::Array(
+            [1, 2, 0, 0, 0, 0, 0, 0]
+                .into_iter()
+                .map(GenericValue::BigInt)
+                .collect()
+        ))
+    );
+
+    let (sql, params) = render(KeyForm::Parameters);
+    assert_eq!(
+        sql.as_str(),
+        format!(
+            r#"SELECT "flusso_requested"."flusso_position" AS "doc_position", "flusso_built"."document" FROM unnest($1::int4[]::pg_catalog.int4[]) WITH ORDINALITY AS "flusso_requested"("flusso_key", "flusso_position") {lateral}"#
+        )
+    );
+    assert_eq!(params.len(), 1);
+}
+
+/// A shared key of one column looked up per key would keep the row its
+/// tie-break orders first; joined, as such a batch is built, it is a
+/// `DISTINCT ON` over `= ANY(…)`.
+#[test]
+fn a_shared_key_of_one_column_is_read_through_any_and_distinct_on() {
+    let schema = index(Some("id"), None, vec![col_field("id", "id")]);
+    let shared = RootKey::Shared(TieBreak::primary_key(&[c("id"), c("region")]));
+    let (form, pairing) = KeyForm::for_batch(shared_partitioned(), 2, 1).unwrap();
+    let (sql, _) = documents_query(
+        &schema,
+        &[c("id")],
+        &[GenericValue::Int(1), GenericValue::Int(2)],
+        &HashMap::new(),
+        &types(&[("users", "id", "pg_catalog.int4")]),
+        &ValueColumns::default(),
+        Shape {
+            root_key: &shared,
+            form,
+            pairing,
+        },
+    )
+    .unwrap();
+    assert!(
+        sql.as_str().contains(
+            r#"SELECT DISTINCT ON ("root"."id") "root"."id" AS "flusso_key", json_build_object('id', "root"."id") AS "document" FROM "public"."users" AS "root" WHERE "root"."id" = ANY(ARRAY[$1::int4::pg_catalog.int4, $2::int4::pg_catalog.int4]) ORDER BY "root"."id", "root"."id", "root"."region""#
+        ),
+        "{sql:?}"
+    );
+    assert!(!sql.as_str().contains("LATERAL"), "{sql:?}");
 }
