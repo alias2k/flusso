@@ -94,8 +94,23 @@ pub(super) enum KeyForm {
     /// a short statement bound in one go, which costs a large batch less
     /// than placeholders do. Postgres takes such an array for ten elements
     /// and can't prune partitions by it at run time, so a partitioned root
-    /// never gets it.
+    /// gets it only where each key is looked up on its own
+    /// ([`Pairing::PerKey`]), which prunes by the key's values.
     Parameters,
+}
+
+/// How a batched statement finds each requested key's row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Pairing {
+    /// The root is read once for every key, then joined to the keys numbered
+    /// by position ([`documents_query`]'s two levels), or paired by value
+    /// ([`documents_by_key_query`]).
+    Join,
+    /// Each requested key is looked up on its own, in a lateral subquery
+    /// ([`per_key`]): a probe of the key's index pruned to the key's
+    /// partition, where a row-value `IN` over a partitioned root scans every
+    /// partition.
+    PerKey,
 }
 
 /// Below this many keys a batch writes them as a constructor: Postgres takes
@@ -108,43 +123,54 @@ const SMALL_BATCH: usize = 16;
 pub(super) const MAX_PARAMS: usize = 65_535;
 
 impl KeyForm {
-    /// How a batch of `keys` ids keyed by `columns` columns writes them, or
-    /// `None` where each id builds alone, as cheaply as the batch would plan.
+    /// How a batch of `keys` ids keyed by `columns` columns writes them and
+    /// finds their rows, or `None` where each id builds alone, as cheaply as
+    /// the batch would plan.
     ///
-    /// - One column: a constructor for a partitioned root (its run-time
-    ///   pruning reads keys one by one) and for fewer than [`SMALL_BATCH`]
-    ///   keys; parameters otherwise.
-    /// - Several columns: one id alone, and every id on a partitioned root,
-    ///   build alone. A single build's plan is found by the key's own index
-    ///   and pruned to one partition; a row-value `IN` over a partitioned
-    ///   root is pruned by nothing in a parameters form, and even with its
-    ///   partition keys written as a constructor it scans each partition it
-    ///   keeps in full, so its cost grows with the table. Elsewhere a
-    ///   constructor under [`SMALL_BATCH`] keys, parameters from there on.
-    pub(super) fn for_batch(partitioned: bool, keys: usize, columns: usize) -> Option<Self> {
+    /// - One column: joined; a constructor for a partitioned root (its
+    ///   run-time pruning reads keys one by one) and for fewer than
+    ///   [`SMALL_BATCH`] keys, parameters otherwise.
+    /// - Several columns: one id builds alone, its plan pruned to one
+    ///   partition when it is planned. More are a constructor under
+    ///   [`SMALL_BATCH`] keys and parameters from there on: joined on an
+    ///   unpartitioned root, looked up per key on a partitioned one, where
+    ///   the join's row-value `IN` would scan every partition.
+    pub(super) fn for_batch(
+        partitioned: bool,
+        keys: usize,
+        columns: usize,
+    ) -> Option<(Self, Pairing)> {
         if columns <= 1 {
-            return Some(if partitioned || keys < SMALL_BATCH {
+            let form = if partitioned || keys < SMALL_BATCH {
                 Self::Constructor
             } else {
                 Self::Parameters
-            });
+            };
+            return Some((form, Pairing::Join));
         }
-        if keys < 2 || partitioned {
+        if keys < 2 {
             return None;
         }
-        Some(if keys < SMALL_BATCH {
+        let form = if keys < SMALL_BATCH {
             Self::Constructor
         } else {
             Self::Parameters
-        })
+        };
+        let pairing = if partitioned {
+            Pairing::PerKey
+        } else {
+            Pairing::Join
+        };
+        Some((form, pairing))
     }
 
     /// The most parameters a batch of `keys` ids of `columns` key columns
-    /// binds for its keys in this form. A constructor binds at most two
-    /// placeholders per key and column (each kind group padded to a power of
-    /// two) and one array of positions; parameters bind one array per kind
-    /// group and column, and one of positions per group when there are
-    /// several, so at worst a group per key.
+    /// binds for its keys in this form, under either [`Pairing`]. A
+    /// constructor binds at most two placeholders per key and column (each
+    /// kind group padded to a power of two) and one array of positions;
+    /// parameters bind one array per kind group and column, and one of
+    /// positions per group when there are several, so at worst a group per
+    /// key.
     fn key_params(self, keys: usize, columns: usize) -> usize {
         let columns = columns.max(1);
         match self {
@@ -162,7 +188,7 @@ impl KeyForm {
 pub(super) fn chunk_len(most: usize, partitioned: bool, columns: usize, fixed: usize) -> usize {
     let within = |keys: usize| {
         KeyForm::for_batch(partitioned, keys, columns)
-            .is_none_or(|form| form.key_params(keys, columns) + fixed <= MAX_PARAMS)
+            .is_none_or(|(form, _)| form.key_params(keys, columns) + fixed <= MAX_PARAMS)
     };
     let fits = |keys: usize| within(keys) && within(keys.min(SMALL_BATCH) - 1);
     let mut keys = most.max(1).next_power_of_two();
@@ -176,11 +202,12 @@ pub(super) fn chunk_len(most: usize, partitioned: bool, columns: usize, fixed: u
 }
 
 /// What a batched statement is built for: whether its root key is unique,
-/// and how it writes its keys.
+/// how it writes its keys, and how it finds their rows.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Shape<'a> {
     pub(super) root_key: &'a RootKey,
     pub(super) form: KeyForm,
+    pub(super) pairing: Pairing,
 }
 
 /// How the rows sharing a key are ordered to pick the one that builds: an
@@ -237,6 +264,11 @@ impl TieBreak {
         self.0
             .as_ref()
             .map_or_else(String::new, |terms| format!(", {terms}"))
+    }
+
+    /// The `ORDER BY` terms; `None` when any row answers.
+    fn terms(&self) -> Option<&str> {
+        self.0.as_deref()
     }
 }
 
@@ -537,6 +569,9 @@ pub(super) fn document_query(
 ///
 /// The first key column is `flusso_key`/`doc_key`; the second and later are
 /// numbered (`flusso_key_2`, `doc_key_2`).
+///
+/// A shape of [`Pairing::PerKey`] is one level instead ([`per_key`]), with
+/// the same result columns.
 pub(super) fn documents_query(
     schema: &IndexSchema,
     columns: &[ColumnName],
@@ -606,9 +641,18 @@ fn batched(
     columns: &[ColumnName],
     keys: &[GenericValue],
     (pks, col_types, values): Catalog<'_>,
-    Shape { root_key, form }: Shape<'_>,
+    Shape {
+        root_key,
+        form,
+        pairing,
+    }: Shape<'_>,
     by_key: Option<&[ReadBack<'_>]>,
 ) -> Result<(SqlString, Vec<GenericValue>)> {
+    if pairing == Pairing::PerKey && by_key.is_some() {
+        return Err(SourceError::Query(
+            "internal: a batch looked up per key is never paired by value".into(),
+        ));
+    }
     if columns.is_empty() || keys.is_empty() || !keys.len().is_multiple_of(columns.len()) {
         return Err(SourceError::Query(
             "internal: a batch's keys don't fill its key columns".into(),
@@ -639,9 +683,17 @@ fn batched(
     };
     let root_columns: Vec<String> = columns.iter().map(|column| qcol(ROOT, column)).collect();
     let root_key_list = root_columns.join(", ");
-    let mut predicate = match root_columns.as_slice() {
-        [root_pk] => format!("{root_pk} = ANY({})", requested.member),
-        _ => format!("({root_key_list}) IN ({})", requested.member),
+    let mut predicate = match (pairing, root_columns.as_slice()) {
+        (Pairing::PerKey, _) => root_columns
+            .iter()
+            .enumerate()
+            .map(|(at, root_column)| {
+                format!("{root_column} = \"{KEYS}\".\"{}\"", numbered(KEY, at))
+            })
+            .collect::<Vec<_>>()
+            .join(" AND "),
+        (Pairing::Join, [root_pk]) => format!("{root_pk} = ANY({})", requested.member),
+        (Pairing::Join, _) => format!("({root_key_list}) IN ({})", requested.member),
     };
     if let Some(soft_delete) = builder.soft_delete_predicate(schema)? {
         predicate = format!("{predicate} AND NOT ({soft_delete})");
@@ -652,6 +704,16 @@ fn batched(
     predicate.push_str(&root_filters);
 
     let table = qtable(&schema.db_schema, &schema.table);
+    if pairing == Pairing::PerKey {
+        within_a_statement(&builder.params)?;
+        let rows = requested
+            .rows
+            .ok_or_else(|| SourceError::Query("internal: positions not built".into()))?;
+        let read =
+            format!("SELECT {object} AS \"document\" FROM {table} AS \"{ROOT}\" WHERE {predicate}");
+        let sql = per_key(&rows, columns.len(), &read, root_key);
+        return Ok((SqlString::new(sql), builder.params));
+    }
     let key_out = match by_key {
         Some(read_back) => {
             if read_back.len() != columns.len() {
@@ -692,12 +754,7 @@ fn batched(
             tie_break.after_key()
         ),
     };
-    if builder.params.len() > MAX_PARAMS {
-        return Err(SourceError::Query(format!(
-            "internal: a batch binds {} parameters, past the {MAX_PARAMS} a statement takes",
-            builder.params.len()
-        )));
-    }
+    within_a_statement(&builder.params)?;
     if by_key.is_some() {
         return Ok((SqlString::new(built), builder.params));
     }
@@ -714,7 +771,7 @@ fn batched(
          FROM ({built}) AS \"{BUILT}\" \
          FULL JOIN {rows} AS \"{KEYS}\"({}, \"{POSITION}\") \
          ON {matched} OFFSET 0",
-        key_names.join(", "),
+        key_columns(columns.len()),
         rows = requested
             .rows
             .ok_or_else(|| SourceError::Query("internal: positions not built".into()))?,
@@ -724,6 +781,50 @@ fn batched(
          WHERE \"{PAIRED}\".\"document\" IS NOT NULL"
     );
     Ok((SqlString::new(sql), builder.params))
+}
+
+/// Refuses a statement binding more than [`MAX_PARAMS`] parameters.
+fn within_a_statement(params: &[GenericValue]) -> Result<()> {
+    if params.len() > MAX_PARAMS {
+        return Err(SourceError::Query(format!(
+            "internal: a batch binds {} parameters, past the {MAX_PARAMS} a statement takes",
+            params.len()
+        )));
+    }
+    Ok(())
+}
+
+/// The batched statement of [`Pairing::PerKey`]: the requested keys (`rows`,
+/// `columns` key columns and the position) joined laterally to `read`, the
+/// single build's query with each root key column compared with the
+/// requested row's. An id no row answers gives no row, which the caller reads
+/// as a tombstone.
+///
+/// Postgres runs it as a nested loop over the keys into the root's key index,
+/// pruned to each key's partition as the loop reaches it: what a single build
+/// of each id reads, in one statement. The document is built inside the
+/// lateral, where the root table is the only `FROM` item, so its names are
+/// found before the requested keys' own.
+///
+/// [`RootKey::Shared`]: of the rows sharing a key, the one its [`TieBreak`]
+/// orders first, as [`first_row`] picks for a single build.
+fn per_key(rows: &str, columns: usize, read: &str, root_key: &RootKey) -> String {
+    // HAZARD: the `OFFSET 0` and the `LIMIT 1` are what keep this a probe per
+    // key. Without one of them Postgres pulls the subquery up into a hash
+    // join that scans every partition of the root.
+    let fence = match root_key {
+        RootKey::Unique => " OFFSET 0".to_owned(),
+        RootKey::Shared(tie_break) => match tie_break.terms() {
+            Some(terms) => format!(" ORDER BY {terms} LIMIT 1"),
+            None => " LIMIT 1".to_owned(),
+        },
+    };
+    format!(
+        "SELECT \"{KEYS}\".\"{POSITION}\" AS \"{DOC_POSITION}\", \"{BUILT}\".\"document\" \
+         FROM {rows} AS \"{KEYS}\"({}, \"{POSITION}\") \
+         CROSS JOIN LATERAL ({read}{fence}) AS \"{BUILT}\"",
+        key_columns(columns),
+    )
 }
 
 /// A batch's requested keys as SQL: `member`, what the root's key is looked

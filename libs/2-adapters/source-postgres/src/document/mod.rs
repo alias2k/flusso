@@ -568,8 +568,8 @@ type MissingColumns = HashMap<(String, String, String), u64>;
 struct RootTable {
     /// Its primary key columns, any number of them.
     primary_key: Arc<[ColumnName]>,
-    /// Whether it is partitioned, so a batch writes its keys where run-time
-    /// pruning reads them ([`query::KeyForm`]).
+    /// Whether it is partitioned, so a batch writes its keys, or looks each
+    /// up, where run-time pruning reads them ([`query::KeyForm::for_batch`]).
     partitioned: bool,
 }
 
@@ -941,7 +941,7 @@ impl PgDocumentBuilder {
             ids,
         }: &Chunk<'_>,
         catalog: &BatchCatalog,
-        (form, by_key): (query::KeyForm, bool),
+        (form, pairing, by_key): (query::KeyForm, query::Pairing, bool),
         out: &mut Vec<Document>,
     ) -> Result<Option<Stale>> {
         let keys: Vec<kernel::GenericValue> = ids
@@ -955,7 +955,11 @@ impl PgDocumentBuilder {
             root_key,
             ..
         } = catalog;
-        let shape = query::Shape { root_key, form };
+        let shape = query::Shape {
+            root_key,
+            form,
+            pairing,
+        };
         let (sql, params) = if by_key {
             query::documents_by_key_query(
                 schema,
@@ -1066,14 +1070,14 @@ impl PgDocumentBuilder {
             catalog.fixed_params,
         );
         for ids in ids.chunks(chunk_len) {
-            let Some(form) =
+            let Some((form, pairing)) =
                 query::KeyForm::for_batch(catalog.partitioned, ids.len(), columns.len())
             else {
                 self.build_each(ids, out).await?;
                 continue;
             };
             let start = out.len();
-            let by_key = catalog.pairs_by_key(ids);
+            let by_key = pairing == query::Pairing::Join && catalog.pairs_by_key(ids);
             let chunk = Chunk {
                 index_name,
                 schema,
@@ -1081,7 +1085,7 @@ impl PgDocumentBuilder {
                 ids,
             };
             let Some(stale) = self
-                .build_chunk(&chunk, &catalog, (form, by_key), out)
+                .build_chunk(&chunk, &catalog, (form, pairing, by_key), out)
                 .await?
             else {
                 continue;
@@ -1098,7 +1102,7 @@ impl PgDocumentBuilder {
             self.forget_tables_of(schema);
             catalog = self.batch_catalog(schema, columns).await?;
             if let Some(stale) = self
-                .build_chunk(&chunk, &catalog, (form, false), out)
+                .build_chunk(&chunk, &catalog, (form, pairing, false), out)
                 .await?
             {
                 return Err(SourceError::Query(format!(
