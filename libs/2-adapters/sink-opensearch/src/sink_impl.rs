@@ -612,9 +612,11 @@ impl OpensearchSink {
             }
         }
         // An unseeded generation that loads (`backfill_tuning`) may have lost
-        // writes since: it is never filled further. The one reads see stays
-        // until the seed of the generation built in its place; any other is
-        // deleted and created again under its name.
+        // writes since: it is never filled further. The one reads see stays,
+        // with its configured settings, until the seed of the generation
+        // built in its place; any other is deleted and created again under
+        // its name. An existing generation reads see is never given the
+        // loading settings: only the first one, at its creation.
         let options = self.index_options_for(&mapping.index);
         let mut loading = None;
         let mut enter = false;
@@ -628,7 +630,9 @@ impl OpensearchSink {
                 .await?
             {
                 Judged::Live => {}
-                Judged::Enter => enter = true,
+                Judged::Enter => {
+                    enter = !self.alias_holders(&hash_alias).await?.contains(&index);
+                }
                 Judged::Loading(terms) => loading = Some(terms),
                 Judged::Replace(why) => {
                     warn!(
@@ -638,6 +642,7 @@ impl OpensearchSink {
                          index.translog.durability = async; building it again from the first key"
                     );
                     if self.alias_holders(&hash_alias).await?.contains(&index) {
+                        self.restore_settings(&index, &options).await?;
                         generation = next_generation(
                             &self.list_generations(&hash_alias).await?,
                             &hash_alias,
@@ -987,7 +992,9 @@ impl OpensearchSink {
         let hash_alias = self.hash_alias(logical, &mapping.hash.to_string());
         let meta = self.read_meta(&hash_alias).await?;
         let seeded = meta.as_ref().is_some_and(|meta| meta.seeded);
-        let lost = meta.is_some_and(|meta| meta.loading == Some(Baseline::Lost));
+        let lost = meta
+            .as_ref()
+            .is_some_and(|meta| meta.loading == Some(Baseline::Lost));
         if !seeded && !lost && !self.reindex_moves(&hash_alias).await? {
             info!(
                 logical,
@@ -995,6 +1002,15 @@ impl OpensearchSink {
                 "reindex requested while a rebuild is already pending; nothing to stage"
             );
             return Ok(());
+        }
+        // The marker leaves a generation that loads, which reads may see
+        // until the next seed: it serves them with its configured settings.
+        if let Some(meta) = meta.filter(|meta| meta.loading.is_some()) {
+            let leaving = generation_name(&hash_alias, meta.generation);
+            if self.index_uuid(&leaving).await?.is_some() {
+                let options = self.index_options_for(&mapping.index);
+                self.restore_settings(&leaving, &options).await?;
+            }
         }
         // Past everything that currently exists, so a crashed earlier reindex
         // can't make us reuse a live generation's name.

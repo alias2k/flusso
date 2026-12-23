@@ -742,7 +742,7 @@
         },
         "backfill_tuning": {
           "type": "boolean",
-          "description": "Tune each index for loading while it is backfilled. Until its backfill\ncompletes an index is written with `index.translog.durability = async`,\nan `index.translog.flush_threshold_size` of at least 1 GB and no\nreplicas. When the backfill completes flusso sets each back to its\nconfigured value and flushes, before reads see the index. A shard that\nrestarted meanwhile can have lost its last writes: flusso notices and\nbackfills the index again. Reading that needs `cluster:monitor/state`;\na role without it loads with the configured settings. See Backfill\ntuning in the Sink: OpenSearch reference.",
+          "description": "Tune each index for loading while it is backfilled. Until its backfill\ncompletes an index is written with `index.translog.durability = async`,\nan `index.translog.flush_threshold_size` of at least 1 GB and no\nreplicas. When the backfill completes flusso sets each back to its\nconfigured value and flushes, before reads see the index. A shard that\nrestarted meanwhile can have lost its last writes: flusso notices and\nbackfills the index again. That needs `cluster:monitor/state` and\n`indices:admin/flush`; where the cluster refuses either, or the\nsettings themselves, the index is backfilled with its configured\nsettings. See Backfill tuning in the Sink: OpenSearch reference.",
           "default": true
         },
         "index_settings": {

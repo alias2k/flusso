@@ -826,15 +826,7 @@ async fn a_seeded_generation_recreated_by_a_staging_that_then_failed_is_never_se
     );
     block_meta(false).await;
 
-    // Staged without the loading settings, as a failure right after the
-    // create leaves a generation: one loading with no primary terms on
-    // record would be built again, never adopted.
-    let name = kernel::SinkName::try_new("test").unwrap();
-    let config = sink_opensearch::OpensearchConfig {
-        backfill_tuning: false,
-        ..sink_config(&base)
-    };
-    let run2 = Buffered::new(OpensearchSink::from_config(&name, &config).unwrap());
+    let run2 = sink(&base);
     let staged = run2.ensure_index(&mapping).await.unwrap();
     assert_ne!(staged.target, first.target);
     assert!(

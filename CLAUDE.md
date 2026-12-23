@@ -2062,36 +2062,58 @@ is the one concrete piece.
   #662 to #664).** `sink-opensearch`'s `loading.rs`, behind `backfill_tuning` (default on) and
   `OpensearchSink::with_backfill` (the CLI passes the sink's `backfill` and not `--skip-backfill`;
   `loads()` is both). A generation is **created with its configured settings** (the create body is
-  unchanged), then `enter_loading`: read the primary terms, write them into the seed marker
-  (`loading: {generation, primary_terms, lost}`, a partial `_update` scoped by generation, trusted
-  only while the marker's uuid is the live one), then one `PUT _settings`: `index.translog.durability
-  = async`, `index.translog.flush_threshold_size` of `1gb` (the user's when larger),
-  `index.number_of_replicas = 0` (left alone under `index.auto_expand_replicas`). In that order, so a
-  crash leaves a baseline with no loading settings, never the reverse. Whether a generation is loading
-  is read off the index (`index.translog.durability`, one `GET _settings` per existing unseeded
-  generation per staging, tuning on or off), not off the marker. The terms are one `GET
-  _cluster/state/metadata,routing_table/<index>` with a `filter_path` (`cluster:monitor/state`):
-  the terms and whether each primary is started. **The seed** (`finish_loading`, only when the
-  target loads, before the refresh and any alias move): `PUT _settings` back to the configured
-  values (the user's `index_settings`, else `request`, `null`, `number_of_replicas`), `POST _flush`
-  that must fail on no shard, the terms read again, then the baseline cleared; a term that moved or
-  a primary not started is `SinkError::TargetChanged` (the #428 path: completion put back, lane
-  staged again), an unreadable one `SinkError::Read` naming the permission and the option, never a
-  seed. Replicas are not waited for. **Staging** (`judge_loading` → `Judged`): a loading generation
-  whose terms hold keeps loading (checkpoint kept); one whose terms moved, or with no baseline, is
+  unchanged), then `enter_loading`, in this order: read the primary terms (one `GET
+  _cluster/state/metadata,routing_table/<index>` with a `filter_path`, `cluster:monitor/state`: the
+  terms and whether each primary is started), read its durability, **flush it** (the seed's flush
+  needs `indices:admin/flush`, which no earlier version used: asked while the index is empty), write
+  the terms into the seed marker (`loading: {generation, primary_terms, lost}`, a partial `_update`
+  scoped by generation, trusted only while the marker's uuid is the live one), then one `PUT
+  _settings`: `index.translog.durability = async`, `index.translog.flush_threshold_size` of `1gb`
+  (the user's when larger), `index.number_of_replicas = 0` (left alone under
+  `index.auto_expand_replicas`). The baseline before the settings, so a crash leaves a baseline with
+  no loading settings, never the reverse. **Entering never fails for what the cluster refuses**
+  (`Unanswered::Refused`: a `4xx` other than `408`/`429`): a refused state read or flush, or refused
+  loading settings (`put_loading`: OpenSearch refuses a settings update whole; the baseline is
+  cleared), leaves the configured settings and a warning; a `5xx` or transport failure fails the
+  staging, which is retried. **The marker alone says a generation loads**, never its live settings:
+  one with no baseline is judged `Enter`/`Live` with no request, so an `async` durability from an
+  index template or an operator restarts no backfill, and `enter_loading` leaves such an index
+  untuned (unless `index_settings` names `async`). So every whole-marker write that puts the marker
+  back on a generation keeps its `loading` (`plan.rs`'s `detaching_from`, `put_back`, `restored`;
+  `rewritten`, for a generation created anew, drops it). **Never an existing generation reads see**:
+  `ensure_generation` enters an existing unseeded generation only when the hash alias doesn't serve
+  it (a live-only index later run with backfill on, one keeping a gap); the first generation loads at
+  its creation and resumes through its baseline. **A generation the marker leaves gets its configured
+  settings back first** (`restore_settings`, no flush: a replaced first generation that keeps serving
+  reads, `stage_reindex` over a marker with a baseline). **The seed** (`finish_loading`, only when
+  the target loads, before the refresh and any alias move) and a run that does not load share one
+  order (`leave_and_compare`): `PUT _settings` back to the configured values (the user's
+  `index_settings`, else `request`, `null`, `number_of_replicas`), `POST _flush` that must fail on
+  no shard, the terms read **after** it, then the baseline cleared; a term that moved or a primary
+  not started is `SinkError::TargetChanged` at the seed (the #428 path: completion put back, lane
+  staged again), an unreadable one `SinkError::Read` (a refused read names the permission and the
+  option, a failed one says it is read again), never a seed. Replicas are not waited for.
+  **Staging** (`judge_loading` → `Judged`): a loading generation whose terms hold keeps loading
+  (checkpoint kept; the loading settings put back after a seed cut short); one whose terms moved is
   **replaced, never refilled** (a lost delete would leave its document): deleted and created again
   under its name, or, when the hash alias serves it, left serving while the marker moves to the next
   number; both answer `created`, which cuts the backfill and its checkpoint. A run that does not load
-  takes the settings back, flushes and clears the baseline; on lost writes it can't rebuild, so it
-  marks the marker `Baseline::Lost` and keeps the generation, which the next run that backfills, or a
-  `reindex` (`stage_reindex` moves such a marker), replaces. A role refused the read before loading
-  gets a warning and the configured settings; a primary not started at that moment, the same without
-  the warning. A closed and reopened index or a restore moves the terms too: a rebuild nobody needed,
-  accepted. Guards: `loading::tests` (bodies, restore targets, order, refusals, over the detach
-  stub), `seeding`'s `a_generation_loads_until_its_seed_restores_and_flushes_it`, the loading
-  variants of the two crash matrices, `a_generation_whose_primary_was_allocated_again_while_loading_is_never_seeded`,
+  takes the settings back in the seed's order; on lost writes it can't rebuild, so it marks the
+  marker `Baseline::Lost` and keeps the generation, which the next run that backfills, or a `reindex`
+  (`stage_reindex` moves such a marker), replaces; with the option off a refused terms read counts as
+  lost. A primary not started at entry leaves the configured settings. A closed and reopened index or
+  a restore moves the terms too: a rebuild nobody needed, accepted. Not covered: a lane detached
+  while its first generation loads keeps the loading settings on it until its rebuild's seed (no
+  threshold detaches yet). Guards: `loading::tests` (bodies, restore targets, order, each refusal,
+  `an_async_durability_flusso_did_not_set_is_never_taken_for_loading`,
+  `a_run_that_does_not_load_compares_the_terms_only_after_its_flush`, over the detach stub),
+  `plan::tests`' `a_marker_put_back_on_a_loading_generation_keeps_its_baseline`, `seeding`'s
+  `a_generation_loads_until_its_seed_restores_and_flushes_it`, the loading variants of the two crash
+  matrices, `a_generation_whose_primary_was_allocated_again_while_loading_is_never_seeded`,
   `a_restart_mid_backfill_replaces_a_generation_whose_primary_was_allocated_again`,
-  `a_run_that_does_not_load_gives_no_loading_settings_and_takes_them_back`, and `lane_parking`'s
+  `a_run_that_does_not_load_gives_no_loading_settings_and_takes_them_back` (also: a generation reads
+  see is never tuned), `a_first_generation_replaced_at_a_restart_serves_reads_with_its_configured_settings`,
+  `an_index_template_setting_async_durability_never_restarts_the_backfill`, and `lane_parking`'s
   `a_primary_allocated_again_during_a_backfill_builds_the_index_again` (both engines). Manual:
   `docs/src/reference/sink-opensearch.md` ("Backfill tuning").
 - **Reindex is an operation on one sink, no restart.** `DaemonControl::reindex(index,

@@ -63,16 +63,31 @@ fn durability(value: Option<&str>) -> String {
     .to_string()
 }
 
+fn flushed() -> (u16, String) {
+    (
+        200,
+        json!({ "_shards": { "total": 1, "successful": 1, "failed": 0 } }).to_string(),
+    )
+}
+
 /// A stub whose index has `live` durability and whose cluster state answers
 /// `shards` (a status and a body); everything else succeeds.
 async fn cluster(live: Option<&'static str>, shards: (u16, String)) -> Stub {
+    refusing(live, shards, "", 200).await
+}
+
+/// [`cluster`], answering the request `refused` with `status`.
+async fn refusing(
+    live: Option<&'static str>,
+    shards: (u16, String),
+    refused: &'static str,
+    status: u16,
+) -> Stub {
     Stub::start(move |line, _| match line {
+        line if line == refused => (status, json!({ "error": "refused" }).to_string()),
         STATE => shards.clone(),
         DURABILITY => (200, durability(live)),
-        FLUSH => (
-            200,
-            json!({ "_shards": { "total": 1, "successful": 1, "failed": 0 } }).to_string(),
-        ),
+        FLUSH => flushed(),
         _ => (200, "{}".to_owned()),
     })
     .await
@@ -277,7 +292,8 @@ fn a_moved_term_or_an_inactive_primary_may_have_lost_writes() {
 }
 
 /// The baseline is in the marker before the loading settings go on, so no
-/// write is acknowledged under them without one.
+/// write is acknowledged under them without one; and everything the guard
+/// and the seed will need has answered before either.
 #[tokio::test]
 async fn the_baseline_is_recorded_before_the_loading_settings_go_on() {
     let stub = cluster(None, (200, state(&[1, 1], "STARTED"))).await;
@@ -286,25 +302,138 @@ async fn the_baseline_is_recorded_before_the_loading_settings_go_on() {
         .await
         .unwrap();
     assert_eq!(terms, Some(vec![1, 1]));
-    assert_eq!(stub.lines(), [STATE, MARKER, SETTINGS]);
+    assert_eq!(stub.lines(), [STATE, DURABILITY, FLUSH, MARKER, SETTINGS]);
     assert_eq!(
-        stub.body(1),
+        stub.body(3),
         json!({ "doc": { "loading": { "generation": 1, "primary_terms": [1, 1], "lost": false } } })
     );
-    assert_eq!(stub.body(2), loading_settings(&plain()));
+    assert_eq!(stub.body(4), loading_settings(&plain()));
 }
 
+/// A cluster that refuses the read of the terms, for any reason it will
+/// refuse it again for (not only a missing permission), costs the tuning.
 #[tokio::test]
-async fn a_role_that_may_not_read_the_terms_loads_with_the_configured_settings() {
-    for status in [403, 401] {
+async fn a_cluster_that_refuses_the_terms_loads_with_the_configured_settings() {
+    for status in [403, 401, 404, 405, 400] {
         let stub = cluster(None, (status, "{}".to_owned())).await;
         let terms = sink(&stub, true, true)
             .enter_loading(INDEX, ALIAS, 1, &plain())
             .await
             .unwrap();
-        assert_eq!(terms, None);
-        assert_eq!(stub.lines(), [STATE], "nothing is written");
+        assert_eq!(terms, None, "{status}");
+        assert_eq!(stub.lines(), [STATE], "{status}: nothing is written");
     }
+}
+
+/// The seed of a loading generation flushes it. A role that may not is
+/// found before anything is tuned, so its seed never fails on it.
+#[tokio::test]
+async fn a_role_that_may_not_flush_loads_with_the_configured_settings() {
+    for status in [403, 401] {
+        let stub = refusing(None, (200, state(&[1], "STARTED")), FLUSH, status).await;
+        let terms = sink(&stub, true, true)
+            .enter_loading(INDEX, ALIAS, 1, &plain())
+            .await
+            .unwrap();
+        assert_eq!(terms, None);
+        assert_eq!(
+            stub.lines(),
+            [STATE, DURABILITY, FLUSH],
+            "no baseline and no setting is written"
+        );
+    }
+    let down = refusing(None, (200, state(&[1], "STARTED")), FLUSH, 503).await;
+    let failed = sink(&down, true, true)
+        .enter_loading(INDEX, ALIAS, 1, &plain())
+        .await;
+    assert!(matches!(failed, Err(SinkError::Write(_))), "{failed:?}");
+}
+
+/// A cluster that refuses the loading settings (a setting it forbids, a rule
+/// on the replica count) refuses the update whole: the baseline goes and the
+/// index is backfilled as it is, at entry and where a staging puts them back.
+#[tokio::test]
+async fn a_cluster_that_refuses_the_loading_settings_backfills_with_the_configured_ones() {
+    let stub = refusing(None, (200, state(&[1], "STARTED")), SETTINGS, 400).await;
+    let terms = sink(&stub, true, true)
+        .enter_loading(INDEX, ALIAS, 1, &plain())
+        .await
+        .unwrap();
+    assert_eq!(terms, None);
+    assert_eq!(
+        stub.lines(),
+        [
+            STATE, DURABILITY, FLUSH, MARKER, SETTINGS, DURABILITY, MARKER
+        ]
+    );
+    assert_eq!(stub.body(6), json!({ "doc": { "loading": null } }));
+
+    let staged = refusing(None, (200, state(&[1], "STARTED")), SETTINGS, 400).await;
+    let baseline = Some(Baseline::Terms(vec![1]));
+    assert_eq!(
+        judged(&staged, true, true, baseline, &plain())
+            .await
+            .unwrap(),
+        Judged::Live
+    );
+    assert_eq!(
+        staged.lines(),
+        [STATE, DURABILITY, SETTINGS, DURABILITY, MARKER]
+    );
+    assert_eq!(staged.body(4), json!({ "doc": { "loading": null } }));
+
+    let down = refusing(None, (200, state(&[1], "STARTED")), SETTINGS, 503).await;
+    let failed = sink(&down, true, true)
+        .enter_loading(INDEX, ALIAS, 1, &plain())
+        .await;
+    assert!(matches!(failed, Err(SinkError::Write(_))), "{failed:?}");
+    assert_eq!(
+        down.lines().last().map(String::as_str),
+        Some(SETTINGS),
+        "the baseline stays: the next staging judges the generation"
+    );
+}
+
+/// An index template, or an operator, may set `async` durability on flusso's
+/// indexes. With no baseline in the marker that is never flusso's loading:
+/// the index is neither replaced nor tuned, with the option on or off.
+#[tokio::test]
+async fn an_async_durability_flusso_did_not_set_is_never_taken_for_loading() {
+    let stub = cluster(Some("async"), (200, state(&[1], "STARTED"))).await;
+    for (tuning, backfills, expected) in [
+        (true, true, Judged::Enter),
+        (false, true, Judged::Live),
+        (true, false, Judged::Live),
+        (false, false, Judged::Live),
+    ] {
+        assert_eq!(
+            judged(&stub, tuning, backfills, None, &plain())
+                .await
+                .unwrap(),
+            expected,
+            "tuning {tuning}, backfills {backfills}"
+        );
+    }
+    assert_eq!(stub.lines(), Vec::<String>::new(), "nothing is asked");
+
+    let entered = sink(&stub, true, true)
+        .enter_loading(INDEX, ALIAS, 1, &plain())
+        .await
+        .unwrap();
+    assert_eq!(entered, None);
+    assert_eq!(stub.lines(), [STATE, DURABILITY], "nothing is written");
+
+    let configured = options(0, json!({ "translog.durability": "async" }));
+    let own = cluster(Some("async"), (200, state(&[1], "STARTED"))).await;
+    let entered = sink(&own, true, true)
+        .enter_loading(INDEX, ALIAS, 1, &configured)
+        .await
+        .unwrap();
+    assert_eq!(
+        entered,
+        Some(vec![1]),
+        "configured so, the index still loads without replicas, under the guard"
+    );
 }
 
 #[tokio::test]
@@ -319,13 +448,20 @@ async fn a_generation_whose_primary_is_not_active_yet_keeps_its_settings() {
 }
 
 #[tokio::test]
-async fn a_failed_read_of_the_terms_fails_the_staging() {
-    let stub = cluster(None, (503, "{}".to_owned())).await;
-    let entered = sink(&stub, true, true)
-        .enter_loading(INDEX, ALIAS, 1, &plain())
-        .await;
-    assert!(matches!(entered, Err(SinkError::Read(_))), "{entered:?}");
-    assert_eq!(stub.lines(), [STATE]);
+async fn a_read_of_the_terms_that_failed_for_a_moment_fails_the_staging() {
+    for status in [503, 429, 408] {
+        let stub = cluster(None, (status, "{}".to_owned())).await;
+        let entered = sink(&stub, true, true)
+            .enter_loading(INDEX, ALIAS, 1, &plain())
+            .await;
+        match entered {
+            Err(SinkError::Read(why)) => {
+                assert!(why.contains("backfill_tuning = false"), "{why}");
+            }
+            other => panic!("{status}: expected a read error, got {other:?}"),
+        }
+        assert_eq!(stub.lines(), [STATE]);
+    }
 }
 
 /// The seed's order: the configured settings, the flush, and only then the
@@ -362,18 +498,20 @@ async fn a_seed_after_a_primary_was_allocated_again_is_refused() {
     );
 }
 
+/// What the error says is the way out is one: the option off rebuilds after
+/// a refused read, and does nothing for a read that failed for a moment.
 #[tokio::test]
 async fn a_seed_that_cannot_read_the_terms_is_refused_and_says_what_it_needs() {
-    for status in [403, 503] {
+    for (status, refused) in [(403, true), (503, false)] {
         let stub = cluster(Some("async"), (status, "{}".to_owned())).await;
-        let refused = sink(&stub, true, true)
+        let failed = sink(&stub, true, true)
             .finish_loading(INDEX, ALIAS, 1, &[2], &plain())
             .await;
-        match refused {
+        match failed {
             Err(SinkError::Read(why)) => {
-                assert!(why.contains("cluster:monitor/state"), "{why}");
-                assert!(why.contains("backfill_tuning = false"), "{why}");
                 assert!(why.contains(INDEX), "{why}");
+                assert_eq!(why.contains("cluster:monitor/state"), refused, "{why}");
+                assert_eq!(why.contains("backfill_tuning = false"), refused, "{why}");
             }
             other => panic!("expected a read error, got {other:?}"),
         }
@@ -398,6 +536,18 @@ async fn a_flush_that_failed_on_a_shard_fails_the_seed() {
     assert_eq!(stub.lines(), [SETTINGS, FLUSH], "no term is compared");
 }
 
+#[tokio::test]
+async fn a_seed_whose_flush_is_refused_names_the_permission() {
+    let stub = refusing(Some("async"), (200, state(&[1], "STARTED")), FLUSH, 403).await;
+    let failed = sink(&stub, true, true)
+        .finish_loading(INDEX, ALIAS, 1, &[1], &plain())
+        .await;
+    match failed {
+        Err(SinkError::Write(why)) => assert!(why.contains("indices:admin/flush"), "{why}"),
+        other => panic!("expected a write error, got {other:?}"),
+    }
+}
+
 async fn judged(
     stub: &Stub,
     tuning: bool,
@@ -420,7 +570,7 @@ async fn staging_resumes_a_loading_generation_whose_terms_stand() {
             .unwrap(),
         Judged::Loading(vec![1])
     );
-    assert_eq!(stub.lines(), [DURABILITY, STATE], "nothing is written");
+    assert_eq!(stub.lines(), [STATE, DURABILITY], "nothing is written");
 
     let restored = cluster(None, (200, state(&[1], "STARTED"))).await;
     assert_eq!(
@@ -431,7 +581,7 @@ async fn staging_resumes_a_loading_generation_whose_terms_stand() {
     );
     assert_eq!(
         restored.lines(),
-        [DURABILITY, STATE, SETTINGS],
+        [STATE, DURABILITY, SETTINGS],
         "a seed cut short after its settings: the loading settings go back on"
     );
     assert_eq!(restored.body(2), loading_settings(&plain()));
@@ -439,14 +589,15 @@ async fn staging_resumes_a_loading_generation_whose_terms_stand() {
 
 #[tokio::test]
 async fn staging_replaces_a_loading_generation_that_may_have_lost_writes() {
-    let moved = cluster(Some("async"), (200, state(&[2], "STARTED"))).await;
     let baseline = Some(Baseline::Terms(vec![1]));
     for tuning in [true, false] {
+        let moved = cluster(Some("async"), (200, state(&[2], "STARTED"))).await;
         let judged = judged(&moved, tuning, true, baseline.clone(), &plain()).await;
         assert!(
             matches!(judged, Ok(Judged::Replace(_))),
             "{tuning}: {judged:?}"
         );
+        assert!(!moved.lines().iter().any(|line| line == MARKER));
     }
     let red = cluster(Some("async"), (200, state(&[1], "UNASSIGNED"))).await;
     let judged_red = judged(&red, true, true, baseline, &plain()).await;
@@ -454,31 +605,11 @@ async fn staging_replaces_a_loading_generation_that_may_have_lost_writes() {
         matches!(judged_red, Ok(Judged::Replace(_))),
         "{judged_red:?}"
     );
-    assert_eq!(red.lines(), [DURABILITY, STATE], "nothing is written");
-}
-
-/// A marker rewritten since the settings went on keeps no baseline: the
-/// generation still has `async` durability, and can't be judged.
-#[tokio::test]
-async fn staging_replaces_an_async_generation_with_no_baseline() {
-    let stub = cluster(Some("async"), (200, state(&[1], "STARTED"))).await;
-    let judged_plain = judged(&stub, true, true, None, &plain()).await;
-    assert!(
-        matches!(judged_plain, Ok(Judged::Replace(_))),
-        "{judged_plain:?}"
-    );
-    assert_eq!(stub.lines(), [DURABILITY]);
-
-    let configured = options(0, json!({ "translog.durability": "async" }));
-    assert_eq!(
-        judged(&stub, true, true, None, &configured).await.unwrap(),
-        Judged::Enter,
-        "configured so, async durability says nothing of loading"
-    );
+    assert_eq!(red.lines(), [STATE], "nothing is written");
 }
 
 #[tokio::test]
-async fn staging_gives_a_generation_with_its_configured_settings_the_loading_ones() {
+async fn staging_offers_the_loading_settings_only_to_a_run_that_loads() {
     let stub = cluster(None, (200, state(&[1], "STARTED"))).await;
     assert_eq!(
         judged(&stub, true, true, None, &plain()).await.unwrap(),
@@ -493,11 +624,12 @@ async fn staging_gives_a_generation_with_its_configured_settings_the_loading_one
             "tuning {tuning}, backfills {backfills}"
         );
     }
-    assert!(stub.lines().iter().all(|line| line == DURABILITY));
+    assert_eq!(stub.lines(), Vec::<String>::new());
 }
 
 /// A run that gives no loading settings (the option off, `--skip-backfill`,
-/// `backfill = false`) takes them back from a generation left with them.
+/// `backfill = false`) takes them back from a generation left with them, in
+/// the seed's order.
 #[tokio::test]
 async fn a_run_that_does_not_load_restores_a_generation_left_loading() {
     for (tuning, backfills) in [(false, true), (true, false), (false, false)] {
@@ -511,11 +643,61 @@ async fn a_run_that_does_not_load_restores_a_generation_left_loading() {
         );
         assert_eq!(
             stub.lines(),
-            [DURABILITY, STATE, SETTINGS, FLUSH, MARKER],
+            [SETTINGS, FLUSH, STATE, MARKER],
             "tuning {tuning}, backfills {backfills}"
         );
-        assert_eq!(stub.body(2), live_settings(&plain()));
-        assert_eq!(stub.body(4), json!({ "doc": { "loading": null } }));
+        assert_eq!(stub.body(0), live_settings(&plain()));
+        assert_eq!(stub.body(3), json!({ "doc": { "loading": null } }));
+    }
+}
+
+/// A cluster whose primary term is 1 until the generation is flushed and 2
+/// after: a primary allocated again while the settings were taken back.
+async fn allocated_again_during_the_flush(live: Option<&'static str>) -> Stub {
+    let flushed_once = std::sync::atomic::AtomicBool::new(false);
+    Stub::start(move |line, _| match line {
+        STATE if flushed_once.load(std::sync::atomic::Ordering::SeqCst) => {
+            (200, state(&[2], "STARTED"))
+        }
+        STATE => (200, state(&[1], "STARTED")),
+        DURABILITY => (200, durability(live)),
+        FLUSH => {
+            flushed_once.store(true, std::sync::atomic::Ordering::SeqCst);
+            flushed()
+        }
+        _ => (200, "{}".to_owned()),
+    })
+    .await
+}
+
+/// The terms are compared after the flush, as at the seed, also when the
+/// settings were already back (a take-back cut short after them): a primary
+/// allocated again before the flush ended is never cleared as unharmed.
+#[tokio::test]
+async fn a_run_that_does_not_load_compares_the_terms_only_after_its_flush() {
+    for live in [Some("async"), None] {
+        let stub = allocated_again_during_the_flush(live).await;
+        let baseline = Some(Baseline::Terms(vec![1]));
+        let backfilling = judged(&stub, false, true, baseline.clone(), &plain()).await;
+        assert!(
+            matches!(backfilling, Ok(Judged::Replace(_))),
+            "{live:?}: {backfilling:?}"
+        );
+        assert_eq!(stub.lines(), [SETTINGS, FLUSH, STATE], "{live:?}");
+
+        let stub = allocated_again_during_the_flush(live).await;
+        assert_eq!(
+            judged(&stub, true, false, baseline, &plain())
+                .await
+                .unwrap(),
+            Judged::Live
+        );
+        assert_eq!(stub.lines(), [SETTINGS, FLUSH, STATE, MARKER], "{live:?}");
+        assert_eq!(
+            stub.body(3),
+            json!({ "doc": { "loading": { "generation": 1, "primary_terms": null, "lost": true } } }),
+            "{live:?}: marked, not cleared"
+        );
     }
 }
 
@@ -531,9 +713,9 @@ async fn a_run_that_backfills_nothing_marks_lost_writes_and_keeps_the_generation
             .unwrap(),
         Judged::Live
     );
-    assert_eq!(stub.lines(), [DURABILITY, STATE, MARKER, SETTINGS, FLUSH]);
+    assert_eq!(stub.lines(), [SETTINGS, FLUSH, STATE, MARKER]);
     assert_eq!(
-        stub.body(2),
+        stub.body(3),
         json!({ "doc": { "loading": { "generation": 1, "primary_terms": null, "lost": true } } })
     );
 
@@ -544,7 +726,7 @@ async fn a_run_that_backfills_nothing_marks_lost_writes_and_keeps_the_generation
             .unwrap(),
         Judged::Live
     );
-    assert_eq!(later.lines(), [DURABILITY], "already marked and restored");
+    assert_eq!(later.lines(), Vec::<String>::new(), "marked and restored");
     let backfilling = judged(&later, true, true, Some(Baseline::Lost), &plain()).await;
     assert!(
         matches!(backfilling, Ok(Judged::Replace(_))),
@@ -554,22 +736,39 @@ async fn a_run_that_backfills_nothing_marks_lost_writes_and_keeps_the_generation
 
 /// Once a generation loads, a refused read of its terms never skips the
 /// guard: with the option on the staging fails, with it off the writes
-/// count as lost.
+/// count as lost, whatever the refusal. A read that failed for a moment is
+/// tried again either way.
 #[tokio::test]
 async fn staging_never_trusts_a_loading_generation_whose_terms_it_cannot_read() {
-    let stub = cluster(Some("async"), (403, "{}".to_owned())).await;
     let baseline = Some(Baseline::Terms(vec![1]));
-    let on = judged(&stub, true, true, baseline.clone(), &plain()).await;
-    match on {
-        Err(SinkError::Read(why)) => assert!(why.contains("cluster:monitor/state"), "{why}"),
-        other => panic!("expected a read error, got {other:?}"),
+    for status in [403, 404] {
+        let stub = cluster(Some("async"), (status, "{}".to_owned())).await;
+        let on = judged(&stub, true, true, baseline.clone(), &plain()).await;
+        match on {
+            Err(SinkError::Read(why)) => {
+                assert!(why.contains("cluster:monitor/state"), "{why}");
+            }
+            other => panic!("expected a read error, got {other:?}"),
+        }
+        let off = judged(&stub, false, true, baseline.clone(), &plain()).await;
+        assert!(matches!(off, Ok(Judged::Replace(_))), "{status}: {off:?}");
     }
-    let off = judged(&stub, false, true, baseline.clone(), &plain()).await;
-    assert!(matches!(off, Ok(Judged::Replace(_))), "{off:?}");
 
     let down = cluster(Some("async"), (503, "{}".to_owned())).await;
     for tuning in [true, false] {
-        let failed = judged(&down, tuning, true, baseline.clone(), &plain()).await;
-        assert!(matches!(failed, Err(SinkError::Read(_))), "{failed:?}");
+        match judged(&down, tuning, true, baseline.clone(), &plain()).await {
+            Err(SinkError::Read(why)) => {
+                assert!(!why.contains("backfill_tuning = false"), "{why}");
+            }
+            other => panic!("expected a read error, got {other:?}"),
+        }
     }
+}
+
+/// The failed lookup of a setting is a failed read, not a failed write.
+#[tokio::test]
+async fn a_failed_lookup_of_the_durability_is_a_read_error() {
+    let stub = refusing(None, (200, state(&[1], "STARTED")), DURABILITY, 503).await;
+    let failed = judged(&stub, true, true, Some(Baseline::Terms(vec![1])), &plain()).await;
+    assert!(matches!(failed, Err(SinkError::Read(_))), "{failed:?}");
 }

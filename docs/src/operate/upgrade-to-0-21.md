@@ -51,11 +51,12 @@ password = { env = "PGPASSWORD" }
 
 **What changed.** An OpenSearch sink now gives a generation that is still being backfilled `index.translog.durability = async`, an `index.translog.flush_threshold_size` of `1gb` and no replicas. Before the index is seeded it sets each back to its configured value and flushes. A shard that restarted meanwhile can have lost acknowledged writes, so flusso records each shard's primary term and never seeds a generation whose term moved: it builds the index again from the first row. The whole of it: [Backfill tuning](../reference/sink-opensearch.md#backfill-tuning).
 
-**Who is affected.** Every deployment with an OpenSearch sink that backfills; it is on by default. Mind three things:
+**Who is affected.** Every deployment with an OpenSearch sink that backfills; it is on by default. Mind these:
 
 - **A node restart during a backfill** (a rolling upgrade of the cluster) throws away that index's backfill so far, where 0.20 resumed from its checkpoint.
 - **With replicas configured**, a freshly seeded index is `yellow` until OpenSearch has copied them: the seed doesn't wait.
-- **The role needs `cluster:monitor/state`** for the tuning. Without it nothing fails: indexes are backfilled with their configured settings and a warning says so.
+- **The role needs `cluster:monitor/state` and `indices:admin/flush`** (the flush on flusso's indexes) for the tuning; 0.20 used neither. Without one of them nothing fails: flusso asks for both before it tunes an index, and backfills it with its configured settings, with a warning, when the cluster refuses. The same goes for a cluster that refuses the loading settings themselves: [what the tuning needs](../reference/sink-opensearch.md#what-the-tuning-needs-from-the-cluster).
+- **An index template that sets `index.translog.durability = async`** on flusso's indexes keeps them untuned, and as they are. Repeat the setting in `index_settings` to have them tuned.
 
 **What to do.** Nothing, to take it. To keep 0.20's behaviour, set `backfill_tuning = false` on the sink:
 

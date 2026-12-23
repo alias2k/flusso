@@ -107,9 +107,10 @@ pub struct OpensearchConfig {
     /// replicas. When the backfill completes flusso sets each back to its
     /// configured value and flushes, before reads see the index. A shard that
     /// restarted meanwhile can have lost its last writes: flusso notices and
-    /// backfills the index again. Reading that needs `cluster:monitor/state`;
-    /// a role without it loads with the configured settings. See Backfill
-    /// tuning in the Sink: OpenSearch reference.
+    /// backfills the index again. That needs `cluster:monitor/state` and
+    /// `indices:admin/flush`; where the cluster refuses either, or the
+    /// settings themselves, the index is backfilled with its configured
+    /// settings. See Backfill tuning in the Sink: OpenSearch reference.
     #[serde(default = "default_backfill_tuning")]
     pub backfill_tuning: bool,
     /// Extra OpenSearch index settings for every index this sink creates, e.g.

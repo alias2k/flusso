@@ -28,15 +28,27 @@
 //! A generation is replaced, never refilled in place: a lost delete would
 //! leave its document behind, and a walk only writes rows that exist.
 //!
-//! What says a generation is loading is the generation: its live
-//! `index.translog.durability`. One that is `async` where the configuration
-//! says otherwise, with no baseline in the marker (a marker rewritten since),
-//! can't be judged and is replaced too.
+//! What says a generation loads is the marker: its baseline, which is
+//! written before the settings go on, kept by every marker write that keeps
+//! the generation, and cleared only once the settings are taken back. A
+//! generation with no baseline was never given them, whatever its live
+//! settings say: an index template or an operator may set `async` too, and
+//! such an index is left as it is.
 //!
-//! The terms come from `GET /_cluster/state/metadata,routing_table/{index}`,
-//! which needs `cluster:monitor/state`. A role without it never gets the
-//! loading settings (a warning says so); once a generation has them, a
-//! refused read fails the staging or the seed, never skips the guard.
+//! **Only where nothing can fail later.** A generation gets the settings only
+//! when everything the guard and the seed need answers at that moment: the
+//! terms (`GET /_cluster/state/metadata,routing_table/{index}`, which needs
+//! `cluster:monitor/state`), a flush (`indices:admin/flush`) and the settings
+//! update itself. A request the cluster refuses then (a `4xx`) leaves the
+//! generation with its configured settings and a warning; nothing is at risk
+//! yet. Once a generation loads, a refused read or flush fails the staging or
+//! the seed, never skips the guard.
+//!
+//! **Never a generation reads see**, but the first one from its creation:
+//! an existing unseeded generation the hash alias serves (a live-only index
+//! later run with backfill on, one keeping a gap) keeps its settings. And a
+//! generation the marker leaves while it loads gets its configured settings
+//! back first.
 //!
 //! ```
 //! use kernel::{AdapterConfig, Options};
@@ -251,25 +263,37 @@ impl Shards {
     }
 }
 
-/// Why a read of a generation's shards gave nothing.
+/// Why the cluster gave no answer the guard can use.
 #[derive(Debug)]
-pub(crate) enum NoShards {
-    /// The role may not read the cluster state.
-    Forbidden(String),
-    /// Anything else: no answer, another status, an answer with no terms.
+pub(crate) enum Unanswered {
+    /// It refused the request itself (a `4xx` other than `408` and `429`:
+    /// the role may not, the cluster forbids it), and will again.
+    Refused(String),
+    /// Anything else: no answer, a `5xx`, an answer that can't be read.
     Failed(String),
 }
 
-impl NoShards {
-    /// The error of a staging or a seed that needed the read: the generation
-    /// has the loading settings, and can't be judged without it.
+impl Unanswered {
+    fn why(self) -> String {
+        let (Unanswered::Refused(why) | Unanswered::Failed(why)) = self;
+        why
+    }
+
+    /// The error of a staging or a seed that needed the terms: the
+    /// generation has the loading settings, and can't be judged without them.
     pub(crate) fn into_error(self, index: &str) -> SinkError {
-        let (NoShards::Forbidden(why) | NoShards::Failed(why)) = self;
+        let way_out = match &self {
+            Unanswered::Refused(_) => {
+                "The read needs cluster:monitor/state: grant it, or set `backfill_tuning = false` \
+                 on the sink, which builds the index again without it"
+            }
+            Unanswered::Failed(_) => "It is read again at the next try",
+        };
+        let why = self.why();
         SinkError::Read(format!(
             "could not read the primary terms of {index}, which loads with \
              index.translog.durability = async, so whether a restarted shard lost writes is \
-             unknown and it is not seeded: {why}. The read needs cluster:monitor/state; with \
-             `backfill_tuning = false` on the sink the index is built again without it"
+             unknown and it is not seeded: {why}. {way_out}"
         ))
     }
 }
@@ -277,9 +301,9 @@ impl NoShards {
 /// What staging does about an existing unseeded generation's settings.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Judged {
-    /// It has its configured settings and keeps them.
+    /// It keeps the settings it has, which are its configured ones.
     Live,
-    /// It has its configured settings and is to get the loading ones.
+    /// The marker keeps nothing of it: it may get the loading settings.
     Enter,
     /// It loads, from this baseline, and nothing was lost.
     Loading(Vec<u64>),
@@ -294,10 +318,34 @@ impl OpensearchSink {
         self.backfill_tuning && self.backfills
     }
 
+    /// Send `request` and read its answer's text.
+    async fn ask(
+        &self,
+        request: reqwest::RequestBuilder,
+        context: &str,
+    ) -> std::result::Result<String, Unanswered> {
+        let failed =
+            |error: reqwest::Error| Unanswered::Failed(request_error(context, error).to_string());
+        let response = self.maybe_auth(request).send().await.map_err(failed)?;
+        let status = response.status();
+        let text = response.text().await.map_err(failed)?;
+        let why = || format!("{context}: HTTP {status}: {text}");
+        if status.is_success() {
+            Ok(text)
+        } else if status.is_client_error()
+            && !matches!(
+                status,
+                reqwest::StatusCode::REQUEST_TIMEOUT | reqwest::StatusCode::TOO_MANY_REQUESTS
+            )
+        {
+            Err(Unanswered::Refused(why()))
+        } else {
+            Err(Unanswered::Failed(why()))
+        }
+    }
+
     /// `index`'s shards now.
-    pub(crate) async fn shards(&self, index: &str) -> std::result::Result<Shards, NoShards> {
-        let context = "reading the cluster state failed";
-        let failed = |error: SinkError| NoShards::Failed(error.to_string());
+    pub(crate) async fn shards(&self, index: &str) -> std::result::Result<Shards, Unanswered> {
         let url = format!(
             "{}/_cluster/state/metadata,routing_table/{index}?filter_path=\
              metadata.indices.*.primary_terms,\
@@ -305,34 +353,14 @@ impl OpensearchSink {
              routing_table.indices.*.shards.*.state",
             self.base_url
         );
-        let response = self
-            .maybe_auth(self.client.get(&url))
-            .send()
-            .await
-            .map_err(|e| failed(request_error(context, e)))?;
-        let status = response.status();
-        let text = response
-            .text()
-            .await
-            .map_err(|e| failed(request_error(context, e)))?;
-        if matches!(
-            status,
-            reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::UNAUTHORIZED
-        ) {
-            return Err(NoShards::Forbidden(format!(
-                "{context}: HTTP {status}: {text}"
-            )));
-        }
-        if !status.is_success() {
-            return Err(NoShards::Failed(format!(
-                "{context}: HTTP {status}: {text}"
-            )));
-        }
+        let text = self
+            .ask(self.client.get(&url), "reading the cluster state failed")
+            .await?;
         serde_json::from_str::<Value>(&text)
             .ok()
             .and_then(|state| Shards::read(&state, index))
             .ok_or_else(|| {
-                NoShards::Failed(format!(
+                Unanswered::Failed(format!(
                     "the cluster state names no primary term for {index}: {text}"
                 ))
             })
@@ -341,12 +369,13 @@ impl OpensearchSink {
     /// `index`'s live `index.translog.durability`, when it sets one.
     async fn durability(&self, index: &str) -> Result<Option<String>> {
         let url = format!("{}/{index}/_settings/{DURABILITY}", self.base_url);
-        let body: Value = self
-            .send_ok(self.client.get(&url), "translog durability lookup failed")
-            .await?
-            .json()
+        let text = self
+            .ask(self.client.get(&url), "translog durability lookup failed")
             .await
-            .map_err(|e| request_error("failed to parse the translog durability", e))?;
+            .map_err(|none| SinkError::Read(none.why()))?;
+        let body: Value = serde_json::from_str(&text).map_err(|error| {
+            SinkError::Read(format!("failed to parse the translog durability: {error}"))
+        })?;
         Ok(body
             .get(index)
             .and_then(|entry| entry.pointer("/settings/index/translog/durability"))
@@ -354,32 +383,34 @@ impl OpensearchSink {
             .map(str::to_owned))
     }
 
-    async fn put_settings(&self, index: &str, settings: &Value) -> Result<()> {
+    async fn put_settings(
+        &self,
+        index: &str,
+        settings: &Value,
+    ) -> std::result::Result<(), Unanswered> {
         let url = format!("{}/{index}/_settings", self.base_url);
-        let req = self
+        let request = self
             .client
             .put(&url)
             .header("Content-Type", "application/json")
             .json(settings);
-        self.send_ok(req, "index settings update failed").await?;
+        self.ask(request, "index settings update failed").await?;
         debug!(index, %settings, "set index settings");
         Ok(())
     }
 
     /// Commit everything written to `index` so far. A flush OpenSearch
-    /// answers `200` can still have failed on a shard, which is an error.
-    async fn flush(&self, index: &str) -> Result<()> {
+    /// answers `200` can still have failed on a shard, which is a failure.
+    async fn flush(&self, index: &str) -> std::result::Result<(), Unanswered> {
         let url = format!("{}/{index}/_flush", self.base_url);
-        let body: Value = self
-            .send_ok(self.client.post(&url), "flush failed")
-            .await?
-            .json()
-            .await
-            .map_err(|e| request_error("failed to parse the flush's answer", e))?;
-        match body.pointer("/_shards/failed").and_then(Value::as_u64) {
+        let text = self.ask(self.client.post(&url), "flush failed").await?;
+        let failed = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|body| body.pointer("/_shards/failed").and_then(Value::as_u64));
+        match failed {
             Some(0) => Ok(()),
-            _ => Err(SinkError::Write(format!(
-                "flush failed on a shard of {index}: {body}"
+            _ => Err(Unanswered::Failed(format!(
+                "flush failed on a shard of {index}: {text}"
             ))),
         }
     }
@@ -408,11 +439,13 @@ impl OpensearchSink {
         Ok(())
     }
 
-    /// Give `index`, which holds nothing written under `async` durability
-    /// that isn't flushed, the loading settings: the baseline first, so no
-    /// write is ever acknowledged under them without one. `None` when it
-    /// stays as it is: the role may not read the terms, or a primary isn't
-    /// active yet (the next staging tries again).
+    /// Give `index`, which the marker keeps no baseline for, the loading
+    /// settings: the baseline first, so no write is ever acknowledged under
+    /// them without one. `None` when it stays as it is, which costs only the
+    /// tuning: a request the guard or the seed needs is refused (each with a
+    /// warning naming it), the cluster refuses the settings, the index has
+    /// an `async` durability its configuration doesn't name, or a primary
+    /// isn't active yet.
     pub(crate) async fn enter_loading(
         &self,
         index: &str,
@@ -422,7 +455,7 @@ impl OpensearchSink {
     ) -> Result<Option<Vec<u64>>> {
         let shards = match self.shards(index).await {
             Ok(shards) => shards,
-            Err(NoShards::Forbidden(why)) => {
+            Err(Unanswered::Refused(why)) => {
                 warn!(
                     index,
                     %why,
@@ -431,36 +464,134 @@ impl OpensearchSink {
                 );
                 return Ok(None);
             }
-            Err(NoShards::Failed(why)) => return Err(SinkError::Read(why)),
+            Err(Unanswered::Failed(why)) => {
+                return Err(SinkError::Read(format!(
+                    "{why}; `backfill_tuning = false` on the sink skips this read"
+                )));
+            }
         };
         if !shards.active {
             info!(
                 index,
                 "a primary shard is not active yet; the index is backfilled with its configured \
-                 settings until it is staged again"
+                 settings"
             );
             return Ok(None);
+        }
+        if !configured_async(options) && self.durability(index).await?.as_deref() == Some("async") {
+            info!(
+                index,
+                "the index has index.translog.durability = async, which its index_settings do not \
+                 name (an index template?); backfill_tuning leaves its settings as they are"
+            );
+            return Ok(None);
+        }
+        // The seed flushes, and a seed that may not would never land: asked
+        // here, while the index holds nothing unflushed and nothing is tuned.
+        match self.flush(index).await {
+            Ok(()) => {}
+            Err(Unanswered::Refused(why)) => {
+                warn!(
+                    index,
+                    %why,
+                    "backfill_tuning needs indices:admin/flush on flusso's indexes to seed an \
+                     index that loaded; this index is backfilled with its configured settings"
+                );
+                return Ok(None);
+            }
+            Err(Unanswered::Failed(why)) => return Err(SinkError::Write(why)),
         }
         let baseline = Baseline::Terms(shards.terms.clone());
         self.update_loading(hash_alias, generation, Some(&baseline))
             .await?;
-        self.put_settings(index, &loading_settings(options)).await?;
+        if !self
+            .put_loading(index, hash_alias, generation, options)
+            .await?
+        {
+            return Ok(None);
+        }
         debug!(index, terms = ?shards.terms, "the generation loads");
         Ok(Some(shards.terms))
+    }
+
+    /// Put the loading settings on `index`, whose baseline the marker keeps.
+    /// `false` when the cluster refuses them (a setting it forbids, a rule
+    /// on the replica count): OpenSearch refuses a settings update whole, so
+    /// the index has its configured settings, the baseline is cleared and it
+    /// is backfilled as it is.
+    async fn put_loading(
+        &self,
+        index: &str,
+        hash_alias: &str,
+        generation: u64,
+        options: &IndexOptions,
+    ) -> Result<bool> {
+        let why = match self.put_settings(index, &loading_settings(options)).await {
+            Ok(()) => return Ok(true),
+            Err(Unanswered::Failed(why)) => return Err(SinkError::Write(why)),
+            Err(Unanswered::Refused(why)) => why,
+        };
+        if !configured_async(options) && self.durability(index).await?.as_deref() == Some("async") {
+            return Err(SinkError::Write(format!(
+                "{why}, and {index} has index.translog.durability = async"
+            )));
+        }
+        self.update_loading(hash_alias, generation, None).await?;
+        warn!(
+            index,
+            %why,
+            "the cluster refuses the settings backfill_tuning loads an index with; this index is \
+             backfilled with its configured settings (`backfill_tuning = false` on the sink stops \
+             the attempt)"
+        );
+        Ok(false)
+    }
+
+    /// Give `index` its configured settings, with no flush: for a generation
+    /// the marker leaves, which reads may still see.
+    pub(crate) async fn restore_settings(&self, index: &str, options: &IndexOptions) -> Result<()> {
+        self.put_settings(index, &live_settings(options))
+            .await
+            .map_err(|none| SinkError::Write(none.why()))
     }
 
     /// Give `index` its configured settings, then flush: everything written
     /// before is committed, everything after is written under the configured
     /// durability.
-    pub(crate) async fn leave_loading(&self, index: &str, options: &IndexOptions) -> Result<()> {
-        self.put_settings(index, &live_settings(options)).await?;
-        self.flush(index).await
+    async fn leave_loading(&self, index: &str, options: &IndexOptions) -> Result<()> {
+        self.restore_settings(index, options).await?;
+        self.flush(index).await.map_err(|none| match none {
+            Unanswered::Refused(why) => SinkError::Write(format!(
+                "{why}; an index that loaded (`backfill_tuning`) is flushed before it is seeded, \
+                 which needs indices:admin/flush on flusso's indexes"
+            )),
+            Unanswered::Failed(why) => SinkError::Write(why),
+        })
+    }
+
+    /// The one order in which a generation stops loading: its configured
+    /// settings, a flush, and only then its terms against `baseline`. Why
+    /// its writes may be gone, if they may.
+    ///
+    /// A run with the option off counts a refused read as lost writes: the
+    /// way out of a role that may not read the terms.
+    async fn leave_and_compare(
+        &self,
+        index: &str,
+        baseline: &[u64],
+        options: &IndexOptions,
+    ) -> Result<Option<String>> {
+        self.leave_loading(index, options).await?;
+        match self.shards(index).await {
+            Ok(shards) => Ok(shards.lost_since(baseline)),
+            Err(Unanswered::Refused(why)) if !self.backfill_tuning => Ok(Some(why)),
+            Err(none) => Err(none.into_error(index)),
+        }
     }
 
     /// The seed's half of the guard, for a generation loading from
-    /// `baseline`: its configured settings, a flush, then the terms. Lost
-    /// writes are [`SinkError::TargetChanged`]; passed, the baseline is
-    /// cleared.
+    /// `baseline`. Lost writes are [`SinkError::TargetChanged`]; passed, the
+    /// baseline is cleared.
     pub(crate) async fn finish_loading(
         &self,
         index: &str,
@@ -469,12 +600,7 @@ impl OpensearchSink {
         baseline: &[u64],
         options: &IndexOptions,
     ) -> Result<()> {
-        self.leave_loading(index, options).await?;
-        let shards = self
-            .shards(index)
-            .await
-            .map_err(|none| none.into_error(index))?;
-        if let Some(why) = shards.lost_since(baseline) {
+        if let Some(why) = self.leave_and_compare(index, baseline, options).await? {
             return Err(SinkError::TargetChanged(format!(
                 "{index} may have lost writes it acknowledged while it loaded with \
                  index.translog.durability = async ({why}); it is not seeded"
@@ -486,11 +612,15 @@ impl OpensearchSink {
     /// Decide what staging does about the settings of `index`, an existing
     /// unseeded generation whose marker keeps `baseline` for it.
     ///
+    /// The marker alone says whether flusso gave a generation the loading
+    /// settings: one with no baseline is never judged by its live settings,
+    /// which an index template or an operator may have set.
+    ///
     /// A run that gives no loading settings takes them back from a
-    /// generation an earlier run left with them. Lost writes replace the
-    /// generation where this run backfills; where it doesn't, the generation
-    /// stays (it is all reads have), marked so that a run that backfills
-    /// replaces it.
+    /// generation an earlier run left with them, in the seed's order. Lost
+    /// writes replace the generation where this run backfills; where it
+    /// doesn't, the generation stays (it is all reads have), marked so that
+    /// a run that backfills replaces it.
     pub(crate) async fn judge_loading(
         &self,
         index: &str,
@@ -499,60 +629,55 @@ impl OpensearchSink {
         baseline: Option<Baseline>,
         options: &IndexOptions,
     ) -> Result<Judged> {
-        let live_async = self.durability(index).await?.as_deref() == Some("async");
-        let loaded = live_async && !configured_async(options);
-        let lost = match &baseline {
-            Some(Baseline::Terms(terms)) => match self.shards(index).await {
-                Ok(shards) => shards.lost_since(terms),
-                // With the option off the way out of a refused read is to
-                // count the writes as lost.
-                Err(NoShards::Forbidden(why)) if !self.backfill_tuning => Some(why),
-                Err(none) => return Err(none.into_error(index)),
-            },
-            Some(Baseline::Lost) => {
-                Some("an earlier run found a primary allocated again".to_owned())
-            }
-            None if loaded => Some(
-                "it has index.translog.durability = async and the seed marker keeps no primary \
-                 terms for it"
-                    .to_owned(),
-            ),
-            None => None,
-        };
-        match (lost, baseline) {
-            (Some(why), _) if self.backfills => Ok(Judged::Replace(why)),
-            (Some(why), baseline) => {
-                if baseline != Some(Baseline::Lost) {
-                    warn!(
-                        index,
-                        %why,
-                        "this index may have lost writes it acknowledged while it loaded with \
-                         index.translog.durability = async, and this run backfills nothing; it \
-                         keeps what it holds until a run that backfills builds it again"
-                    );
-                    self.update_loading(hash_alias, generation, Some(&Baseline::Lost))
-                        .await?;
+        match baseline {
+            None if self.loads() => Ok(Judged::Enter),
+            None => Ok(Judged::Live),
+            Some(Baseline::Lost) if self.backfills => Ok(Judged::Replace(
+                "an earlier run found a primary allocated again".to_owned(),
+            )),
+            Some(Baseline::Lost) => Ok(Judged::Live),
+            Some(Baseline::Terms(terms)) if self.loads() => {
+                let shards = self
+                    .shards(index)
+                    .await
+                    .map_err(|none| none.into_error(index))?;
+                if let Some(why) = shards.lost_since(&terms) {
+                    return Ok(Judged::Replace(why));
                 }
-                if loaded && let Err(error) = self.leave_loading(index, options).await {
-                    warn!(index, %error, "could not give the index its configured settings; the next staging tries again");
-                }
-                Ok(Judged::Live)
-            }
-            (None, Some(Baseline::Terms(terms))) if self.loads() => {
-                if !live_async {
-                    self.put_settings(index, &loading_settings(options)).await?;
+                // A seed cut short after its settings left the configured
+                // ones on: the loading ones go back.
+                let loaded = !configured_async(options)
+                    && self.durability(index).await?.as_deref() == Some("async");
+                if !loaded
+                    && !self
+                        .put_loading(index, hash_alias, generation, options)
+                        .await?
+                {
+                    return Ok(Judged::Live);
                 }
                 Ok(Judged::Loading(terms))
             }
-            (None, Some(_)) => {
-                if live_async {
-                    self.leave_loading(index, options).await?;
+            Some(Baseline::Terms(terms)) => {
+                match self.leave_and_compare(index, &terms, options).await? {
+                    Some(why) if self.backfills => Ok(Judged::Replace(why)),
+                    Some(why) => {
+                        warn!(
+                            index,
+                            %why,
+                            "this index may have lost writes it acknowledged while it loaded with \
+                             index.translog.durability = async, and this run backfills nothing; it \
+                             keeps what it holds until a run that backfills builds it again"
+                        );
+                        self.update_loading(hash_alias, generation, Some(&Baseline::Lost))
+                            .await?;
+                        Ok(Judged::Live)
+                    }
+                    None => {
+                        self.update_loading(hash_alias, generation, None).await?;
+                        Ok(Judged::Live)
+                    }
                 }
-                self.update_loading(hash_alias, generation, None).await?;
-                Ok(Judged::Live)
             }
-            (None, None) if self.loads() => Ok(Judged::Enter),
-            (None, None) => Ok(Judged::Live),
         }
     }
 }

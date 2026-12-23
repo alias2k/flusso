@@ -80,7 +80,8 @@ A refused connection ends in `tcp connect error: Connection refused` instead. Cr
 | OpenSearch 2.x | The query side also speaks Elasticsearch 7.x. |
 | A reachable HTTP(S) endpoint | The `url`. |
 | A user that can create, alias, write, and delete flusso's indexes, and read their settings | Plus the small `{prefix}flusso_meta` index. Staging and seeding read each generation's `index.uuid` (`GET /{generation}/_settings/index.uuid`). Staging reads each index's [meta documents](#the-meta-documents) with `POST /{prefix}flusso_meta/_mget`, so the role needs `indices:data/read/mget` there (the `read` action group has it); without it the sink retries its staging and writes nothing. |
-| `cluster:monitor/state` | Only with [`backfill_tuning`](#backfill-tuning) on (the default): flusso reads each loading generation's primary terms with `GET /_cluster/state/metadata,routing_table/{generation}`. A role without it still works: its indexes are backfilled with their configured settings, and a warning says so. The tuning also flushes (`POST /{generation}/_flush`) and updates settings, which the seed already did. |
+| `cluster:monitor/state` | Only with [`backfill_tuning`](#backfill-tuning) on (the default): flusso reads each loading generation's primary terms with `GET /_cluster/state/metadata,routing_table/{generation}`. A role without it still works: its indexes are backfilled with their configured settings, and a warning says so. |
+| `indices:admin/flush` on flusso's indexes | Only with `backfill_tuning` on: a generation that loaded is flushed (`POST /{generation}/_flush`) before it is seeded, which no earlier version did. Asked once before a generation is tuned, so a role without it also keeps its configured settings, with a warning. The tuning's settings updates need what the seed's `refresh_interval` update already did. |
 | `analysis-icu` on every node | Only with `text_analysis = "icu"`. |
 | `GET /` (`cluster:monitor/main`) | Only with two or more OpenSearch sinks: `check` and `run` read each cluster's `cluster_uuid` there to refuse [two sinks on one cluster](checks.md#two-opensearch-sinks-on-one-cluster). Without it the comparison is skipped with a warning, and the run goes on. |
 | A cluster of its own | Per OpenSearch sink of a deployment: two on one cluster are [refused](checks.md#two-opensearch-sinks-on-one-cluster). |
@@ -171,7 +172,7 @@ A key is a setting name, with or without the `index.` prefix (`"mapping.total_fi
 
 A higher layer replaces the same key and any key nested under or above it. They also reject a key given twice (`mapping.x` and `index.mapping.x`), a key that is both a value and a table, an empty table, and `null`. That is all flusso checks: an unknown key, a wrong case, or a bad value passes through as written and fails index creation.
 
-> **Warning:** some settings flusso leaves open weaken its guarantees. `index.translog.durability = "async"` lets OpenSearch acknowledge a bulk before it is durable, and flusso then confirms the replication slot past it. ([Backfill tuning](#backfill-tuning) uses the same setting on an index nobody reads yet, and checks for what it can lose before the index is seeded; set here, it applies to the seeded index too, with no such check.) `index.mapping.ignore_malformed` and `index.mapping.coerce` drop or reshape values that `on_error` would otherwise see as rejections.
+> **Warning:** some settings flusso leaves open weaken its guarantees. `index.translog.durability = "async"` lets OpenSearch acknowledge a bulk before it is durable, and flusso then confirms the replication slot past it. ([Backfill tuning](#backfill-tuning) uses the same setting only on a generation that is still being backfilled, and checks for what it can lose before the index is seeded; set here, it applies to the seeded index too, with no such check.) `index.mapping.ignore_malformed` and `index.mapping.coerce` drop or reshape values that `on_error` would otherwise see as rejections.
 
 **When settings apply.** Settings are read when a generation is **created**: the first seed, a schema change, or a [reindex](../operate/reindex.md). Changing them never updates a live index and never triggers a rebuild on its own, because they are not part of the content hash. The sink reads its settings once, at startup, so a reindex against a running flusso still uses the old ones. To apply a change, restart (or redeploy) flusso with the new config, then run `flusso reindex <index>`: the new generation is created with the new settings and the alias flips to it.
 
@@ -206,7 +207,7 @@ Each write also reports when its documents become searchable, which is what a [`
 
 ## Backfill tuning
 
-A generation that is still being backfilled is not what a rebuild's readers see, and holds nothing that can't be built again. With `backfill_tuning` on (the default), flusso gives it settings that suit loading, and takes them back before the index is [seeded](#seeding):
+A generation that is still being backfilled holds nothing that can't be built again, and a rebuild's is not what readers see. With `backfill_tuning` on (the default), flusso gives it settings that suit loading, and takes them back before the index is [seeded](#seeding):
 
 | Setting | While it is backfilled | Once seeded |
 | --- | --- | --- |
@@ -218,7 +219,10 @@ A generation that is still being backfilled is not what a rebuild's readers see,
 - **Your values are the ones restored.** Setting one of these keys in [`index_settings`](#index-settings) changes what the seeded index gets, not what it loads with. Only a `flush_threshold_size` above `1gb` is also used while loading.
 - **`index.auto_expand_replicas`** in your settings leaves the replica count to OpenSearch, while loading too.
 - **`1gb`** is twice OpenSearch's default: half as many Lucene commits over a long backfill, for at most 512 MB more translog on disk per shard, whatever the node's size.
-- **When the settings go on.** A generation is created with its configured settings; flusso then records its shards' primary terms and switches it to the loading settings, before anything is written to it. An unseeded generation an earlier version left, or one a run without tuning created, gets them at its next staging.
+- **When the settings go on.** A generation is created with its configured settings; flusso then records its shards' primary terms and switches it to the loading settings, before anything is written to it. An unseeded rebuild generation an earlier version left, or one a run without tuning created, gets them at its next staging.
+- **Never an existing generation reads see.** A first backfill's generation is tuned at its creation, when it is empty. An unseeded generation the aliases already serve (the index of a [`backfill = false`](config-toml.md#several-sinks) sink later run with backfill on, a first backfill a run without tuning began) keeps its configured settings: readers rely on its replicas and its durability.
+- **Only when the cluster takes them.** If it [refuses](#what-the-tuning-needs-from-the-cluster) a request the tuning needs, or the settings themselves, the generation keeps its configured settings and a warning says why. Nothing is at risk at that point, so nothing fails.
+- **Settings flusso didn't configure.** A generation that already has `index.translog.durability = async` from somewhere else than `index_settings` (an index template, usually) is left exactly as it is: not tuned, and never taken for one flusso put into loading. To have such an index tuned, repeat the setting in `index_settings`. An `index.translog.flush_threshold_size` set only by a template is not kept by the seed, which sets your `index_settings` value or the default: repeat that one too.
 
 ### The seed takes them back
 
@@ -245,7 +249,7 @@ A term that moved, or a primary that isn't active (a node lost with no replica l
 | The generation | What replaces it |
 | --- | --- |
 | A rebuild's (reads see an older generation) | It is deleted and created again under its name. |
-| A first backfill's (the aliases already name it) | The next generation number is built beside it; it keeps serving what it has until that seed drops it. |
+| A first backfill's (the aliases already name it) | The next generation number is built beside it; it gets its configured settings back and keeps serving what it has until that seed drops it. |
 
 It is replaced, not topped up, because a walk only writes rows that exist: a lost delete would leave its document behind.
 
@@ -257,21 +261,31 @@ What else moves a primary term: closing and opening the generation, restoring it
 
 **The cost.** A node restart during a backfill throws away that index's backfill so far. Without the tuning it would have resumed from its checkpoint. On a cluster that restarts nodes often during long backfills (a rolling upgrade), turn the tuning off first.
 
-### Reading the terms
+### What the tuning needs from the cluster
 
-The terms come from the cluster state, which needs `cluster:monitor/state`:
+Three requests beyond what an untuned backfill sends: the cluster state for the terms (`cluster:monitor/state`), a flush (`indices:admin/flush`), and the settings update with the loading values. flusso sends all three **before** a generation is tuned, while it is empty, so a cluster that won't serve one of them costs the tuning and nothing else:
 
-| The read | flusso |
+| Before a generation loads | flusso |
 | --- | --- |
-| Refused (`401`, `403`) **before** a generation loads | Leaves it with its configured settings and warns: `backfill_tuning needs cluster:monitor/state …`. Nothing is tuned, nothing fails. |
-| Refused or failed **once** a generation loads | Never seeds on a guess: the staging or the seed fails and is retried, with `could not read the primary terms of <generation> …` in the log and [`/status`](http.md#get-status). Grant the permission, or set `backfill_tuning = false` and restart: the generation is then built again without it. |
-| A primary not active yet, right after the create | Leaves the generation with its configured settings until its next staging. |
+| The cluster state or the flush is **refused** (a `4xx` other than `408` and `429`: a missing permission, an endpoint a managed service doesn't expose) | Leaves the generation with its configured settings and warns: `backfill_tuning needs cluster:monitor/state …` or `… needs indices:admin/flush …`. |
+| The loading settings are **refused** (a setting the service forbids, a rule on the replica count such as zone awareness with balanced replicas) | The same, with `the cluster refuses the settings backfill_tuning loads an index with …` and the cluster's reason. OpenSearch refuses a settings update whole, so none of the three is applied. |
+| A request **fails for a moment** (a `5xx`, a timeout, `429`) | The staging fails and is retried, as for any other request. |
+| A primary is not active yet, right after the create | Leaves the generation with its configured settings. |
+
+Once a generation loads, flusso never seeds it on a guess:
+
+| Once a generation loads | flusso |
+| --- | --- |
+| The terms can't be read, or the flush is refused or fails | The staging or the seed fails and is retried, with `could not read the primary terms of <generation> …` or `flush failed …` in the log and [`/status`](http.md#get-status). |
+| The way out of a **refused** read (a permission taken away since) | Grant it back, or set `backfill_tuning = false` and restart: the generation is then built again without the tuning. |
+| The way out of a refused **flush** | Grant `indices:admin/flush`: the flush is what makes the generation durable before it is seeded, with the option on or off. |
+| A read that only **failed for a moment** | Nothing to do: it is read again at the next try. `backfill_tuning = false` changes nothing here. |
 
 ### Runs that backfill nothing
 
 A sink with [`backfill = false`](config-toml.md#several-sinks) never seeds, and a run with [`--skip-backfill`](cli.md) seeds nothing either. Neither gives a generation the loading settings, since nothing would take them back.
 
-A generation such a run **finds** loading (the earlier run backfilled) gets its configured settings back and a flush at staging, and its baseline is cleared; a later run that backfills tunes it again. If its primary was allocated again meanwhile, the run can't build it again, so it keeps what it holds, with its configured settings, and logs `this index may have lost writes … this run backfills nothing`. The next run that backfills replaces it, and so does `flusso reindex <index>`, which builds it into a new generation.
+A generation such a run **finds** loading (the earlier run backfilled) gets its configured settings back and a flush at staging, then its terms are compared, in [the seed's order](#the-seed-takes-them-back), and its baseline is cleared. A later run that backfills tunes a rebuild's generation again; a first backfill's, which readers see, stays as it is. If its primary was allocated again meanwhile, the run can't build it again, so it keeps what it holds, with its configured settings, and logs `this index may have lost writes … this run backfills nothing`. The next run that backfills replaces it, and so does `flusso reindex <index>`, which builds it into a new generation.
 
 The same goes for `backfill_tuning = false` set on a sink with loading generations: at the next start they get their configured settings back, and one that may have lost writes is built again.
 

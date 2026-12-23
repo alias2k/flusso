@@ -2038,6 +2038,16 @@ async fn a_run_that_does_not_load_gives_no_loading_settings_and_takes_them_back(
         baseline(&client, &base, &hash_alias("created")).await,
         Value::Null
     );
+    // Reads see that generation (a live-only index): a later run that loads
+    // never gives it the loading settings.
+    assert!(!loading(&base).ensure_index(&created).await.unwrap().created);
+    let settings = index_settings(&client, &base, &gen1).await;
+    assert_eq!(settings["translog"], Value::Null, "{settings}");
+    assert_eq!(settings["number_of_replicas"], "1");
+    assert_eq!(
+        baseline(&client, &base, &hash_alias("created")).await,
+        Value::Null
+    );
 
     for (logical, later) in [("skipped", skipping()), ("off", sink(&base))] {
         let mapping = mapping(logical, 1);
@@ -2055,10 +2065,13 @@ async fn a_run_that_does_not_load_gives_no_loading_settings_and_takes_them_back(
         );
         assert!(
             !loading(&base).ensure_index(&mapping).await.unwrap().created,
-            "a later run that loads keeps the generation and loads it again"
+            "a later run that loads keeps the generation"
         );
         let settings = index_settings(&client, &base, &generation).await;
-        assert_eq!(settings["translog"]["durability"], "async", "{logical}");
+        assert_eq!(
+            settings["translog"]["durability"], "request",
+            "{logical}: reads see it, so it is not given the loading settings again"
+        );
     }
 
     let lost = mapping("lost", 1);
@@ -2109,4 +2122,104 @@ async fn a_run_that_does_not_load_gives_no_loading_settings_and_takes_them_back(
     let rebuilt = format!("{}_2", hash_alias("lost"));
     let settings = index_settings(&client, &base, &rebuilt).await;
     assert_eq!(settings["translog"], Value::Null, "{settings}");
+}
+
+/// A first generation is the one reads see while it loads. Replaced at a
+/// restart (its primary was allocated again), it keeps serving them until
+/// the next seed, with its configured settings: the marker has left it, so
+/// nothing later would take the loading ones back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Docker (starts an OpenSearch container)"]
+async fn a_first_generation_replaced_at_a_restart_serves_reads_with_its_configured_settings() {
+    let (_container, base) = start_opensearch().await;
+    let client = reqwest::Client::new();
+    let mapping = mapping("users", 1);
+    let hash_alias = format!("users_{}", mapping.hash);
+    let gen1 = format!("{hash_alias}_1");
+
+    let run = loading(&base);
+    run.ensure_index(&mapping).await.unwrap();
+    write(&run, &mapping.index, &[1, 2]).await;
+    let settings = index_settings(&client, &base, &gen1).await;
+    assert_eq!(settings["translog"]["durability"], "async", "{settings}");
+    assert_eq!(settings["number_of_replicas"], "0");
+    allocate_again(&client, &base, &gen1).await;
+
+    let restarted = loading(&base);
+    assert!(restarted.ensure_index(&mapping).await.unwrap().created);
+    assert_eq!(marker(&client, &base, &hash_alias).await, (2, false));
+    assert_eq!(
+        alias_targets(&client, &base, &hash_alias).await,
+        [gen1.clone()]
+    );
+    let settings = index_settings(&client, &base, &gen1).await;
+    assert_eq!(settings["translog"]["durability"], "request", "{settings}");
+    assert_eq!(settings["translog"]["flush_threshold_size"], Value::Null);
+    assert_eq!(settings["number_of_replicas"], "1");
+}
+
+/// An index template that sets `async` durability on flusso's indexes: the
+/// seed marker keeps no baseline for such a generation, so it is never taken
+/// for one flusso put into loading. A restart mid-backfill keeps it and its
+/// checkpoint, with the option off and on, and its durability stays the
+/// template's through the seed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Docker (starts an OpenSearch container)"]
+async fn an_index_template_setting_async_durability_never_restarts_the_backfill() {
+    let (_container, base) = start_opensearch().await;
+    let client = reqwest::Client::new();
+    let template = client
+        .put(format!("{base}/_index_template/async_translog"))
+        .json(&serde_json::json!({
+            "index_patterns": ["templated_*"],
+            "template": { "settings": { "index.translog.durability": "async" } },
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(template.status().is_success(), "{template:?}");
+
+    for (logical, run) in [
+        ("templated_off", sink as fn(&str) -> Buffered),
+        ("templated_on", loading),
+    ] {
+        let mapping = mapping(logical, 1);
+        let index = mapping.index.clone();
+        let hash_alias = format!("{logical}_{}", mapping.hash);
+        let gen1 = format!("{hash_alias}_1");
+
+        let first = run(&base);
+        assert!(first.ensure_index(&mapping).await.unwrap().created);
+        let settings = index_settings(&client, &base, &gen1).await;
+        assert_eq!(settings["translog"]["durability"], "async", "{logical}");
+        assert_eq!(
+            settings["translog"]["flush_threshold_size"],
+            Value::Null,
+            "{logical}: not tuned"
+        );
+        assert_eq!(
+            baseline(&client, &base, &hash_alias).await,
+            Value::Null,
+            "{logical}"
+        );
+        write(&first, &index, &[1, 2]).await;
+        first.record_walked(&index, "k2").await.unwrap();
+
+        let restarted = run(&base);
+        let ensured = restarted.ensure_index(&mapping).await.unwrap();
+        assert!(!ensured.created, "{logical}: {ensured:?}");
+        assert_eq!(marker(&client, &base, &hash_alias).await, (1, false));
+        assert_eq!(
+            walked(&restarted, &index).await,
+            Some(Some("k2".to_owned())),
+            "{logical}: the backfill resumes"
+        );
+        restarted.mark_seeded(&index).await.unwrap();
+        assert_eq!(marker(&client, &base, &hash_alias).await, (1, true));
+        let settings = index_settings(&client, &base, &gen1).await;
+        assert_eq!(
+            settings["translog"]["durability"], "async",
+            "{logical}: the template's value is left as it is"
+        );
+    }
 }
