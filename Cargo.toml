@@ -38,7 +38,7 @@ readme = "README.md"
 [profile.release]
 strip = "symbols"
 lto = "thin"
-opt-level = "z"
+opt-level = 3
 codegen-units = 1
 panic = "abort"
 
