@@ -126,6 +126,17 @@ struct Args {
     /// and every process's CPU time.
     #[arg(long)]
     profile: bool,
+    /// Create the scenario's tables in `BENCH_PG_URL`, seed them, `VACUUM
+    /// ANALYZE`, `CHECKPOINT`, and stop: the rig (`rig/rig.sh`) seeds once.
+    #[arg(long)]
+    seed_only: bool,
+    /// Run against a database `--seed-only` already seeded at the same
+    /// `--rows-factor`.
+    #[arg(long)]
+    no_seed: bool,
+    /// The run's wall-clock cap, in place of the preset's.
+    #[arg(long, value_name = "SECS")]
+    wall_cap_secs: Option<u64>,
 }
 
 /// What an experiment changes about a run of the four phases.
@@ -134,6 +145,7 @@ struct Experiment {
     backfill_only: bool,
     sink_set: Vec<String>,
     profile: bool,
+    no_seed: bool,
 }
 
 #[tokio::main]
@@ -147,19 +159,28 @@ async fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
     let args = Args::parse();
-    let scale = Scale::for_scenario(args.scenario, args.scale).times(args.rows_factor.max(1));
+    let mut scale = Scale::for_scenario(args.scenario, args.scale).times(args.rows_factor.max(1));
+    if let Some(cap) = args.wall_cap_secs {
+        scale.wall_cap_secs = cap;
+    }
     let experiment = Experiment {
         backfill_only: args.backfill_only,
         sink_set: args.sink_set.clone(),
         profile: args.profile,
+        no_seed: args.no_seed,
     };
     let scenario = Arc::new(Scenario::new(args.scenario));
+    if args.seed_only {
+        return seed_only(&scenario, &scale).await;
+    }
     let out = args.out.join(format!(
         "{}-{}",
         args.scenario.as_str(),
         args.scale.as_str()
     ));
     let bin = match args.flusso_bin {
+        // flusso runs as a container: there is no binary to find or build.
+        None if flusso::in_container() => PathBuf::from("docker"),
         // The child runs in its own folder, so a relative path would miss.
         Some(bin) => bin
             .canonicalize()
@@ -212,6 +233,36 @@ async fn main() -> Result<()> {
             Err(error)
         }
     }
+}
+
+/// Seed `BENCH_PG_URL` and leave it as a settled server would be: statistics
+/// gathered, hint bits set, nothing left for the next checkpoint.
+async fn seed_only(scenario: &Scenario, scale: &Scale) -> Result<()> {
+    let url = std::env::var("BENCH_PG_URL").context("--seed-only needs BENCH_PG_URL")?;
+    let admin = test_postgres::sql::connect(&url)
+        .await
+        .context("connecting to Postgres")?;
+    let started = Instant::now();
+    admin
+        .batch_execute(scenario.schema_sql())
+        .await
+        .context("creating the scenario's tables")?;
+    admin
+        .batch_execute(&scenario.seed_sql(scale))
+        .await
+        .context("seeding the scenario")?;
+    tracing::info!(
+        documents = scenario.root_documents(scale),
+        seconds = %format!("{:.1}", started.elapsed().as_secs_f64()),
+        "seeded"
+    );
+    admin.batch_execute("VACUUM ANALYZE").await?;
+    admin.batch_execute("CHECKPOINT").await?;
+    tracing::info!(
+        seconds = %format!("{:.1}", started.elapsed().as_secs_f64()),
+        "vacuumed, analysed and checkpointed"
+    );
+    Ok(())
 }
 
 /// `cargo build --release -p flusso-cli`, and return the binary path.
@@ -269,14 +320,16 @@ async fn run(
             .context("connecting to Postgres")?,
     );
     let seed_started = Instant::now();
-    admin
-        .batch_execute(scenario.schema_sql())
-        .await
-        .context("creating the scenario's tables")?;
-    admin
-        .batch_execute(&scenario.seed_sql(scale))
-        .await
-        .context("seeding the scenario")?;
+    if !experiment.no_seed {
+        admin
+            .batch_execute(scenario.schema_sql())
+            .await
+            .context("creating the scenario's tables")?;
+        admin
+            .batch_execute(&scenario.seed_sql(scale))
+            .await
+            .context("seeding the scenario")?;
+    }
     let seed_seconds = seed_started.elapsed().as_secs_f64();
     let documents = scenario.root_documents(scale);
     tracing::info!(documents, seconds = %format!("{seed_seconds:.1}"), "seeded");
@@ -302,7 +355,7 @@ async fn run(
         &config,
         workdir.path(),
         &services.flusso_pg_url,
-        &services.os_url,
+        &services.flusso_os_url,
         scale.rss_cap_mib,
         &[],
     )

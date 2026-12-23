@@ -61,7 +61,10 @@ FROM cooked AS builder
 # this only builds the `flusso` binary. Copy it out to a real path for the
 # runtime stage.
 COPY . .
-RUN cargo build --release --locked -p flusso-cli \
+# Extra `NAME=value` settings for this build only; the rig's perf image keeps
+# its symbols and frame pointers through it (dev/bench/rig/rig.sh, #654).
+ARG CARGO_BUILD_ENV=""
+RUN env ${CARGO_BUILD_ENV} cargo build --release --locked -p flusso-cli \
     && cp target/release/flusso /usr/local/bin/flusso
 
 # ---- flusso (the published image's contents) ----

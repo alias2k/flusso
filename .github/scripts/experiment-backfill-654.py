@@ -644,6 +644,73 @@ def cpu(steps: Steps) -> list[str]:
     return lines
 
 
+def samples(path: pathlib.Path) -> list[dict[str, float | None]]:
+    """A run's once-a-second samples (`rig/sample.py`), a number or `None` per column."""
+    if not path.exists():
+        return []
+    lines = path.read_text().splitlines()
+    if not lines:
+        return []
+    head = lines[0].split("\t")
+    rows = []
+    for line in lines[1:]:
+        cells = line.split("\t")
+        rows.append({name: (float(cell) if cell else None) for name, cell in zip(head, cells)})
+    return rows
+
+
+def machine(out: pathlib.Path, rounds: list[int]) -> list[str]:
+    """Per round: each container's CPU and memory, its CPUs' frequency, the temperature and swapping."""
+    lines: list[str] = []
+    rows: list[list[str]] = []
+    notes: list[str] = []
+    for round_ in rounds:
+        found = samples(out / f"r{round_}" / "samples.tsv")
+        if len(found) < 2:
+            continue
+
+        def column(name: str) -> list[float]:
+            return [row[name] for row in found if row.get(name) is not None]
+
+        def moved(name: str) -> float | None:
+            values = column(name)
+            return values[-1] - values[0] if len(values) > 1 else None
+
+        for who in ("flusso", "postgres", "opensearch"):
+            pairs = [(row["unix_seconds"], row[f"{who}:cpu_usec"]) for row in found
+                     if row.get(f"{who}:cpu_usec") is not None and row.get("unix_seconds") is not None]
+            rates = [(b[1] - a[1]) / 1e6 / (b[0] - a[0]) for a, b in zip(pairs, pairs[1:]) if b[0] > a[0] and b[1] >= a[1]]
+            span = pairs[-1][0] - pairs[0][0] if len(pairs) > 1 else 0
+            mean = (pairs[-1][1] - pairs[0][1]) / 1e6 / span if span else None
+            memory = column(f"{who}:memory_bytes")
+            mhz, least = column(f"{who}:mhz_mean"), column(f"{who}:mhz_min")
+            throttled = moved(f"{who}:throttled_usec")
+            rows.append([
+                f"r{round_} {who}", num(mean), num(max(rates) if rates else None),
+                num(max(memory) / 2**20 if memory else None, 0),
+                num(statistics.fmean(mhz) if mhz else None, 0), num(min(least) if least else None, 0),
+                num(throttled / 1e6 if throttled is not None else None),
+            ])
+        heat = column("temperature_c")
+        swapped_in, swapped_out = moved("pswpin"), moved("pswpout")
+        notes.append(
+            f"r{round_}: {len(found)} samples; temperature mean {num(statistics.fmean(heat) if heat else None, 1)} °C, "
+            f"max {num(max(heat) if heat else None, 1)} °C; pages swapped in {num(swapped_in, 0)}, out {num(swapped_out, 0)}."
+        )
+    if not rows:
+        return ["_No samples were recorded._", ""]
+    lines += table(
+        ["round, container", "cores busy, mean", "cores busy, max 1 s", "memory max MiB",
+         "its CPUs' MHz, mean", "its CPUs' MHz, least seen", "cgroup-throttled s"], rows)
+    lines += [f"- {note}" for note in notes]
+    lines += ["", "Sampled once a second from each container's cgroup and `/sys` over the whole run, set-up and stop "
+              "included (`r<n>/samples.tsv`). flusso's row covers only the seconds its container existed. Memory is "
+              "the cgroup's `memory.current`, page cache included. The least frequency is of any one of its CPUs at any "
+              "second, and an idle CPU reads low. A mean frequency well under the others', a rising "
+              "temperature with a falling frequency, or any swapping means the round was disturbed.", ""]
+    return lines
+
+
 def attribution(out: pathlib.Path, round_: int | None) -> list[str]:
     if round_ is None:
         return []
@@ -658,7 +725,9 @@ def render(out: pathlib.Path) -> str:
     steps = Steps(rounds, runs["instrumented"])
     documents = median([((s or {}).get("phases") or {}).get("backfill_documents") for s in runs["instrumented"].values()])
     lines = [f"## Backfill profile: `{scenario}` (#654)", ""]
-    lines += [f"{num(documents, 0)} documents, flusso's default settings, fresh containers every run, "
+    rig = (out / "machine.md").exists()
+    lines += [f"{num(documents, 0)} documents, flusso's default settings, "
+              + ("the rig's containers, seeded once and reset between rounds, " if rig else "fresh containers every run, ") +
               f"{len(rounds)} round(s). Times are seconds unless a header says ms. A step's count is the number of "
               "times it ran (once per batch, request or operation); `r<n>` columns are the rounds.", ""]
     if (out / "stopped.txt").exists():
@@ -672,6 +741,8 @@ def render(out: pathlib.Path) -> str:
     lines += ["### F. Servers", "", "#### Postgres", "", *statements(steps), "#### OpenSearch", "", *opensearch(steps)]
     lines += ["### G. CPU", "", *cpu(steps)]
     lines += ["### The coarse stages, for reference", "", *attribution(out, mid_round(steps))]
+    if rig:
+        lines += ["### I. The machine during each run", "", *machine(out, rounds), (out / "machine.md").read_text().strip(), ""]
     perf = out / "perf.md"
     if perf.exists():
         lines += ["### H. CPU profile of flusso", "", perf.read_text().strip(), ""]

@@ -263,7 +263,11 @@ fn runner() -> Value {
         .and_then(|kib| kib.parse::<f64>().ok())
         .map(|kib| kib / 1024.0 / 1024.0);
     json!({
-        "cores": std::thread::available_parallelism().map_or(0, std::num::NonZero::get),
+        // The machine's, not the harness's own: the rig pins the harness.
+        "cores": cpuinfo
+            .lines()
+            .filter(|line| line.starts_with("processor"))
+            .count(),
         "model": model,
         "memory_gib": memory_gib,
     })

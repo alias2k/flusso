@@ -16,7 +16,7 @@ INSERT INTO profiles (id, user_id, headline)
 SELECT g, g, 'Headline for ' || g FROM generate_series(1, {users}) g;
 
 INSERT INTO orders (id, user_id, total, status, placed_at)
-SELECT u * 1000 + n,
+SELECT u::bigint * 1000 + n,
        u,
        (n + 1) * 10.50,
        CASE WHEN n % 2 = 0 THEN 'fulfilled' ELSE 'pending' END,
@@ -24,8 +24,8 @@ SELECT u * 1000 + n,
 FROM generate_series(1, {users}) u, generate_series(0, {orders_per_user} - 1) n;
 
 INSERT INTO order_items (id, order_id, sku, qty, price)
-SELECT (u * 1000 + n)::bigint * 100 + k,
-       u * 1000 + n,
+SELECT (u::bigint * 1000 + n) * 100 + k,
+       u::bigint * 1000 + n,
        'sku-' || k,
        k + 1,
        (k + 1) * 2.25
