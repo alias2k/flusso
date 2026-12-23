@@ -711,6 +711,14 @@ pub(crate) fn cost(
             map.values
         )?;
     }
+    let unindexed: usize = cost.levels.iter().map(|level| level.not_indexed).sum();
+    if unindexed > 0 {
+        writeln!(
+            out,
+            "  {} mapped with `index: false`, not indexed",
+            count(unindexed, "field is", "fields are")
+        )?;
+    }
     let stored: usize = cost.levels.iter().map(|level| level.stored_only).sum();
     if stored > 0 {
         writeln!(
@@ -729,8 +737,7 @@ pub(crate) fn cost(
         .iter()
         .map(|level| level.subfields_droppable)
         .sum();
-    let nested = cost.levels.len().saturating_sub(1);
-    let objects: usize = cost.levels.iter().map(|level| level.objects).sum();
+    let joins: usize = cost.levels.iter().map(|level| level.joins).sum();
     if optional > 0 {
         writeln!(
             out,
@@ -739,15 +746,14 @@ pub(crate) fn cost(
             count(optional, "string field", "string fields")
         )?;
     }
-    if nested + objects > 0 {
+    if joins > 0 {
         writeln!(
             out,
-            "  `indexed: false` on a join stores it unindexed: {} and {} are indexed",
-            count(nested, "nested field", "nested fields"),
-            count(objects, "object", "objects")
+            "  `indexed: false` on a join stores it unindexed: {} indexed",
+            count(joins, "join is", "joins are")
         )?;
     }
-    if optional + nested + objects > 0 {
+    if optional + joins > 0 {
         writeln!(out, "  {}", pen.dim(OPT_OUTS_PAGE))?;
     }
     Ok(())

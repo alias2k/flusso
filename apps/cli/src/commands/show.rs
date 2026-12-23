@@ -233,16 +233,26 @@ struct SinkCosts {
 }
 
 /// The cost of `mappings` on each OpenSearch sink, sinks with the same costs
-/// together. A sink of another type maps nothing, so it has no cost.
+/// together. A sink of another type maps nothing, so it has no cost, and no
+/// mapping is nothing to cost.
 fn sink_costs(config: &Config, mappings: &[IndexMapping]) -> anyhow::Result<Vec<SinkCosts>> {
     let mut groups: Vec<SinkCosts> = Vec::new();
+    if mappings.is_empty() {
+        return Ok(groups);
+    }
     for (name, entry) in &config.sinks {
         let adapters::SinkConfig::Opensearch(sink) = adapters::sink_config(name, entry)? else {
             continue;
         };
         let per_index: Vec<MappingCost> = mappings
             .iter()
-            .map(|mapping| sink_opensearch::mapping_cost(&mapping.fields, &sink))
+            .map(|mapping| {
+                let schema = config
+                    .indexes
+                    .get(&mapping.index)
+                    .map_or(&[][..], |entry| &entry.schema.fields);
+                sink_opensearch::mapping_cost(schema, &mapping.fields, &sink)
+            })
             .collect();
         match groups.iter_mut().find(|group| group.per_index == per_index) {
             Some(group) => group.sinks.push(name.to_string()),
@@ -631,6 +641,42 @@ mod tests {
         );
         assert!(!human.contains("largest first"), "{human}");
         assert!(!human.contains("`indexed: false`"), "{human}");
+    }
+
+    /// An `enum` carries subfields and can't take `subfields: false`; a group
+    /// is an object and can't take `indexed: false`. Neither is offered.
+    #[test]
+    fn show_mapping_offers_an_opt_out_only_where_the_schema_takes_it() {
+        let mut config = config();
+        add_field(&mut config, "users", column("state", "enum"));
+        add_field(
+            &mut config,
+            "users",
+            serde_json::json!({ "field": "account", "source": { "group": [column("tier", "enum")] } }),
+        );
+        let human = human(&config, Some("users"));
+        assert!(
+            human.contains("10 indexed fields per document, 6 of them subfields"),
+            "{human}"
+        );
+        assert!(
+            human.contains("`subfields: false` drops 2 subfields from 1 string field"),
+            "{human}"
+        );
+        assert!(!human.contains("`indexed: false`"), "{human}");
+        let root = &json(&config, Some("users"))[0]["cost"]["primary"]["levels"][0];
+        assert_eq!(root["objects"], 1, "{root}");
+        assert_eq!(root["joins"], 0, "{root}");
+    }
+
+    /// With every index disabled there is nothing to cost, so no section.
+    #[test]
+    fn show_mapping_with_no_enabled_index_prints_no_cost() {
+        let mut config = config();
+        for entry in config.indexes.values_mut() {
+            entry.enabled = false;
+        }
+        assert_eq!(human(&config, None), "");
     }
 
     #[test]
