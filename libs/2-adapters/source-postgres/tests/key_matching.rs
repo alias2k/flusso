@@ -307,13 +307,24 @@ fn bound_type(value: &GenericValue) -> &'static str {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires docker"]
 async fn the_batched_build_serves_the_ids_a_single_build_serves() {
-    let container = test_postgres::image().start().await.unwrap();
+    let container = test_postgres::image()
+        .with_cmd([
+            "postgres",
+            "-c",
+            "shared_preload_libraries=pg_stat_statements",
+            "-c",
+            "pg_stat_statements.max=20000",
+        ])
+        .start()
+        .await
+        .unwrap();
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
     let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "ALTER DATABASE postgres SET timezone = 'Asia/Tokyo'",
         "CREATE EXTENSION citext",
+        "CREATE EXTENSION pg_stat_statements",
     ] {
         execute(&pool, statement).await.unwrap();
     }
@@ -362,17 +373,31 @@ async fn the_batched_build_serves_the_ids_a_single_build_serves() {
     let builder = PgDocumentBuilder::connect(&url, Arc::clone(&spec))
         .await
         .unwrap();
-    // A builder reads a root's partitions once. `builder` reads the twins
-    // here, as the few-row tables they are, so it joins their batches at
-    // every size; `sized` reads them once their leaves are on record as 64
-    // pages each, so it looks a batch of eight keys or more up one by one.
-    // The catalog is written directly: only the recorded size matters to the
-    // form a batch takes, and rows of every key type to fill real pages
-    // would add nothing the differential reads.
-    for (table, _) in tables().filter(|(table, _)| table.starts_with('p')) {
+    // A builder keeps a root's size for ten minutes. `builder` reads every
+    // table here: the twins as the few-row tables they are, so it joins their
+    // batches at every size, and the unpartitioned tables with no pages on
+    // record, so it reads them with `= ANY`. `sized` reads the twins once
+    // their leaves are on record as 64 pages each, so it looks a batch of
+    // eight keys or more up one by one, and the unpartitioned tables once
+    // analysed, a page each, so it semi-joins them to their keys. The twins'
+    // catalog is written directly: only the recorded size matters to the form
+    // a batch takes, and rows of every key type to fill real pages would add
+    // nothing the differential reads.
+    for (table, _) in tables() {
         let any = id(&table, GenericValue::String(stored_keys[&table][0].clone()));
         let _ = builder.build(&any).await;
         let _ = builder.build_many(&[any.clone(), any]).await;
+        if !table.starts_with('p') {
+            execute(&pool, &format!("ANALYZE {table}")).await.unwrap();
+            let pages: i32 = sql::query_scalar(format!(
+                "SELECT relpages FROM pg_class WHERE oid = '{table}'::regclass"
+            ))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(pages, 1, "{table} is a root of a few pages");
+            continue;
+        }
         execute(
             &pool,
             &format!(
@@ -453,12 +478,31 @@ async fn the_batched_build_serves_the_ids_a_single_build_serves() {
                     same_kind.len()
                 ));
             }
-            if !table.starts_with('p') {
-                continue;
+            let (as_read, once_sized) = if table.starts_with('p') {
+                ("joined", "per key from eight")
+            } else {
+                ("with no pages on record", "semi-joined")
+            };
+            let beside = outcome(
+                sized
+                    .build_many(&batch)
+                    .await
+                    .map(|mut documents| documents.remove(0)),
+                &id,
+            );
+            if single != beside {
+                disagreements.push(format!(
+                    "{key:?} ({}) against a {key_type} key in {table}: build {single}, \
+                     beside every stored row ({once_sized}) {beside}",
+                    bound_type(&key),
+                ));
             }
-            let sizes = PER_KEY_SIZES.iter().chain(std::iter::once(&PARAMETERS));
+            let sizes = [1]
+                .iter()
+                .chain(PER_KEY_SIZES)
+                .chain(std::iter::once(&PARAMETERS));
             for (size, (form, builder)) in
-                sizes.flat_map(|size| [(size, ("joined", &builder)), (size, ("per key", &sized))])
+                sizes.flat_map(|size| [(size, (as_read, &builder)), (size, (once_sized, &sized))])
             {
                 let batch = same_kind.get(..*size).unwrap();
                 let among = match builder.build_many(batch).await {
@@ -474,7 +518,7 @@ async fn the_batched_build_serves_the_ids_a_single_build_serves() {
                 if single != among {
                     disagreements.push(format!(
                         "{key:?} ({}) against a {key_type} key in {table}: build {single}, \
-                         among {size} keys of its kind ({form} from eight) {among}",
+                         among {size} keys of its kind ({form}) {among}",
                         bound_type(&key),
                     ));
                 }
@@ -482,6 +526,20 @@ async fn the_batched_build_serves_the_ids_a_single_build_serves() {
         }
     }
     assert!(pairs >= 4000, "{pairs} pairs");
+    for (table, _) in tables().filter(|(table, _)| !table.starts_with('p')) {
+        let (semi_joined, joined): (i64, i64) = sql::query_as(format!(
+            "SELECT coalesce(sum(calls) FILTER (WHERE query LIKE '%flusso_member%'), 0)::int8, \
+             coalesce(sum(calls) FILTER (WHERE query LIKE '%= ANY(%'), 0)::int8 \
+             FROM pg_stat_statements WHERE query LIKE '%\"{table}\"%'"
+        ))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(
+            semi_joined > 0 && joined > 0,
+            "{table}: {semi_joined} batches semi-joined, {joined} joined"
+        );
+    }
     assert!(
         disagreements.is_empty(),
         "{} of {pairs} pairs disagree:\n{}",

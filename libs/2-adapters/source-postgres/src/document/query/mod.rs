@@ -69,6 +69,8 @@ const POSITION: &str = "flusso_position";
 /// The alias of the requested keys a root key of several columns is looked
 /// up in.
 const MEMBERS: &str = "flusso_keys";
+/// The one column of [`MEMBERS`] where a semi-join reads it ([`member_of`]).
+const MEMBER: &str = "flusso_member";
 
 /// Whether the declared root key is the root table's whole primary key, so a
 /// key matches at most one row. A root without one (no primary key, a
@@ -114,13 +116,20 @@ pub(super) enum Pairing {
     /// lives in with the whole list, so its cost grows with the keys times
     /// the partitions they reach.
     PerKey,
+    /// [`Join`](Self::Join), with the root restricted to the keys by a
+    /// semi-join over them unnested ([`member_of`]) where `Join` filters it
+    /// by `= ANY(…)` ([`among`]): Postgres hashes the keys once and reads
+    /// the root once, however many keys the batch holds. Only for a root of
+    /// a few pages ([`RootLayout::hashed`]): on a larger one the semi-join
+    /// is an index probe per key, where `= ANY(…)` is one index condition.
+    Hashed,
 }
 
 impl Pairing {
     /// The fewest keys a constructor's kind group is padded to.
     fn least_group(self) -> usize {
         match self {
-            Self::Join => 1,
+            Self::Join | Self::Hashed => 1,
             Self::PerKey => PER_KEY_LEAST,
         }
     }
@@ -172,8 +181,21 @@ const PER_KEY_PARTITIONS_PER_ID: usize = 4;
 /// has no pages on record and stays joined.
 const PER_KEY_LEAF_PAGES: u64 = 8;
 
+/// The most pages an unpartitioned root holds for a batch of one key column
+/// to restrict it by a semi-join ([`Pairing::Hashed`]). Postgres 14 and 16
+/// read a root this small in full with the key list as a row filter, which a
+/// kept plan searches key by key for every row, building a constructor's
+/// array again per row, and which a batch of 9 to 15 keys plans afresh on
+/// every call (a plan made for the values hashes the list, so it looks
+/// cheaper than the kept one). Within 16 pages the semi-join is one scan of
+/// the root joined to the keys hashed once, on Postgres 14, 16 and 18 alike;
+/// from about 20 pages of narrow rows the planner turns it into an index
+/// probe per key, which Postgres 17 and later read with many times the
+/// buffers of the one index condition `= ANY(…)` is there.
+const SMALL_ROOT_PAGES: u64 = 16;
+
 /// A partitioned root's leaf partitions, as the catalog had them when the
-/// root was first read: partitions added and rows written since only shift
+/// root was last read: partitions added and rows written since only shift
 /// where [`RootLayout::per_key_from`] cuts, never which rows a batch finds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Leaves {
@@ -196,14 +218,28 @@ pub(super) struct RootLayout {
     /// column it is partitioned by, at every level: Postgres takes no other
     /// primary key there.
     pub(super) unique_key: bool,
+    /// The root table's own pages (`pg_class.relpages`, so as of the last
+    /// `VACUUM` or `ANALYZE`; 0 before any, and for a partitioned table,
+    /// which stores no rows itself).
+    pub(super) pages: u64,
 }
 
 impl RootLayout {
-    pub(super) fn new(partitions: Option<Leaves>, root_key: &RootKey) -> Self {
+    pub(super) fn new(partitions: Option<Leaves>, pages: u64, root_key: &RootKey) -> Self {
         Self {
             partitions,
             unique_key: *root_key == RootKey::Unique,
+            pages,
         }
+    }
+
+    /// Whether a batch of one key column restricts this root by a semi-join
+    /// ([`Pairing::Hashed`]): an unpartitioned root of 1 to
+    /// [`SMALL_ROOT_PAGES`] pages whose whole primary key the column is. A
+    /// root with no pages on record may be of any size and keeps `= ANY(…)`,
+    /// as does one whose key several rows share.
+    fn hashed(self) -> bool {
+        self.partitions.is_none() && self.unique_key && (1..=SMALL_ROOT_PAGES).contains(&self.pages)
     }
 
     fn partitioned(self) -> bool {
@@ -240,6 +276,10 @@ impl KeyForm {
     ///   or a quarter of the root's partitions where that is more): looked
     ///   up per key, a constructor
     ///   under [`SMALL_BATCH`] keys and parameters from there on.
+    /// - One column, on an unpartitioned root of 1 to [`SMALL_ROOT_PAGES`]
+    ///   pages whose whole primary key it is: joined, the root restricted by
+    ///   a semi-join ([`Pairing::Hashed`]); a constructor under
+    ///   [`SMALL_BATCH`] keys and parameters from there on.
     /// - One column otherwise: joined; a constructor for a partitioned root
     ///   (pruning reads its keys one by one) and for fewer than
     ///   [`SMALL_BATCH`] keys, parameters otherwise. A partitioned root
@@ -269,7 +309,12 @@ impl KeyForm {
             } else {
                 Self::Parameters
             };
-            return Some((form, Pairing::Join));
+            let pairing = if root.hashed() {
+                Pairing::Hashed
+            } else {
+                Pairing::Join
+            };
+            return Some((form, pairing));
         }
         if keys < 2 {
             return None;
@@ -662,7 +707,9 @@ pub(super) fn document_query(
 /// - **Inside**, the root rows are read as [`document_query`] reads one,
 ///   with soft delete and root filters: one column is
 ///   `root.pk = ANY(ARRAY[$n::<bound>::<key type>, …])`, one scan of the
-///   primary key index, rows in key order; several are
+///   primary key index, rows in key order, or on a root of a few pages
+///   ([`Pairing::Hashed`]) `root.pk IN (SELECT … FROM unnest(<that array>))`,
+///   one scan of the root hash-joined to the keys; several are
 ///   `(root.a, root.b) IN (SELECT * FROM unnest(<one array per column>))`,
 ///   each value cast as a single build casts it. The document is built here,
 ///   where the root table is the only relation in scope, so a raw filter's
@@ -820,7 +867,10 @@ fn batched(
         (Pairing::Join, [root_pk]) => {
             among(root_pk, &requested.member, requested.converted.as_deref())
         }
-        (Pairing::Join, _) => format!("({root_key_list}) IN ({})", requested.member),
+        (Pairing::Hashed, [root_pk]) => member_of(root_pk, &requested.member),
+        (Pairing::Join | Pairing::Hashed, _) => {
+            format!("({root_key_list}) IN ({})", requested.member)
+        }
     };
     if let Some(soft_delete) = builder.soft_delete_predicate(schema)? {
         predicate = format!("{predicate} AND NOT ({soft_delete})");
@@ -998,6 +1048,21 @@ fn among(column: &str, member: &str, converted: Option<&str>) -> String {
         }
         None => format!("{column} = ANY({member})"),
     }
+}
+
+/// The condition that `column` equals one of the keys of `member`, an array,
+/// as a semi-join over the array unnested: Postgres unnests it once per
+/// statement, hashes the keys and joins the rows it scans to them, where
+/// [`among`]'s filter searches the array for every row. The comparison is
+/// [`among`]'s own: the column's `=` against a key cast to the column's key
+/// type.
+///
+/// For a table of a few pages only: on a larger one Postgres runs it as an
+/// index probe per key, and never as the one index condition `= ANY(…)` is.
+fn member_of(column: &str, member: &str) -> String {
+    format!(
+        "{column} IN (SELECT \"{MEMBER}\" FROM unnest({member}) AS \"{MEMBERS}\"(\"{MEMBER}\"))"
+    )
 }
 
 /// The ids of a batch whose key parts are all bound as the same types, in a

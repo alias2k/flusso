@@ -1758,6 +1758,10 @@ async fn a_server_that_refuses_the_jit_setting_still_connects() {
 /// `pg_stat_statements` groups the statements differs by major: up to 17 a
 /// statement per size and kind, 18 merges `ARRAY[…]` lists of different
 /// lengths into one entry per kind (issue #348).
+///
+/// Two roots of the same rows: `plain`, a page or two on record, whose
+/// batches are semi-joined to their keys (issue #647), and `unsized`, read
+/// as a table never vacuumed is, whose batches keep `= ANY(…)`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires docker"]
 async fn a_small_batch_reuses_its_plan() {
@@ -1781,9 +1785,12 @@ async fn a_small_batch_reuses_its_plan() {
         "CREATE TABLE plain (id int PRIMARY KEY)",
         "CREATE TABLE notes (id int PRIMARY KEY, item_id int NOT NULL, rank int NOT NULL)",
         "CREATE INDEX ON notes (item_id)",
+        "CREATE TABLE unsized (id int PRIMARY KEY)",
         "INSERT INTO plain SELECT g FROM generate_series(1, 1000) g",
+        "INSERT INTO unsized SELECT g FROM generate_series(1, 1000) g",
         "INSERT INTO notes SELECT g, g % 1000 + 1, g % 5 FROM generate_series(1, 10000) g",
         "ANALYZE",
+        "UPDATE pg_class SET relpages = 0 WHERE relname = 'unsized'",
     ] {
         sql::query(statement).execute(&pool).await.unwrap();
     }
@@ -1792,10 +1799,18 @@ async fn a_small_batch_reuses_its_plan() {
         .await
         .unwrap();
     assert_eq!(track_planning, "on", "without it every plan count reads 0");
-    let spec = SourceSpec::new(BTreeMap::from([(
-        index_name("plain"),
-        schema_from(&scoped_schema("plain", "true", "true", "true")),
-    )]));
+    const ROOTS: [(&str, &str); 2] = [("plain", "flusso_member"), ("unsized", "= ANY(")];
+    let spec = SourceSpec::new(
+        ROOTS
+            .iter()
+            .map(|(table, _)| {
+                (
+                    index_name(table),
+                    schema_from(&scoped_schema(table, "true", "true", "true")),
+                )
+            })
+            .collect::<BTreeMap<_, _>>(),
+    );
     let builder = PgDocumentBuilder::connect_with_max_connections(&url, Arc::new(spec), 1)
         .await
         .unwrap();
@@ -1803,17 +1818,19 @@ async fn a_small_batch_reuses_its_plan() {
     /// One per size and key kind (`int` and `bigint` ids).
     const STATEMENTS: i64 = 6;
     let run_every_statement = || async {
-        for size in SIZES {
-            for call in 0..CALLS {
-                let first = (call * size) % 900 + 1;
-                builder
-                    .build_many(&int_ids("plain", first..first + size))
-                    .await
-                    .unwrap();
-                builder
-                    .build_many(&bigint_ids("plain", (first..first + size).map(i64::from)))
-                    .await
-                    .unwrap();
+        for (table, _) in ROOTS {
+            for size in SIZES {
+                for call in 0..CALLS {
+                    let first = (call * size) % 900 + 1;
+                    builder
+                        .build_many(&int_ids(table, first..first + size))
+                        .await
+                        .unwrap();
+                    builder
+                        .build_many(&bigint_ids(table, (first..first + size).map(i64::from)))
+                        .await
+                        .unwrap();
+                }
             }
         }
     };
@@ -1823,20 +1840,25 @@ async fn a_small_batch_reuses_its_plan() {
         .await
         .unwrap();
     run_every_statement().await;
-    let (plans, calls): (i64, i64) = sql::query_as(
-        "SELECT coalesce(sum(plans), 0)::int8, coalesce(sum(calls), 0)::int8 \
-         FROM pg_stat_statements \
-         WHERE query LIKE '%\"plain\"%' AND query LIKE '%ANY%'",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(
-        calls,
-        STATEMENTS * i64::from(CALLS),
-        "every warmed-up call is counted"
-    );
-    assert_eq!(plans, 0, "planned {plans} times in {calls} warmed-up calls");
+    for (table, form) in ROOTS {
+        let (plans, calls): (i64, i64) = sql::query_as(format!(
+            "SELECT coalesce(sum(plans), 0)::int8, coalesce(sum(calls), 0)::int8 \
+             FROM pg_stat_statements \
+             WHERE query LIKE '%\"{table}\"%' AND query LIKE '%{form}%'"
+        ))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            calls,
+            STATEMENTS * i64::from(CALLS),
+            "`{table}`: every warmed-up call is counted"
+        );
+        assert_eq!(
+            plans, 0,
+            "`{table}`: planned {plans} times in {calls} warmed-up calls"
+        );
+    }
 }
 
 /// A root whose keys reach the statement as another type than its key
@@ -1891,8 +1913,8 @@ const CAST_KEYS: &[CastKeys] = &[
     },
 ];
 
-/// The plans `auto_explain` logged for statements reading `table` with an
-/// array parameter, oldest first.
+/// The plans `auto_explain` logged for statements reading `table` with a
+/// key list (an array parameter, or an array constructor), oldest first.
 fn logged_plans(log: &str, table: &str) -> Vec<serde_json::Value> {
     let reads = format!("\"{table}\"");
     log.split("plan:\n")
@@ -1904,9 +1926,9 @@ fn logged_plans(log: &str, table: &str) -> Vec<serde_json::Value> {
                 .and_then(Result::ok)
         })
         .filter(|plan| {
-            plan["Query Text"]
-                .as_str()
-                .is_some_and(|text| text.contains(&reads) && text.contains("[]"))
+            plan["Query Text"].as_str().is_some_and(|text| {
+                text.contains(&reads) && (text.contains("[]") || text.contains("ARRAY["))
+            })
         })
         .collect()
 }
@@ -2024,8 +2046,12 @@ fields:
             indexes.insert(index_name(&table), schema_from(&schema));
         }
     }
+    // A root with pages on record within the semi-join's cut takes that form
+    // (issue #647), so the small roots are read as tables never vacuumed
+    // are, their statistics kept: the joined form is what this test reads.
     for statement in [
         "VACUUM ANALYZE",
+        "UPDATE pg_class SET relpages = 0 WHERE relkind = 'r' AND relname LIKE 'c\\_%\\_small'",
         "ALTER DATABASE postgres SET session_preload_libraries = 'auto_explain'",
         "ALTER DATABASE postgres SET auto_explain.log_min_duration = 0",
         "ALTER DATABASE postgres SET auto_explain.log_format = 'json'",
@@ -2094,6 +2120,442 @@ fields:
             }
         }
     }
+}
+
+/// A root of a few pages keyed by its whole primary key, one column.
+struct SmallRoot {
+    table: &'static str,
+    sql_type: &'static str,
+    /// The SQL expression of row `g`'s key.
+    stored: &'static str,
+    /// The key of row `n` as a change carries it.
+    key: fn(i64) -> GenericValue,
+}
+
+const SMALL_ROOTS: &[SmallRoot] = &[
+    SmallRoot {
+        table: "s_varchar",
+        sql_type: "varchar(40)",
+        stored: "'key-' || g",
+        key: |n| GenericValue::String(format!("key-{n}")),
+    },
+    SmallRoot {
+        table: "s_uuid",
+        sql_type: "uuid",
+        stored: "('00000000-0000-4000-8000-' || lpad(g::text, 12, '0'))::uuid",
+        key: |n| GenericValue::String(format!("00000000-0000-4000-8000-{n:012}")),
+    },
+    SmallRoot {
+        table: "s_citext",
+        sql_type: "citext",
+        stored: "'Key-' || g",
+        key: |n| GenericValue::String(format!("Key-{n}")),
+    },
+    SmallRoot {
+        table: "s_int",
+        sql_type: "int",
+        stored: "g",
+        key: |n| GenericValue::Int(i32::try_from(n).unwrap()),
+    },
+];
+
+/// Whether some node of `plan` is a hash join.
+fn joins_by_hash(plan: &serde_json::Value) -> bool {
+    plan["Node Type"]
+        .as_str()
+        .is_some_and(|node| node.starts_with("Hash") && node.ends_with("Join"))
+        || plan["Plans"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(joins_by_hash)
+}
+
+/// The pages `pg_class` records for `table`.
+async fn pages_on_record(pool: &Pool, table: &str) -> i32 {
+    sql::query_scalar(format!(
+        "SELECT relpages FROM pg_class WHERE oid = '{table}'::regclass"
+    ))
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// How often statements reading `table` whose text holds `part` were called.
+async fn calls_holding(pool: &Pool, table: &str, part: &str) -> i64 {
+    sql::query_scalar(format!(
+        "SELECT coalesce(sum(calls), 0)::int8 FROM pg_stat_statements \
+         WHERE query LIKE '%\"{table}\"%' AND query LIKE '%{part}%'"
+    ))
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// A batch on a root of a few pages reads the root once and hashes its keys
+/// once, and a small batch there keeps its plan (issue #647).
+///
+/// Postgres 14 and 16 read a root that small in full. With the key list as
+/// the scan's filter, a kept plan searches the list key by key for every row
+/// and builds a constructor's array again per row, and a batch of 9 to 15
+/// keys is planned on every call: the plan made for its values hashes the
+/// list, so it always looks cheaper than the kept one. Semi-joined to its
+/// keys unnested, the root is scanned once with no key list in its filter and
+/// joined by hash to the keys, under `auto` and under a plan kept from the
+/// first call. `auto_explain` logs each executed plan with its loops, timing
+/// off; `pg_stat_statements` counts plans and calls; a builder of one
+/// connection runs every call on the session that holds the plan.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn a_batch_on_a_root_of_a_few_pages_scans_it_once_and_hashes_its_keys() {
+    const ROWS: i64 = 1_000;
+    const CALLS: usize = 20;
+    let container = test_postgres::image()
+        .with_cmd([
+            "postgres",
+            "-c",
+            "shared_preload_libraries=pg_stat_statements",
+            "-c",
+            "pg_stat_statements.track_planning=on",
+        ])
+        .start()
+        .await
+        .unwrap();
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
+    run(&pool, "CREATE EXTENSION citext").await;
+    run(&pool, "CREATE EXTENSION pg_stat_statements").await;
+    let mut indexes = BTreeMap::new();
+    for root in SMALL_ROOTS {
+        let (table, sql_type, stored) = (root.table, root.sql_type, root.stored);
+        run(
+            &pool,
+            &format!("CREATE TABLE {table} (id {sql_type} PRIMARY KEY, name text NOT NULL)"),
+        )
+        .await;
+        run(
+            &pool,
+            &format!(
+                "INSERT INTO {table} SELECT {stored}, 'name ' || g \
+                 FROM generate_series(1, {ROWS}) g"
+            ),
+        )
+        .await;
+        let schema = format!(
+            "
+version: 1
+table: {table}
+primary_key: id
+fields:
+  - keyword: name
+    required: true
+"
+        );
+        indexes.insert(index_name(table), schema_from(&schema));
+    }
+    for statement in [
+        "VACUUM ANALYZE",
+        "ALTER DATABASE postgres SET session_preload_libraries = 'auto_explain'",
+        "ALTER DATABASE postgres SET auto_explain.log_min_duration = 0",
+        "ALTER DATABASE postgres SET auto_explain.log_format = 'json'",
+        "ALTER DATABASE postgres SET auto_explain.log_analyze = on",
+        "ALTER DATABASE postgres SET auto_explain.log_timing = off",
+    ] {
+        run(&pool, statement).await;
+    }
+    for root in SMALL_ROOTS {
+        let pages = pages_on_record(&pool, root.table).await;
+        assert!(
+            (1..=16).contains(&pages),
+            "`{}` holds {pages} pages: not a root of a few pages",
+            root.table
+        );
+    }
+    let spec = Arc::new(SourceSpec::new(indexes));
+
+    let mut read = 0;
+    for mode in ["force_generic_plan", "auto"] {
+        run(
+            &pool,
+            &format!("ALTER DATABASE postgres SET plan_cache_mode = '{mode}'"),
+        )
+        .await;
+        let builder = PgDocumentBuilder::connect_with_max_connections(&url, spec.clone(), 1)
+            .await
+            .unwrap();
+        for root in SMALL_ROOTS {
+            let table = root.table;
+            for keys in [10_i64, 16, 64] {
+                run(&pool, "SELECT pg_stat_statements_reset()").await;
+                let step = ROWS / keys;
+                for call in 0..CALLS {
+                    let ids: Vec<DocumentId> = (0..keys)
+                        .map(|n| DocumentId {
+                            index: index_name(table),
+                            key: RowKey(vec![(
+                                column("id"),
+                                (root.key)(n * step + 1 + call as i64 % step),
+                            )]),
+                        })
+                        .collect();
+                    let built = builder.build_many(&ids).await.unwrap();
+                    assert!(
+                        built.len() == ids.len()
+                            && built
+                                .iter()
+                                .all(|document| matches!(document, Document::Upsert { .. })),
+                        "`{table}`, {keys} keys under {mode}: every id is a row"
+                    );
+                }
+                let (plans, end) = plans_once_logged(&container, read, table, CALLS).await;
+                read = end;
+                assert_eq!(
+                    plans.len(),
+                    CALLS,
+                    "`{table}`, {keys} keys under {mode}: a statement per call"
+                );
+                for plan in &plans {
+                    let mut scans = Vec::new();
+                    scans_of(&plan["Plan"], table, &mut scans);
+                    let [scan] = scans.as_slice() else {
+                        panic!(
+                            "`{table}`, {keys} keys under {mode}: one scan of the root: {plan:#}"
+                        );
+                    };
+                    assert_eq!(
+                        scan["Actual Loops"].as_u64(),
+                        Some(1),
+                        "`{table}`, {keys} keys under {mode}: the root is scanned once: {plan:#}"
+                    );
+                    assert!(
+                        scan["Filter"].is_null(),
+                        "`{table}`, {keys} keys under {mode}: every row of the root is \
+                         compared with the key list: {plan:#}"
+                    );
+                    assert!(
+                        joins_by_hash(&plan["Plan"]),
+                        "`{table}`, {keys} keys under {mode}: the keys are hashed: {plan:#}"
+                    );
+                }
+                let (planned, called): (i64, i64) = sql::query_as(format!(
+                    "SELECT coalesce(sum(plans), 0)::int8, coalesce(sum(calls), 0)::int8 \
+                     FROM pg_stat_statements \
+                     WHERE query LIKE '%\"{table}\"%' AND query LIKE '%flusso_member%'"
+                ))
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!(
+                    called, CALLS as i64,
+                    "`{table}`, {keys} keys under {mode}: one semi-joined statement a batch"
+                );
+                assert!(
+                    planned * 2 <= called,
+                    "`{table}`, {keys} keys under {mode}: planned {planned} times in \
+                     {called} calls"
+                );
+            }
+        }
+    }
+}
+
+/// A root that outgrows a few pages is read through its key index again once
+/// its size is read again (issue #647): the semi-join is for a root Postgres
+/// scans in full, and on a larger one it is an index probe per key. A builder
+/// keeps a root's size for an interval; here one handle of the builder never
+/// reads it again and another always does, both over one cache.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn a_root_grown_past_a_few_pages_is_joined_once_its_size_is_read_again() {
+    let container = test_postgres::image()
+        .with_cmd([
+            "postgres",
+            "-c",
+            "shared_preload_libraries=pg_stat_statements",
+        ])
+        .start()
+        .await
+        .unwrap();
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
+    for statement in [
+        "CREATE EXTENSION pg_stat_statements",
+        "CREATE TABLE growing (id varchar(40) PRIMARY KEY, name text NOT NULL)",
+        "INSERT INTO growing SELECT 'key-' || g, 'name ' || g FROM generate_series(1, 500) g",
+        "CREATE TABLE unsized (id varchar(40) PRIMARY KEY, name text NOT NULL)",
+        "INSERT INTO unsized SELECT 'key-' || g, 'name ' || g FROM generate_series(1, 500) g",
+        "VACUUM ANALYZE growing",
+    ] {
+        run(&pool, statement).await;
+    }
+    assert!((1..=16).contains(&pages_on_record(&pool, "growing").await));
+    assert_eq!(pages_on_record(&pool, "unsized").await, 0);
+    let schema = |table: &str| {
+        schema_from(&format!(
+            "
+version: 1
+table: {table}
+primary_key: id
+fields:
+  - keyword: name
+    required: true
+"
+        ))
+    };
+    let spec = SourceSpec::new(BTreeMap::from([
+        (index_name("growing"), schema("growing")),
+        (index_name("unsized"), schema("unsized")),
+    ]));
+    let keeping = PgDocumentBuilder::connect(&url, Arc::new(spec))
+        .await
+        .unwrap()
+        .with_root_size_refresh(std::time::Duration::from_secs(86_400));
+    let rereading = keeping
+        .clone()
+        .with_root_size_refresh(std::time::Duration::ZERO);
+    let ids = |table: &str, keys: i64| -> Vec<DocumentId> {
+        (1..=keys)
+            .map(|n| DocumentId {
+                index: index_name(table),
+                key: RowKey(vec![(
+                    column("id"),
+                    GenericValue::String(format!("key-{}", n * 7)),
+                )]),
+            })
+            .collect()
+    };
+    // Each step builds a batch as a constructor and one as an array
+    // parameter, and counts the statements of each form.
+    let forms = |builder: &PgDocumentBuilder, table: &'static str| {
+        let (builder, pool, ids) = (builder.clone(), pool.clone(), &ids);
+        async move {
+            run(&pool, "SELECT pg_stat_statements_reset()").await;
+            for keys in [10, 40] {
+                assert_both_builds_agree(&builder, &ids(table, keys)).await;
+            }
+            (
+                calls_holding(&pool, table, "flusso_member").await,
+                calls_holding(&pool, table, "= ANY(").await,
+            )
+        }
+    };
+
+    assert_eq!(
+        forms(&keeping, "growing").await,
+        (2, 0),
+        "a root of a few pages is semi-joined"
+    );
+    assert_eq!(
+        forms(&keeping, "unsized").await,
+        (0, 2),
+        "a root with no pages on record keeps `= ANY`"
+    );
+
+    for statement in [
+        "INSERT INTO growing SELECT 'key-' || g, 'name ' || g \
+         FROM generate_series(501, 20000) g",
+        "VACUUM ANALYZE growing",
+    ] {
+        run(&pool, statement).await;
+    }
+    assert!(pages_on_record(&pool, "growing").await > 16);
+    assert_eq!(
+        forms(&keeping, "growing").await,
+        (2, 0),
+        "the size read before still decides within its interval"
+    );
+    assert_eq!(
+        forms(&rereading, "growing").await,
+        (0, 2),
+        "read again, the root is past the cut"
+    );
+    assert_eq!(
+        forms(&keeping, "growing").await,
+        (0, 2),
+        "every handle of the builder shares the size read again"
+    );
+}
+
+/// A semi-joined batch keeps a root's soft-delete marker and filters: on a
+/// root of a few pages, ids of live rows, soft-deleted rows, rows the filter
+/// leaves out and rows that don't exist build as each builds alone, as a
+/// constructor and as an array parameter, paired by key and by position.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn a_semi_joined_batch_keeps_the_roots_soft_delete_and_filters() {
+    let container = test_postgres::image()
+        .with_cmd([
+            "postgres",
+            "-c",
+            "shared_preload_libraries=pg_stat_statements",
+        ])
+        .start()
+        .await
+        .unwrap();
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
+    for statement in [
+        "CREATE EXTENSION pg_stat_statements",
+        "CREATE TABLE things (id int PRIMARY KEY, name text NOT NULL, \
+         deleted boolean NOT NULL, tier text NOT NULL)",
+        "INSERT INTO things SELECT g, 'name ' || g, g % 5 = 0, \
+         CASE WHEN g % 3 = 0 THEN 'hidden' ELSE 'shown' END \
+         FROM generate_series(1, 600) g",
+        "VACUUM ANALYZE",
+    ] {
+        run(&pool, statement).await;
+    }
+    assert!((1..=16).contains(&pages_on_record(&pool, "things").await));
+    let schema = schema_from(
+        "
+version: 1
+table: things
+primary_key: id
+soft_delete:
+  column: deleted
+filters:
+  - { column: tier, op: eq, value: shown }
+  - { raw: 'name <> id::text' }
+fields:
+  - keyword: name
+    required: true
+",
+    );
+    let spec = SourceSpec::new(BTreeMap::from([(index_name("things"), schema)]));
+    let builder = PgDocumentBuilder::connect(&url, Arc::new(spec))
+        .await
+        .unwrap();
+
+    for keys in [1, 2, 10, 15, 16, 40] {
+        // Rows 1.., then ids past the table's last row.
+        let rows = (1..=keys).map(|n| n * 13).chain(601..=603);
+        let by_key = assert_both_builds_agree(&builder, &int_ids("things", rows.clone())).await;
+        let by_position =
+            assert_both_builds_agree(&builder, &bigint_ids("things", rows.map(i64::from))).await;
+        let kept = |documents: &[Document]| -> Vec<bool> {
+            documents
+                .iter()
+                .map(|document| matches!(document, Document::Upsert { .. }))
+                .collect()
+        };
+        assert_eq!(kept(&by_key), kept(&by_position), "{keys} keys");
+        let upserts = by_key
+            .iter()
+            .filter(|document| matches!(document, Document::Upsert { .. }))
+            .count();
+        assert!(
+            keys < 10 || (1..by_key.len() - 3).contains(&upserts),
+            "{keys} keys: some rows are kept and some are not: {by_key:?}"
+        );
+    }
+    assert!(
+        calls_holding(&pool, "things", "flusso_member").await >= 12,
+        "the batches are semi-joined"
+    );
+    assert_eq!(calls_holding(&pool, "things", "= ANY(").await, 0);
 }
 
 /// A hop's keys bound as another type than the one they are cast to are read

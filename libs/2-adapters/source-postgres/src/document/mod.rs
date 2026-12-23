@@ -71,6 +71,7 @@ pub(crate) mod value;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::{Duration, Instant};
 
 use crate::source_health::{Purpose, SourceHealth};
 use crate::sql::{self, Pool, PoolOptions, Session, SqlError, Type};
@@ -367,8 +368,8 @@ struct BatchCatalog {
     root_key: query::RootKey,
     /// Each key column's catalog facts, in the ids' column order.
     keys: Vec<Arc<ColumnMeta>>,
-    /// The root's leaf partitions, `None` when it isn't partitioned.
-    partitions: Option<query::Leaves>,
+    /// The root's size, as last read.
+    size: RootSize,
     /// The parameters the document query binds besides its keys.
     fixed_params: usize,
 }
@@ -522,9 +523,12 @@ pub struct PgDocumentBuilder {
     plans: Arc<HashMap<IndexName, value::DocumentPlan>>,
     /// Cache of each `(schema, table)`'s single-column primary key.
     pk_cache: Arc<Mutex<HashMap<(String, String), ColumnName>>>,
-    /// Cache of each root table's primary key and its leaf partitions (how
-    /// many, and their pages), kept for the builder's life.
+    /// Cache of each root table's primary key, kept for the builder's life,
+    /// and its size (its pages, its leaf partitions and theirs), read again
+    /// once older than `root_size_refresh`.
     root_key_cache: Arc<Mutex<RootKeys>>,
+    /// How long a root table's size is used before it is read again.
+    root_size_refresh: Duration,
     /// Root columns found missing, each with the column-type cache's
     /// generation it was found at: a missing column is never cached as a
     /// type, and is current only while no table's types were forgotten.
@@ -570,11 +574,30 @@ type MissingColumns = HashMap<(String, String, String), u64>;
 struct RootTable {
     /// Its primary key columns, any number of them.
     primary_key: Arc<[ColumnName]>,
-    /// Its leaf partitions, `None` when it isn't partitioned: what decides
-    /// how a batch writes its keys and finds their rows
-    /// ([`query::KeyForm::for_batch`]).
-    partitions: Option<query::Leaves>,
+    /// Its size: what decides how a batch writes its keys and finds their
+    /// rows ([`query::KeyForm::for_batch`]).
+    size: RootSize,
+    /// When `size` was read, or when a build last set out to read it again.
+    sized_at: Instant,
 }
+
+/// A root table's size as the catalog has it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RootSize {
+    /// Its leaf partitions, `None` when it isn't partitioned.
+    partitions: Option<query::Leaves>,
+    /// Its own pages (`pg_class.relpages`): 0 until its first `VACUUM` or
+    /// `ANALYZE`, and for a partitioned table.
+    pages: u64,
+}
+
+/// How long a root table's size, once read from the catalog, decides the
+/// form of its batches before a build reads it again. A root that grows or
+/// shrinks past a cut between those forms (a root of a few pages, a
+/// partitioned root's small leaves) so changes form within this long,
+/// without a restart. The size only chooses between forms that find
+/// the same rows, so an old one costs speed, never a document.
+pub const ROOT_SIZE_REFRESH: Duration = Duration::from_secs(600);
 
 /// How many connections a builder holds when the caller names no number
 /// (`flusso check`, `flusso script run` and the designer): enough for their
@@ -612,6 +635,7 @@ impl PgDocumentBuilder {
             spec,
             pk_cache: Arc::new(Mutex::new(HashMap::new())),
             root_key_cache: Arc::new(Mutex::new(HashMap::new())),
+            root_size_refresh: ROOT_SIZE_REFRESH,
             missing_root_columns: Arc::new(Mutex::new(HashMap::new())),
             col_type_cache: ColumnTypes::default(),
             comparison_cache: Arc::new(Mutex::new(HashMap::new())),
@@ -715,6 +739,14 @@ impl PgDocumentBuilder {
         max_connections: u32,
     ) -> Result<Self> {
         Self::connect_pool(connection_url, spec, connections(max_connections)).await
+    }
+
+    /// This builder reading a root table's size again once it is older than
+    /// `interval`, in place of [`ROOT_SIZE_REFRESH`].
+    #[must_use]
+    pub fn with_root_size_refresh(mut self, interval: Duration) -> Self {
+        self.root_size_refresh = interval;
+        self
     }
 
     /// This builder on a pool of its own of `max_connections`, sharing every
@@ -910,7 +942,7 @@ impl PgDocumentBuilder {
                     .await?,
             );
         }
-        let partitions = self.root_table(schema).await?.partitions;
+        let size = self.root_table(schema).await?.size;
         // One column binds two placeholders per key at most in a joined
         // constructor, and eight only for fewer than sixteen keys looked up
         // per key: a chunk of `BUILD_CHUNK` fits beside any document, so
@@ -927,7 +959,7 @@ impl PgDocumentBuilder {
             values,
             root_key,
             keys,
-            partitions,
+            size,
             fixed_params,
         })
     }
@@ -1067,7 +1099,8 @@ impl PgDocumentBuilder {
             );
             return self.build_each(ids, out).await;
         }
-        let root = query::RootLayout::new(catalog.partitions, &catalog.root_key);
+        let RootSize { partitions, pages } = catalog.size;
+        let root = query::RootLayout::new(partitions, pages, &catalog.root_key);
         let chunk_len = query::chunk_len(BUILD_CHUNK, root, columns.len(), catalog.fixed_params);
         for ids in ids.chunks(chunk_len) {
             let Some((form, pairing)) = query::KeyForm::for_batch(root, ids.len(), columns.len())
@@ -1076,7 +1109,7 @@ impl PgDocumentBuilder {
                 continue;
             };
             let start = out.len();
-            let by_key = pairing == query::Pairing::Join && catalog.pairs_by_key(ids);
+            let by_key = pairing != query::Pairing::PerKey && catalog.pairs_by_key(ids);
             let chunk = Chunk {
                 index_name,
                 schema,
@@ -1150,27 +1183,59 @@ impl PgDocumentBuilder {
     }
 
     /// What the catalog says of the root table: its primary key columns, any
-    /// number of them, and its leaf partitions (cached).
+    /// number of them (cached), and its size, read again once older than
+    /// the builder's refresh interval ([`ROOT_SIZE_REFRESH`]).
+    ///
+    /// The build that finds the size due reads it; builds running meanwhile
+    /// use the old one. A read that fails keeps the old size until the next
+    /// interval.
     async fn root_table(&self, schema: &kernel::IndexSchema) -> Result<RootTable> {
         let cache_key = (schema.db_schema.to_string(), schema.table.to_string());
-        if let Some(root) = self
-            .root_key_cache
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&cache_key)
-        {
-            return Ok(root.clone());
+        let qualified = format!("{}.{}", schema.db_schema, schema.table);
+        let due = {
+            let mut cache = self
+                .root_key_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            match cache.get_mut(&cache_key) {
+                Some(root) if root.sized_at.elapsed() < self.root_size_refresh => {
+                    return Ok(root.clone());
+                }
+                Some(root) => {
+                    root.sized_at = Instant::now();
+                    Some(root.clone())
+                }
+                None => None,
+            }
+        };
+        if let Some(mut root) = due {
+            match root_size(&self.pool, &qualified).await {
+                Ok(size) => {
+                    root.size = size;
+                    if let Some(cached) = self
+                        .root_key_cache
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .get_mut(&cache_key)
+                    {
+                        cached.size = size;
+                    }
+                }
+                Err(error) => tracing::debug!(
+                    table = %qualified,
+                    %error,
+                    "reading a root table's size again failed; keeping the size read before",
+                ),
+            }
+            return Ok(root);
         }
         let root = RootTable {
             primary_key: self
                 .fetch_primary_key(&schema.db_schema, &schema.table)
                 .await?
                 .into(),
-            partitions: leaf_partitions(
-                &self.pool,
-                &format!("{}.{}", schema.db_schema, schema.table),
-            )
-            .await?,
+            size: root_size(&self.pool, &qualified).await?,
+            sized_at: Instant::now(),
         };
         self.root_key_cache
             .lock()
@@ -2169,15 +2234,16 @@ pub(crate) const PRIMARY_KEY_SQL: &str = "SELECT a.attname AS name \
 pub(crate) const IS_PARTITIONED_SQL: &str =
     "SELECT relkind = 'p' FROM pg_class WHERE oid = $1::regclass";
 
-/// A partitioned table's leaf partitions, through every level of
-/// sub-partitioning, and the pages they hold together; no row for a table
-/// that isn't partitioned. `$1` binds the qualified `schema.table` (cast to
-/// `regclass`).
-const LEAF_PARTITIONS_SQL: &str = "SELECT count(l.oid), coalesce(sum(greatest(l.relpages, 0)), 0)::int8 \
+/// A table's size: whether it is partitioned, its own pages, and for a
+/// partitioned table its leaf partitions, through every level of
+/// sub-partitioning, and the pages they hold together. `$1` binds the
+/// qualified `schema.table` (cast to `regclass`).
+const ROOT_SIZE_SQL: &str = "SELECT c.relkind = 'p', greatest(c.relpages, 0)::int8, \
+     count(l.oid), coalesce(sum(greatest(l.relpages, 0)), 0)::int8 \
      FROM pg_class c \
-     LEFT JOIN LATERAL pg_partition_tree(c.oid) t ON t.isleaf \
+     LEFT JOIN LATERAL pg_partition_tree(c.oid) t ON c.relkind = 'p' AND t.isleaf \
      LEFT JOIN pg_class l ON l.oid = t.relid \
-     WHERE c.oid = $1::regclass AND c.relkind = 'p' \
+     WHERE c.oid = $1::regclass \
      GROUP BY c.oid";
 
 /// Fetch the raw primary-key column-name strings for the table `qualified`
@@ -2214,26 +2280,23 @@ pub(crate) async fn is_partitioned(pool: &Pool, qualified: &str) -> Result<bool>
     sql::get(&row, 0).map_err(query_err)
 }
 
-/// The leaf partitions of the table `qualified` names, `None` when it isn't
-/// partitioned.
-async fn leaf_partitions(pool: &Pool, qualified: &str) -> Result<Option<query::Leaves>> {
-    let rows = pool
-        .query(
-            Purpose::CATALOG,
-            LEAF_PARTITIONS_SQL,
-            &[(&qualified, Type::TEXT)],
-        )
+/// The size of the table `qualified` names.
+async fn root_size(pool: &Pool, qualified: &str) -> Result<RootSize> {
+    let row = pool
+        .query_one(Purpose::CATALOG, ROOT_SIZE_SQL, &[(&qualified, Type::TEXT)])
         .await
         .map_err(query_err)?;
-    let Some(row) = rows.first() else {
-        return Ok(None);
-    };
-    let count: i64 = sql::get(row, 0).map_err(query_err)?;
-    let pages: i64 = sql::get(row, 1).map_err(query_err)?;
-    Ok(Some(query::Leaves {
-        count: usize::try_from(count).unwrap_or(0),
+    let partitioned: bool = sql::get(&row, 0).map_err(query_err)?;
+    let pages: i64 = sql::get(&row, 1).map_err(query_err)?;
+    let leaves: i64 = sql::get(&row, 2).map_err(query_err)?;
+    let leaf_pages: i64 = sql::get(&row, 3).map_err(query_err)?;
+    Ok(RootSize {
+        partitions: partitioned.then(|| query::Leaves {
+            count: usize::try_from(leaves).unwrap_or(0),
+            pages: u64::try_from(leaf_pages).unwrap_or(0),
+        }),
         pages: u64::try_from(pages).unwrap_or(0),
-    }))
+    })
 }
 
 /// The type of an array column's elements, as a transform probe casts to:
