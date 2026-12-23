@@ -97,6 +97,16 @@ impl FlussoType {
         }
     }
 
+    /// Whether a field declared with this type takes `subfields: false`:
+    /// `text`, `keyword` and `uuid` only. An `identifier`, an `enum` and a
+    /// `custom` string type get the sink's subfields too, and can't opt out.
+    pub fn takes_subfields(&self) -> bool {
+        matches!(
+            self,
+            FlussoType::Text | FlussoType::Keyword | FlussoType::Uuid
+        )
+    }
+
     /// The OpenSearch [`MappingType`] this declared type maps to.
     pub fn opensearch(&self) -> MappingType {
         match self {
