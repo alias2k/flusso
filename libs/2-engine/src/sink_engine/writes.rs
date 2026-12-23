@@ -461,7 +461,7 @@ type Written = Arc<[Envelope]>;
 
 /// The most documents of an item the run frees itself once acknowledged.
 /// Freeing a few documents costs less than handing them to a task.
-const FREED_HERE: usize = 16;
+const FREED_HERE: usize = usize::MAX;
 
 /// Envelopes being freed on a task of their own, counted until they are.
 struct Freeing {
