@@ -207,8 +207,8 @@ Indexing cost  products  (sink primary)
     tags .... 3 fields per nested row  keyword 1 (1 with subfields)
     reviews . 7 fields per nested row  text 1 (1 with subfields), number 2, date 1, boolean 1
   map title: each key adds 3 fields (text)
-  `subfields: false` drops 16 subfields from 8 string fields
-  `indexed: false` on a join stores it unindexed: 2 nested fields and 1 object are indexed
+  `subfields: false` drops 14 subfields from 7 string fields
+  `indexed: false` on a join stores it unindexed: 2 joins are indexed
   https://alias2k.github.io/flusso/author/keep-content-unindexed.html
 
 $ flusso show mapping
@@ -218,22 +218,29 @@ Indexing cost, largest first  (sink primary)
   users .... 51 fields  12 strings + 25 subfields  3 nested fields
   products . 39 fields  8 strings + 17 subfields   2 nested fields, 1 map
   orders ... 15 fields  1 string + 3 subfields     1 nested field
+  `flusso show mapping <index>` breaks one index down; `subfields: false` and `indexed: false` shrink a mapping
+  https://alias2k.github.io/flusso/author/keep-content-unindexed.html
 ```
+
+`products` has 8 string fields with subfields and 7 that can drop them: the eighth is an `enum`, which doesn't take `subfields: false`.
 
 | Line | Counts |
 | --- | --- |
 | `document` | The fields of the root document. An `object` adds its fields here: it's no document of its own. |
 | a `nested` path | The fields of one row of that `has_many` or `many_to_many` join. Every row is indexed as a document of its own, so a parent with 40 rows pays them 40 times. A join inside it is its own line. |
 | `keyword` | `keyword`, `uuid` and `enum` fields. `with subfields` is how many carry one or more. |
-| `other` | `binary`, and any [`custom`](field-types.md#custom) type the other kinds don't cover. |
+| `other` | `binary`, and any [`custom`](field-types.md#custom) type the other kinds don't cover. A `binary` field is counted because the mapping holds it, and it counts toward `index.mapping.total_fields.limit`; OpenSearch stores it and indexes nothing for it. |
+| `mapped with index: false` | Leaf fields whose own `options` set `index: false`. In no count above; their subfields still count. |
 | `map` | A [`map`](field-types.md) has no fields until documents arrive: each distinct key adds as many as the line says. Not in the totals. |
 | `stored only` | Fields with [`indexed: false`](joins.md#indexed). They and everything under them cost no indexed field. |
-| `` `subfields: false` drops `` | The subfields that would go if every string field that can took [`subfields: false`](field-types.md#subfields). An ordered `enum`'s `.sort` stays. |
+| `` `subfields: false` drops `` | The subfields that would go if every field that takes [`subfields: false`](field-types.md#subfields) set it: `text`, `keyword` and `uuid` columns and scripts. An `identifier`, an `enum`, a `custom` string type, a string `constant` and a keyword aggregate carry subfields too and can't drop them this way, so they aren't in it. |
+| `` `indexed: false` on a join `` | The joins that are indexed, each of which takes [`indexed: false`](joins.md#indexed). An `object:` group isn't a join and isn't counted. Left out when there is none. |
 
 - **Counts only.** It states what the mapping holds, not how long a document takes: that depends on the values and the cluster.
 - **Per sink.** OpenSearch sinks that render the mappings alike share a section; one with `auto_subfields = false` gets its own. A `stdout` sink maps nothing, so it has no section.
-- **Not mapped, not counted.** An `emit: false` field isn't in the mapping.
-- **In JSON**, each index's `cost` is keyed by sink name: `indexed_fields`, then `levels` (the document first, `path` empty, then each nested path) with the same counts per level (`text`, `keyword`, `numbers`, `dates`, `booleans`, `geo`, `other`, `subfields`, `subfields_optional`, `subfields_droppable`, `objects`, `unmapped_objects`, `stored_only`, `maps`). The list keeps the config's order.
+- **Not mapped, not counted.** An `emit: false` field isn't in the mapping. Of two fields [sharing a name](identifiers.md#one-name-per-level) at one level the mapping holds the last one's, so that one is counted.
+- **Nothing to cost, no section.** With no enabled index, or no OpenSearch sink, `show mapping` prints no cost.
+- **In JSON**, each index's `cost` is keyed by sink name: `indexed_fields`, then `levels` (the document first, `path` empty, then each nested path) with the same counts per level (`text`, `keyword`, `numbers`, `dates`, `booleans`, `geo`, `other`, `not_indexed`, `subfields`, `subfields_optional`, `subfields_droppable`, `objects`, `joins`, `unmapped_objects`, `stored_only`, `maps`). The list keeps the config's order.
 
 [Keep content without indexing it](../author/keep-content-unindexed.md) is the how-to for shrinking a mapping.
 

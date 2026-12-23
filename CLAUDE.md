@@ -812,10 +812,17 @@ secrets redacted, or the typed mapping; no DB; reads `--config` or the `--lock`;
 mapping costs to index per OpenSearch sink, issue #669: `sink_opensearch::mapping_cost`
 (`mapping/cost.rs`) counts the indexed fields, subfields included, per `nested` level and by kind off
 the properties `mapping.rs` renders, never from a second copy of the subfield rules, and what
-`subfields: false` would drop by rendering the field again without them; one index named prints the
+`subfields: false` would drop by rendering the field again without them, only for a field that takes
+the key (`kernel::Field::takes_subfields` / `FlussoType::takes_subfields`, the one rule the YAML
+conversion refuses by too: `text`/`keyword`/`uuid` columns and scripts, never an enum, identifier,
+custom type, constant or aggregate); the schema's fields are walked beside the resolved ones, paired
+by position among the emitted ones, which also tells a join (takes `indexed: false`) from a group;
+of fields sharing a name only the last, the one rendered, counts; one index named prints the
 breakdown (`print::cost`), every index an overview, largest first (`print::cost_overview`), JSON a
 `cost` per sink on each entry; counts only, no timings or advice; guards `mapping::cost::tests`'
-`the_count_is_the_fields_of_the_rendered_mapping` and `each_map_is_counted_as_its_rendered_template`,
+`the_count_is_the_fields_of_the_rendered_mapping` and `each_map_is_counted_as_its_rendered_template`
+(a YAML schema of every kind, namesakes included, against `build_index_body`),
+`a_field_that_cannot_take_subfields_false_has_nothing_to_drop`,
 `show::tests`' `show_mapping_*cost*`), `run`
 (cargo-style: when a `flusso.toml` is present — the default path, or `--config` — it
 recompiles and **rewrites the `flusso.lock`** (skipped when byte-identical) then runs that,
