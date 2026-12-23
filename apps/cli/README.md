@@ -84,6 +84,12 @@ separate from the config's override variables (`SOURCE_POSTGRES_CONNECTION_URL`,
 
 Logging honors `RUST_LOG` (default `info`); `FLUSSO_LOG_FORMAT=json` for structured logs.
 
+## Cargo features
+
+| Feature | Default | Effect |
+| --- | --- | --- |
+| `mimalloc` | on | The binary allocates with [mimalloc](https://github.com/microsoft/mimalloc) in place of the system allocator. It compiles C; `--no-default-features` builds without it. |
+
 ## Where it sits
 
 `flusso-cli` is the composition root of the workspace: it's the one crate that names the

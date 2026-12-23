@@ -110,6 +110,8 @@ thiserror = { version = "2.0.*" }
 sha2 = { version = "0.11" }
 etcetera = { version = "0.11" }
 libc = { version = "0.2" }
+# The `flusso` binary's allocator (apps/cli's `mimalloc` feature).
+mimalloc = { version = "0.1", default-features = false }
 rustix = { version = "1" }
 anyhow = { version = "1.0.*", features = ["backtrace"] }
 toml = { version = "1.2.*", features = ["preserve_order"] }

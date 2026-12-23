@@ -789,6 +789,14 @@ it via the same `host.docker.internal:9464` it uses for a host-run flusso — on
 modes. Same project as the base, so it shares its volumes; don't run a host `cargo run` flusso
 and the container at once (same replication slot).
 
+**The release profile is built for speed** (issue #660): `[profile.release]` is `opt-level = 3`, thin LTO, one
+codegen unit, `panic = "abort"`, stripped; `[profile.dist]` (the release binaries), the Docker images, the
+scenario benches' `flusso` child and, through cargo's `bench` profile, every Criterion bench inherit it. The
+`flusso` binary allocates with mimalloc (`flusso-cli`'s default-on `mimalloc` feature, a `#[global_allocator]`
+in `apps/cli/src/main.rs`; the 0.1 crate line, which compiles C with `cc`, as `aws-lc-sys` and `ring` already
+do on every release target); `flusso-design` and `flusso-dashboard` keep the system allocator. Peak RSS is the
+allocator's to move: `bench.yml`'s budget check caps it at 224 MiB (`--max-peak-rss-mib`).
+
 `default-members = ["apps/cli"]`, so bare `cargo run` is the `flusso` binary. CLI
 subcommands: `build` (compile config+schemas → portable `flusso.lock`, no DB, no secrets
 baked in), `check` (validate only; `--offline` skips the DB; a passing section is one line, a
