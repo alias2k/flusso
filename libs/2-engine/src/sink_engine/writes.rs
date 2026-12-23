@@ -19,7 +19,9 @@
 //! one index's), so a document is never written twice at once and a
 //! later build always lands after an earlier one. Documents are compared by a
 //! 64-bit hash of `(index, id)`, kept sorted per item so two items are
-//! compared in one merge walk: a collision only holds an item back. The
+//! compared in one merge walk: a collision only holds an item back. An item
+//! keeps the answer for each earlier item it was compared with, so a grant
+//! pass walks only pairs it has not seen, however many documents wait. The
 //! hashes are computed only when a comparison is needed: with nothing in
 //! flight and one kind waiting, the front item is granted as it is, so a
 //! sink writing one item at a time hashes nothing.
@@ -164,9 +166,9 @@
 
 use std::cmp::Ordering as Order;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::hash::{Hash, Hasher};
-use std::sync::atomic::Ordering;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::hash::{BuildHasherDefault, Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -314,13 +316,31 @@ enum Queue {
 struct Documents {
     envelopes: Arc<[Envelope]>,
     hashes: OnceLock<Vec<u64>>,
+    /// Which set of documents this is: a new one whenever an item's
+    /// documents change, so an answer kept under it never goes stale.
+    identity: u64,
+    /// Whether it shares no document with other sets it was compared with,
+    /// by their identity: two sets are walked once, however many grant
+    /// passes ask.
+    compared: Compared,
 }
+
+/// Answers of [`Documents::shares_none_with`], by the other set's identity.
+type Compared = HashMap<u64, bool, BuildHasherDefault<Spread>>;
+
+/// Two sets no larger than this together are walked on every ask: the walk
+/// is cheaper than keeping its answer.
+const WALKED_EVERY_TIME: usize = 16;
+
+static NEXT_DOCUMENTS: AtomicU64 = AtomicU64::new(0);
 
 impl Documents {
     fn new(envelopes: &Arc<[Envelope]>) -> Self {
         Self {
             envelopes: Arc::clone(envelopes),
             hashes: OnceLock::new(),
+            identity: NEXT_DOCUMENTS.fetch_add(1, Ordering::Relaxed),
+            compared: Compared::default(),
         }
     }
 
@@ -334,8 +354,37 @@ impl Documents {
         })
     }
 
-    fn share_none_with(&self, other: &Documents) -> bool {
-        disjoint(self.hashes(), other.hashes())
+    /// Whether no document is in both sets, remembered in `compared` (this
+    /// set's answers, lent by the caller) under `other`'s identity.
+    fn shares_none_with(&self, compared: &mut Compared, other: &Documents) -> bool {
+        let (ours, theirs) = (self.hashes(), other.hashes());
+        if ours.len() + theirs.len() <= WALKED_EVERY_TIME {
+            return disjoint(ours, theirs);
+        }
+        *compared
+            .entry(other.identity)
+            .or_insert_with(|| disjoint(ours, theirs))
+    }
+}
+
+/// A hasher for keys that are counters: one multiplication spreads them over
+/// the table.
+#[derive(Default)]
+struct Spread(u64);
+
+impl Hasher for Spread {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.write_u64(self.0 ^ u64::from(*byte));
+        }
+    }
+
+    fn write_u64(&mut self, key: u64) {
+        self.0 = key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     }
 }
 
@@ -2041,14 +2090,25 @@ impl<'a> Run<'a> {
                     || (reads_pending && self.unread(lane))
             })
             .collect();
-        let mut earlier: Vec<HashSet<u64>> = vec![HashSet::new(); lanes];
-        let ordered = self.ordered();
-        for (at, queued) in self.window.iter().enumerate() {
+        // Each lane's batches before the one looked at, and its parts being
+        // written: what an item must share no document with.
+        let mut earlier: Vec<Vec<usize>> = vec![Vec::new(); lanes];
+        let mut written: Vec<Vec<&Documents>> = vec![Vec::new(); lanes];
+        for part in self.flying.iter().flat_map(|(_, flight)| &flight.parts) {
+            if let Some(parts) = written.get_mut(part.lane) {
+                parts.push(&part.documents);
+            }
+        }
+        let ordered = self.engine.sink.ordered();
+        for at in 0..self.window.len() {
+            let Some(queued) = self.window.get(at) else {
+                break;
+            };
             let lane = queued.lane;
             if blocked.get(lane).copied().unwrap_or(true) {
                 continue;
             }
-            let Queue::Batch { batch, documents } = &queued.item else {
+            let Queue::Batch { batch, .. } = &queued.item else {
                 // A `SnapshotComplete` waits for what is before it on its
                 // lane, and nothing after it on the lane starts.
                 if let Some(flag) = blocked.get_mut(lane) {
@@ -2056,21 +2116,54 @@ impl<'a> Run<'a> {
                 }
                 continue;
             };
+            let live_item = batch.position.is_some();
             let lane_order = ordered || self.in_lane_order(lane);
             let admissible = if lane_order {
                 // Only the lane's front, alone.
                 !self.lane_in_flight(lane)
             } else {
-                let seen = earlier.get(lane);
-                self.parts_in_flight(lane)
-                    .all(|part| documents.share_none_with(&part.documents))
-                    && documents
-                        .hashes()
-                        .iter()
-                        .all(|hash| seen.is_none_or(|seen| !seen.contains(hash)))
+                let mut compared = match self.window.get_mut(at) {
+                    Some(Queued {
+                        item: Queue::Batch { documents, .. },
+                        ..
+                    }) => std::mem::take(&mut documents.compared),
+                    _ => Compared::default(),
+                };
+                let admissible = match self.window.get(at) {
+                    Some(Queued {
+                        item: Queue::Batch { documents, .. },
+                        ..
+                    }) => {
+                        written.get(lane).is_none_or(|parts| {
+                            parts
+                                .iter()
+                                .all(|part| documents.shares_none_with(&mut compared, part))
+                        }) && earlier.get(lane).is_none_or(|before| {
+                            before.iter().all(|before| match self.window.get(*before) {
+                                Some(Queued {
+                                    item:
+                                        Queue::Batch {
+                                            documents: other, ..
+                                        },
+                                    ..
+                                }) => documents.shares_none_with(&mut compared, other),
+                                _ => true,
+                            })
+                        })
+                    }
+                    _ => false,
+                };
+                if let Some(Queued {
+                    item: Queue::Batch { documents, .. },
+                    ..
+                }) = self.window.get_mut(at)
+                {
+                    documents.compared = compared;
+                }
+                admissible
             };
             if admissible {
-                let list = if batch.position.is_some() {
+                let list = if live_item {
                     live.get_mut(lane)
                 } else {
                     backfill.get_mut(lane)
@@ -2085,10 +2178,11 @@ impl<'a> Run<'a> {
                 }
                 continue;
             }
-            if let Some(seen) = earlier.get_mut(lane) {
-                seen.extend(documents.hashes().iter().copied());
+            if let Some(before) = earlier.get_mut(lane) {
+                before.push(at);
             }
         }
+        drop(written);
         let any_live = live.iter().any(|list| !list.is_empty());
         let any_backfill = backfill.iter().any(|list| !list.is_empty());
         let of_backfill = match (any_live, any_backfill) {
@@ -5465,6 +5559,47 @@ mod tests {
             keys_of(&stripped),
             Some(vec![id("orders", 1).key, id("orders", 3).key])
         );
+    }
+
+    fn documents(index: &str, keys: std::ops::Range<i64>) -> Documents {
+        let envelopes: Arc<[Envelope]> = keys.map(|key| envelope(index, key)).collect();
+        Documents::new(&envelopes)
+    }
+
+    #[test]
+    fn two_sets_are_walked_once_and_answer_as_the_walk_does() {
+        let item = documents("users", 0..40);
+        let apart = documents("users", 40..80);
+        let sharing = documents("users", 39..60);
+        let mut compared = Compared::default();
+        for _ in 0..3 {
+            assert!(item.shares_none_with(&mut compared, &apart));
+            assert!(!item.shares_none_with(&mut compared, &sharing));
+        }
+        assert_eq!(compared.len(), 2);
+        assert_eq!(compared.get(&apart.identity), Some(&true));
+        assert_eq!(compared.get(&sharing.identity), Some(&false));
+    }
+
+    #[test]
+    fn an_items_changed_documents_are_compared_afresh() {
+        let item = documents("users", 0..40);
+        let sharing = documents("users", 39..60);
+        let mut compared = Compared::default();
+        assert!(!item.shares_none_with(&mut compared, &sharing));
+        // The same item written without the shared document: another set.
+        let stripped = documents("users", 40..60);
+        assert_ne!(stripped.identity, sharing.identity);
+        assert!(item.shares_none_with(&mut compared, &stripped));
+    }
+
+    #[test]
+    fn small_sets_keep_no_answer() {
+        let item = documents("users", 0..2);
+        let other = documents("users", 1..3);
+        let mut compared = Compared::default();
+        assert!(!item.shares_none_with(&mut compared, &other));
+        assert!(compared.is_empty());
     }
 
     #[test]
