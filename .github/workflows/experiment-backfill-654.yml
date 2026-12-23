@@ -125,6 +125,11 @@ jobs:
           if-no-files-found: ignore
           overwrite: true
 
+      # Last, so the summary and the artifact are there to say why.
+      - name: Fail when a binary measured no backfill
+        if: ${{ !cancelled() }}
+        run: python3 .github/scripts/experiment-backfill-654.py check "$OUT/data"
+
   perf:
     name: backfill CPU profile (reference, best effort)
     if: github.head_ref == 'exp/backfill-profile-654'
@@ -202,18 +207,9 @@ jobs:
             if [ -s "$OUT/perf.data" ]; then
               echo "One backfill of \`reference\` (248,000 documents) under \`perf record -F 499 -g -e cpu-clock\`, a release build with line tables and frame pointers. Its timings are not comparable with the profile jobs'. Kernel $(uname -r), $(nproc) cores."
               echo
-              echo "### Top functions by self time"
-              echo
-              echo '```'
-              "$PERF" report -i "$OUT/perf.data" --no-children --sort symbol -g none --stdio --percent-limit 0.3 2>/dev/null | grep -v '^$' | head -n 70 | cut -c1-200 || true
-              echo '```'
-              echo
-              echo "### Top functions by inclusive time"
-              echo
-              echo '```'
-              "$PERF" report -i "$OUT/perf.data" --children --sort symbol -g none --stdio --percent-limit 1 2>/dev/null | grep -v '^$' | head -n 80 | cut -c1-200 || true
-              echo '```'
-              echo
+              "$PERF" report -i "$OUT/perf.data" --no-children --sort symbol -g none --stdio -t ';' --percent-limit 0.2 >"$OUT/self.txt" 2>/dev/null || true
+              "$PERF" report -i "$OUT/perf.data" --children --sort symbol -g none --stdio -t ';' --percent-limit 0.5 >"$OUT/children.txt" 2>/dev/null || true
+              python3 .github/scripts/experiment-backfill-654.py perf "$OUT"
               echo "### By thread and by shared object (self time)"
               echo
               echo '```'
@@ -232,6 +228,8 @@ jobs:
           name: backfill-654-perf
           path: |
             ${{ runner.temp }}/backfill-654-perf/perf.md
+            ${{ runner.temp }}/backfill-654-perf/self.txt
+            ${{ runner.temp }}/backfill-654-perf/children.txt
             ${{ runner.temp }}/backfill-654-perf/bench.log
             ${{ runner.temp }}/backfill-654-perf/run/**
           if-no-files-found: ignore

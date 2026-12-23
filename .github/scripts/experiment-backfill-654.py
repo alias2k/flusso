@@ -4,6 +4,8 @@
     experiment-backfill-654.py run   --scenario reference --factor 8 --out DIR \
         --bench BIN --instrumented FLUSSO --baseline FLUSSO
     experiment-backfill-654.py table DIR
+    experiment-backfill-654.py check DIR
+    experiment-backfill-654.py perf  DIR
 
 `run` measures one scenario on one runner at flusso's default settings:
 `--rounds` rounds, each a backfill by the instrumented binary and one by the
@@ -17,7 +19,13 @@ index with its parent and the remainder, the servers' own counters and every
 process's CPU time, each round and the median.
 
 A run that fails is recorded (the harness's output in `bench.log`) and the
-rest go on. No new run starts past `--deadline` (epoch seconds).
+rest go on. No new run starts past `--deadline` (epoch seconds). `check`
+exits 1 when a binary has no run that measured a backfill, so a job with an
+empty profile fails after its summary and artifact are written.
+
+`perf` reads `perf report`'s `;`-separated output (`DIR/self.txt`,
+`DIR/children.txt`) and prints the top functions by self and by inclusive
+time under short names.
 """
 
 from __future__ import annotations
@@ -670,6 +678,148 @@ def render(out: pathlib.Path) -> str:
     return "\n".join(lines)
 
 
+# ── checking ─────────────────────────────────────────────────────────────────
+
+
+def check(out: pathlib.Path) -> int:
+    rounds, runs = gather(out)
+    failed = False
+    for name in BINARIES:
+        measured = [r for r in rounds if point(runs[name].get(r), "backfill_docs_per_s")]
+        print(f"{name}: {len(measured)} of {len(runs[name])} runs measured a backfill")
+        if not measured:
+            failed = True
+            print(f"::error::no run of the {name} binary measured a backfill; see bench.log in the artifact")
+            for round_ in rounds:
+                log_file = out / f"r{round_}" / name / "bench.log"
+                if log_file.exists():
+                    tail = log_file.read_text(errors="replace").strip().splitlines()[-5:]
+                    print(f"r{round_} {name}:\n  " + "\n  ".join(tail))
+    return 1 if failed else 0
+
+
+# ── perf ─────────────────────────────────────────────────────────────────────
+
+# Frames every sample sits under: the thread's start and the runtime's task
+# plumbing. Left out of the inclusive table, where they would fill it.
+SCAFFOLDING = (
+    "tokio::runtime", "tokio::task", "tokio::loom", "std::thread", "std::sys", "std::panic", "std::rt",
+    "core::ops::function", "alloc::boxed::Box<dyn", "__libc_start", "start_thread", "clone3", "clone",
+    "_start", "main", "std::panicking", "core::panic", "__rust", "[unknown]",
+)
+
+
+def strip_groups(text: str) -> str:
+    """`text` without its `<...>` groups."""
+    out, depth = [], 0
+    for char in text:
+        if char == "<":
+            depth += 1
+        elif char == ">" and depth:
+            depth -= 1
+        elif not depth:
+            out.append(char)
+    return "".join(out)
+
+
+def last_segments(path: str, keep: int = 2) -> str:
+    words = []
+    for word in path.split(" "):
+        lead = word[: len(word) - len(word.lstrip("&*("))]
+        parts = [part for part in word[len(lead):].split("::") if part]
+        words.append(lead + "::".join(parts[-keep:]))
+    return " ".join(words)
+
+
+def short(symbol: str) -> str:
+    """`<a::b::C<T> as d::E>::f::<U>` as `b::C::f [E]`."""
+    name = symbol.replace("->", "\u2192")
+    inlined = name.endswith(" (inlined)")
+    name = name.removesuffix(" (inlined)")
+    trait = ""
+    if name.startswith("<"):
+        depth = 0
+        for index, char in enumerate(name):
+            depth += char == "<"
+            depth -= char == ">"
+            if depth == 0:
+                inner, rest = name[1:index], name[index + 1:]
+                level, cut = 0, None
+                for at, char in enumerate(inner):
+                    level += char == "<"
+                    level -= char == ">"
+                    if level == 0 and inner.startswith(" as ", at):
+                        cut = at
+                if cut is not None:
+                    trait = last_segments(strip_groups(inner[cut + 4:]), 1)
+                    inner = inner[:cut]
+                kept = last_segments(strip_groups(inner))
+                name = (kept or "_") + strip_groups(rest)
+                break
+    else:
+        name = last_segments(strip_groups(name), 3)
+    if name.startswith("<"):
+        # Cut short by perf, so its groups never close.
+        name = last_segments(name.split(" as ")[0].lstrip("<&").removeprefix("mut ").split("<")[0]) + "\u2026"
+    name = name.replace("::::", "::").strip().removesuffix("::")
+    if trait:
+        name += f" [{trait}]"
+    return name + (" (inlined)" if inlined else "")
+
+
+def perf_rows(path: pathlib.Path, columns: int) -> list[tuple[list[float], str]]:
+    rows = []
+    if not path.exists():
+        return rows
+    for line in path.read_text(errors="replace").splitlines():
+        if line.startswith("#") or not line.strip():
+            continue
+        fields = line.split(";", columns)
+        if len(fields) <= columns:
+            continue
+        try:
+            shares = [float(field.strip().rstrip("%")) for field in fields[:columns]]
+        except ValueError:
+            continue
+        symbol = fields[columns].strip()
+        for mark in ("[.] ", "[k] ", "[g] ", "[u] ", "[H] "):
+            if symbol.startswith(mark):
+                symbol = ("kernel: " if mark == "[k] " else "") + symbol[len(mark):]
+                break
+        rows.append((shares, symbol))
+    return rows
+
+
+def is_scaffolding(symbol: str) -> bool:
+    bare = symbol.removesuffix(" (inlined)").lstrip("<&").removeprefix("mut ")
+    # An inlined frame perf names without its path says nothing on its own.
+    return "::" not in bare.split("<")[0] or any(bare.startswith(lead) for lead in SCAFFOLDING)
+
+
+def perf(out: pathlib.Path) -> str:
+    own = perf_rows(out / "self.txt", 1)
+    inclusive = perf_rows(out / "children.txt", 2)
+    lines: list[str] = []
+    if not own and not inclusive:
+        return "`perf report` printed no rows that could be read; the raw output is in the artifact.\n"
+    lines += ["### Top functions by self time", ""]
+    lines += table(["function", "self %"], [[f"`{short(symbol)}`", num(s[0])] for s, symbol in own[:45]])
+    lines += [""]
+    kept = [(s, symbol) for s, symbol in inclusive if not is_scaffolding(symbol)]
+    lines += [
+        "### Top functions by inclusive time", "",
+        f"Time in the function and everything it calls. {len(inclusive) - len(kept)} of {len(inclusive)} rows are left out: "
+        "the thread's start and the runtime's task plumbing, which every sample sits under, and frames named without a path. "
+        "A future's `poll` counts everything polled inside it, so nested rows overlap.", "",
+    ]
+    lines += table(
+        ["function", "inclusive %", "self %"],
+        [[f"`{short(symbol)}`", num(s[0]), num(s[1])] for s, symbol in kept[:60]],
+    )
+    lines += ["", "Short names: generic arguments dropped, paths cut to their last segments, a trait in brackets. `self.txt` and `children.txt` in the artifact hold the full names.", ""]
+    return "\n".join(lines)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -684,9 +834,16 @@ def main() -> int:
     running.add_argument("--deadline", type=float, default=0, help="epoch seconds; no run starts past it")
     tabling = commands.add_parser("table")
     tabling.add_argument("out")
+    commands.add_parser("check").add_argument("out")
+    commands.add_parser("perf").add_argument("out")
     args = parser.parse_args()
     if args.command == "table":
         print(render(pathlib.Path(args.out)))
+        return 0
+    if args.command == "check":
+        return check(pathlib.Path(args.out))
+    if args.command == "perf":
+        print(perf(pathlib.Path(args.out)))
         return 0
     pathlib.Path(args.out).mkdir(parents=True, exist_ok=True)
     (pathlib.Path(args.out) / "scenario.txt").write_text(args.scenario + "\n")

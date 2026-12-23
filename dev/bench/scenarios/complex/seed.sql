@@ -24,7 +24,7 @@ SELECT u * 1000 + n,
 FROM generate_series(1, {users}) u, generate_series(0, {orders_per_user} - 1) n;
 
 INSERT INTO order_items (id, order_id, sku, qty, price)
-SELECT (u * 1000 + n) * 100 + k,
+SELECT (u * 1000 + n)::bigint * 100 + k,
        u * 1000 + n,
        'sku-' || k,
        k + 1,

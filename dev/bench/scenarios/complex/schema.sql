@@ -26,8 +26,10 @@ CREATE TABLE orders (
     placed_at timestamptz    NOT NULL
 );
 
+-- `bigint`: an item id is order * 100 + k, past `int` from 21,475 users on
+-- (the #654 experiment seeds 110,000).
 CREATE TABLE order_items (
-    id       int PRIMARY KEY,
+    id       bigint PRIMARY KEY,
     order_id int            NOT NULL,
     sku      text           NOT NULL,
     qty      int            NOT NULL,
