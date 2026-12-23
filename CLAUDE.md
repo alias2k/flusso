@@ -1770,6 +1770,23 @@ is the one concrete piece.
   each page, warned once per index (guards: `keyset`'s
   `a_key_whose_operators_are_off_the_search_path_is_paged_once` and
   `…_is_walked_through_its_index`, by `pg_stat_user_tables`).
+  **A page holds only the keys whose rows are documents (issue #667).** An index with root filters or
+  a `soft_delete` reads one more select-list column, `kept`: the document query's own soft-delete
+  predicate and root filters (the `Builder`'s, raw ones included, the table aliased `root` as there),
+  `IS TRUE`; its parameters come first, then the cursor and the bound; an index with neither reads
+  the statement above, byte for byte. A key not kept is dropped by the source, so nothing is built
+  and no delete written for it. **Never in the `WHERE`**: Postgres plans a filter it thinks selective
+  as a scan of the whole table and a sort, per page (seen on 16). `key_page` reads windows until it
+  has `limit` kept keys or the walk ends (`keys.rs`'s `Window`); a window that kept nothing doubles
+  the next, up to `WIDEST_WINDOW` (64 pages), kept keys past `limit` are read again by the next page;
+  the loop runs inside one `keys` call, so under one key-read permit (K1). It is sound only because a
+  backfill's target holds nothing the stream won't correct: `Sink::start_empty` below (#120's
+  bullet), and that bullet's one open case. Live changes still write a delete per change to a row an
+  index leaves out (`resolve_change` names every index rooted at the table; `wal`'s
+  `a_change_to_a_row_a_root_filter_leaves_out_is_a_delete_in_that_index` pins it and the backfill's
+  half). Guards: `keyset`'s `a_walk_reads_only_the_keys_whose_rows_are_documents` (nine filter
+  shapes, plain and partitioned, pages of 1 to 1,024, against a `build` of every row),
+  `query::tests`' `a_key_page_reports_the_rows_the_document_query_keeps`.
   **An interrupted backfill resumes (ADR 0012 stage 8b, `docs/adr/0012-stage-notes/stage-8b-resume.md`).**
   Each snapshot item carries `Batch.walked` (a `stream::WalkMark`, the source's opaque text of the
   batch's greatest key of that index: `DocumentBuilder::walk_mark`, set in `commit.rs`'s
@@ -2038,8 +2055,23 @@ is the one concrete piece.
   rebuilds are staged *before* `prepare` creates the slot (a crash in between comes back `Fresh`
   and re-stages) and `prepare` runs *before* any snapshot (a write no key page sees is in the
   stream). The daemon enforces it by finishing every sink's first `stage` before
-  spawning the ingest engine. Only *seeded* indexes are staged (#121). Under `--skip-backfill`
-  staging warns only. Both trait methods are required. The sink-side half: the OpenSearch
+  spawning the ingest engine. Only *seeded* indexes are rebuilt (#121). **An unseeded
+  index starts empty under `Fresh` (issue #667):** before the rebuilds, `empty_unseeded` runs
+  `Step::Empty` (`Sink::start_empty`, `Records::start_empty_as` stamped; default: nothing to do) for
+  each unseeded index whose target this staging didn't create (`Staged::Unseeded.created`), then
+  ensures it again; a backfill writes only rows that are documents, so a document the target kept of
+  a row deleted, filtered out or soft-deleted while the slot was gone would stay (on `main` the
+  hard-deleted ones did). OpenSearch (`stage_empty`): an unseeded marker whose generation may hold a
+  document (refresh, `_count`; missing: no; uncountable: yes) is rewritten to the next generation
+  (`rewrite_marker`, gaps kept), reads stay where they were, the seed sweeps the old one; the lane
+  is announced rebuilding and marked as writing unseen. Not on a `backfill = false` sink, and not
+  under `--skip-backfill`, where staging warns only: **the open case** is that start followed by one
+  without the flag, which is `Resumed` and backfills the unseeded generation in place, keeping
+  documents of rows that left during the lost stretch until a reindex (the manual's dropped-slot page
+  says so). Guards: `tests::staging`'s `a_fresh_source_starts_an_unseeded_index_from_an_empty_target`,
+  the sink's `reindex` e2e `an_unseeded_generation_holding_documents_is_left_for_an_empty_one`,
+  `pipeline`'s `restart_backfills_an_unseeded_index_from_empty_when_the_slot_was_dropped` (fails with
+  `empty_unseeded` off). Both trait methods are required. The sink-side half: the OpenSearch
   `ensure_index` retracts a seeded marker whose generation index is missing; while running,
   seeded writes go through the hash alias with `require_alias`, so a deleted generation is a
   write-wide `Err` and the restart re-stages it (#123). Its `reindex` no-ops while unseeded and

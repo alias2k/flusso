@@ -216,7 +216,7 @@ When a backfill completes, the sink seeds the index in this order:
 3. Move both aliases onto the generation and drop every other generation of the hash alias, in one atomic `_aliases` call. On a rebuild, readers see the old generation or the new, refreshed one, never neither. On a first seed the aliases are already there, and nothing moves. If OpenSearch refuses that call because an old generation is blocked, nothing moves and the lane parks: [An old generation that can't be retired](#an-old-generation-that-cant-be-retired). If it refuses it for another reason, the hash alias is moved alone and the convenience alias stays best-effort.
 4. Write the marker in `flusso_meta`, last. If anything before it fails, the index stays unseeded, and the next start runs the backfill again. The backfill is idempotent.
 
-Seeded state is recorded in `flusso_meta`, so a restart skips a completed backfill. A missing replication slot overrides every marker; see [Recover from a dropped slot](../operate/dropped-slot.md).
+Seeded state is recorded in `flusso_meta`, so a restart skips a completed backfill. A missing replication slot overrides every marker; see [Recover from a dropped slot](../operate/dropped-slot.md). It also moves an **unseeded** index whose generation holds any document (counted after a refresh; a generation that can't be counted is taken to hold some) to the next generation, created empty: the marker is rewritten to name it, reads stay on the generation they saw, and the seed drops the old one. A backfill writes only rows that exist, so it relies on its generation holding nothing the stream won't correct.
 
 ### An old generation that can't be retired
 

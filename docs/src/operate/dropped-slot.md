@@ -27,7 +27,7 @@ Someone dropped the slot, the database was restored from a snapshot or replaced,
   This is the supported way to rebuild every index at once. To rebuild one index, use [Reindex without downtime](reindex.md) or delete its generation index.
 
 - **`--skip-backfill` only warns.** With it set, a fresh slot doesn't rebuild anything; the indexes serve as they are. Use it knowingly.
-- **Unseeded indexes aren't staged twice.** An index the sink already calls unseeded is about to be backfilled anyway; staging another generation for it would orphan one.
+- **An unseeded index starts from an empty copy.** An index whose backfill never finished may already hold documents, and rows deleted while the slot was gone would stay in it: a backfill writes only rows that exist. So when its generation holds any document, the backfill goes into a new, empty generation and the old one is dropped at the seed; one that holds nothing is backfilled in place. With `--skip-backfill` this doesn't happen either, and a later start, which finds the slot, backfills that index in place: documents of rows deleted, filtered out or soft-deleted while the slot was gone stay until you [reindex](reindex.md) it.
 - **A missing generation, slot intact**, is the other contradiction: the seed marker names an index that isn't there. The sink retracts the marker and the backfill refills the same generation in place. No new generation.
 
 ## Related
