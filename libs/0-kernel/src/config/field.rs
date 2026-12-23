@@ -309,6 +309,20 @@ impl Field {
         }
     }
 
+    /// Whether this field takes `subfields: false`: a column or a script of a
+    /// type that [takes it](FlussoType::takes_subfields). An aggregate, a
+    /// constant and every structured field don't.
+    pub fn takes_subfields(&self) -> bool {
+        match &self.source {
+            FieldSource::Column(column) => column.ty.takes_subfields(),
+            FieldSource::Script(script) => script.ty.takes_subfields(),
+            FieldSource::Group(_)
+            | FieldSource::Geo(_)
+            | FieldSource::Relation(_)
+            | FieldSource::Constant(_) => false,
+        }
+    }
+
     pub fn relation(&self) -> Option<&Relation> {
         match &self.source {
             FieldSource::Relation(relation) => Some(relation),

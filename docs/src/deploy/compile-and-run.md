@@ -14,7 +14,7 @@ You have a validated config and want to run it, locally or in a deployment. The 
    flusso run --config flusso.toml --public-address 0.0.0.0:9464
    ```
 
-   flusso checks the slot, ensures every index exists with its mapping, backfills unseeded indexes, then follows live changes. `/readyz` returns `200` once backfill begins.
+   flusso checks the slot, ensures every index exists with its mapping, backfills unseeded indexes, then follows live changes. `/readyz` returns `200` once backfill begins. How long a backfill takes follows what each document costs OpenSearch to index: [`flusso show mapping`](../reference/cli.md#what-a-mapping-costs-to-index) lists the indexes by mapped fields before you start one.
 
 2. **Commit the lock.** The rewritten `flusso.lock` is deterministic TOML. Commit it; a config change shows as a readable diff.
 

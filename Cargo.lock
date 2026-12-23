@@ -1611,6 +1611,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "criterion",
+ "flusso-config",
  "flusso-kernel",
  "flusso-sink",
  "futures",

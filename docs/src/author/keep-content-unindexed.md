@@ -17,7 +17,7 @@ Raising the limit with [`index_settings`](../reference/sink-opensearch.md) is th
 
 ## Steps
 
-1. **Find the heavy fields.** `GET <index>/_mapping` (or the designer's **Mapping** tab) shows the full mapping: a `text` or `keyword` with `fields` costs 3 mapping fields, a `nested` join one per field under it. `flusso check --offline` lists every mapped field. An unindexed one shows as `object (not indexed)`, and the fields under it are not listed.
+1. **Find the heavy fields.** `flusso show mapping` ends with one line per index, the largest mapping first; `flusso show mapping <index>` counts that index's fields by kind, per `nested` level, and says how many subfields `subfields: false` would drop ([what it counts](../reference/cli.md#what-a-mapping-costs-to-index)). It needs no database and no OpenSearch, so run it before a backfill. `GET <index>/_mapping` (or the designer's **Mapping** tab) shows the full mapping of an index that exists: a `text` or `keyword` with `fields` costs 3 mapping fields, a `nested` join one per field under it. An unindexed field shows as `object (not indexed)`, and the fields under it are not listed.
 
 2. **Drop the subfields of a string you only match on.**
 
