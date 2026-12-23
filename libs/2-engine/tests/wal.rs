@@ -1699,6 +1699,176 @@ async fn an_aggregate_expression_rebuilds_from_each_operand() {
     engine.abort();
 }
 
+/// Issue #667, today's behaviour: two indexes rooted at one table, told apart
+/// by a root filter on `kind`. Every change to a row is resolved to its id in
+/// both indexes, and the index whose filter leaves the row out builds no row
+/// for it, which is a delete: one per change, for a document it never held.
+/// The delete is needed only when the row has just left the filter (the last
+/// step); nothing tells the two apart, since the change carries no old row
+/// under the default replica identity.
+///
+/// The counts of needless deletes pin what happens now, not what is wanted:
+/// lower them when #667 is fixed. The last two steps are the ones a fix must
+/// keep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires docker"]
+async fn a_change_to_a_row_a_root_filter_leaves_out_is_a_delete_in_that_index() {
+    let (_container, port, url) = start_logical_postgres().await;
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
+    for statement in [
+        "CREATE TABLE items (id int PRIMARY KEY, kind text NOT NULL, name text)",
+        "CREATE PUBLICATION flusso FOR TABLE items",
+        "INSERT INTO items VALUES (1, 'tool', 'hammer')",
+    ] {
+        sql::query(statement).execute(&pool).await.unwrap();
+    }
+    sql::query("SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let documents = Arc::new(
+        PgDocumentBuilder::connect(&url, Arc::new(items_by_kind_spec()))
+            .await
+            .unwrap(),
+    );
+    let recorded = Arc::new(Recorded::default());
+    let sink = Arc::new(RecordingSink::new(&recorded));
+    let (mut engine, progress) = deploy(
+        Arc::new(WalChangeCapture::new(replication(port), url.clone())),
+        documents,
+        sink,
+    );
+    // The backfill walks every key of the table for each index: the tool is
+    // a delete in `parts`, a fresh index that holds nothing.
+    expect_op(&mut engine, &recorded, "upsert tools 1").await;
+    expect_op(&mut engine, &recorded, "delete parts 1").await;
+
+    const MARKER: &str = "INSERT INTO items VALUES ($1, 'tool', 'marker')";
+    let parts = |op: &str| -> Vec<String> { (10..15).map(|id| format!("{op} {id}")).collect() };
+    let with = |mut ops: Vec<String>, more: &[&str]| {
+        ops.extend(more.iter().map(|op| (*op).to_owned()));
+        ops.sort_unstable();
+        ops
+    };
+
+    // Five parts are inserted: `tools` never held them and is sent a delete
+    // for each. The marker, a tool, is the same waste in `parts`.
+    let inserted = rebuilt_by(
+        &mut engine,
+        &progress,
+        &recorded,
+        &pool,
+        "INSERT INTO items SELECT id, 'part', 'bolt' FROM generate_series(10, 14) AS id",
+        MARKER,
+        100,
+        "upsert tools 100",
+    )
+    .await;
+    assert_eq!(
+        inserted,
+        with(
+            [parts("upsert parts"), parts("delete tools")].concat(),
+            &["delete parts 100"]
+        ),
+    );
+
+    // The same five are updated, still parts: five more deletes in `tools`.
+    let updated = rebuilt_by(
+        &mut engine,
+        &progress,
+        &recorded,
+        &pool,
+        "UPDATE items SET name = 'nut' WHERE kind = 'part'",
+        MARKER,
+        101,
+        "upsert tools 101",
+    )
+    .await;
+    assert_eq!(
+        updated,
+        with(
+            [parts("upsert parts"), parts("delete tools")].concat(),
+            &["delete parts 101"]
+        ),
+    );
+
+    // A row deleted while only `parts` held it: a delete in both.
+    let deleted = rebuilt_by(
+        &mut engine,
+        &progress,
+        &recorded,
+        &pool,
+        "DELETE FROM items WHERE id = 14",
+        MARKER,
+        102,
+        "upsert tools 102",
+    )
+    .await;
+    assert_eq!(
+        deleted,
+        sorted(&["delete parts 102", "delete parts 14", "delete tools 14"]),
+    );
+
+    // What a fix must keep: a row that enters a filter is written, and one
+    // that leaves it is deleted, in each index.
+    let entered = rebuilt_by(
+        &mut engine,
+        &progress,
+        &recorded,
+        &pool,
+        "UPDATE items SET kind = 'tool' WHERE id = 10",
+        MARKER,
+        103,
+        "upsert tools 103",
+    )
+    .await;
+    assert_eq!(
+        entered,
+        sorted(&["delete parts 10", "delete parts 103", "upsert tools 10"]),
+    );
+    let left = rebuilt_by(
+        &mut engine,
+        &progress,
+        &recorded,
+        &pool,
+        "UPDATE items SET kind = 'part' WHERE id = 10",
+        MARKER,
+        104,
+        "upsert tools 104",
+    )
+    .await;
+    assert_eq!(
+        left,
+        sorted(&["delete parts 104", "delete tools 10", "upsert parts 10"]),
+    );
+
+    engine.abort();
+}
+
+/// `tools` and `parts`, both rooted at `items` and reading `name`, each
+/// keeping the rows of its own `kind`.
+fn items_by_kind_spec() -> SourceSpec {
+    let of_kind = |kind: &str| IndexSchema {
+        version: 1,
+        table: table("items"),
+        db_schema: DatabaseSchema::try_new("public").unwrap(),
+        primary_key: Some(column("id")),
+        doc_id: None,
+        soft_delete: None,
+        filters: Some(vec![Filter::ValueOp(ValueOpFilter {
+            column: column("kind"),
+            op: FilterOp::Eq,
+            value: FilterValue::Single(kind.into()),
+        })]),
+        fields: vec![column_field("id", "id"), column_field("name", "name")],
+    };
+    SourceSpec::new(BTreeMap::from([
+        (index_name("tools"), of_kind("tool")),
+        (index_name("parts"), of_kind("part")),
+    ]))
+}
+
 async fn start_logical_postgres() -> (test_postgres::Container, u16, String) {
     let container = test_postgres::image()
         .with_cmd([
