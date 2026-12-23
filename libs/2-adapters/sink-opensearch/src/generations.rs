@@ -357,6 +357,9 @@ pub(crate) struct Meta {
     /// under its name with another uuid is not the one flusso made. `None`
     /// before the generation exists, or in a doc an older flusso wrote.
     pub(crate) uuid: Option<String>,
+    /// What the doc keeps of the active generation's loading settings: only
+    /// from an unseeded doc, and only when recorded for that generation.
+    pub(crate) loading: Option<crate::loading::Baseline>,
 }
 
 impl Meta {
@@ -380,11 +383,15 @@ impl Meta {
             .get("uuid")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        let loading = (!seeded)
+            .then(|| crate::loading::Baseline::read(source, generation))
+            .flatten();
         Some(Self {
             generation,
             seeded,
             walked,
             uuid,
+            loading,
         })
     }
 }

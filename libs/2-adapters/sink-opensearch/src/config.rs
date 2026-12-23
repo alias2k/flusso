@@ -101,6 +101,17 @@ pub struct OpensearchConfig {
     /// mapping always wins.
     #[serde(default = "default_auto_subfields")]
     pub auto_subfields: bool,
+    /// Tune each index for loading while it is backfilled. Until its backfill
+    /// completes an index is written with `index.translog.durability = async`,
+    /// an `index.translog.flush_threshold_size` of at least 1 GB and no
+    /// replicas. When the backfill completes flusso sets each back to its
+    /// configured value and flushes, before reads see the index. A shard that
+    /// restarted meanwhile can have lost its last writes: flusso notices and
+    /// backfills the index again. Reading that needs `cluster:monitor/state`;
+    /// a role without it loads with the configured settings. See Backfill
+    /// tuning in the Sink: OpenSearch reference.
+    #[serde(default = "default_backfill_tuning")]
+    pub backfill_tuning: bool,
     /// Extra OpenSearch index settings for every index this sink creates, e.g.
     /// `{ "mapping.total_fields.limit" = 5000 }`. Applied when an index
     /// generation is created. Keys, precedence, and the keys flusso owns are in
@@ -165,6 +176,10 @@ fn default_refresh_interval() -> String {
 }
 
 fn default_auto_subfields() -> bool {
+    true
+}
+
+fn default_backfill_tuning() -> bool {
     true
 }
 

@@ -1137,6 +1137,7 @@ impl Backends for RealBackends {
                 refresh_interval: "1s".to_owned(),
                 text_analysis: sink_opensearch::TextAnalysis::Builtin,
                 auto_subfields: true,
+                backfill_tuning: true,
                 index_settings: Default::default(),
             },
         )?;

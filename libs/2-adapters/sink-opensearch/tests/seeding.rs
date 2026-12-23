@@ -33,6 +33,15 @@
 //!   the requests staging made before. A record written by hand is read and
 //!   left as it is by `ensure_index`. A marker a detach moved with no record
 //!   beside it is put back, and the old generation serves again.
+//! - **An unseeded generation loads** (issues #662 to #664): created with
+//!   its configured settings, then given an async translog, a larger flush
+//!   threshold and no replicas, its primary terms kept in the marker. The
+//!   seed takes the settings back, flushes and reads the terms again before
+//!   any alias moves, and a crash after each of those requests recovers. A
+//!   primary allocated again meanwhile is never seeded: the seed answers
+//!   `TargetChanged`, and a staging replaces the generation. A run that
+//!   backfills nothing, or a sink with the tuning off, takes the settings
+//!   back and gives none.
 //!
 //! Requires Docker. Ignored by default; run with:
 //!
@@ -92,8 +101,19 @@ async fn start_opensearch() -> (ContainerAsync<GenericImage>, String) {
     (container, format!("http://127.0.0.1:{port}"))
 }
 
-/// A fresh sink for `base_url`, one per run, as each start builds one.
+/// A fresh sink for `base_url`, one per run, as each start builds one. Its
+/// indexes keep their configured settings while they are backfilled.
 fn sink(base_url: &str) -> Buffered {
+    Buffered::new(opensearch(base_url, false))
+}
+
+/// A fresh sink that tunes its unseeded generations for loading
+/// (`backfill_tuning`), configured with one replica.
+fn loading(base_url: &str) -> Buffered {
+    Buffered::new(opensearch(base_url, true))
+}
+
+fn opensearch(base_url: &str, backfill_tuning: bool) -> OpensearchSink {
     let name = kernel::SinkName::try_new("test").unwrap();
     let config = sink_opensearch::OpensearchConfig {
         url: kernel::Secret::Value(base_url.to_owned()),
@@ -107,13 +127,14 @@ fn sink(base_url: &str) -> Buffered {
         max_retries: 0,
         pipeline: None,
         number_of_shards: 1,
-        number_of_replicas: 0,
+        number_of_replicas: u32::from(backfill_tuning),
         refresh_interval: "10s".to_owned(),
         text_analysis: sink_opensearch::TextAnalysis::Builtin,
         auto_subfields: true,
+        backfill_tuning,
         index_settings: Default::default(),
     };
-    Buffered::new(OpensearchSink::from_config(&name, &config).unwrap())
+    OpensearchSink::from_config(&name, &config).unwrap()
 }
 
 /// The stamp the record tests write with.
@@ -260,6 +281,69 @@ async fn refresh_interval(client: &reqwest::Client, base: &str, index: &str) -> 
         .map(str::to_owned)
 }
 
+/// `index`'s settings, as OpenSearch keeps them (every value a string).
+async fn index_settings(client: &reqwest::Client, base: &str, index: &str) -> Value {
+    let body: Value = client
+        .get(format!("{base}/{index}/_settings"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    body[index]["settings"]["index"].clone()
+}
+
+/// The seed marker's `loading` field: `null` when it keeps none.
+async fn baseline(client: &reqwest::Client, base: &str, hash_alias: &str) -> Value {
+    let body: Value = client
+        .get(format!("{base}/flusso_meta/_doc/{hash_alias}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    body["_source"]["loading"].clone()
+}
+
+/// A seeded generation never keeps a loading setting or a baseline, whether
+/// it loaded or not: `async` durability, the loading flush threshold, a
+/// replica count below the configured one (which is what the test sinks'
+/// `refresh_interval` restore sits beside).
+async fn assert_serves_with_its_configured_settings(
+    client: &reqwest::Client,
+    base: &str,
+    hash_alias: &str,
+    generation: &str,
+) {
+    let settings = index_settings(client, base, generation).await;
+    assert_ne!(settings["translog"]["durability"], "async", "{settings}");
+    assert_eq!(settings["translog"]["flush_threshold_size"], Value::Null);
+    assert_eq!(baseline(client, base, hash_alias).await, Value::Null);
+}
+
+/// Make OpenSearch allocate `index`'s primary again, which raises its
+/// primary term as a node restart does: close it, open it, wait for it.
+async fn allocate_again(client: &reqwest::Client, base: &str, index: &str) {
+    for step in ["_close", "_open"] {
+        let answer = client
+            .post(format!("{base}/{index}/{step}"))
+            .send()
+            .await
+            .unwrap();
+        assert!(answer.status().is_success(), "{step}: {answer:?}");
+    }
+    let health = client
+        .get(format!(
+            "{base}/_cluster/health/{index}?wait_for_status=yellow&wait_for_active_shards=1&timeout=60s"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert!(health.status().is_success(), "{health:?}");
+}
+
 /// The requests of `mark_seeded`'s first round, which run at once: each is
 /// failed alone by `the_first_round_moves_no_alias_until_every_request_succeeded`.
 fn first_round(seen: &Seen, kind: &str) -> bool {
@@ -347,6 +431,19 @@ async fn the_seed_marker_waits_until_the_old_generation_is_gone() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Docker (starts an OpenSearch container)"]
 async fn a_crash_after_any_request_of_mark_seeded_recovers_on_restart() {
+    a_rebuilds_seed_cut_short_anywhere_recovers(sink).await;
+}
+
+/// The same with a generation that loads: the seed's settings, flush, terms
+/// and baseline requests are cut too, and the restart ends on the configured
+/// settings with no baseline kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Docker (starts an OpenSearch container)"]
+async fn a_crash_after_any_request_of_a_loading_generations_seed_recovers_on_restart() {
+    a_rebuilds_seed_cut_short_anywhere_recovers(loading).await;
+}
+
+async fn a_rebuilds_seed_cut_short_anywhere_recovers(sink: fn(&str) -> Buffered) {
     let (_container, base) = start_opensearch().await;
     let proxy = FaultProxy::start(&base).await;
     let client = reqwest::Client::new();
@@ -411,8 +508,12 @@ async fn a_crash_after_any_request_of_mark_seeded_recovers_on_restart() {
             alias_targets(&client, &base, &hash_alias).await,
             [gen2.clone()]
         );
-        assert_eq!(alias_targets(&client, &base, &logical).await, [gen2]);
+        assert_eq!(
+            alias_targets(&client, &base, &logical).await,
+            [gen2.clone()]
+        );
         assert_eq!(searchable(&client, &base, &hash_alias).await, ["1", "2"]);
+        assert_serves_with_its_configured_settings(&client, &base, &hash_alias, &gen2).await;
         if finished {
             assert!(
                 n > 0 && requests <= n,
@@ -750,6 +851,16 @@ async fn the_first_round_moves_no_alias_until_every_request_succeeded() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Docker (starts an OpenSearch container)"]
 async fn a_crash_after_any_request_of_a_first_seed_recovers_on_restart() {
+    a_first_seed_cut_short_anywhere_recovers(sink).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Docker (starts an OpenSearch container)"]
+async fn a_crash_after_any_request_of_a_loading_generations_first_seed_recovers_on_restart() {
+    a_first_seed_cut_short_anywhere_recovers(loading).await;
+}
+
+async fn a_first_seed_cut_short_anywhere_recovers(sink: fn(&str) -> Buffered) {
     let (_container, base) = start_opensearch().await;
     let proxy = FaultProxy::start(&base).await;
     let client = reqwest::Client::new();
@@ -798,6 +909,7 @@ async fn a_crash_after_any_request_of_a_first_seed_recovers_on_restart() {
             refresh_interval(&client, &base, &gen1).await.as_deref(),
             Some("10s")
         );
+        assert_serves_with_its_configured_settings(&client, &base, &hash_alias, &gen1).await;
         if finished {
             assert!(n > 0);
             return;
@@ -1044,6 +1156,7 @@ fn prefixed(base_url: &str, prefix: &str) -> Buffered {
         refresh_interval: "10s".to_owned(),
         text_analysis: sink_opensearch::TextAnalysis::Builtin,
         auto_subfields: true,
+        backfill_tuning: false,
         index_settings: Default::default(),
     };
     Buffered::new(
@@ -1681,4 +1794,319 @@ async fn a_half_detached_marker_is_put_back_and_the_old_generation_serves() {
             .is_empty(),
         "nothing is left to put back"
     );
+}
+
+/// `backfill_tuning`: an unseeded generation is created with its configured
+/// settings, given the loading ones once its primary terms are in the seed
+/// marker, and seeded only after its configured settings are back and it is
+/// flushed, in that order, before any alias or marker request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Docker (starts an OpenSearch container)"]
+async fn a_generation_loads_until_its_seed_restores_and_flushes_it() {
+    let (_container, base) = start_opensearch().await;
+    let proxy = FaultProxy::start(&base).await;
+    let client = reqwest::Client::new();
+    let mapping = mapping("users", 1);
+    let index = mapping.index.clone();
+    let hash_alias = format!("users_{}", mapping.hash);
+    let gen1 = format!("{hash_alias}_1");
+    let gen2 = format!("{hash_alias}_2");
+
+    for generation in [&gen1, &gen2] {
+        let run = loading(&proxy.url);
+        if generation == &gen2 {
+            run.reindex(&mapping).await.unwrap();
+        }
+        proxy.take();
+        assert!(run.ensure_index(&mapping).await.unwrap().created);
+        let staging: Vec<String> = proxy.take().iter().map(Seen::line).collect();
+        let at = |what: &str| {
+            staging
+                .iter()
+                .position(|line| line.contains(what))
+                .unwrap_or_else(|| panic!("no {what} in {staging:?}"))
+        };
+        let created = staging
+            .iter()
+            .position(|line| line == &format!("PUT /{generation}"))
+            .unwrap_or_else(|| panic!("no create in {staging:?}"));
+        assert!(
+            created < at("/_cluster/state/")
+                && at("/_cluster/state/") < at("/flusso_meta/_update/")
+                && at("/flusso_meta/_update/") < at(&format!("PUT /{generation}/_settings")),
+            "the terms are read and recorded before the loading settings go on: {staging:?}"
+        );
+
+        let settings = index_settings(&client, &base, generation).await;
+        assert_eq!(settings["translog"]["durability"], "async", "{settings}");
+        assert_eq!(settings["translog"]["flush_threshold_size"], "1gb");
+        assert_eq!(settings["number_of_replicas"], "0");
+        assert_eq!(settings["refresh_interval"], "-1");
+        let number = if generation == &gen1 { 1 } else { 2 };
+        assert_eq!(
+            baseline(&client, &base, &hash_alias).await,
+            serde_json::json!({ "generation": number, "primary_terms": [1], "lost": false })
+        );
+
+        write(&run, &index, &[1, 2]).await;
+        proxy.take();
+        run.mark_seeded(&index).await.unwrap();
+        let seed: Vec<String> = proxy.take().iter().map(Seen::line).collect();
+        let at = |what: &str| {
+            seed.iter()
+                .position(|line| line.contains(what))
+                .unwrap_or_else(|| panic!("no {what} in {seed:?}"))
+        };
+        let first_other = seed
+            .iter()
+            .position(|line| {
+                line.contains("/_refresh")
+                    || line.contains("/_alias")
+                    || line.contains("/_cat/")
+                    || line.contains("/flusso_meta/_doc/")
+            })
+            .unwrap();
+        let steps = [
+            at(&format!("PUT /{generation}/_settings")),
+            at(&format!("POST /{generation}/_flush")),
+            at("/_cluster/state/"),
+            at("/flusso_meta/_update/"),
+            first_other,
+        ];
+        assert!(
+            steps.is_sorted(),
+            "settings, flush, terms, baseline, then the seed as before: {seed:?}"
+        );
+
+        let settings = index_settings(&client, &base, generation).await;
+        assert_eq!(settings["translog"]["durability"], "request", "{settings}");
+        assert_eq!(settings["translog"]["flush_threshold_size"], Value::Null);
+        assert_eq!(settings["number_of_replicas"], "1");
+        assert_eq!(settings["refresh_interval"], "10s");
+        assert_eq!(baseline(&client, &base, &hash_alias).await, Value::Null);
+        assert_eq!(marker(&client, &base, &hash_alias).await, (number, true));
+        assert_eq!(
+            alias_targets(&client, &base, &hash_alias).await,
+            [generation.clone()]
+        );
+        assert_eq!(searchable(&client, &base, &hash_alias).await, ["1", "2"]);
+    }
+}
+
+/// The guard, on a first backfill: the generation's primary is allocated
+/// again while it loads, so its seed is refused as a changed target, and the
+/// staging after it builds another generation from nothing while reads stay
+/// on the one they had.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Docker (starts an OpenSearch container)"]
+async fn a_generation_whose_primary_was_allocated_again_while_loading_is_never_seeded() {
+    let (_container, base) = start_opensearch().await;
+    let client = reqwest::Client::new();
+    let mapping = mapping("users", 1);
+    let index = mapping.index.clone();
+    let hash_alias = format!("users_{}", mapping.hash);
+    let gen1 = format!("{hash_alias}_1");
+    let gen2 = format!("{hash_alias}_2");
+
+    let run = loading(&base);
+    let first = run.ensure_index(&mapping).await.unwrap();
+    write(&run, &index, &[1, 2]).await;
+    run.record_walked(&index, "k2").await.unwrap();
+    allocate_again(&client, &base, &gen1).await;
+
+    let refused = run.mark_seeded(&index).await;
+    assert!(
+        matches!(refused, Err(sink::SinkError::TargetChanged(_))),
+        "{refused:?}"
+    );
+    assert_eq!(marker(&client, &base, &hash_alias).await, (1, false));
+    let again = run.mark_seeded(&index).await;
+    assert!(
+        matches!(again, Err(sink::SinkError::TargetChanged(_))),
+        "a seed tried again is refused again: {again:?}"
+    );
+
+    let second = run.ensure_index(&mapping).await.unwrap();
+    assert!(second.created, "{second:?}");
+    assert_ne!(second.target, first.target);
+    assert_eq!(marker(&client, &base, &hash_alias).await, (2, false));
+    assert_eq!(walked(&run, &index).await, Some(None), "no checkpoint");
+    assert_eq!(
+        alias_targets(&client, &base, &hash_alias).await,
+        [gen1.clone()],
+        "reads stay on the generation they had"
+    );
+    assert_eq!(
+        baseline(&client, &base, &hash_alias).await["generation"],
+        2,
+        "the new generation loads from its own baseline"
+    );
+
+    write(&run, &index, &[1, 2, 3]).await;
+    run.mark_seeded(&index).await.unwrap();
+    assert_eq!(marker(&client, &base, &hash_alias).await, (2, true));
+    assert_eq!(
+        generations(&client, &base, &hash_alias).await,
+        [gen2.clone()]
+    );
+    assert_eq!(
+        alias_targets(&client, &base, &hash_alias).await,
+        [gen2.clone()]
+    );
+    assert_eq!(
+        searchable(&client, &base, &hash_alias).await,
+        ["1", "2", "3"]
+    );
+    assert_serves_with_its_configured_settings(&client, &base, &hash_alias, &gen2).await;
+}
+
+/// The guard across a restart of flusso, on a rebuild: the baseline is in
+/// the seed marker, so a new process finds the primary allocated again,
+/// drops the generation and its checkpoint, and creates it again empty under
+/// its name. The generation reads see is untouched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Docker (starts an OpenSearch container)"]
+async fn a_restart_mid_backfill_replaces_a_generation_whose_primary_was_allocated_again() {
+    let (_container, base) = start_opensearch().await;
+    let client = reqwest::Client::new();
+    let mapping = mapping("users", 1);
+    let index = mapping.index.clone();
+    let hash_alias = format!("users_{}", mapping.hash);
+    let gen1 = format!("{hash_alias}_1");
+    let gen2 = format!("{hash_alias}_2");
+
+    let run = loading(&base);
+    rebuilt(&loading(&base), &run, &mapping).await;
+    run.record_walked(&index, "k2").await.unwrap();
+    let before = index_settings(&client, &base, &gen2).await["uuid"].clone();
+
+    let unchanged = loading(&base);
+    assert!(!unchanged.ensure_index(&mapping).await.unwrap().created);
+    assert_eq!(
+        walked(&unchanged, &index).await,
+        Some(Some("k2".to_owned())),
+        "a restart with the terms as they were resumes"
+    );
+
+    allocate_again(&client, &base, &gen2).await;
+    let restarted = loading(&base);
+    let ensured = restarted.ensure_index(&mapping).await.unwrap();
+    assert!(ensured.created, "{ensured:?}");
+    assert_eq!(marker(&client, &base, &hash_alias).await, (2, false));
+    assert_ne!(index_settings(&client, &base, &gen2).await["uuid"], before);
+    assert_eq!(
+        searchable(&client, &base, &gen2).await,
+        Vec::<String>::new()
+    );
+    assert_eq!(walked(&restarted, &index).await, Some(None));
+    assert_eq!(alias_targets(&client, &base, &hash_alias).await, [gen1]);
+    assert_eq!(
+        searchable(&client, &base, &hash_alias).await,
+        ["1", "2", "3"]
+    );
+
+    write(&restarted, &index, &[1, 2]).await;
+    restarted.mark_seeded(&index).await.unwrap();
+    assert_eq!(
+        generations(&client, &base, &hash_alias).await,
+        [gen2.clone()]
+    );
+    assert_eq!(searchable(&client, &base, &hash_alias).await, ["1", "2"]);
+    assert_serves_with_its_configured_settings(&client, &base, &hash_alias, &gen2).await;
+}
+
+/// A run that backfills nothing (`--skip-backfill`, a `backfill = false`
+/// sink) and a sink with the option off: neither gives a generation the
+/// loading settings, and each takes them back from one an earlier run left
+/// loading. Lost writes are replaced where a backfill can build the index
+/// again, and only marked where none will.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Docker (starts an OpenSearch container)"]
+async fn a_run_that_does_not_load_gives_no_loading_settings_and_takes_them_back() {
+    let (_container, base) = start_opensearch().await;
+    let client = reqwest::Client::new();
+    let skipping = || Buffered::new(opensearch(&base, true).with_backfill(false));
+    let hash_alias = |logical: &str| format!("{logical}_{}", mapping(logical, 1).hash);
+
+    let created = mapping("created", 1);
+    assert!(skipping().ensure_index(&created).await.unwrap().created);
+    let gen1 = format!("{}_1", hash_alias("created"));
+    let settings = index_settings(&client, &base, &gen1).await;
+    assert_eq!(settings["translog"], Value::Null, "{settings}");
+    assert_eq!(settings["number_of_replicas"], "1");
+    assert_eq!(
+        baseline(&client, &base, &hash_alias("created")).await,
+        Value::Null
+    );
+
+    for (logical, later) in [("skipped", skipping()), ("off", sink(&base))] {
+        let mapping = mapping(logical, 1);
+        let generation = format!("{}_1", hash_alias(logical));
+        let run = loading(&base);
+        run.ensure_index(&mapping).await.unwrap();
+        write(&run, &mapping.index, &[1, 2]).await;
+        assert!(!later.ensure_index(&mapping).await.unwrap().created);
+        let settings = index_settings(&client, &base, &generation).await;
+        assert_eq!(settings["translog"]["durability"], "request", "{logical}");
+        assert_eq!(settings["translog"]["flush_threshold_size"], Value::Null);
+        assert_eq!(
+            baseline(&client, &base, &hash_alias(logical)).await,
+            Value::Null
+        );
+        assert!(
+            !loading(&base).ensure_index(&mapping).await.unwrap().created,
+            "a later run that loads keeps the generation and loads it again"
+        );
+        let settings = index_settings(&client, &base, &generation).await;
+        assert_eq!(settings["translog"]["durability"], "async", "{logical}");
+    }
+
+    let lost = mapping("lost", 1);
+    let generation = format!("{}_1", hash_alias("lost"));
+    let run = loading(&base);
+    run.ensure_index(&lost).await.unwrap();
+    write(&run, &lost.index, &[1, 2]).await;
+    allocate_again(&client, &base, &generation).await;
+    let uuid = index_settings(&client, &base, &generation).await["uuid"].clone();
+    assert!(!skipping().ensure_index(&lost).await.unwrap().created);
+    assert_eq!(
+        baseline(&client, &base, &hash_alias("lost")).await["lost"],
+        true
+    );
+    let settings = index_settings(&client, &base, &generation).await;
+    assert_eq!(settings["translog"]["durability"], "request", "{settings}");
+    assert_eq!(settings["uuid"], uuid, "the generation reads have is kept");
+    assert!(!skipping().ensure_index(&lost).await.unwrap().created);
+    assert_eq!(
+        marker(&client, &base, &hash_alias("lost")).await,
+        (1, false)
+    );
+
+    // Under `--skip-backfill` a reindex is what asks such an index's
+    // backfill: it moves to a new generation, never fills the marked one.
+    let marked = mapping("marked", 1);
+    let run = loading(&base);
+    run.ensure_index(&marked).await.unwrap();
+    allocate_again(&client, &base, &format!("{}_1", hash_alias("marked"))).await;
+    let reindexing = skipping();
+    reindexing.ensure_index(&marked).await.unwrap();
+    reindexing.reindex(&marked).await.unwrap();
+    assert_eq!(
+        marker(&client, &base, &hash_alias("marked")).await,
+        (2, false)
+    );
+    assert!(reindexing.ensure_index(&marked).await.unwrap().created);
+
+    let off = sink(&base);
+    assert!(
+        off.ensure_index(&lost).await.unwrap().created,
+        "a run that backfills builds it again, with the option off too"
+    );
+    assert_eq!(
+        marker(&client, &base, &hash_alias("lost")).await,
+        (2, false)
+    );
+    let rebuilt = format!("{}_2", hash_alias("lost"));
+    let settings = index_settings(&client, &base, &rebuilt).await;
+    assert_eq!(settings["translog"], Value::Null, "{settings}");
 }

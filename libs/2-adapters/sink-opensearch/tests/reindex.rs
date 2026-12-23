@@ -117,6 +117,7 @@ fn sink_config(base_url: &str) -> sink_opensearch::OpensearchConfig {
         refresh_interval: "10s".to_owned(),
         text_analysis: sink_opensearch::TextAnalysis::Builtin,
         auto_subfields: true,
+        backfill_tuning: true,
         index_settings: Default::default(),
     }
 }
@@ -825,7 +826,15 @@ async fn a_seeded_generation_recreated_by_a_staging_that_then_failed_is_never_se
     );
     block_meta(false).await;
 
-    let run2 = sink(&base);
+    // Staged without the loading settings, as a failure right after the
+    // create leaves a generation: one loading with no primary terms on
+    // record would be built again, never adopted.
+    let name = kernel::SinkName::try_new("test").unwrap();
+    let config = sink_opensearch::OpensearchConfig {
+        backfill_tuning: false,
+        ..sink_config(&base)
+    };
+    let run2 = Buffered::new(OpensearchSink::from_config(&name, &config).unwrap());
     let staged = run2.ensure_index(&mapping).await.unwrap();
     assert_ne!(staged.target, first.target);
     assert!(

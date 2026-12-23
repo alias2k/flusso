@@ -250,6 +250,7 @@ fn sink_chunked(url: &str, max_retries: u32, batch_size: u32) -> OpensearchSink 
         refresh_interval: "1s".to_owned(),
         text_analysis: TextAnalysis::Builtin,
         auto_subfields: true,
+        backfill_tuning: false,
         index_settings: Default::default(),
     };
     OpensearchSink::from_config(&SinkName::try_new("primary").unwrap(), &config).unwrap()
@@ -537,6 +538,7 @@ async fn a_caught_up_write_over_the_one_index_left_unrefreshed_sends_no_extra_re
             seeded: false,
             single_shard: true,
             uuid: None,
+            loading: None,
         },
     );
 
@@ -567,6 +569,7 @@ async fn every_chunk_of_a_caught_up_write_refreshes_what_it_wrote() {
                 seeded: false,
                 single_shard: true,
                 uuid: None,
+                loading: None,
             },
         );
     }
@@ -614,6 +617,7 @@ async fn a_caught_up_write_over_a_multi_shard_index_still_refreshes_it() {
             seeded: false,
             single_shard: false,
             uuid: None,
+            loading: None,
         },
     );
 

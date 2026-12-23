@@ -8,6 +8,7 @@ mod bulk;
 mod config;
 mod detachment;
 mod generations;
+mod loading;
 mod mapping;
 #[doc(hidden)]
 pub mod meta;
@@ -106,6 +107,12 @@ pub struct OpensearchSink {
     /// sink-wide ones when its generation is created. Set with
     /// [`with_index_settings`](OpensearchSink::with_index_settings).
     pub(crate) per_index_settings: Arc<HashMap<kernel::IndexName, IndexSettings>>,
+    /// The `backfill_tuning` option: whether an unseeded generation is given
+    /// the loading settings (see [`loading`]).
+    pub(crate) backfill_tuning: bool,
+    /// Whether this process backfills the sink's unseeded generations. Set
+    /// with [`with_backfill`](OpensearchSink::with_backfill).
+    pub(crate) backfills: bool,
     /// Literal prefix prepended to every name this sink owns — the hash alias,
     /// its generations, the `{logical}` convenience alias, and the meta index —
     /// so several deployments can share one cluster without colliding. Empty by
@@ -143,6 +150,10 @@ pub(crate) struct IndexTarget {
     /// generation under that name with another uuid (deleted, then recreated
     /// by an auto-create) is not seeded.
     pub(crate) uuid: Option<String>,
+    /// The primary term of each shard when the generation was given the
+    /// loading settings, while it has them: what its seed compares with
+    /// (see [`loading`]).
+    pub(crate) loading: Option<Vec<u64>>,
 }
 
 impl IndexTarget {
@@ -255,6 +266,8 @@ impl OpensearchSink {
                 settings: config.index_settings.clone(),
             },
             per_index_settings: Arc::new(HashMap::new()),
+            backfill_tuning: config.backfill_tuning,
+            backfills: true,
             index_prefix: String::new(),
             unrefreshed: Arc::new(SyncMutex::new(refresh::Unrefreshed::default())),
             refreshing: Arc::new(tokio::sync::Mutex::new(())),
@@ -280,6 +293,17 @@ impl OpensearchSink {
         settings: impl IntoIterator<Item = (kernel::IndexName, IndexSettings)>,
     ) -> Self {
         self.per_index_settings = Arc::new(settings.into_iter().collect());
+        self
+    }
+
+    /// Say whether this process backfills the sink's unseeded generations
+    /// (`true` unless set). A sink that takes no backfill, or a run that
+    /// skips it, passes `false`: no generation is given the loading settings
+    /// (`backfill_tuning`), since no seed would take them back, and one an
+    /// earlier run left with them gets its configured settings at staging.
+    #[must_use]
+    pub fn with_backfill(mut self, backfills: bool) -> Self {
+        self.backfills = backfills;
         self
     }
 

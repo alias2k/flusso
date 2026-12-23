@@ -19,6 +19,7 @@ use crate::bulk::{BulkAction, bulk_action_fragment, plan_chunks, refused_id, ren
 use crate::generations::{
     self, generation_name, next_generation, parse_generation, plan_seed_actions,
 };
+use crate::loading::{Baseline, Judged};
 use crate::{IndexTarget, OpensearchSink};
 
 #[async_trait]
@@ -555,7 +556,7 @@ impl OpensearchSink {
         }
 
         let meta = self.read_meta(&hash_alias).await?;
-        let (generation, mut seeded, recorded) = match &meta {
+        let (mut generation, mut seeded, recorded) = match &meta {
             Some(meta) => (meta.generation, meta.seeded, meta.uuid.clone()),
             None => {
                 // No meta doc, but a generation of ours already holds the hash
@@ -577,7 +578,7 @@ impl OpensearchSink {
                 (generation, false, None)
             }
         };
-        let index = generation_name(&hash_alias, generation);
+        let mut index = generation_name(&hash_alias, generation);
         let convenience = self.convenience_alias(logical);
         let mut live = self.index_uuid(&index).await?;
         let mut adopted = None;
@@ -608,6 +609,46 @@ impl OpensearchSink {
                 );
                 self.delete_index(&index).await?;
                 live = None;
+            }
+        }
+        // An unseeded generation that loads (`backfill_tuning`) may have lost
+        // writes since: it is never filled further. The one reads see stays
+        // until the seed of the generation built in its place; any other is
+        // deleted and created again under its name.
+        let options = self.index_options_for(&mapping.index);
+        let mut loading = None;
+        let mut enter = false;
+        if let (false, Some(found)) = (seeded, &live) {
+            let baseline = meta
+                .as_ref()
+                .and_then(|meta| meta.loading.clone())
+                .filter(|_| recorded.as_ref() == Some(found));
+            match self
+                .judge_loading(&index, &hash_alias, generation, baseline, &options)
+                .await?
+            {
+                Judged::Live => {}
+                Judged::Enter => enter = true,
+                Judged::Loading(terms) => loading = Some(terms),
+                Judged::Replace(why) => {
+                    warn!(
+                        index,
+                        %why,
+                        "this index may have lost writes it acknowledged while it loaded with \
+                         index.translog.durability = async; building it again from the first key"
+                    );
+                    if self.alias_holders(&hash_alias).await?.contains(&index) {
+                        generation = next_generation(
+                            &self.list_generations(&hash_alias).await?,
+                            &hash_alias,
+                        );
+                        index = generation_name(&hash_alias, generation);
+                    } else {
+                        self.delete_index(&index).await?;
+                    }
+                    live = None;
+                    adopted = None;
+                }
             }
         }
         let exists = live.is_some();
@@ -723,6 +764,12 @@ impl OpensearchSink {
             }
         }
 
+        if !seeded && (enter || (!exists && self.loads())) {
+            loading = self
+                .enter_loading(&index, &hash_alias, generation, &options)
+                .await?;
+        }
+
         // A caught-up write may skip refreshing an index only when its own
         // `?refresh=true` bulk refreshed all of it: one primary shard. Unknown
         // counts as several.
@@ -762,6 +809,7 @@ impl OpensearchSink {
                 seeded,
                 single_shard,
                 uuid: live,
+                loading,
             },
         );
         Ok(if exists {
@@ -813,11 +861,27 @@ impl OpensearchSink {
             )));
         }
 
+        // A generation that loaded gets its configured settings and a flush
+        // first, and is seeded only if no shard restarted before that flush.
+        let mut steps = Steps::start();
+        if let Some(baseline) = &target.loading {
+            let options = self.index_options_for(index);
+            self.finish_loading(generation, hash_alias, active, baseline, &options)
+                .await?;
+            self.set_target(
+                logical,
+                IndexTarget {
+                    loading: None,
+                    ..target.clone()
+                },
+            );
+            steps.mark("settings+flush+terms");
+        }
+
         // The refresh, the steady-state refresh interval and the lookups are
         // independent: run at once, the step costs the slowest of them. The
         // aliases move only after the refresh, so they never point readers at
         // an unrefreshed generation.
-        let mut steps = Steps::start();
         let convenience = self.convenience_alias(logical);
         let ((), (), (serving, named, stale)) = tokio::try_join!(
             self.refresh_index(generation),
@@ -893,6 +957,7 @@ impl OpensearchSink {
             logical,
             IndexTarget {
                 seeded: true,
+                loading: None,
                 ..target
             },
         );
@@ -910,7 +975,9 @@ impl OpensearchSink {
     /// a from-scratch rebuild is already pending, and staging yet another
     /// generation would orphan the one being built. Except an unseeded
     /// marker keeping a gap on the generation the alias serves: a backfill
-    /// there would seed over the gap, so it moves too (B-1).
+    /// there would seed over the gap, so it moves too (B-1). And except a
+    /// generation marked as having lost writes while it loaded
+    /// ([`Baseline::Lost`]): a backfill there would seed without them.
     pub(crate) async fn stage_reindex(
         &self,
         mapping: &IndexMapping,
@@ -918,9 +985,10 @@ impl OpensearchSink {
     ) -> Result<()> {
         let logical = mapping.index.as_ref();
         let hash_alias = self.hash_alias(logical, &mapping.hash.to_string());
-        if !matches!(self.read_index_meta(&hash_alias).await?, Some((_, true)))
-            && !self.reindex_moves(&hash_alias).await?
-        {
+        let meta = self.read_meta(&hash_alias).await?;
+        let seeded = meta.as_ref().is_some_and(|meta| meta.seeded);
+        let lost = meta.is_some_and(|meta| meta.loading == Some(Baseline::Lost));
+        if !seeded && !lost && !self.reindex_moves(&hash_alias).await? {
             info!(
                 logical,
                 hash_alias,
