@@ -291,3 +291,67 @@ async fn an_empty_id_is_rejected_alone_and_the_rest_lands() {
         );
     }
 }
+
+/// An upsert whose document holds a field the strict mapping doesn't have:
+/// OpenSearch refuses it when it runs the request, as one item of the answer.
+fn unmapped(index: &IndexName, id: &str) -> Envelope {
+    let mut doc = BTreeMap::new();
+    doc.insert("unmapped".to_owned(), GenericValue::String("x".to_owned()));
+    Envelope::upsert(
+        index.clone(),
+        id,
+        GenericValue::Map(doc),
+        Some(Position::new(0)),
+        chrono::Utc::now(),
+    )
+}
+
+/// The sink asks OpenSearch only for each action's status and error, and
+/// ties a refusal to its document by its place in the answer: refusals at the
+/// front, in the middle and at the end, beside accepted upserts and a delete
+/// of a document that isn't there, each name their own document.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Docker (starts an OpenSearch container)"]
+async fn documents_opensearch_refuses_among_others_are_rejected_by_their_own_ids() {
+    let (_container, base) = start_opensearch().await;
+    for (logical, seeded) in [("placed_seeded", true), ("placed_unseeded", false)] {
+        let (sink, index, hash_alias) = prepare(&base, logical, seeded).await;
+        let accepted = ["a2", "a4", "a5", "a8"];
+        let refused = ["r1", "r6", "r9"];
+        for envelope in [
+            unmapped(&index, "r1"),
+            upsert(&index, "a2"),
+            delete(&index, "never-there"),
+            upsert(&index, "a4"),
+            upsert(&index, "a5"),
+            unmapped(&index, "r6"),
+            delete(&index, "never-there-either"),
+            upsert(&index, "a8"),
+            unmapped(&index, "r9"),
+        ] {
+            sink.apply(&envelope).await.unwrap();
+        }
+        let report = sink.flush(true).await.unwrap();
+
+        assert_eq!(
+            rejected_ids(&report.rejected),
+            refused.iter().map(|id| (*id).to_owned()).collect(),
+            "exactly the refused documents are rejected ({logical}): {:?}",
+            report.rejected,
+        );
+        for doc in &report.rejected {
+            assert_eq!(doc.index, logical, "a rejection names the logical index");
+            assert!(
+                doc.reason.contains("unmapped"),
+                "the reason is OpenSearch's own: {}",
+                doc.reason,
+            );
+        }
+        let all: Vec<&str> = accepted.iter().chain(&refused).copied().collect();
+        assert_eq!(
+            existing(&base, &hash_alias, &all).await,
+            accepted.iter().map(|id| (*id).to_owned()).collect(),
+            "every accepted document is indexed and no refused one ({logical})",
+        );
+    }
+}
