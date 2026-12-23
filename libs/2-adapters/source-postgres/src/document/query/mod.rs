@@ -817,7 +817,9 @@ fn batched(
             })
             .collect::<Vec<_>>()
             .join(" AND "),
-        (Pairing::Join, [root_pk]) => format!("{root_pk} = ANY({})", requested.member),
+        (Pairing::Join, [root_pk]) => {
+            among(root_pk, &requested.member, requested.converted.as_deref())
+        }
         (Pairing::Join, _) => format!("({root_key_list}) IN ({})", requested.member),
     };
     if let Some(soft_delete) = builder.soft_delete_predicate(schema)? {
@@ -953,13 +955,49 @@ fn per_key(rows: &str, columns: usize, read: &str, root_key: &RootKey) -> String
 }
 
 /// A batch's requested keys as SQL: `member`, what the root's key is looked
-/// up in (the array `= ANY(…)` reads for one column, the rows a row-value
-/// `IN (…)` reads for several), and `rows`, a `FROM` item of the key columns
-/// and the position.
+/// up in (the array [`among`] reads for one column, the rows a row-value
+/// `IN (…)` reads for several), `rows`, a `FROM` item of the key columns
+/// and the position, and `converted`: where `member` holds an array
+/// parameter cast to another type than it is bound as, the type the key
+/// column is compared as.
 #[derive(Debug)]
 struct KeyList {
     member: String,
     rows: Option<String>,
+    converted: Option<String>,
+}
+
+/// The condition that `column` equals one of the keys of `member`, an array:
+/// `= ANY(…)`, which Postgres takes as an index condition or as a filter of
+/// the rows it scans.
+///
+/// A filter is evaluated whole for each row, and in a plan kept for every
+/// call nothing over a parameter is folded. So an array parameter cast to
+/// another element type is cast again per row, a copy of the array even
+/// between types stored alike (`text` to `varchar`). Postgres filters a table
+/// of a few pages that way, taking the array for ten elements.
+///
+/// `converted` names the type the column is compared as when `member` holds
+/// such a cast. The array is then read through a sub-select,
+/// `= ANY((SELECT (member)::<type>[])::<type>[])`: Postgres runs it once per
+/// statement and hands the scan its result, already of the type the
+/// comparison reads, so no cast is left on the row's side. The outer cast
+/// only makes the sub-select an expression (a bare `ANY((SELECT …))`
+/// compares with the sub-select's rows). It is still one array condition, so
+/// a table worth its index is searched through it as before, and Postgres
+/// 18 still finds neighbouring keys in one index search.
+///
+/// An array bound as the column's own type has no cast to repeat and is
+/// `= ANY(member)`. Where the key type is a domain (written only for a role
+/// that may not use its base type's schema) Postgres still relabels the
+/// array for the base type's comparison per row.
+fn among(column: &str, member: &str, converted: Option<&str>) -> String {
+    match converted {
+        Some(compared) => {
+            format!("{column} = ANY((SELECT ({member})::{compared}[])::{compared}[])")
+        }
+        None => format!("{column} = ANY({member})"),
+    }
 }
 
 /// The ids of a batch whose key parts are all bound as the same types, in a
@@ -1063,12 +1101,17 @@ fn key_constructor(
         _ => format!("SELECT * FROM unnest({arrays}) AS \"{MEMBERS}\""),
     };
     if !with_positions {
-        return Ok(KeyList { member, rows: None });
+        return Ok(KeyList {
+            member,
+            rows: None,
+            converted: None,
+        });
     }
     let positions = builder.positions(positions);
     let names = key_columns(columns.len());
     Ok(KeyList {
         member,
+        converted: None,
         rows: Some(format!(
             "(SELECT * FROM unnest({arrays}, {positions}) AS \"{NUMBERED}\"({names}, \"{POSITION}\") \
              WHERE \"{NUMBERED}\".\"{POSITION}\" > 0)"
@@ -1087,10 +1130,11 @@ fn key_columns(columns: usize) -> String {
 /// The keys as one array parameter per kind group ([`KindGroup`]) and key
 /// column, each cast element by element to the column's key type
 /// ([`Builder::key_array`]), in a fixed order of the groups: one statement
-/// text per mix of kinds, however many keys. The ids of one group keep their
-/// order, so `unnest … WITH ORDINALITY` numbers them; ids of several groups
-/// are unnested beside a `bigint[]` of their positions, one `unnest` per
-/// group.
+/// text per mix of kinds, however many keys. A group bound as another type
+/// than its column's key type makes the list `converted` ([`among`]). The
+/// ids of one group keep their order, so `unnest … WITH ORDINALITY` numbers
+/// them; ids of several groups are unnested beside a `bigint[]` of their
+/// positions, one `unnest` per group.
 fn key_arrays(
     builder: &mut Builder<'_>,
     groups: Vec<KindGroup<'_>>,
@@ -1102,6 +1146,7 @@ fn key_arrays(
     let mut members = Vec::with_capacity(groups.len());
     let mut unnests = Vec::with_capacity(groups.len());
     let mut only_rows = None;
+    let mut converted = None;
     for group in groups {
         let mut arrays = Vec::with_capacity(columns.len());
         for (at, (column, bound)) in columns.iter().zip(&group.kinds).enumerate() {
@@ -1110,7 +1155,9 @@ fn key_arrays(
                 .iter()
                 .map(|key| key.get(at).cloned().unwrap_or(GenericValue::Null))
                 .collect();
-            arrays.push(builder.key_array(values, bound, table, column)?);
+            let array = builder.key_array(values, bound, table, column)?;
+            converted = converted.or(array.converted);
+            arrays.push(array.sql);
         }
         let arrays = arrays.join(", ");
         members.push(match columns {
@@ -1135,7 +1182,11 @@ fn key_arrays(
         Some(rows) => Some(rows),
         None => with_positions.then(|| format!("({})", unnests.join(" UNION ALL "))),
     };
-    Ok(KeyList { member, rows })
+    Ok(KeyList {
+        member,
+        rows,
+        converted,
+    })
 }
 
 /// Build the query that reads back the root rows whose key equals one of
@@ -1219,7 +1270,8 @@ pub(super) fn reverse_query(
 }
 
 /// Build a reverse-resolution query over several keys of one column: the
-/// [`reverse_query`] of each, in one statement, `column = ANY(…)` (issue #623).
+/// [`reverse_query`] of each, in one statement, `column` [`among`] the keys
+/// (issue #623).
 ///
 /// The keys are grouped by the type each is bound as ([`KindGroup`]), so a
 /// key carried as text (`NaN`, `infinity`) is cast from text as it is alone,
@@ -1230,7 +1282,9 @@ pub(super) fn reverse_query(
 /// - [`KeyForm::Parameters`]: one array parameter per group,
 ///   `$n::<bound>[]::<key type>[]`, joined by `||`. One statement text per
 ///   mix of kinds, however many keys; Postgres takes the array for ten
-///   elements, which keeps the lookup on the column's index.
+///   elements, which keeps the lookup on the column's index. Keys bound as
+///   another type than `key_type` are read through a sub-select, so their
+///   cast runs once ([`among`]).
 /// - [`KeyForm::Constructor`]: an array of placeholders, each group padded
 ///   to a power of two by repeating its last key, for a table partitioned by `column`:
 ///   Postgres prunes its partitions by the keys only when it sees each one.
@@ -1249,18 +1303,21 @@ pub(super) fn reverse_many_query(
     }
     let mut params = Vec::new();
     let mut parts = Vec::new();
+    let mut converted = None;
     for group in KindGroup::of(keys, 1)? {
-        let bound = group
+        let kind = group
             .kinds
             .first()
-            .ok_or_else(|| SourceError::Query("internal: a key group with no kind".into()))?
-            .name()
-            .to_owned();
+            .ok_or_else(|| SourceError::Query("internal: a key group with no kind".into()))?;
+        let bound = kind.name().to_owned();
         let values: Vec<GenericValue> = group.keys.iter().flat_map(|key| key.to_vec()).collect();
         match form {
             KeyForm::Parameters => {
                 params.push(GenericValue::Array(values));
                 parts.push(format!("${}::{bound}[]::{key_type}[]", params.len()));
+                if !sql::is_bound_as(kind, key_type) {
+                    converted = Some(sql::compared_as(key_type));
+                }
             }
             KeyForm::Constructor => {
                 let last = values
@@ -1280,7 +1337,7 @@ pub(super) fn reverse_many_query(
         KeyForm::Constructor => format!("ARRAY[{}]", parts.join(", ")),
     };
     let sql = format!(
-        "SELECT {} FROM {} WHERE {} = ANY({member})",
+        "SELECT {} FROM {} WHERE {}",
         super::value::key_select(
             &qident(select_column.as_ref()),
             select_column.as_ref(),
@@ -1288,7 +1345,7 @@ pub(super) fn reverse_many_query(
             select_base,
         ),
         qtable(db, table),
-        qident(column.as_ref()),
+        among(&qident(column.as_ref()), &member, converted),
     );
     Ok((SqlString::new(sql), params))
 }

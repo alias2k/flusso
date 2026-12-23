@@ -33,6 +33,18 @@ const MAX_PAIRS_PER_OBJECT: usize = 50;
 /// select list takes 1664, and a table 1600.
 const MAX_COLUMNS_PER_ROW: usize = 1600;
 
+/// The keys of one kind as one array parameter ([`Builder::key_array`]).
+pub(super) struct KeyArray {
+    /// `$n::<bound>[]::<key type>[]`.
+    pub(super) sql: String,
+    /// The type the key column is compared as ([`sql::compared_as`]), when
+    /// the key type is another type than the keys are bound as, so that the
+    /// cast makes a new array.
+    ///
+    /// [`sql::compared_as`]: super::sql::compared_as
+    pub(super) converted: Option<String>,
+}
+
 /// Accumulates parameters and unique aliases while building a document query.
 pub(super) struct Builder<'a> {
     pub(super) db: &'a DatabaseSchema,
@@ -591,7 +603,7 @@ impl Builder<'_> {
         bound: &Type,
         table: &TableName,
         column: &ColumnName,
-    ) -> Result<String> {
+    ) -> Result<KeyArray> {
         let key_type = self
             .col_types
             .get(&(table.to_string(), column.to_string()))
@@ -600,11 +612,11 @@ impl Builder<'_> {
             })?
             .clone();
         self.params.push(GenericValue::Array(keys));
-        Ok(format!(
-            "${}::{}[]::{key_type}[]",
-            self.params.len(),
-            bound.name()
-        ))
+        Ok(KeyArray {
+            sql: format!("${}::{}[]::{key_type}[]", self.params.len(), bound.name()),
+            converted: (!super::sql::is_bound_as(bound, &key_type))
+                .then(|| super::sql::compared_as(&key_type).to_owned()),
+        })
     }
 
     /// Positions as one `bigint[]` parameter.
