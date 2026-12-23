@@ -137,6 +137,8 @@ pub(super) struct Output {
     ids: Arc<Vec<DocumentId>>,
     built: Built,
     bytes: BTreeMap<IndexName, usize>,
+    /// When the build's future ended (profile, #654).
+    finished: std::time::Instant,
 }
 
 struct Slot {
@@ -147,6 +149,8 @@ struct Slot {
     reservations: Vec<Reservation>,
     /// Each index's settled part, carried by that index's lane items.
     charges: BTreeMap<IndexName, Arc<Charge>>,
+    /// When its build landed in the slot (profile, #654).
+    landed_at: Option<std::time::Instant>,
 }
 
 impl Slot {
@@ -306,6 +310,9 @@ pub(super) struct Builds {
     /// The index this builder builds (ADR 0012 stage 8a, 6b-1c); `None`
     /// builds every index (tests of a lone `Builds`).
     index: Option<IndexName>,
+    /// A backfill batch ready and not granted: since when, and what held it
+    /// at the last ask (profile, #654).
+    backfill_wait: Option<(std::time::Instant, &'static str)>,
     /// The builder folds (§3.9 I7): held by the budget, it queues no slice
     /// and takes its backlog oldest first instead of R3's batches.
     folding: bool,
@@ -395,6 +402,7 @@ impl Builds {
             spawned: Vec::new(),
             progress: None,
             index: None,
+            backfill_wait: None,
             folding: false,
             several: false,
             waiters: Vec::new(),
@@ -774,8 +782,10 @@ impl Builds {
         backfill: Option<&[DocumentId]>,
     ) -> Option<Grant<L>> {
         self.refused = None;
+        let offered = backfill.is_some();
         if self.paused || !self.has_room() {
             self.leave_lines();
+            self.backfill_waits(offered.then_some("ingest.wait.reorder_queue_full"));
             return None;
         }
         let live = live
@@ -784,11 +794,18 @@ impl Builds {
                 let taken = self.live_part(&candidate.documents)?;
                 Some((candidate.live, taken, candidate.first))
             });
+        let mut held_by: Option<&'static str> = None;
         let backfill = backfill.and_then(|ids| {
             let documents = per_index(ids);
-            (!self.holds_any(ids)
-                && (self.several || self.affordable(Work::Backfill, &documents).is_some()))
-            .then_some(documents)
+            if self.holds_any(ids) {
+                held_by = Some("ingest.wait.document_in_a_running_build");
+                return None;
+            }
+            if !(self.several || self.affordable(Work::Backfill, &documents).is_some()) {
+                held_by = Some("ingest.wait.budget");
+                return None;
+            }
+            Some(documents)
         });
         // A parked lane's fresh build goes first among live work, asked with
         // no budget part: the budget never refuses it (F14). One ask a pass,
@@ -805,7 +822,17 @@ impl Builds {
         let backfill_parts = backfill
             .as_ref()
             .map(|documents| self.reserving(Work::Backfill, documents));
-        match (self.ask(live_parts, backfill_parts, first)?, live) {
+        let asked = self.ask(live_parts, backfill_parts, first);
+        if offered {
+            let reason = match asked {
+                Some(Work::Backfill) => None,
+                _ if held_by.is_some() => held_by,
+                _ if self.refused.is_some() => Some("ingest.wait.budget"),
+                _ => Some("ingest.wait.permit"),
+            };
+            self.backfill_waits(reason);
+        }
+        match (asked?, live) {
             (Work::Live, _) if rebuild => self
                 .rebuilds
                 .pop_front()
@@ -817,6 +844,23 @@ impl Builds {
             (Work::Backfill, _) => Some(Grant::Backfill),
             (Work::Live, None) => None,
         }
+    }
+
+    /// A ready backfill batch is held by `reason` (`None`: it was granted).
+    /// Each stretch under one reason is one recorded wait (profile, #654).
+    fn backfill_waits(&mut self, reason: Option<&'static str>) {
+        if self.backfill_wait.map(|(_, was)| was) == reason {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if let Some((since, was)) = self.backfill_wait.take() {
+            kernel::profile::add(was, self.label(), now - since);
+        }
+        self.backfill_wait = reason.map(|reason| (now, reason));
+    }
+
+    fn label(&self) -> &str {
+        self.index.as_ref().map_or("", |index| index.as_ref())
     }
 
     /// Whether the live batch's `documents` (per index, oldest waiting
@@ -885,6 +929,7 @@ impl Builds {
             built: None,
             reservations: Vec::new(),
             charges: BTreeMap::new(),
+            landed_at: None,
         });
     }
 
@@ -930,6 +975,7 @@ impl Builds {
             built: None,
             reservations,
             charges: BTreeMap::new(),
+            landed_at: None,
         });
         // With one build at a time nothing is ever compared, so nothing is
         // hashed.
@@ -937,10 +983,16 @@ impl Builds {
         let ids = Arc::new(ids);
         let backfilling = (self.limit > 1 && !live && !rebuild).then(|| Arc::clone(&ids));
         let documents = Arc::clone(documents);
+        let profiled = (!live && !rebuild).then(|| self.label().to_owned());
+        if let Some(label) = &profiled {
+            kernel::profile::mark("build.granted", label);
+        }
         let mut build: BoxFuture<'static, Output> = Box::pin(async move {
             let started = Instant::now();
+            let clock = std::time::Instant::now();
             let documents = documents.build_many(&ids).await.map_err(EngineError::from);
             let took = started.elapsed();
+            let built_in = clock.elapsed();
             drop(permit);
             // Measured here, on the build's own task when it was spawned.
             let mut bytes: BTreeMap<IndexName, usize> = BTreeMap::new();
@@ -950,6 +1002,17 @@ impl Builds {
                         document_bytes(document);
                 }
             }
+            if let Some(label) = &profiled {
+                let whole = clock.elapsed();
+                kernel::profile::add_units("ingest.build", label, built_in, ids.len() as u64);
+                kernel::profile::add_units(
+                    "ingest.build.heap_walk",
+                    label,
+                    whole.saturating_sub(built_in),
+                    bytes.values().map(|bytes| *bytes as u64).sum(),
+                );
+                kernel::profile::mark("build.done", label);
+            }
             Output {
                 ids,
                 built: Built {
@@ -958,6 +1021,7 @@ impl Builds {
                     ids: None,
                 },
                 bytes,
+                finished: std::time::Instant::now(),
             }
         });
         // A build that panics on this first poll lands as a failed build,
@@ -1032,8 +1096,23 @@ impl Builds {
                 progress.build_landed(index, *token);
             }
         }
+        let profiled = matches!(slot.job, Job::Backfill { .. });
         let built = match output {
-            Some(Output { ids, built, bytes }) => {
+            Some(Output {
+                ids,
+                built,
+                bytes,
+                finished,
+            }) => {
+                if profiled {
+                    let now = std::time::Instant::now();
+                    kernel::profile::add(
+                        "ingest.landing_wait",
+                        self.index.as_ref().map_or("", |index| index.as_ref()),
+                        now - finished,
+                    );
+                    slot.landed_at = Some(now);
+                }
                 let documents = per_index(&ids);
                 for reservation in std::mem::take(&mut slot.reservations) {
                     let Some(index) = reservation.index().cloned() else {
@@ -1085,6 +1164,9 @@ impl Builds {
             return None;
         }
         let slot = self.slots.pop_front()?;
+        if let Some(landed_at) = slot.landed_at {
+            kernel::profile::add("ingest.reorder_wait", self.label(), landed_at.elapsed());
+        }
         self.front += 1;
         Some((slot.job, slot.built, slot.charges))
     }

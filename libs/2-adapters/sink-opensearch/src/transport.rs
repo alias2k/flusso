@@ -139,11 +139,12 @@ impl OpensearchSink {
         fields(count = actions.len(), bytes = body.len(), refresh),
         err,
     )]
-    pub(crate) async fn send_bulk_chunk(
+    pub(crate) async fn send_bulk_chunk_as(
         &self,
         body: &str,
         actions: &[BulkAction],
         refresh: bool,
+        label: &str,
     ) -> Result<Chunk> {
         let mut chunk = Chunk::default();
         if actions.is_empty() {
@@ -160,6 +161,12 @@ impl OpensearchSink {
             if attempt > 0 {
                 let backoff = Duration::from_millis(200u64.saturating_mul(1u64 << (attempt - 1)));
                 tokio::time::sleep(backoff).await;
+                kernel::profile::add_units(
+                    "sink.write.retry_backoff",
+                    label,
+                    backoff,
+                    sending.len() as u64,
+                );
                 warn!(
                     attempt,
                     documents = sending.len(),
@@ -167,20 +174,46 @@ impl OpensearchSink {
                 );
             }
 
+            let copying = std::time::Instant::now();
             let req = self
                 .client
                 .post(&url)
                 .header("Content-Type", "application/x-ndjson")
                 .body(resend_body.as_deref().unwrap_or(body).to_owned());
+            let asked = std::time::Instant::now();
+            kernel::profile::add("sink.write.http.copy_body", label, asked - copying);
 
-            match self.maybe_auth(req).send().await {
+            let answered = self.maybe_auth(req).send().await;
+            let headers = std::time::Instant::now();
+            kernel::profile::add("sink.write.http.until_headers", label, headers - asked);
+            match answered {
                 Ok(resp) if resp.status().is_success() => {
-                    let result: Value = resp
-                        .json()
+                    let bytes = resp
+                        .bytes()
                         .await
                         .map_err(|e| request_error("failed to read bulk response", e))?;
+                    let read_at = std::time::Instant::now();
+                    kernel::profile::add_units(
+                        "sink.write.http.read_body",
+                        label,
+                        read_at - headers,
+                        bytes.len() as u64,
+                    );
+                    let result: Value = serde_json::from_slice(&bytes).map_err(|e| {
+                        SinkError::Write(format!("failed to read bulk response: {e}"))
+                    })?;
+                    let parsed = std::time::Instant::now();
+                    kernel::profile::add("sink.write.http.parse_response", label, parsed - read_at);
+                    if let Some(took) = result.get("took").and_then(Value::as_u64) {
+                        kernel::profile::add(
+                            "sink.write.opensearch_took",
+                            label,
+                            Duration::from_millis(took),
+                        );
+                    }
 
                     let read = read_bulk_response(&result, &sending)?;
+                    kernel::profile::add("sink.write.http.read_items", label, parsed.elapsed());
                     debug!(
                         count = sending.len(),
                         rejected = read.rejected.len(),
@@ -220,6 +253,12 @@ impl OpensearchSink {
                         body.push_str(&bulk_action_fragment(action)?);
                     }
                     resend_body = Some(body);
+                    kernel::profile::add_units(
+                        "sink.write.busy_resends",
+                        label,
+                        Duration::ZERO,
+                        sending.len() as u64,
+                    );
                     let reason = read.busy_reason.unwrap_or_default();
                     warn!(
                         documents = sending.len(),

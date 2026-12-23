@@ -289,6 +289,28 @@ impl Pool {
             .await
     }
 
+    /// [`query`](Self::query), with how long the wait for a connection and
+    /// the statement on it took (profile, #654).
+    ///
+    /// # Errors
+    ///
+    /// As [`query`](Self::query).
+    pub(crate) async fn query_timed(
+        &self,
+        purpose: Purpose,
+        sql: &str,
+        binds: &[Bind<'_>],
+    ) -> Result<(Vec<Row>, [Duration; 2]), SqlError> {
+        let ran = async {
+            let asked = std::time::Instant::now();
+            let mut lent = self.lend().await?;
+            let lent_at = std::time::Instant::now();
+            let rows = lent.query(sql, binds).await?;
+            Ok((rows, [lent_at - asked, lent_at.elapsed()]))
+        };
+        self.shared.health.attend(purpose, Box::pin(ran)).await
+    }
+
     /// The first row of `sql`, the whole result read first.
     ///
     /// # Errors

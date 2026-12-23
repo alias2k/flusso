@@ -393,6 +393,7 @@ impl IngestEngine {
             builds.spare(self.batch.max_changes),
         );
         snapshot.batch.clear();
+        let marking = std::time::Instant::now();
         let marks = {
             let marks = self.walk_marks(&ids);
             tokio::pin!(marks);
@@ -406,6 +407,11 @@ impl IngestEngine {
                 }
             }
         };
+        kernel::profile::add(
+            "ingest.walk_marks",
+            ids.first().map_or("", |id| id.index.as_ref()),
+            marking.elapsed(),
+        );
         let job = Job::Backfill {
             requested: snapshot.lanes_now(),
             marks,
@@ -710,6 +716,7 @@ impl IngestEngine {
                             ticket: None,
                             build,
                             ids: ids.clone(),
+                            published: stream::Published::default(),
                         }),
                     ));
                 }
@@ -751,10 +758,17 @@ impl IngestEngine {
         build: Option<u64>,
     ) -> Result<()> {
         let ids = built.ids;
+        let label: String = ids
+            .as_ref()
+            .and_then(|ids| ids.first())
+            .map_or_else(String::new, |id| id.index.to_string());
+        let enveloping = std::time::Instant::now();
         let (envelopes, by_index) = self.envelopes(built.documents?, None)?;
+        kernel::profile::add("ingest.publish.envelopes", &label, enveloping.elapsed());
         self.observer
             .on_stage(StageTiming::new(Stage::Build, built.took).work(Work::Backfill));
         let started = Instant::now();
+        let sending = std::time::Instant::now();
         let groups = group_by_index(envelopes);
         let backfill_holds = self.holds(&groups, charges);
         let documents: usize = groups.values().map(|group| group.len()).sum();
@@ -787,11 +801,20 @@ impl IngestEngine {
                         ticket: Some(*ticket),
                         build,
                         ids: ids.clone(),
+                        published: stream::Published::now(),
                     }),
                 ));
             }
         }
+        let cut = sending.elapsed();
         self.publish(publishes, Work::Backfill, started).await?;
+        kernel::profile::add("ingest.publish.cut_items", &label, cut);
+        kernel::profile::add(
+            "ingest.publish.send",
+            &label,
+            sending.elapsed().saturating_sub(cut),
+        );
+        kernel::profile::mark("backfill.published", &label);
         self.observer.on_batch_built(BuildStats {
             changes: 0,
             documents,

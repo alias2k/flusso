@@ -458,6 +458,30 @@ fn batch_columns(schema: &IndexSchema, key: &RowKey) -> Vec<ColumnName> {
     key.0.iter().map(|(column, _)| column.clone()).collect()
 }
 
+/// Times reading a chunk's rows into documents when dropped: the rows are
+/// decoded, paired with their ids and freed by then (profile, #654).
+struct Decoding<'a>(&'a str, std::time::Instant, u64);
+
+impl Drop for Decoding<'_> {
+    fn drop(&mut self) {
+        kernel::profile::add_units("ingest.build.decode", self.0, self.1.elapsed(), self.2);
+    }
+}
+
+/// Times a whole `build_many` when dropped (profile, #654).
+struct SourceBuild<'a>(&'a str, std::time::Instant, u64);
+
+impl Drop for SourceBuild<'_> {
+    fn drop(&mut self) {
+        kernel::profile::add_units(
+            "ingest.build.source_total",
+            self.0,
+            self.1.elapsed(),
+            self.2,
+        );
+    }
+}
+
 /// How a build showed a cached column type stale.
 #[derive(Debug, Clone, Copy)]
 enum Stale {
@@ -982,6 +1006,8 @@ impl PgDocumentBuilder {
         (form, pairing, by_key): (query::KeyForm, query::Pairing, bool),
         out: &mut Vec<Document>,
     ) -> Result<Option<Stale>> {
+        let label: &str = index_name.as_ref();
+        let texting = std::time::Instant::now();
         let keys: Vec<kernel::GenericValue> = ids
             .iter()
             .flat_map(|id| id.key.0.iter().map(|(_, value)| value.clone()))
@@ -1013,21 +1039,35 @@ impl PgDocumentBuilder {
         };
 
         let params = query::params(&params)?;
+        kernel::profile::add("ingest.build.query_text", label, texting.elapsed());
+        // Declared before the rows, so it is dropped after them: freeing the
+        // rows counts as decoding.
+        let _decoding;
         let rows = match self
             .pool
-            .query(
+            .query_timed(
                 Purpose::Documents((*index_name).clone()),
                 sql.as_str(),
                 &query::binds(&params),
             )
             .await
         {
-            Ok(rows) => rows,
+            Ok((rows, [lend, statement])) => {
+                kernel::profile::add("ingest.build.connection_wait", label, lend);
+                kernel::profile::add_units(
+                    "ingest.build.document_query",
+                    label,
+                    statement,
+                    rows.len() as u64,
+                );
+                rows
+            }
             Err(error) if changed_result_type(&error) => return Ok(Some(Stale::ResultType)),
             Err(error) => return Err(self.failed_query(index_name, schema, error)),
         };
 
         let plan = self.plan(index_name)?;
+        _decoding = Decoding(label, std::time::Instant::now(), rows.len() as u64);
         if by_key {
             let aliases: Vec<_> = (0..columns.len()).map(query::doc_key_alias).collect();
             let mut found = matching::ByKey::with_capacity(rows.len());
@@ -1092,7 +1132,13 @@ impl PgDocumentBuilder {
             );
             return self.build_each(ids, out).await;
         }
+        let cataloguing = std::time::Instant::now();
         let mut catalog = self.batch_catalog(schema, columns).await?;
+        kernel::profile::add(
+            "ingest.build.catalog",
+            index_name.as_ref(),
+            cataloguing.elapsed(),
+        );
         if !catalog.batchable() {
             tracing::debug!(
                 index = %index_name,
@@ -2127,6 +2173,11 @@ impl DocumentBuilder for PgDocumentBuilder {
 
     #[tracing::instrument(name = "pg.build_many", level = "debug", skip_all, fields(ids = ids.len()))]
     async fn build_many(&self, ids: &[DocumentId]) -> Result<Vec<Document>> {
+        let _whole = SourceBuild(
+            ids.first().map_or("", |id| id.index.as_ref()),
+            std::time::Instant::now(),
+            ids.len() as u64,
+        );
         let mut out = Vec::with_capacity(ids.len());
         for ((index_name, key), group) in keyed_groups(ids) {
             let schema = self
