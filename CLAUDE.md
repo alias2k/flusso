@@ -2161,12 +2161,31 @@ is the one concrete piece.
   `#[serde(skip)]`, **never in the lock**, so `run --locked` takes the flag, env or default). It takes
   an item from the lane only to use it (a free write slot, or a live item to find behind backfill)
   into a **window** of at most `LOOKAHEAD` (32) waiting items, so a sink holds at most `writes + 32`
-  delivered items beside the lane's `capacity` (`sink_engine/writes.rs`; `wants_more`). A granted
-  write is polled at once and one that completes on its first poll is handled there (one still running
+  delivered items beside the lane's `capacity` (`sink_engine/writes.rs`; `wants_more`). **A write of
+  more than `POLLED_HERE` (16) documents runs on a task of its own** (issue #656, `launch`): rendering,
+  the request and reading the answer happen there, up to `writes` at once on other threads, and the
+  run awaits the task as a flight, so everything decided when a write returns stays on the run's task,
+  one write at a time; `Aborted` aborts the task when the run is dropped (it ends at its next wait) and
+  re-raises a write's panic on the run's task. A smaller write is polled by the run at once, and one
+  that completes on its first poll is handled there: a task is two hops per write, more than a few
+  documents' work, and one hop per write is what failed the gate at `live_drain_held/sinks2/1` before
+  (guards: `tests::tasks`' `a_write_of_many_documents_is_never_polled_on_the_runs_task`,
+  `a_small_write_is_polled_by_the_run_and_costs_no_task`, `a_dropped_run_leaves_no_write_running`,
+  `a_write_panicking_on_its_own_task_panics_the_run`, `a_write_on_its_own_task_reports_the_time_it_took`;
+  the seeded schedule runs its four-write schedules again with every write on a task,
+  `SinkEngine::with_every_write_on_a_task`). A flight still running
   waits in `sink_engine/flights.rs`'s `Flights`, polled only when its own waker fired: `FuturesUnordered`
   woke the run after every all-pending pass, an empty wake-up per waiting write that failed the gate
-  at `live_drain_held/sinks2/1`; guard `a_pass_that_leaves_every_future_pending_does_not_wake_the_run`); `grant` stops
-  once that fails the run. While there is room the `select!` awaits the lane's `recv` (the
+  at `live_drain_held/sinks2/1` (guard `a_pass_that_leaves_every_future_pending_does_not_wake_the_run`); `grant` stops
+  once a write that returned at its first poll fails the run. **An acknowledged item's documents are
+  freed after the acknowledgement, off the run's task** (issue #658): the run keeps the item's
+  envelopes (`Written`) across `handle.ack()`, so the lane drops its copy without freeing a tree (the
+  channel adapter also frees an acknowledged entry only after unlocking its ledger), then `Run::free`
+  hands the last copy of more than `FREED_HERE` (16) documents to a task, at most `writes` items out
+  at once, the run freeing one itself past that; the batch and its budget `Hold` still go before the
+  acknowledgement, so the bytes are back when it returns and only the trees outlive it, by that bound
+  (guards: `tests::tasks`' `an_acknowledgement_frees_no_document`,
+  `at_most_writes_items_are_out_being_freed`, `the_documents_of_a_small_item_are_freed_by_the_run`). While there is room the `select!` awaits the lane's `recv` (the
   wake-up for the next item), through `next_delivery`, which makes the boxed `recv` future only when
   polled (`select!` evaluates a disabled branch's expression too); between waits, `fill` takes what
   is queued only when `is_empty` says something is (the channel answers from atomics, its due count
@@ -2177,7 +2196,17 @@ is the one concrete piece.
   `a_stop_during_the_only_write_still_skips_the_backfill_behind_it`). **Admission**: an item starts
   only when no earlier unfinished item (in flight, or waiting ahead of it) shares a document
   (`(index, id)` hashed to `u64`, only when a comparison is needed: nothing in flight and one kind
-  waiting grants the front item unhashed; a collision only holds an item back). **Selection**: live
+  waiting grants the front item unhashed; a collision only holds an item back). Unfinished means
+  unacknowledged: an item written and waiting for its lane's empty caught-up write (`Refreshing`) is
+  redelivered if that write fails, so it holds back later items sharing its documents until it is
+  acknowledged (guards: `tests::refresh`'s
+  `a_later_build_waits_for_an_earlier_one_whose_caught_up_write_is_out`,
+  `another_document_is_written_while_a_caught_up_write_is_out`). Each item's hashes are sorted and it
+  keeps the answer for every earlier item it was compared with (`Documents.compared`, by the other's
+  `identity`; sets of at most `WALKED_EVERY_TIME` hashes together are walked each time), so a grant
+  pass walks only pairs it has not seen and builds no set (issue #657; guards: `writes::tests`'
+  `two_sets_are_walked_once_and_answer_as_the_walk_does`, `an_items_changed_documents_are_compared_afresh`).
+  **Selection**: live
   (positioned) items first, every fourth *contested* grant (both kinds admissible) to the oldest
   admissible backfill item; a `SnapshotComplete` starts once nothing before it on its lane is waiting or
   in flight, and nothing behind it on its lane starts until its seed returned; a reindex waits for the
@@ -2257,7 +2286,19 @@ is the one concrete piece.
   own envelopes; `ensure_index`'s once-per-start refresh skips a closed generation
   (`refresh_index_if_open`), so one closed generation never fails its sink's staging (a closed `flusso_meta` still does), while the seed's refresh stays
   strict (guards `bulk::tests::a_closed_index_is_blocked_never_rejected`, `lane_parking`'s
-  `a_closed_index_blocks_its_lane_until_opened` and `a_reindex_moves_a_closed_index_to_a_new_generation`); a refusal naming an index no part holds fails the write. An item refused as **busy**
+  `a_closed_index_blocks_its_lane_until_opened` and `a_reindex_moves_a_closed_index_to_a_new_generation`); a refusal naming an index no part holds fails the write. **A bulk request asks only for what its
+  answer is read for** (issue #659): `bulk::RESPONSE_FILTER`, `filter_path=errors,took,items.*.status,items.*.error`,
+  on every `_bulk` URL. `items.*.status` keeps every action's entry in place (checked on OpenSearch
+  2.19 and 1.3: `items.*.error` alone drops the accepted ones, and with them every position), so a
+  rejected or busy item is still matched to its action by position; `BulkBody::parse` reads the bytes
+  typed and skips `items` once `errors` read `false`. An answer that can't be read, or one reporting
+  failures for another number of items than actions sent, fails the write (no `_index`/`_id` is read
+  back to guess with). A delete answered 404 with no `error` (the document isn't there) is applied,
+  not a rejection. Guards: `bulk::tests`' `a_filtered_response_keeps_every_actions_place`,
+  `the_items_of_a_response_without_errors_are_not_read`,
+  `a_failing_response_answering_another_number_of_actions_fails_the_write`,
+  `a_delete_of_a_document_that_is_not_there_is_no_rejection`, and the `document_ids` e2e
+  `documents_opensearch_refuses_among_others_are_rejected_by_their_own_ids`. An item refused as **busy**
   (429 or 503: a full write queue, a circuit breaker, an unavailable shard; issue #395) is neither:
   `send_bulk_chunk` resends those items alone (`bulk::read_bulk_response` lists them by position,
   `bulk::is_busy`) from the same `max_retries` budget and backoff as a request-wide failure, and
