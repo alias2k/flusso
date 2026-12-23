@@ -171,6 +171,26 @@ pub(super) fn key_cast(value: &GenericValue, key_type: &str) -> Option<String> {
     bound_type(value).map(|bound| format!("::{}::{key_type}", bound.name()))
 }
 
+/// Whether `key_type` is the type `bound` itself, so a value bound as it is
+/// cast to its own type. A key type is schema-qualified, its name quoted
+/// where Postgres quotes it (`pg_catalog."numeric"`); every type a value is
+/// bound as lives in `pg_catalog`.
+pub(super) fn is_bound_as(bound: &Type, key_type: &str) -> bool {
+    key_type
+        .strip_prefix("pg_catalog.")
+        .is_some_and(|name| name.trim_matches('"') == bound.name())
+}
+
+/// The type Postgres compares a column of `key_type` as: the type itself, or
+/// `text` for a `varchar`, which has no `=` of its own and is read as `text`
+/// on both sides.
+pub(super) fn compared_as(key_type: &str) -> &str {
+    let varchar = key_type
+        .strip_prefix("pg_catalog.")
+        .is_some_and(|name| name.trim_matches('"') == "varchar");
+    if varchar { "pg_catalog.text" } else { key_type }
+}
+
 /// The SQL type a value is bound as, declared with that type and spelled by
 /// its [`name`](Type::name) in a statement's text; `None` for one that can't
 /// be bound.

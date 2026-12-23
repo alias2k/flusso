@@ -851,10 +851,12 @@ fn reverse_query_selects_foreign_key() {
     assert_eq!(params, vec![GenericValue::Int(9)]);
 }
 
-/// Several keys of one column are one `= ANY(…)` (issue #623): an array
+/// Several keys of one column are one list (issue #623): an array
 /// parameter per kind they are bound as, each cast element by element to
 /// the key type a single lookup casts to, joined in the order of the kinds'
-/// names, each kind's keys in the order given.
+/// names, each kind's keys in the order given. A kind bound as another type
+/// than the key type has the list read through a sub-select, so its cast
+/// runs once per statement (issue #643).
 #[test]
 fn a_reverse_lookup_over_several_keys_sends_an_array_per_kind() {
     let keys = [
@@ -873,7 +875,7 @@ fn a_reverse_lookup_over_several_keys_sends_an_array_per_kind() {
     .unwrap();
     assert_eq!(
         sql.as_str(),
-        r#"SELECT format('%s', "user_id") AS "user_id", "user_id"::pg_catalog.numeric AS "user_id:typed" FROM "public"."orders" WHERE "total" = ANY($1::numeric[]::pg_catalog.numeric[] || $2::text[]::pg_catalog.numeric[])"#
+        r#"SELECT format('%s', "user_id") AS "user_id", "user_id"::pg_catalog.numeric AS "user_id:typed" FROM "public"."orders" WHERE "total" = ANY((SELECT ($1::numeric[]::pg_catalog.numeric[] || $2::text[]::pg_catalog.numeric[])::pg_catalog.numeric[])::pg_catalog.numeric[])"#
     );
     assert_eq!(
         params,
@@ -886,6 +888,22 @@ fn a_reverse_lookup_over_several_keys_sends_an_array_per_kind() {
         ]
     );
     assert!(super::params(&params).is_ok());
+
+    let (sql, _) = reverse_many_query(
+        &db(),
+        &t("orders"),
+        (&c("user_id"), "pg_catalog.numeric", "numeric"),
+        (&c("total"), r#"pg_catalog."numeric""#),
+        &[keys[0].clone(), keys[2].clone()],
+        KeyForm::Parameters,
+    )
+    .unwrap();
+    assert!(
+        sql.as_str()
+            .ends_with(r#"WHERE "total" = ANY($1::numeric[]::pg_catalog."numeric"[])"#),
+        "keys bound as the key type keep `= ANY`: {}",
+        sql.as_str()
+    );
 }
 
 /// The statement text of an array lookup depends on the kinds of its keys
@@ -2027,8 +2045,11 @@ fn a_shared_key_of_one_column_on_a_partitioned_root_is_joined_at_every_size() {
 }
 
 /// As array parameters, one kind of keys is one parameter that both the
-/// `= ANY` and the `unnest` read; several kinds are one each, unnested beside
-/// their positions.
+/// root's condition and the `unnest` read; several kinds are one each,
+/// unnested beside their positions. Keys bound as the key column's own type
+/// are the root's `= ANY` as they are; a kind bound as another has the list
+/// read through a sub-select there, so its cast runs once per statement
+/// (issue #643).
 #[test]
 fn a_large_batch_passes_its_keys_as_one_array_per_kind() {
     let schema = index(Some("id"), None, vec![col_field("id", "id")]);
@@ -2038,19 +2059,20 @@ fn a_large_batch_passes_its_keys_as_one_array_per_kind() {
         form: KeyForm::Parameters,
         pairing: Pairing::Join,
     };
+    let id_types = types(&[("users", "id", "pg_catalog.int4")]);
     let (sql, params) = documents_query(
         &schema,
         &[c("id")],
         &[GenericValue::Int(7), GenericValue::Int(9)],
         &HashMap::new(),
-        &id_types(),
+        &id_types,
         &ValueColumns::default(),
         parameters,
     )
     .unwrap();
     assert!(
         sql.as_str().contains(
-            r#"WHERE "root"."id" = ANY($1::int4[]::bigint[]) OFFSET 0) AS "flusso_built" FULL JOIN unnest($1::int4[]::bigint[]) WITH ORDINALITY AS "flusso_requested"("flusso_key", "flusso_position")"#
+            r#"WHERE "root"."id" = ANY($1::int4[]::pg_catalog.int4[]) OFFSET 0) AS "flusso_built" FULL JOIN unnest($1::int4[]::pg_catalog.int4[]) WITH ORDINALITY AS "flusso_requested"("flusso_key", "flusso_position")"#
         ),
         "{}",
         sql.as_str()
@@ -2071,14 +2093,14 @@ fn a_large_batch_passes_its_keys_as_one_array_per_kind() {
             GenericValue::Int(8),
         ],
         &HashMap::new(),
-        &id_types(),
+        &id_types,
         &ValueColumns::default(),
         parameters,
     )
     .unwrap();
     assert!(
         sql.as_str().contains(
-            r#"ANY($1::int4[]::bigint[] || $3::int8[]::bigint[]) OFFSET 0) AS "flusso_built" FULL JOIN (SELECT * FROM unnest($1::int4[]::bigint[], $2::int8[]) UNION ALL SELECT * FROM unnest($3::int8[]::bigint[], $4::int8[]))"#
+            r#"WHERE "root"."id" = ANY((SELECT ($1::int4[]::pg_catalog.int4[] || $3::int8[]::pg_catalog.int4[])::pg_catalog.int4[])::pg_catalog.int4[]) OFFSET 0) AS "flusso_built" FULL JOIN (SELECT * FROM unnest($1::int4[]::pg_catalog.int4[], $2::int8[]) UNION ALL SELECT * FROM unnest($3::int8[]::pg_catalog.int4[], $4::int8[]))"#
         ),
         "{}",
         sql.as_str()
@@ -2089,17 +2111,147 @@ fn a_large_batch_passes_its_keys_as_one_array_per_kind() {
         &[c("id")],
         &[GenericValue::Int(7), GenericValue::Int(9)],
         &HashMap::new(),
-        &id_types(),
+        &id_types,
         &ValueColumns::default(),
-        (parameters, &[("pg_catalog.int8", "int8")]),
+        (parameters, &[("pg_catalog.int4", "int4")]),
     )
     .unwrap();
     assert!(
-        sql.as_str().ends_with(r#"= ANY($1::int4[]::bigint[])"#),
+        sql.as_str()
+            .ends_with(r#"WHERE "root"."id" = ANY($1::int4[]::pg_catalog.int4[])"#),
         "{}",
         sql.as_str()
     );
     assert_eq!(params.len(), 1);
+}
+
+/// A key type is the type a value is bound as only under that type's own
+/// name in `pg_catalog`, quoted or not: any other name is a cast that makes
+/// a new array. Only a `varchar` is compared as another type than itself.
+#[test]
+fn a_key_type_is_the_bound_type_only_under_its_own_name() {
+    for (bound, key_type) in [
+        (Type::INT4, "pg_catalog.int4"),
+        (Type::TEXT, "pg_catalog.text"),
+        (Type::NUMERIC, r#"pg_catalog."numeric""#),
+        (Type::TIMESTAMP, r#"pg_catalog."timestamp""#),
+    ] {
+        assert!(sql::is_bound_as(&bound, key_type), "{key_type}");
+    }
+    for (bound, key_type) in [
+        (Type::TEXT, r#"pg_catalog."varchar""#),
+        (Type::TEXT, "pg_catalog.bpchar"),
+        (Type::TEXT, "pg_catalog.name"),
+        (Type::TEXT, "public.citext"),
+        (Type::TEXT, "app.text"),
+        (Type::TEXT, "text"),
+        (Type::INT8, "pg_catalog.int4"),
+        (Type::TEXT, r#"pg_catalog."numeric""#),
+    ] {
+        assert!(!sql::is_bound_as(&bound, key_type), "{key_type}");
+    }
+    for (key_type, compared) in [
+        (r#"pg_catalog."varchar""#, "pg_catalog.text"),
+        ("pg_catalog.varchar", "pg_catalog.text"),
+        ("pg_catalog.bpchar", "pg_catalog.bpchar"),
+        ("public.citext", "public.citext"),
+        ("app.varchar", "app.varchar"),
+    ] {
+        assert_eq!(sql::compared_as(key_type), compared);
+    }
+}
+
+/// Text keys of a `varchar` root are bound as `text[]` and cast to the key
+/// type (issue #643): the root's condition reads the list through a
+/// sub-select, paired by position or by value, so no plan casts the array
+/// once per row. The sub-select hands it over as `text[]`, the type a
+/// `varchar` is compared as; any other key type as itself.
+#[test]
+fn a_large_batch_bound_as_another_type_than_its_key_reads_its_keys_once() {
+    let schema = index(Some("id"), None, vec![col_field("id", "id")]);
+    let unique = RootKey::Unique;
+    let parameters = Shape {
+        root_key: &unique,
+        form: KeyForm::Parameters,
+        pairing: Pairing::Join,
+    };
+    let varchar = types(&[("users", "id", r#"pg_catalog."varchar""#)]);
+    let keys = [
+        GenericValue::String("a".into()),
+        GenericValue::String("b".into()),
+    ];
+    let (sql, params) = documents_query(
+        &schema,
+        &[c("id")],
+        &keys,
+        &HashMap::new(),
+        &varchar,
+        &ValueColumns::default(),
+        parameters,
+    )
+    .unwrap();
+    assert!(
+        sql.as_str().contains(
+            r#"WHERE "root"."id" = ANY((SELECT ($1::text[]::pg_catalog."varchar"[])::pg_catalog.text[])::pg_catalog.text[]) OFFSET 0) AS "flusso_built" FULL JOIN unnest($1::text[]::pg_catalog."varchar"[]) WITH ORDINALITY AS "flusso_requested"("flusso_key", "flusso_position")"#
+        ),
+        "{}",
+        sql.as_str()
+    );
+    assert_eq!(params.len(), 1);
+    let (sql, _) = documents_by_key_query(
+        &schema,
+        &[c("id")],
+        &keys,
+        &HashMap::new(),
+        &varchar,
+        &ValueColumns::default(),
+        (parameters, &[(r#"pg_catalog."varchar""#, "varchar")]),
+    )
+    .unwrap();
+    assert!(
+        sql.as_str().ends_with(
+            r#"WHERE "root"."id" = ANY((SELECT ($1::text[]::pg_catalog."varchar"[])::pg_catalog.text[])::pg_catalog.text[])"#
+        ),
+        "{}",
+        sql.as_str()
+    );
+
+    let citext = types(&[("users", "id", "public.citext")]);
+    let (sql, _) = documents_by_key_query(
+        &schema,
+        &[c("id")],
+        &keys,
+        &HashMap::new(),
+        &citext,
+        &ValueColumns::default(),
+        (parameters, &[("public.citext", "citext")]),
+    )
+    .unwrap();
+    assert!(
+        sql.as_str().ends_with(
+            r#"WHERE "root"."id" = ANY((SELECT ($1::text[]::public.citext[])::public.citext[])::public.citext[])"#
+        ),
+        "{}",
+        sql.as_str()
+    );
+
+    let text = types(&[("users", "id", "pg_catalog.text")]);
+    let (sql, _) = documents_by_key_query(
+        &schema,
+        &[c("id")],
+        &keys,
+        &HashMap::new(),
+        &text,
+        &ValueColumns::default(),
+        (parameters, &[("pg_catalog.text", "text")]),
+    )
+    .unwrap();
+    assert!(
+        sql.as_str()
+            .ends_with(r#"WHERE "root"."id" = ANY($1::text[]::pg_catalog.text[])"#),
+        "{}",
+        sql.as_str()
+    );
 }
 
 fn walk_schema() -> IndexSchema {

@@ -87,7 +87,7 @@ cargo +nightly fuzz run pgoutput_decode    # fuzz the WAL decoder (from libs/2-a
   moved in ADR 0012 stage 8a slice 3). (2) **Docker-backed component
   benches** (`postgres`, `opensearch`, `engine`'s `pipeline` — attribution only; its backfill group
   is gone; plus `source-postgres`'s `cases`, `build_many` over batch sizes, hit ratios, key types and
-  root shapes, plus `partitioned_batch`: 512 ids of a root hash-partitioned on its one key column, in statements of 2 to 512 ids over 4, 16, 64 and 512 partitions of 2,000 rows or more, its roots created when its first case runs (after the other groups, never when a filter leaves the group out), on a builder of its own, 10 samples over 3 s; run only by `just bench-components` and `just review-ab`, never by `bench.yml`, so the
+  root shapes, plus `partitioned_batch`: 512 ids of a root hash-partitioned on its one key column, in statements of 2 to 512 ids over 4, 16, 64 and 512 partitions of 2,000 rows or more, its roots created when its first case runs (after the other groups, never when a filter leaves the group out), 10 samples over 3 s; every case of every group is measured on a builder of its own, made when Criterion first runs the case (`warm_builder`, issue #643): once the sessions of the case before it ended, every connection of its pool is opened and the case built until each has run its statement 8 times, past the five executions Postgres plans afresh under `plan_cache_mode = auto`, so a case's number is its steady state and depends on no other case; the cases are checked up front on a builder dropped before any is measured; run only by `just bench-components` and `just review-ab`, never by `bench.yml`, so the
   history has no `cases` series). `postgres`, `cases` and `pipeline` read `REVIEW_AB_PG_URL`/`REVIEW_AB_OS_URL`,
   which only `review-ab` sets (so `flusso-bench`'s `BENCH_PG_URL` never reaches them), and start
   testcontainers without them. **`just review-ab [base]`** (`review-ab.sh`, issue #340) is the
@@ -360,7 +360,8 @@ Postgres wrote: a mapped number field is an item-level rejection `on_error` deci
   out, and a hop's keys go as `column = ANY(…)` (`query::reverse_many_query`) per `LOOKUP_KEYS`
   (1,024), grouped by bound kind as `KeyForm`'s `key_arrays` groups them (a key carried as text in
   its own group, each element cast to the type its single lookup casts to, so the rows found are the
-  same); one array parameter per kind, or, on a table partitioned by the column compared
+  same); one array parameter per kind (read through a sub-select when bound as another type than
+  the one it is cast to, as a batch's key list is: `query::among`, issue #643), or, on a table partitioned by the column compared
   (`ColumnMeta.in_partition_key`: a plain column of `pg_partitioned_table.partattrs`), padded
   placeholders, which Postgres prunes by (a table partitioned by another column takes the array: the
   keys can't prune it, and placeholders cost planning). A hop of one key (the first hop always, where
@@ -3768,7 +3769,7 @@ types (`KindGroup`), each group padded to a power of two by repeating its last k
 batch of one — `a_small_batch_reuses_its_plan` — and plan-time pruning works for one id on a root
 partitioned by its key; the position form unnests it
 beside a `bigint[]` of positions, `0` for a pad, dropped before the join); any other batch gets
-`key_arrays`, one `$n::<bound>[]::<key type>[]` parameter per kind group and column (declared by `document/query/params.rs`'s `Param` as `sql::array_of` of the kind's bound type), which
+`key_arrays`, one `$n::<bound>[]::<key type>[]` parameter per kind group and column (declared by `document/query/params.rs`'s `Param` as `sql::array_of` of the kind's bound type; where the keys are bound as another type than the key's, text for `varchar`/`char(n)`/`citext`/`name` or a key of another kind, the root's condition reads the list through a sub-select, `= ANY((SELECT (<arrays>)::<type>[])::<type>[])`, `query::among`, issue #643: a plan kept for every call that filters a root of a few pages row by row would cast the array again per row, a copy of it even between types stored alike, where the sub-select runs once per statement and hands over an array of the type the column is compared as, `sql::compared_as`: `text` for a `varchar`, else the key type; it stays one array condition, so a root worth its index is searched as before, where unnesting the keys into a semi-join cost a probe per key; keys bound as the key's own type, `sql::is_bound_as`, keep `= ANY(<array>)`; a hop's `reverse_many_query` writes its list the same way; guards `integration`'s `a_batch_whose_keys_are_cast_reads_them_once_per_statement` and `a_hop_whose_keys_are_cast_reads_them_once_per_lookup`, `auto_explain`, failing without it on Postgres 14 and 16, where 18 reads a root that small by a bitmap scan; `query::tests`' `a_large_batch_bound_as_another_type_than_its_key_reads_its_keys_once`), which
 binds and plans a large batch cheaper but which Postgres sizes at ten elements and can't prune by; at
 most six statement texts per kind over all batch sizes on an unpartitioned root, eleven on a
 partitioned one keyed by one column, whose every joined size up to the 512-key chunk is a padded

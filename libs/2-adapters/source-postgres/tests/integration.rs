@@ -1839,6 +1839,349 @@ async fn a_small_batch_reuses_its_plan() {
     assert_eq!(plans, 0, "planned {plans} times in {calls} warmed-up calls");
 }
 
+/// A root whose keys reach the statement as another type than its key
+/// column's, for [`a_batch_whose_keys_are_cast_reads_them_once_per_statement`].
+struct CastKeys {
+    table: &'static str,
+    sql_type: &'static str,
+    /// The key of row `g`.
+    stored: &'static str,
+    /// The key of row `n` as a change carries it.
+    key: fn(i64) -> GenericValue,
+}
+
+const CAST_KEYS: &[CastKeys] = &[
+    CastKeys {
+        table: "c_varchar",
+        sql_type: "varchar(40)",
+        stored: "'key-' || g",
+        key: |n| GenericValue::String(format!("key-{n}")),
+    },
+    CastKeys {
+        table: "c_char",
+        sql_type: "char(12)",
+        stored: "lpad(g::text, 12, 'k')",
+        key: |n| GenericValue::String(format!("{n:k>12}")),
+    },
+    CastKeys {
+        table: "c_citext",
+        sql_type: "citext",
+        stored: "'Key-' || g",
+        key: |n| GenericValue::String(format!("Key-{n}")),
+    },
+    CastKeys {
+        table: "c_name",
+        sql_type: "name",
+        stored: "('key-' || g)::name",
+        key: |n| GenericValue::String(format!("key-{n}")),
+    },
+    // A change read before an `int` key's type change carries `bigint`s.
+    CastKeys {
+        table: "c_int",
+        sql_type: "int",
+        stored: "g",
+        key: GenericValue::BigInt,
+    },
+    // A `numeric` the decoder can't hold stays text.
+    CastKeys {
+        table: "c_numeric",
+        sql_type: "numeric",
+        stored: "g + 0.25",
+        key: |n| GenericValue::String(format!("{n}.25")),
+    },
+];
+
+/// The plans `auto_explain` logged for statements reading `table` with an
+/// array parameter, oldest first.
+fn logged_plans(log: &str, table: &str) -> Vec<serde_json::Value> {
+    let reads = format!("\"{table}\"");
+    log.split("plan:\n")
+        .skip(1)
+        .filter_map(|entry| {
+            serde_json::Deserializer::from_str(entry)
+                .into_iter::<serde_json::Value>()
+                .next()
+                .and_then(Result::ok)
+        })
+        .filter(|plan| {
+            plan["Query Text"]
+                .as_str()
+                .is_some_and(|text| text.contains(&reads) && text.contains("[]"))
+        })
+        .collect()
+}
+
+/// [`logged_plans`] of the log past byte `from`, read once it holds `least`
+/// of them, and where that log ends. The server's log reaches the
+/// container's output a moment after a statement returns; after five seconds
+/// the plans found so far are returned.
+async fn plans_once_logged(
+    container: &test_postgres::Container,
+    from: usize,
+    table: &str,
+    least: usize,
+) -> (Vec<serde_json::Value>, usize) {
+    let mut waited = 0;
+    loop {
+        let log = String::from_utf8(container.stderr_to_vec().await.unwrap()).unwrap();
+        let plans = logged_plans(&log[from..], table);
+        if plans.len() >= least || waited == 100 {
+            return (plans, log.len());
+        }
+        waited += 1;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+/// Whether `plan` filters a scan of `table` by an array it casts: a filter
+/// is evaluated for each row the scan reads, the cast with it.
+fn casts_an_array_per_row(plan: &serde_json::Value, table: &str) -> bool {
+    let mut scans = Vec::new();
+    scans_of(plan, table, &mut scans);
+    scans.iter().any(|scan| {
+        scan["Filter"]
+            .as_str()
+            .is_some_and(|filter| filter.contains("[]"))
+    })
+}
+
+/// Whether some node of `plan` searches an index for a whole key list at
+/// once (`= ANY (…)` as its index condition).
+fn searches_an_index_for_the_list(plan: &serde_json::Value) -> bool {
+    plan["Index Cond"]
+        .as_str()
+        .is_some_and(|condition| condition.contains("= ANY ("))
+        || plan["Plans"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(searches_an_index_for_the_list)
+}
+
+/// Every node of `plan` that scans `table`.
+fn scans_of<'a>(plan: &'a serde_json::Value, table: &str, out: &mut Vec<&'a serde_json::Value>) {
+    if plan["Relation Name"].as_str() == Some(table) {
+        out.push(plan);
+    }
+    for child in plan["Plans"].as_array().into_iter().flatten() {
+        scans_of(child, table, out);
+    }
+}
+
+/// A batch of sixteen keys or more, bound as another type than the key
+/// column's, has Postgres cast its key list once per statement (issue #643).
+///
+/// The keys are one array parameter cast element by element to the key type.
+/// Written straight into the root's `= ANY(…)`, a plan kept for every call
+/// that filters a small root row by row casts the array again for each row
+/// (a copy of it per row for `text` to `varchar`). Read through a sub-select
+/// the array reaches the filter already cast, and a large root is still
+/// searched through its key index for the whole list at once. `auto_explain`
+/// logs each executed plan; a builder of one connection runs each statement
+/// often enough for Postgres to keep its plan.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn a_batch_whose_keys_are_cast_reads_them_once_per_statement() {
+    const SMALL: i64 = 1_000;
+    const LARGE: i64 = 20_000;
+    const CALLS: usize = 7;
+    let container = test_postgres::image().start().await.unwrap();
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
+    run(&pool, "CREATE EXTENSION citext").await;
+    let mut indexes = BTreeMap::new();
+    for root in CAST_KEYS {
+        for (suffix, rows) in [("small", SMALL), ("large", LARGE)] {
+            let (table, sql_type, stored) = (
+                format!("{}_{suffix}", root.table),
+                root.sql_type,
+                root.stored,
+            );
+            run(
+                &pool,
+                &format!("CREATE TABLE {table} (id {sql_type} PRIMARY KEY, name text NOT NULL)"),
+            )
+            .await;
+            run(
+                &pool,
+                &format!(
+                    "INSERT INTO {table} SELECT {stored}, 'name ' || g \
+                     FROM generate_series(1, {rows}) g"
+                ),
+            )
+            .await;
+            let schema = format!(
+                "
+version: 1
+table: {table}
+primary_key: id
+fields:
+  - keyword: name
+    required: true
+"
+            );
+            indexes.insert(index_name(&table), schema_from(&schema));
+        }
+    }
+    for statement in [
+        "VACUUM ANALYZE",
+        "ALTER DATABASE postgres SET session_preload_libraries = 'auto_explain'",
+        "ALTER DATABASE postgres SET auto_explain.log_min_duration = 0",
+        "ALTER DATABASE postgres SET auto_explain.log_format = 'json'",
+    ] {
+        run(&pool, statement).await;
+    }
+    let spec = Arc::new(SourceSpec::new(indexes));
+
+    let mut read = 0;
+    for mode in ["force_generic_plan", "auto"] {
+        run(
+            &pool,
+            &format!("ALTER DATABASE postgres SET plan_cache_mode = '{mode}'"),
+        )
+        .await;
+        let builder = PgDocumentBuilder::connect_with_max_connections(&url, spec.clone(), 1)
+            .await
+            .unwrap();
+        for root in CAST_KEYS {
+            for (suffix, rows) in [("small", SMALL), ("large", LARGE)] {
+                let table = format!("{}_{suffix}", root.table);
+                for keys in [16_i64, 64, 512] {
+                    let step = rows / keys;
+                    for call in 0..CALLS {
+                        let ids: Vec<DocumentId> = (0..keys)
+                            .map(|n| DocumentId {
+                                index: index_name(&table),
+                                key: RowKey(vec![(
+                                    column("id"),
+                                    (root.key)(n * step + 1 + call as i64 % step),
+                                )]),
+                            })
+                            .collect();
+                        let built = builder.build_many(&ids).await.unwrap();
+                        assert!(
+                            built.len() == ids.len()
+                                && built
+                                    .iter()
+                                    .all(|document| matches!(document, Document::Upsert { .. })),
+                            "`{table}`, {keys} keys under {mode}: every id is a row"
+                        );
+                    }
+                    let (plans, end) = plans_once_logged(&container, read, &table, CALLS).await;
+                    read = end;
+                    assert_eq!(
+                        plans.len(),
+                        CALLS,
+                        "`{table}`, {keys} keys under {mode}: a statement per call"
+                    );
+                    for plan in &plans {
+                        let mut scans = Vec::new();
+                        scans_of(&plan["Plan"], &table, &mut scans);
+                        assert!(!scans.is_empty(), "the root is read: {plan:#}");
+                        assert!(
+                            !casts_an_array_per_row(&plan["Plan"], &table),
+                            "`{table}`, {keys} keys under {mode}: the key list is cast for \
+                             every row of the root: {plan:#}"
+                        );
+                        assert!(
+                            suffix == "small" || searches_an_index_for_the_list(&plan["Plan"]),
+                            "`{table}`, {keys} keys under {mode}: the large root's key index \
+                             is searched for the whole list: {plan:#}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A hop's keys bound as another type than the one they are cast to are read
+/// once per lookup, as a batch's are (issue #643): a `varchar` link's values
+/// are text. The parents of 64 links are looked up in one statement on a
+/// table small enough for Postgres to scan; a kept plan must not cast the
+/// list for each row it filters.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn a_hop_whose_keys_are_cast_reads_them_once_per_lookup() {
+    let container = test_postgres::image().start().await.unwrap();
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
+    for statement in [
+        "CREATE TABLE groups (id int PRIMARY KEY)",
+        "CREATE TABLE parents (id varchar(40) PRIMARY KEY, grp int NOT NULL)",
+        "CREATE TABLE fars (id int PRIMARY KEY)",
+        "CREATE TABLE links (parent varchar(40), far int, PRIMARY KEY (parent, far))",
+        "INSERT INTO groups SELECT g FROM generate_series(1, 8) g",
+        "INSERT INTO fars VALUES (1)",
+        "INSERT INTO parents SELECT 'key-' || g, g % 8 + 1 FROM generate_series(1, 1000) g",
+        "INSERT INTO links SELECT 'key-' || g * 15, 1 FROM generate_series(1, 64) g",
+        "VACUUM ANALYZE",
+        "ALTER DATABASE postgres SET session_preload_libraries = 'auto_explain'",
+        "ALTER DATABASE postgres SET auto_explain.log_min_duration = 0",
+        "ALTER DATABASE postgres SET auto_explain.log_format = 'json'",
+        "ALTER DATABASE postgres SET plan_cache_mode = 'force_generic_plan'",
+    ] {
+        run(&pool, statement).await;
+    }
+    let schema = schema_from(
+        "
+version: 1
+table: groups
+primary_key: id
+fields:
+  - integer: id
+    required: true
+  - has_many: parents
+    table: parents
+    foreign_key: grp
+    primary_key: id
+    fields:
+      - many_to_many: fars
+        table: fars
+        through:
+          table: links
+          left_key: parent
+          right_key: far
+        primary_key: id
+        fields:
+          - integer: id
+            required: false
+",
+    );
+    let spec = SourceSpec::new(BTreeMap::from([(index_name("groups"), schema)]));
+    let builder = PgDocumentBuilder::connect(&url, Arc::new(spec))
+        .await
+        .unwrap();
+    let resolved = builder
+        .resolve(
+            &table("fars"),
+            &RowKey(vec![(column("id"), GenericValue::Int(1))]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        sorted(resolved),
+        ids_of("groups", &[1, 2, 3, 4, 5, 6, 7, 8])
+    );
+
+    let (plans, _) = plans_once_logged(&container, 0, "parents", 1).await;
+    assert_eq!(
+        plans.len(),
+        1,
+        "the parents are looked up together: {plans:#?}"
+    );
+    for plan in &plans {
+        assert!(
+            !casts_an_array_per_row(&plan["Plan"], "parents"),
+            "the key list is cast for every row of the table: {plan:#}"
+        );
+    }
+}
+
 /// A batch over a key column changed from `text` to `name`, the cache still
 /// stale, succeeds on its first try (issue #335). The statement prepared under
 /// `text` now compares under `name`'s collation, and Postgres refuses to run
