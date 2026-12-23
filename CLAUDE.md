@@ -2178,14 +2178,14 @@ is the one concrete piece.
   woke the run after every all-pending pass, an empty wake-up per waiting write that failed the gate
   at `live_drain_held/sinks2/1` (guard `a_pass_that_leaves_every_future_pending_does_not_wake_the_run`); `grant` stops
   once a write that returned at its first poll fails the run. **An acknowledged item's documents are
-  freed after the acknowledgement, off the run's task** (issue #658): the run keeps the item's
-  envelopes (`Written`) across `handle.ack()`, so the lane drops its copy without freeing a tree (the
-  channel adapter also frees an acknowledged entry only after unlocking its ledger), then `Run::free`
-  hands the last copy of more than `FREED_HERE` (16) documents to a task, at most `writes` items out
-  at once, the run freeing one itself past that; the batch and its budget `Hold` still go before the
-  acknowledgement, so the bytes are back when it returns and only the trees outlive it, by that bound
-  (guards: `tests::tasks`' `an_acknowledgement_frees_no_document`,
-  `at_most_writes_items_are_out_being_freed`, `the_documents_of_a_small_item_are_freed_by_the_run`). While there is room the `select!` awaits the lane's `recv` (the
+  freed by the sink engine's task, with the lane's ledger unlocked** (issue #658): the acknowledgement
+  drops the lane's copy of the batch, the last one, so its document trees are freed there; the channel
+  adapter's `Channel::ack` takes the entry out under the ledger lock and frees it after unlocking
+  (guard: the channel's `an_acknowledged_item_is_freed_with_the_ledger_unlocked`). **Don't move that
+  free to another task**: tried in PR #672, it put the frees on another thread than the one that ran
+  beside the next build, and CI's gate read `live_drain_held/sinks1/256` +71% and `snapshot/rows` +82%
+  (allocator contention with the ingest engine's builds), where freeing on the run's task after the
+  unlock read 21% to 34% faster than `main` on every engine bench. While there is room the `select!` awaits the lane's `recv` (the
   wake-up for the next item), through `next_delivery`, which makes the boxed `recv` future only when
   polled (`select!` evaluates a disabled branch's expression too); between waits, `fill` takes what
   is queued only when `is_empty` says something is (the channel answers from atomics, its due count
