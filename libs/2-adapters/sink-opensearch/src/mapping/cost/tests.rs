@@ -1,57 +1,14 @@
-use std::collections::BTreeMap;
-
-use kernel::{FieldName, Mapping, MappingType};
+use config::yaml::SchemaYaml;
+use kernel::{IndexName, IndexSchema, ParseFrom};
 
 use super::*;
 use crate::config::TextAnalysis;
 use crate::mapping::build_index_body;
 
-fn field(name: &str, mapping_type: MappingType, children: Vec<ResolvedField>) -> ResolvedField {
-    ResolvedField {
-        name: FieldName::try_new(name).unwrap(),
-        mapping: Mapping {
-            mapping_type,
-            extra: BTreeMap::new(),
-            map_values: None,
-            decimal: false,
-            enum_order: None,
-            subfields: true,
-            indexed: true,
-        },
-        nullable: true,
-        array: false,
-        children,
-    }
-}
-
-fn leaf(name: &str, mapping_type: MappingType) -> ResolvedField {
-    field(name, mapping_type, Vec::new())
-}
-
-fn other(name: &str, kind: &str) -> ResolvedField {
-    leaf(name, MappingType::Other(kind.to_owned()))
-}
-
-fn bare(mut field: ResolvedField) -> ResolvedField {
-    field.mapping.subfields = false;
-    field
-}
-
-fn stored(mut field: ResolvedField) -> ResolvedField {
-    field.mapping.indexed = false;
-    field
-}
-
-fn ordered(name: &str) -> ResolvedField {
-    let mut field = leaf(name, MappingType::Keyword);
-    field.mapping.enum_order = Some(vec!["low".to_owned(), "high".to_owned()]);
-    field
-}
-
-fn map(name: &str, values: MappingType) -> ResolvedField {
-    let mut field = leaf(name, MappingType::Object);
-    field.mapping.map_values = Some(Box::new(leaf("value", values).mapping));
-    field
+/// A schema over `fields`, YAML list items indented by two spaces.
+fn schema(fields: &str) -> IndexSchema {
+    let yaml = format!("version: 1\ntable: things\nprimary_key: id\nfields:\n{fields}");
+    IndexSchema::try_from(SchemaYaml::try_parse(&yaml).unwrap()).unwrap()
 }
 
 fn options(auto_subfields: bool) -> IndexOptions {
@@ -64,43 +21,145 @@ fn options(auto_subfields: bool) -> IndexOptions {
     }
 }
 
-/// Every shape the sink renders, on the root, inside an object, and inside a
-/// `nested` field holding another.
-fn every_shape() -> Vec<ResolvedField> {
-    let leaves = || {
-        vec![
-            leaf("title", MappingType::Text),
-            bare(leaf("body", MappingType::Text)),
-            leaf("sku", MappingType::Keyword),
-            bare(leaf("code", MappingType::Keyword)),
-            ordered("priority"),
-            bare(ordered("rank")),
-            leaf("count", MappingType::Long),
-            leaf("price", MappingType::Double),
-            leaf("ratio", MappingType::ScaledFloat),
-            leaf("at", MappingType::Date),
-            leaf("live", MappingType::Boolean),
-            other("place", "geo_point"),
-            other("blob", "binary"),
-            leaf("payload", MappingType::Object),
-            stored(leaf("raw", MappingType::Object)),
-            map("labels", MappingType::Keyword),
-            map("notes", MappingType::Text),
-            map("scores", MappingType::Long),
-        ]
-    };
-    let mut fields = leaves();
-    fields.push(field("account", MappingType::Object, leaves()));
-    fields.push(stored(field("audit", MappingType::Nested, leaves())));
-    let mut orders = leaves();
-    orders.push(field("items", MappingType::Nested, leaves()));
-    orders.push(field("buyer", MappingType::Object, leaves()));
-    fields.push(field("orders", MappingType::Nested, orders));
-    fields
+fn resolved(schema: &IndexSchema) -> Vec<ResolvedField> {
+    schema.resolve(IndexName::try_new("things").unwrap()).fields
 }
 
-/// The fields of a rendered `properties` object, counted from the JSON alone:
-/// each property that is no container, and each of its subfields.
+fn cost_of(fields: &str, auto_subfields: bool) -> MappingCost {
+    let schema = schema(fields);
+    cost(&schema.fields, &resolved(&schema), &options(auto_subfields))
+}
+
+/// `yaml` with every line indented `by` more spaces.
+fn indented(yaml: &str, by: usize) -> String {
+    yaml.lines()
+        .map(|line| format!("{}{line}\n", " ".repeat(by)))
+        .collect()
+}
+
+/// A field of every kind, namesakes included: `twin` twice as a scalar, and
+/// `pair` as a text then as a nested join, of which the mapping holds the last.
+const LEAVES: &str = r#"  - text: title
+    required: false
+  - text: body
+    required: false
+    subfields: false
+  - identifier: code
+    required: false
+  - keyword: sku
+    required: false
+  - keyword: plain
+    required: false
+    subfields: false
+  - uuid: ref
+    required: false
+  - enum: priority
+    variants: [low, high]
+    required: false
+  - enum: state
+    required: false
+  - custom: zone
+    postgres: [text]
+    opensearch: keyword
+    required: false
+  - constant: origin
+    value: "crm"
+  - long: count
+    required: false
+  - decimal: price
+    required: false
+  - timestamp: at
+    required: false
+  - boolean: live
+    required: false
+  - custom: place
+    postgres: [jsonb]
+    opensearch: geo_point
+    required: false
+  - binary: blob
+    required: false
+  - json: payload
+    required: false
+  - json: raw
+    required: false
+    indexed: false
+  - map: labels
+    values: keyword
+    required: false
+  - map: notes
+    values: text
+    required: false
+  - map: scores
+    values: long
+    required: false
+  - keyword: hidden
+    required: false
+    emit: false
+  - keyword: quiet
+    required: false
+    options: { index: false }
+  - keyword: label
+    required: false
+    script: this.sku
+  - min: firstTag
+    table: tags
+    foreign_key: thing_id
+    column: label
+    value_type: keyword
+  - ids: tagIds
+    table: tags
+    foreign_key: thing_id
+    element_type: keyword
+  - long: twin
+    required: false
+  - keyword: twin
+    required: false
+  - text: pair
+    required: false
+  - has_many: pair
+    table: pairs
+    foreign_key: thing_id
+    primary_key: id
+    fields:
+      - keyword: half
+        required: false
+"#;
+
+/// Every shape the sink renders: on the root, in a group, in a `belongs_to`,
+/// in a `has_many` holding another, and under an unindexed join.
+fn every_shape() -> String {
+    let join = |verb: &str, name: &str, key: &str, extra: &str, below: &str| {
+        format!(
+            "  - {verb}: {name}\n    table: {name}\n    {key}\n    primary_key: id\n{extra}    \
+             fields:\n{}{below}",
+            indented(LEAVES, 4)
+        )
+    };
+    let inner = join("has_many", "items", "foreign_key: order_id", "", "");
+    [
+        LEAVES.to_owned(),
+        format!("  - object: account\n    fields:\n{}", indented(LEAVES, 4)),
+        join("belongs_to", "owner", "column: owner_id", "", ""),
+        join(
+            "has_many",
+            "audit",
+            "foreign_key: thing_id",
+            "    indexed: false\n",
+            "",
+        ),
+        join(
+            "has_many",
+            "orders",
+            "foreign_key: thing_id",
+            "",
+            &indented(&inner, 4),
+        ),
+    ]
+    .concat()
+}
+
+/// The indexed fields of a rendered `properties` object, counted from the
+/// JSON alone: each property that is no container, and each of its subfields.
 fn rendered_fields(properties: &Value) -> usize {
     properties
         .as_object()
@@ -114,38 +173,61 @@ fn rendered_fields(properties: &Value) -> usize {
             } else if matches!(property["type"].as_str(), Some("object" | "nested")) {
                 0
             } else {
-                1 + property
-                    .get("fields")
-                    .map_or(0, |fields| fields.as_object().unwrap().len())
+                usize::from(property.get("index") != Some(&Value::Bool(false)))
+                    + property
+                        .get("fields")
+                        .map_or(0, |fields| fields.as_object().unwrap().len())
             }
+        })
+        .sum()
+}
+
+/// The `nested` properties of a rendered `properties` object, at any depth.
+fn rendered_nested(properties: &Value) -> usize {
+    properties
+        .as_object()
+        .unwrap()
+        .values()
+        .filter(|property| property.get("enabled") != Some(&Value::Bool(false)))
+        .filter_map(|property| Some((property, property.get("properties")?)))
+        .map(|(property, children)| {
+            usize::from(property["type"] == "nested") + rendered_nested(children)
         })
         .sum()
 }
 
 #[test]
 fn the_count_is_the_fields_of_the_rendered_mapping() {
-    let fields = every_shape();
+    let schema = schema(&every_shape());
+    let fields = resolved(&schema);
     for auto_subfields in [true, false] {
         let options = options(auto_subfields);
         let body = build_index_body(&fields, &options);
-        let cost = cost(&fields, &options);
+        let properties = &body["mappings"]["properties"];
+        let cost = cost(&schema.fields, &fields, &options);
         assert_eq!(
             cost.indexed_fields,
-            rendered_fields(&body["mappings"]["properties"]),
+            rendered_fields(properties),
             "auto_subfields = {auto_subfields}"
         );
-        assert!(cost.indexed_fields > 0);
+        assert_eq!(
+            cost.levels.len() - 1,
+            rendered_nested(properties),
+            "auto_subfields = {auto_subfields}"
+        );
+        assert!(cost.indexed_fields > 100);
     }
 }
 
 #[test]
 fn each_map_is_counted_as_its_rendered_template() {
-    let fields = every_shape();
+    let schema = schema(&every_shape());
+    let fields = resolved(&schema);
     for auto_subfields in [true, false] {
         let options = options(auto_subfields);
         let body = build_index_body(&fields, &options);
         let templates = body["mappings"]["dynamic_templates"].as_array().unwrap();
-        let rendered: Vec<(String, usize)> = templates
+        let mut rendered: Vec<(String, usize)> = templates
             .iter()
             .flat_map(|template| template.as_object().unwrap().values())
             .map(|template| {
@@ -156,50 +238,99 @@ fn each_map_is_counted_as_its_rendered_template() {
                 (path.trim_end_matches(".*").to_owned(), 1 + subfields)
             })
             .collect();
-        let mut counted: Vec<(String, usize)> = cost(&fields, &options)
+        let mut counted: Vec<(String, usize)> = cost(&schema.fields, &fields, &options)
             .levels
             .iter()
             .flat_map(|level| &level.maps)
             .map(|map| (map.path.clone(), map.fields_per_key))
             .collect();
-        let mut rendered_sorted = rendered.clone();
-        rendered_sorted.sort();
+        rendered.sort();
         counted.sort();
-        assert_eq!(
-            counted, rendered_sorted,
-            "auto_subfields = {auto_subfields}"
-        );
+        assert_eq!(counted, rendered, "auto_subfields = {auto_subfields}");
         assert_eq!(rendered.len(), 15);
     }
 }
 
 #[test]
 fn a_string_field_is_counted_with_each_subfield() {
-    let fields = [
-        leaf("title", MappingType::Text),
-        leaf("sku", MappingType::Keyword),
-        bare(leaf("body", MappingType::Text)),
-        bare(leaf("code", MappingType::Keyword)),
-    ];
-    let cost = cost(&fields, &options(true));
+    let cost = cost_of(
+        "  - text: title\n    required: false\n  - keyword: sku\n    required: false\n  - uuid: \
+         ref\n    required: false\n  - text: body\n    required: false\n    subfields: false\n  - \
+         keyword: code\n    required: false\n    subfields: false\n",
+        true,
+    );
     let root = &cost.levels[0];
-    assert_eq!(cost.indexed_fields, 8);
-    assert_eq!(root.subfields, 4);
+    assert_eq!(cost.indexed_fields, 11);
+    assert_eq!(root.subfields, 6);
     assert_eq!(
         (root.text.with_subfields, root.text.without_subfields),
         (1, 1)
     );
     assert_eq!(
         (root.keyword.with_subfields, root.keyword.without_subfields),
-        (1, 1)
+        (2, 1)
     );
-    assert_eq!((root.subfields_optional, root.subfields_droppable), (2, 4));
+    assert_eq!((root.subfields_optional, root.subfields_droppable), (3, 6));
+}
+
+/// The loader refuses `subfields: false` on each of these, so none of their
+/// subfields is reported as one the key drops.
+#[test]
+fn a_field_that_cannot_take_subfields_false_has_nothing_to_drop() {
+    for (what, field) in [
+        (
+            "an enum with variants",
+            "  - enum: f\n    variants: [low, high]\n    required: false\n",
+        ),
+        ("a bare enum", "  - enum: f\n    required: false\n"),
+        ("an identifier", "  - identifier: f\n    required: false\n"),
+        (
+            "a custom keyword",
+            "  - custom: f\n    postgres: [text]\n    opensearch: keyword\n    required: false\n",
+        ),
+        (
+            "a custom text",
+            "  - custom: f\n    postgres: [text]\n    opensearch: text\n    required: false\n",
+        ),
+        ("a string constant", "  - constant: f\n    value: \"crm\"\n"),
+        (
+            "a keyword min",
+            "  - min: f\n    table: tags\n    foreign_key: thing_id\n    column: label\n    \
+             value_type: keyword\n",
+        ),
+        (
+            "keyword ids",
+            "  - ids: f\n    table: tags\n    foreign_key: thing_id\n    element_type: keyword\n",
+        ),
+    ] {
+        let cost = cost_of(field, true);
+        let root = &cost.levels[0];
+        assert!(root.subfields >= 2, "{what} carries subfields: {root:?}");
+        assert_eq!(
+            (root.subfields_optional, root.subfields_droppable),
+            (0, 0),
+            "{what}"
+        );
+    }
+}
+
+#[test]
+fn a_script_of_a_string_type_can_drop_its_subfields() {
+    let cost = cost_of(
+        "  - keyword: label\n    required: false\n    script: this.sku\n",
+        true,
+    );
+    let root = &cost.levels[0];
+    assert_eq!((root.subfields_optional, root.subfields_droppable), (1, 2));
 }
 
 #[test]
 fn a_sink_without_auto_subfields_has_nothing_to_opt_out_of() {
-    let fields = [leaf("title", MappingType::Text), ordered("priority")];
-    let cost = cost(&fields, &options(false));
+    let cost = cost_of(
+        "  - text: title\n    required: false\n  - enum: priority\n    variants: [low, high]\n    \
+         required: false\n",
+        false,
+    );
     let root = &cost.levels[0];
     assert_eq!(cost.indexed_fields, 3, "the enum keeps its sort subfield");
     assert_eq!(root.subfields, 1);
@@ -207,27 +338,26 @@ fn a_sink_without_auto_subfields_has_nothing_to_opt_out_of() {
 }
 
 #[test]
-fn an_ordered_enum_keeps_its_sort_subfield_when_it_opts_out() {
-    let cost = cost(&[ordered("priority")], &options(true));
+fn an_ordered_enum_is_counted_with_its_sort_subfield_and_cannot_opt_out() {
+    let cost = cost_of(
+        "  - enum: priority\n    variants: [low, high]\n    required: false\n",
+        true,
+    );
     let root = &cost.levels[0];
     assert_eq!(cost.indexed_fields, 4);
-    assert_eq!((root.subfields_optional, root.subfields_droppable), (1, 2));
-    let bare = super::cost(&[bare(ordered("priority"))], &options(true));
-    assert_eq!(bare.indexed_fields, 2);
-    assert_eq!(bare.levels[0].subfields_optional, 0);
+    assert_eq!(root.subfields, 3);
+    assert_eq!((root.subfields_optional, root.subfields_droppable), (0, 0));
 }
 
 #[test]
 fn every_other_kind_is_one_field() {
-    let fields = [
-        leaf("count", MappingType::Long),
-        leaf("price", MappingType::Double),
-        leaf("at", MappingType::Date),
-        leaf("live", MappingType::Boolean),
-        other("place", "geo_point"),
-        other("blob", "binary"),
-    ];
-    let cost = cost(&fields, &options(true));
+    let cost = cost_of(
+        "  - long: count\n    required: false\n  - decimal: price\n    required: false\n  - \
+         timestamp: at\n    required: false\n  - boolean: live\n    required: false\n  - custom: \
+         place\n    postgres: [jsonb]\n    opensearch: geo_point\n    required: false\n  - binary: \
+         blob\n    required: false\n",
+        true,
+    );
     let root = &cost.levels[0];
     assert_eq!(cost.indexed_fields, 6);
     assert_eq!(
@@ -244,31 +374,52 @@ fn every_other_kind_is_one_field() {
 }
 
 #[test]
+fn a_leaf_whose_options_turn_indexing_off_counts_only_its_subfields() {
+    let cost = cost_of(
+        "  - long: count\n    required: false\n    options: { index: false }\n  - keyword: \
+         quiet\n    required: false\n    options: { index: false }\n",
+        true,
+    );
+    let root = &cost.levels[0];
+    assert_eq!(cost.indexed_fields, 2);
+    assert_eq!(root.not_indexed, 2);
+    assert_eq!((root.numbers, root.keyword.total()), (0, 0));
+}
+
+#[test]
+fn an_input_only_field_is_not_mapped_and_shifts_no_pairing() {
+    let cost = cost_of(
+        "  - keyword: hidden\n    required: false\n    emit: false\n  - enum: state\n    required: \
+         false\n  - keyword: sku\n    required: false\n",
+        true,
+    );
+    let root = &cost.levels[0];
+    assert_eq!(cost.indexed_fields, 6);
+    assert_eq!((root.subfields_optional, root.subfields_droppable), (1, 2));
+}
+
+#[test]
 fn an_unindexed_join_or_json_is_stored_only_and_nothing_under_it_counts() {
-    let fields = [
-        stored(field(
-            "audit",
-            MappingType::Nested,
-            vec![leaf("who", MappingType::Text)],
-        )),
-        stored(leaf("raw", MappingType::Object)),
-        leaf("payload", MappingType::Object),
-    ];
-    let cost = cost(&fields, &options(true));
+    let cost = cost_of(
+        "  - has_many: audit\n    table: audit\n    foreign_key: thing_id\n    primary_key: id\n    \
+         indexed: false\n    fields:\n      - text: who\n        required: false\n  - json: raw\n    \
+         required: false\n    indexed: false\n  - json: payload\n    required: false\n",
+        true,
+    );
     assert_eq!(cost.indexed_fields, 0);
     assert_eq!(cost.levels.len(), 1);
     assert_eq!(cost.levels[0].stored_only, 2);
     assert_eq!(cost.levels[0].unmapped_objects, 1);
+    assert_eq!(cost.levels[0].joins, 0);
 }
 
 #[test]
 fn a_map_adds_fields_per_key_and_none_of_its_own() {
-    let fields = [
-        map("labels", MappingType::Keyword),
-        map("notes", MappingType::Text),
-        map("scores", MappingType::Long),
-    ];
-    let cost = cost(&fields, &options(true));
+    let cost = cost_of(
+        "  - map: labels\n    values: keyword\n    required: false\n  - map: notes\n    values: \
+         text\n    required: false\n  - map: scores\n    values: long\n    required: false\n",
+        true,
+    );
     assert_eq!(cost.indexed_fields, 0);
     let per_key: Vec<(&str, &str, usize)> = cost.levels[0]
         .maps
@@ -285,29 +436,18 @@ fn a_map_adds_fields_per_key_and_none_of_its_own() {
     );
 }
 
+const TREE: &str = "  - long: id\n    required: false\n  - object: account\n    fields:\n      - \
+                    keyword: tier\n        required: false\n  - belongs_to: owner\n    table: \
+                    owners\n    column: owner_id\n    primary_key: id\n    fields:\n      - long: \
+                    age\n        required: false\n  - has_many: orders\n    table: orders\n    \
+                    foreign_key: thing_id\n    primary_key: id\n    fields:\n      - decimal: \
+                    total\n        required: false\n      - has_many: items\n        table: \
+                    items\n        foreign_key: order_id\n        primary_key: id\n        \
+                    fields:\n          - text: name\n            required: false\n";
+
 #[test]
 fn each_nested_field_is_a_level_and_an_object_joins_its_parent() {
-    let fields = [
-        leaf("id", MappingType::Long),
-        field(
-            "account",
-            MappingType::Object,
-            vec![leaf("tier", MappingType::Keyword)],
-        ),
-        field(
-            "orders",
-            MappingType::Nested,
-            vec![
-                leaf("total", MappingType::Double),
-                field(
-                    "items",
-                    MappingType::Nested,
-                    vec![leaf("name", MappingType::Text)],
-                ),
-            ],
-        ),
-    ];
-    let cost = cost(&fields, &options(true));
+    let cost = cost_of(TREE, true);
     let levels: Vec<(&str, usize, usize)> = cost
         .levels
         .iter()
@@ -315,8 +455,52 @@ fn each_nested_field_is_a_level_and_an_object_joins_its_parent() {
         .collect();
     assert_eq!(
         levels,
-        [("", 0, 4), ("orders", 1, 1), ("orders.items", 2, 3)]
+        [("", 0, 5), ("orders", 1, 1), ("orders.items", 2, 3)]
     );
-    assert_eq!(cost.levels[0].objects, 1);
-    assert_eq!(cost.indexed_fields, 8);
+    assert_eq!(cost.indexed_fields, 9);
+}
+
+/// A group is an object and no join: it can't take `indexed: false`.
+#[test]
+fn only_joins_are_counted_as_able_to_take_indexed_false() {
+    let cost = cost_of(TREE, true);
+    let joins: Vec<(usize, usize)> = cost
+        .levels
+        .iter()
+        .map(|level| (level.objects, level.joins))
+        .collect();
+    assert_eq!(joins, [(2, 2), (0, 1), (0, 0)]);
+}
+
+/// Two fields named alike at one level are one property, the last one's.
+#[test]
+fn of_fields_sharing_a_name_only_the_one_the_mapping_holds_is_counted() {
+    let scalars = cost_of(
+        "  - keyword: twin\n    required: false\n  - long: twin\n    required: false\n",
+        true,
+    );
+    assert_eq!(scalars.indexed_fields, 1);
+    assert_eq!(scalars.levels[0].numbers, 1);
+    assert_eq!(scalars.levels[0].keyword.total(), 0);
+
+    let join_last = cost_of(
+        "  - text: pair\n    required: false\n  - has_many: pair\n    table: pairs\n    \
+         foreign_key: thing_id\n    primary_key: id\n    fields:\n      - keyword: half\n        \
+         required: false\n",
+        true,
+    );
+    assert_eq!(join_last.levels.len(), 2);
+    assert_eq!(join_last.levels[0].indexed_fields, 0);
+    assert_eq!(join_last.levels[0].joins, 1);
+    assert_eq!(join_last.levels[1].indexed_fields, 3);
+
+    let text_last = cost_of(
+        "  - has_many: pair\n    table: pairs\n    foreign_key: thing_id\n    primary_key: id\n    \
+         fields:\n      - keyword: half\n        required: false\n  - text: pair\n    required: \
+         false\n",
+        true,
+    );
+    assert_eq!(text_last.levels.len(), 1, "no nested level is rendered");
+    assert_eq!(text_last.indexed_fields, 3);
+    assert_eq!(text_last.levels[0].joins, 0);
 }

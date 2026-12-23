@@ -8,18 +8,20 @@
 //!
 //! The counts are read from the rendered properties, never derived a second
 //! time from the schema: a subfield the sink starts to render is counted the
-//! day it is rendered.
+//! day it is rendered. The schema answers only what the mapping can't: which
+//! fields take `subfields: false` ([`Field::takes_subfields`], the loader's
+//! own rule) and which objects are joins, which take `indexed: false`.
 //!
 //! ```
 //! use kernel::AdapterConfig;
 //! use sink_opensearch::{OpensearchConfig, mapping_cost};
 //!
-//! let cost = mapping_cost(&[], &OpensearchConfig::example());
+//! let cost = mapping_cost(&[], &[], &OpensearchConfig::example());
 //! assert_eq!(cost.indexed_fields, 0);
 //! assert_eq!(cost.levels.len(), 1, "the root level is always there");
 //! ```
 
-use kernel::ResolvedField;
+use kernel::{Field, FieldSource, Relation, ResolvedField};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -63,14 +65,21 @@ pub struct LevelCost {
     pub geo: usize,
     /// Fields of any other type (`binary`, `ip`, a `custom` type).
     pub other: usize,
+    /// Leaf fields whose own `options` set `index: false`: mapped, not
+    /// indexed, and in no count above. Their subfields still count.
+    pub not_indexed: usize,
     /// The subfields among `indexed_fields`.
     pub subfields: usize,
-    /// String fields whose subfield count `subfields: false` would lower.
+    /// The `text`, `keyword` and `uuid` fields that take `subfields: false`
+    /// and would lose subfields to it.
     pub subfields_optional: usize,
     /// The subfields `subfields: false` on all of them would drop.
     pub subfields_droppable: usize,
     /// `object` fields with mapped fields, flattened into this level.
     pub objects: usize,
+    /// The joins among this level's `object` and `nested` fields with mapped
+    /// fields: the ones that take `indexed: false`.
+    pub joins: usize,
     /// `object` fields with no mapped field under them (a `json` left
     /// indexed): they add no field to any count here.
     pub unmapped_objects: usize,
@@ -103,9 +112,17 @@ pub struct MapCost {
 }
 
 /// Count what the mapping of `fields` costs on a sink configured as `config`.
+///
+/// `schema` is the index's declared fields and `fields` what they resolve to
+/// (`IndexSchema::resolve`).
 #[must_use]
-pub fn mapping_cost(fields: &[ResolvedField], config: &OpensearchConfig) -> MappingCost {
+pub fn mapping_cost(
+    schema: &[Field],
+    fields: &[ResolvedField],
+    config: &OpensearchConfig,
+) -> MappingCost {
     cost(
+        schema,
         fields,
         &IndexOptions {
             number_of_shards: config.number_of_shards.max(1),
@@ -117,14 +134,18 @@ pub fn mapping_cost(fields: &[ResolvedField], config: &OpensearchConfig) -> Mapp
     )
 }
 
-pub(crate) fn cost(fields: &[ResolvedField], options: &IndexOptions) -> MappingCost {
+pub(crate) fn cost(
+    schema: &[Field],
+    fields: &[ResolvedField],
+    options: &IndexOptions,
+) -> MappingCost {
     let mut levels = vec![LevelCost::default()];
     if let Value::Object(properties) = build_properties(fields, options, "") {
         Walk {
             options,
             levels: &mut levels,
         }
-        .level(fields, &properties, "", 0);
+        .level(schema, fields, &properties, "", 0);
     }
     MappingCost {
         indexed_fields: levels.iter().map(|level| level.indexed_fields).sum(),
@@ -139,15 +160,25 @@ struct Walk<'a> {
 
 impl Walk<'_> {
     /// Count `properties`, the rendering of `fields`, into the level at `at`.
+    ///
+    /// `fields` are the emitted fields of `schema` in its order, which is how
+    /// each is paired with its declaration. Of fields sharing a name the
+    /// mapping holds the last one's property alone, so only that one counts.
     fn level(
         &mut self,
+        schema: &[Field],
         fields: &[ResolvedField],
         properties: &Map<String, Value>,
         prefix: &str,
         at: usize,
     ) {
+        let mut declared = schema.iter().filter(|field| field.emit);
+        let mut later = fields.iter().skip(1);
         for field in fields {
-            let Some(property) = properties.get(field.name.as_ref()) else {
+            let declared = declared.next().filter(|of| of.field == field.name);
+            let rendered = !later.clone().any(|other| other.name == field.name);
+            later.next();
+            let Some(property) = properties.get(field.name.as_ref()).filter(|_| rendered) else {
                 continue;
             };
             let path = field_path(prefix, field);
@@ -167,7 +198,14 @@ impl Walk<'_> {
                     self.count(at, |level| level.objects += 1);
                     at
                 };
-                self.level(&field.children, children, &path, into);
+                let join = declared.is_some_and(|of| {
+                    matches!(of.source, FieldSource::Relation(Relation::Join(_)))
+                });
+                if join {
+                    self.count(at, |level| level.joins += 1);
+                }
+                let below = declared.map_or(&[][..], Field::children);
+                self.level(below, &field.children, children, &path, into);
             } else if let Some(values) = &field.mapping.map_values {
                 let key = map_key_property(field, values, self.options, &path);
                 let map = MapCost {
@@ -183,8 +221,15 @@ impl Walk<'_> {
             } else if matches!(kind, "object" | "nested") {
                 self.count(at, |level| level.unmapped_objects += 1);
             } else {
-                let droppable = self.droppable(field, property, &path);
-                self.count(at, |level| level.leaf(kind, subfields(property), droppable));
+                let droppable = if declared.is_some_and(Field::takes_subfields) {
+                    self.droppable(field, property, &path)
+                } else {
+                    0
+                };
+                let indexed = property.get("index") != Some(&Value::Bool(false));
+                self.count(at, |level| {
+                    level.leaf(kind, indexed, subfields(property), droppable);
+                });
             }
         }
     }
@@ -208,13 +253,18 @@ impl Walk<'_> {
 }
 
 impl LevelCost {
-    fn leaf(&mut self, kind: &str, subfields: usize, droppable: usize) {
-        self.indexed_fields += 1 + subfields;
+    fn leaf(&mut self, kind: &str, indexed: bool, subfields: usize, droppable: usize) {
+        self.indexed_fields += subfields;
         self.subfields += subfields;
         if droppable > 0 {
             self.subfields_optional += 1;
             self.subfields_droppable += droppable;
         }
+        if !indexed {
+            self.not_indexed += 1;
+            return;
+        }
+        self.indexed_fields += 1;
         match kind {
             "text" => self.text.add(subfields),
             "keyword" => self.keyword.add(subfields),
