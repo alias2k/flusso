@@ -108,7 +108,11 @@
 //! nothing else queued or waiting in the window. Its refresh can't cover a write in
 //! flight beside it that returns later, so before the acknowledgement that
 //! leaves the engine idle, a position not yet searchable gets an empty
-//! caught-up write.
+//! caught-up write. The item waiting for it is written but not acknowledged:
+//! it is redelivered if that write fails, so until then it still counts as
+//! unfinished for admission, and no later item sharing a document with it
+//! starts (a later build landed meanwhile would be written over by the
+//! redelivered one).
 //!
 //! **One lane's failure parks that lane** (ADR 0012 stage 9, see `health`).
 //! A `stop` refusal or a write block parks the lane: it is no longer granted,
@@ -427,6 +431,16 @@ fn retire_blocked_reason(new: &str, old: &str, block: &str, deletable: bool) -> 
     )
 }
 
+/// An item to acknowledge: its handle, lane, receive order and build, and
+/// its documents when it was written.
+struct Unacknowledged {
+    handle: Box<dyn AckHandle>,
+    lane: usize,
+    seq: u64,
+    build: Option<u64>,
+    documents: Option<Documents>,
+}
+
 /// A held item to acknowledge: its handle, lane, receive order and build.
 type HeldAck = (Box<dyn AckHandle>, usize, u64, Option<u64>);
 
@@ -538,6 +552,10 @@ struct Refreshing {
     seq: Option<u64>,
     /// The waiting item's build number.
     build: Option<u64>,
+    /// The waiting item's documents, when it was written: unacknowledged, it
+    /// comes back if this write fails, so nothing sharing a document with
+    /// it starts meanwhile.
+    documents: Option<Documents>,
     oldest: bool,
     covers_below: u64,
     /// Something of the lane landed while this was out: its position may be
@@ -2055,6 +2073,7 @@ impl<'a> Run<'a> {
             && !(reads_pending && self.unread(0))
             && self.flying.is_empty()
             && self.seeding.is_empty()
+            && self.refreshing.is_empty()
             && !(self.live_waiting > 0 && self.backfill_waiting > 0)
             && matches!(
                 self.window.front(),
@@ -2097,6 +2116,15 @@ impl<'a> Run<'a> {
         for part in self.flying.iter().flat_map(|(_, flight)| &flight.parts) {
             if let Some(parts) = written.get_mut(part.lane) {
                 parts.push(&part.documents);
+            }
+        }
+        // Written, but unacknowledged until its caught-up write returns: it
+        // comes back if that fails, and must not find a later build landed.
+        for (_, refreshing) in &self.refreshing {
+            if let (Some(documents), Some(parts)) =
+                (&refreshing.documents, written.get_mut(refreshing.lane))
+            {
+                parts.push(documents);
             }
         }
         let ordered = self.engine.sink.ordered();
@@ -2954,12 +2982,8 @@ impl<'a> Run<'a> {
         }
         let mut acknowledged = Ok(());
         for (part, last) in landed_parts.into_iter().zip(last_of_lane) {
-            let build = part.batch.build;
-            // Let go of the batch before acknowledging it, so the lane frees it
-            // as the acknowledgement lands.
-            drop(part.documents);
-            drop(part.batch);
-            let oldest = self.is_oldest(part.lane, part.seq);
+            let lane = part.lane;
+            let oldest = self.is_oldest(lane, part.seq);
             // `wanting` names only lanes this write gave a keyed item: a
             // backfill part landing last on its lane asks the fences, since an
             // earlier live write of the lane may still want a caught-up write.
@@ -2974,14 +2998,11 @@ impl<'a> Run<'a> {
                         .is_some_and(|run| returned.wanting.contains(&run.key)),
                 )
             };
-            if let Err(error) = self
-                .acknowledge(part.handle, part.lane, part.seq, build, oldest, wants)
-                .await
-            {
+            if let Err(error) = self.acknowledge_written(part, oldest, wants).await {
                 acknowledged = Err(error);
                 break;
             }
-            if let Some(run) = self.lanes.get_mut(part.lane) {
+            if let Some(run) = self.lanes.get_mut(lane) {
                 run.barrier = false;
                 if run.health.landed() {
                     self.engine.store_lane(&run.key, &run.health, false);
@@ -4806,7 +4827,53 @@ impl<'a> Run<'a> {
         oldest: bool,
         wants: Option<bool>,
     ) -> Result<()> {
+        let item = Unacknowledged {
+            handle,
+            lane,
+            seq,
+            build,
+            documents: None,
+        };
+        self.acknowledge_item(item, oldest, wants).await
+    }
+
+    /// [`acknowledge`](Self::acknowledge) for a part that was written: while
+    /// its acknowledgement waits for a caught-up write, its documents still
+    /// count as unfinished for admission.
+    async fn acknowledge_written(
+        &mut self,
+        part: Part,
+        oldest: bool,
+        wants: Option<bool>,
+    ) -> Result<()> {
+        let item = Unacknowledged {
+            handle: part.handle,
+            lane: part.lane,
+            seq: part.seq,
+            build: part.batch.build,
+            documents: Some(part.documents),
+        };
+        // Let go of the batch before acknowledging it, so the lane frees it as
+        // the acknowledgement lands.
+        drop(part.batch);
+        self.acknowledge_item(item, oldest, wants).await
+    }
+
+    async fn acknowledge_item(
+        &mut self,
+        item: Unacknowledged,
+        oldest: bool,
+        wants: Option<bool>,
+    ) -> Result<()> {
+        let Unacknowledged {
+            handle,
+            lane,
+            seq,
+            build,
+            documents,
+        } = item;
         if self.detached > 0 && self.lane_detached(lane) {
+            drop(documents);
             return self.acknowledged(handle, lane, Some(seq), false).await;
         }
         if let Some(key) = self.owed_refresh(lane, wants) {
@@ -4815,12 +4882,14 @@ impl<'a> Run<'a> {
                 lane,
                 seq: Some(seq),
                 build,
+                documents,
                 oldest,
                 covers_below: 0,
                 again: false,
             };
             return self.start_refresh(vec![(waiting, key)]).await;
         }
+        drop(documents);
         // A caught-up write of the lane already out may not cover what just
         // landed: the lane is checked again when it returns.
         if self.failure.is_none() {
@@ -4866,6 +4935,7 @@ impl<'a> Run<'a> {
                         lane,
                         seq: None,
                         build: None,
+                        documents: None,
                         oldest: false,
                         covers_below: 0,
                         again: false,
