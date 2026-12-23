@@ -109,8 +109,10 @@ pub(super) enum Pairing {
     Join,
     /// Each requested key is looked up on its own, in a lateral subquery
     /// ([`per_key`]): a probe of the key's index pruned to the key's
-    /// partition, where a row-value `IN` over a partitioned root scans every
-    /// partition.
+    /// partition. Joined, a partitioned root is read worse: a row-value `IN`
+    /// scans every partition, and `= ANY(…)` probes every partition a key
+    /// lives in with the whole list, so its cost grows with the keys times
+    /// the partitions they reach.
     PerKey,
 }
 
@@ -144,6 +146,85 @@ const SMALL_BATCH: usize = 16;
 /// values, so it plans the statement over every partition on every call.
 const PER_KEY_LEAST: usize = 8;
 
+/// The fewest ids of one key column a batch looks up per key
+/// ([`Pairing::PerKey`]), whatever the root's partitions. Below it the
+/// statement's fixed cost (it opens and locks every partition, and each of
+/// its plans covers them all) outweighs what the probes save: measured on
+/// Postgres 16 and 18 over 4 and 16 partitions, a batch of 8 ids is where
+/// per key first ties or wins.
+const PER_KEY_FLOOR: usize = 8;
+
+/// How many partitions one id of a batch pays for: a batch of one key column
+/// is looked up per key from a quarter as many ids as the root has
+/// partitions. The fixed cost above grows with the partitions; measured on
+/// Postgres 16 and 18, per key first ties or wins at 16 ids over 64
+/// partitions and at 128 over 512.
+const PER_KEY_PARTITIONS_PER_ID: usize = 4;
+
+/// How many pages the average leaf partition must exceed for a batch of one
+/// key column to be looked up per key ([`Pairing::PerKey`]). A probe of a
+/// smaller partition is planned as a sequential scan of it, so every id
+/// filters the whole partition where the join reads it once. With default
+/// cost settings Postgres 14, 16 and 18 alike take the index from about 450
+/// rows in 3 pages (narrow rows) to 8 pages (rows of a quarter page, where a
+/// scan filters under forty rows), so past 8 pages a narrow-row leaf is three
+/// times the size where the choice flips. A root never analysed or vacuumed
+/// has no pages on record and stays joined.
+const PER_KEY_LEAF_PAGES: u64 = 8;
+
+/// A partitioned root's leaf partitions, as the catalog had them when the
+/// root was first read: partitions added and rows written since only shift
+/// where [`RootLayout::per_key_from`] cuts, never which rows a batch finds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Leaves {
+    /// How many there are, through every level of sub-partitioning.
+    pub(super) count: usize,
+    /// Their pages together (`pg_class.relpages`, so as of the last
+    /// `VACUUM` or `ANALYZE`; 0 before any).
+    pub(super) pages: u64,
+}
+
+/// How a batch's root table is laid out, as far as the form of a batch
+/// depends on it ([`KeyForm::for_batch`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RootLayout {
+    /// The root table's leaf partitions, `None` for a table that isn't
+    /// partitioned.
+    pub(super) partitions: Option<Leaves>,
+    /// Whether the batch's key columns are the root's whole primary key
+    /// ([`RootKey::Unique`]). On a partitioned root they then hold every
+    /// column it is partitioned by, at every level: Postgres takes no other
+    /// primary key there.
+    pub(super) unique_key: bool,
+}
+
+impl RootLayout {
+    pub(super) fn new(partitions: Option<Leaves>, root_key: &RootKey) -> Self {
+        Self {
+            partitions,
+            unique_key: *root_key == RootKey::Unique,
+        }
+    }
+
+    fn partitioned(self) -> bool {
+        self.partitions.is_some()
+    }
+
+    /// The fewest ids of one key column this root looks up per key, `None`
+    /// where it never does: an unpartitioned root, one whose key several
+    /// rows share (no key names a partition, so a lookup per key would probe
+    /// every partition once per key), or one whose average leaf is within
+    /// [`PER_KEY_LEAF_PAGES`].
+    fn per_key_from(self) -> Option<usize> {
+        let leaves = self.partitions.filter(|_| self.unique_key)?;
+        let count = u64::try_from(leaves.count).unwrap_or(u64::MAX);
+        if leaves.pages <= PER_KEY_LEAF_PAGES.saturating_mul(count) {
+            return None;
+        }
+        Some(PER_KEY_FLOOR.max(leaves.count.div_ceil(PER_KEY_PARTITIONS_PER_ID)))
+    }
+}
+
 /// The most parameters one statement binds: the protocol counts them in an
 /// unsigned 16-bit field.
 pub(super) const MAX_PARAMS: usize = 65_535;
@@ -153,21 +234,37 @@ impl KeyForm {
     /// finds their rows, or `None` where each id builds alone, as cheaply as
     /// the batch would plan.
     ///
-    /// - One column: joined; a constructor for a partitioned root (its
-    ///   run-time pruning reads keys one by one) and for fewer than
-    ///   [`SMALL_BATCH`] keys, parameters otherwise.
+    /// - One column, on a partitioned root whose whole primary key it is
+    ///   (so the root is partitioned by it) and whose average leaf is past
+    ///   [`PER_KEY_LEAF_PAGES`], from [`RootLayout::per_key_from`] ids (8,
+    ///   or a quarter of the root's partitions where that is more): looked
+    ///   up per key, a constructor
+    ///   under [`SMALL_BATCH`] keys and parameters from there on.
+    /// - One column otherwise: joined; a constructor for a partitioned root
+    ///   (pruning reads its keys one by one) and for fewer than
+    ///   [`SMALL_BATCH`] keys, parameters otherwise. A partitioned root
+    ///   keyed by a column it isn't partitioned by stays here at every
+    ///   size.
     /// - Several columns: one id builds alone, its plan pruned to one
     ///   partition when it is planned. More are a constructor under
     ///   [`SMALL_BATCH`] keys and parameters from there on: joined on an
     ///   unpartitioned root, looked up per key on a partitioned one, where
     ///   the join's row-value `IN` would scan every partition.
     pub(super) fn for_batch(
-        partitioned: bool,
+        root: RootLayout,
         keys: usize,
         columns: usize,
     ) -> Option<(Self, Pairing)> {
         if columns <= 1 {
-            let form = if partitioned || keys < SMALL_BATCH {
+            if root.per_key_from().is_some_and(|from| keys >= from) {
+                let form = if keys < SMALL_BATCH {
+                    Self::Constructor
+                } else {
+                    Self::Parameters
+                };
+                return Some((form, Pairing::PerKey));
+            }
+            let form = if root.partitioned() || keys < SMALL_BATCH {
                 Self::Constructor
             } else {
                 Self::Parameters
@@ -182,7 +279,7 @@ impl KeyForm {
         } else {
             Self::Parameters
         };
-        let pairing = if partitioned {
+        let pairing = if root.partitioned() {
             Pairing::PerKey
         } else {
             Pairing::Join
@@ -207,13 +304,13 @@ impl KeyForm {
 }
 
 /// The most ids of `columns` key columns one batched statement takes on a
-/// root that is `partitioned` or not, given the `fixed` parameters its
+/// root laid out as `root`, given the `fixed` parameters its
 /// document and filters bind: the largest power of two up to `most` whose
 /// keys fit in [`MAX_PARAMS`] in the form a chunk of that many takes, and in
 /// the constructor a remainder under [`SMALL_BATCH`] takes.
-pub(super) fn chunk_len(most: usize, partitioned: bool, columns: usize, fixed: usize) -> usize {
+pub(super) fn chunk_len(most: usize, root: RootLayout, columns: usize, fixed: usize) -> usize {
     let within = |keys: usize| {
-        KeyForm::for_batch(partitioned, keys, columns).is_none_or(|(form, pairing)| {
+        KeyForm::for_batch(root, keys, columns).is_none_or(|(form, pairing)| {
             form.key_params(pairing, keys, columns) + fixed <= MAX_PARAMS
         })
     };

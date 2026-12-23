@@ -476,6 +476,49 @@ proptest! {
     }
 
     #[test]
+    fn a_batch_of_one_column_looked_up_per_key_is_structurally_valid(
+        schema in index_schema(),
+        ids in prop::collection::vec(
+            prop_oneof![
+                any::<i32>().prop_map(GenericValue::Int),
+                any::<i64>().prop_map(GenericValue::BigInt),
+            ],
+            8..40,
+        ),
+    ) {
+        let root = RootLayout { partitions: Some(Leaves { count: 4, pages: 400 }), unique_key: true };
+        let (form, pairing) = KeyForm::for_batch(root, ids.len(), 1).unwrap();
+        prop_assert_eq!(pairing, Pairing::PerKey);
+        let columns = [ColumnName::try_new("id").unwrap()];
+        let shape = Shape { root_key: &RootKey::Unique, form, pairing };
+        let result = documents_query(&schema, &columns, &ids, &pk_map(), &col_type_map(), &ValueColumns::default(), shape);
+        prop_assert!(result.is_ok(), "builder errored: {:?}", result.err());
+        let (sql, params) = result.unwrap();
+        assert_valid(sql.as_str(), params.len())?;
+        let sql = sql.as_str();
+        prop_assert!(sql.contains("CROSS JOIN LATERAL ("), "not looked up per key: {}", sql);
+        prop_assert!(!sql.contains("FULL JOIN") && !sql.contains("= ANY("), "joined: {}", sql);
+        prop_assert!(sql.ends_with(" OFFSET 0) AS \"flusso_built\""), "no fence: {}", sql);
+    }
+
+    #[test]
+    fn only_a_root_partitioned_by_its_one_key_column_looks_a_batch_up_per_key(
+        partitions in prop::option::of((0usize..3_000, 0u64..40)),
+        unique_key in any::<bool>(),
+        keys in 1usize..800,
+    ) {
+        // Leaves of `per_leaf` pages each.
+        let partitions = partitions.map(|(count, per_leaf)| Leaves { count, pages: per_leaf * count as u64 });
+        let found = KeyForm::for_batch(RootLayout { partitions, unique_key }, keys, 1);
+        let per_key = matches!(found, Some((_, Pairing::PerKey)));
+        let expected = unique_key
+            && partitions.is_some_and(|leaves| {
+                keys >= 8 && keys * 4 >= leaves.count && leaves.pages > 8 * leaves.count as u64
+            });
+        prop_assert_eq!(per_key, expected, "{:?}", found);
+    }
+
+    #[test]
     fn reverse_query_is_structurally_valid(
         table in table(),
         select_column in column(),

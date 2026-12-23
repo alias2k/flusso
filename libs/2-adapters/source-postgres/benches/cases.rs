@@ -13,11 +13,19 @@
 //! | `hit_ratio` | 0, 50, 100 % of 1000 ids exist |
 //! | `key` | `int`, `uuid`, `varchar`, `numeric`, `float8`, `char(n)`, `citext` |
 //! | `root` | hash- and range-partitioned on the key, composite key (also hash-partitioned on `tenant` and range-partitioned on `id`), keyless, wide unread column, wide with a composite key, never analysed (see [`Shape`]); read them against `key/int`, the plain 1,000-row root |
+//! | `partitioned_batch` | 512 ids of an `int` root hash-partitioned on its key, built in statements of `<n>` ids over `<p>` partitions (`p<p>_by_<n>`): 4 partitions by 8, 64, 512; 16 by 2, 8, 64, 512; 64 by 2, 4, 8, 16, 64, 512; 512 by 2, 16, 64, 128, 512 |
 //!
-//! Every root has a `has_many` child keyed by the root's key type, two rows
-//! per root, ordered by `id`. Before measuring, each case is built once and checked: a case
-//! whose build returns another number of documents than its rows is skipped
-//! with a message, so an A/B comparison lists it on one side only.
+//! `partitioned_batch` measures what a batch on a partitioned root costs by
+//! its size and the root's partitions: each case builds the same 512
+//! documents, so its time divides by the statements it took. A partition
+//! holds 2,000 rows or more (128,000 rows a root, 1,024,000 over 512
+//! partitions). Its roots are created when its first case runs, so after
+//! every other group was measured and not at all when a filter leaves the
+//! group out, and it runs on a builder of its own: it shares neither a
+//! connection nor a table with the groups before it. A case that doesn't
+//! build its documents stops the run there, since by then its measurement
+//! has begun. Its iterations are
+//! long (256 statements at `by_2`), so it takes 10 samples over 3 s.
 //!
 //! Not part of the PR gate nor the `main` history: `just bench-components` and
 //! `just review-ab` run it. Requires Docker; `just review-ab` instead hands it a
@@ -63,6 +71,44 @@ const PLAIN_ROWS: i32 = 10_000;
 /// Rows in every other root.
 const ROWS: i32 = 1_000;
 const BATCHES: &[usize] = &[1, 10, 100, 1_000, 10_000];
+/// The ids every `partitioned_batch` case builds.
+const PARTITIONED_IDS: usize = 512;
+
+/// A `partitioned_batch` root and the ids a statement takes in each of its
+/// cases.
+struct Partitioned {
+    table: &'static str,
+    partitions: i32,
+    rows: i32,
+    statements: &'static [usize],
+}
+
+const PARTITIONED: &[Partitioned] = &[
+    Partitioned {
+        table: "p_hash_4",
+        partitions: 4,
+        rows: 128_000,
+        statements: &[8, 64, 512],
+    },
+    Partitioned {
+        table: "p_hash_16",
+        partitions: 16,
+        rows: 128_000,
+        statements: &[2, 8, 64, 512],
+    },
+    Partitioned {
+        table: "p_hash_64",
+        partitions: 64,
+        rows: 128_000,
+        statements: &[2, 4, 8, 16, 64, 512],
+    },
+    Partitioned {
+        table: "p_hash_512",
+        partitions: 512,
+        rows: 1_024_000,
+        statements: &[2, 16, 64, 128, 512],
+    },
+];
 const HIT_PERCENTS: &[usize] = &[0, 50, 100];
 
 /// How a root key's text becomes a value, as `text_value::typed_value` does it
@@ -132,6 +178,8 @@ pub(crate) struct Root {
     key_expr: &'static str,
     pub(crate) shape: Shape,
     rows: i32,
+    /// How many partitions a hash-partitioned root has.
+    partitions: i32,
 }
 
 const PAYLOAD: &str =
@@ -147,6 +195,7 @@ impl Root {
             key_expr: "g",
             shape,
             rows: ROWS,
+            partitions: 4,
         }
     }
 
@@ -218,11 +267,12 @@ impl Root {
              {partition}{}",
             self.options()
         )];
-        for n in 0..4 {
+        for n in 0..self.partitions {
             match self.shape {
                 Shape::HashPartitioned | Shape::HashComposite => ddl.push(format!(
                     "CREATE TABLE {t}_{n} PARTITION OF {t} \
-                     FOR VALUES WITH (MODULUS 4, REMAINDER {n})"
+                     FOR VALUES WITH (MODULUS {}, REMAINDER {n})",
+                    self.partitions
                 )),
                 Shape::RangePartitioned | Shape::RangeComposite => {
                     let bound = |n: i32| match n {
@@ -316,6 +366,20 @@ pub(crate) fn roots() -> Vec<Root> {
             Shape::NeverAnalysed,
         ),
     ]
+}
+
+/// The `partitioned_batch` group's roots, apart from [`roots`]: the review
+/// modes build every root of that list in full.
+fn partitioned_roots() -> Vec<Root> {
+    PARTITIONED
+        .iter()
+        .map(|root| Root {
+            case: None,
+            rows: root.rows,
+            partitions: root.partitions,
+            ..Root::new(root.table, ("", ""), Shape::HashPartitioned)
+        })
+        .collect()
 }
 
 pub(crate) fn runtime() -> Runtime {
@@ -471,8 +535,83 @@ async fn builds(builder: &PgDocumentBuilder, case: &Case, hits: usize) -> bool {
     false
 }
 
+/// A `partitioned_batch` case: `ids` built `statement` ids at a time.
+struct Chunked {
+    name: String,
+    ids: Vec<DocumentId>,
+    statement: usize,
+}
+
+impl Chunked {
+    fn name(root: &Partitioned, statement: usize) -> String {
+        format!("p{}_by_{statement}", root.partitions)
+    }
+
+    async fn build(&self, builder: &PgDocumentBuilder) -> source::Result<Vec<Document>> {
+        let mut documents = Vec::with_capacity(self.ids.len());
+        for batch in self.ids.chunks(self.statement) {
+            documents.extend(builder.build_many(batch).await?);
+        }
+        Ok(documents)
+    }
+}
+
+/// Seeds the `partitioned_batch` roots and plans their cases on a builder of
+/// their own; a case that doesn't build every id is skipped with a message.
+async fn setup_partitioned(url: &str) -> (PgDocumentBuilder, Vec<Chunked>) {
+    let client = test_postgres::sql::connect(url).await.unwrap();
+    let roots = partitioned_roots();
+    seed(&client, &roots).await;
+    let builder = PgDocumentBuilder::connect(url, Arc::new(spec(&roots)))
+        .await
+        .unwrap();
+    let mut cases = Vec::new();
+    for root in PARTITIONED {
+        // Evenly spread over the key range, so over the partitions. The keys
+        // are 1 to `rows`, as `seed` writes them.
+        let step = root.rows as usize / PARTITIONED_IDS;
+        let wanted: Vec<RowKey> = (0..PARTITIONED_IDS)
+            .map(|n| {
+                let id = i32::try_from(n * step + 1).unwrap();
+                RowKey(vec![(column("id"), GenericValue::Int(id))])
+            })
+            .collect();
+        let Some(ids) = resolve(&builder, root.table, &wanted).await else {
+            continue;
+        };
+        for &statement in root.statements {
+            let case = Chunked {
+                name: Chunked::name(root, statement),
+                ids: ids.clone(),
+                statement,
+            };
+            match case.build(&builder).await {
+                Ok(documents)
+                    if documents.len() == PARTITIONED_IDS
+                        && documents
+                            .iter()
+                            .all(|d| matches!(d, Document::Upsert { .. })) =>
+                {
+                    cases.push(case);
+                }
+                Ok(documents) => eprintln!(
+                    "skipping `partitioned_batch/{}`: built {} documents, expected {PARTITIONED_IDS} upserts",
+                    case.name,
+                    documents.len()
+                ),
+                Err(error) => eprintln!(
+                    "skipping `partitioned_batch/{}`: build_many failed: {error}",
+                    case.name
+                ),
+            }
+        }
+    }
+    (builder, cases)
+}
+
 async fn setup() -> (
     Option<test_postgres::Container>,
+    String,
     PgDocumentBuilder,
     Vec<Case>,
 ) {
@@ -539,14 +678,14 @@ async fn setup() -> (
             cases.push(case);
         }
     }
-    (container, builder, cases)
+    (container, url, builder, cases)
 }
 
 fn bench(c: &mut Criterion) {
     let rt = runtime();
     // Keep the runtime entered so the container's async teardown has one.
     let _guard = rt.enter();
-    let (_container, builder, cases) = rt.block_on(setup());
+    let (_container, url, builder, cases) = rt.block_on(setup());
 
     for group_name in ["batch", "hit_ratio", "key", "root"] {
         let mut group = c.benchmark_group(group_name);
@@ -566,6 +705,31 @@ fn bench(c: &mut Criterion) {
         }
         group.finish();
     }
+
+    // Seeded by the first case Criterion runs: after the groups above were
+    // measured, and never when the filter selects none of this group.
+    let partitioned = std::cell::OnceCell::new();
+    let mut group = c.benchmark_group("partitioned_batch");
+    group.sample_size(10);
+    group.warm_up_time(Duration::from_secs(1));
+    group.measurement_time(Duration::from_secs(3));
+    group.throughput(Throughput::Elements(PARTITIONED_IDS as u64));
+    for root in PARTITIONED {
+        for &statement in root.statements {
+            let name = Chunked::name(root, statement);
+            group.bench_function(BenchmarkId::from_parameter(&name), |b| {
+                let (builder, cases): &(PgDocumentBuilder, Vec<Chunked>) =
+                    partitioned.get_or_init(|| rt.block_on(setup_partitioned(&url)));
+                let case = cases
+                    .iter()
+                    .find(|case| case.name == name)
+                    .unwrap_or_else(|| panic!("`partitioned_batch/{name}` was skipped"));
+                b.to_async(&rt)
+                    .iter(|| async { case.build(builder).await.unwrap() });
+            });
+        }
+    }
+    group.finish();
 }
 
 /// One index per root: `id`, `name`, and the `items` it has many of.
