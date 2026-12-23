@@ -252,6 +252,7 @@ A case's number is its steady state, and depends on no other case. Each case is 
 | `batch` | 1, 10, 100, 1000, 10000 ids of a plain `int` root |
 | `hit_ratio` | 0, 50, 100% of 1000 ids exist |
 | `key` | `int`, `uuid`, `varchar`, `numeric`, `float8`, `char`, `citext` |
+| `small_batch` | 10 ids of the `uuid`, `varchar` and `citext` roots of `key`: a batch under 16 keys on a root of a few pages |
 | `root` | hash- and range-partitioned on the key, composite key, the composite key hash-partitioned on `tenant` and range-partitioned on `id`, keyless (`REPLICA IDENTITY FULL`), a wide row with a large unread column, the same with a composite key, a root and child never analysed (autovacuum off, never vacuumed) |
 | `partitioned_batch` | 512 ids of an `int` root hash-partitioned on its key, in statements of `<n>` ids over `<p>` partitions (`p<p>_by_<n>`): 4 partitions by 8, 64, 512; 16 by 2, 8, 64, 512; 64 by 2, 4, 8, 16, 64, 512; 512 by 2, 16, 64, 128, 512 |
 

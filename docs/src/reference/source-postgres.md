@@ -316,6 +316,26 @@ Some batches are still built one statement per document, because a batch wouldn'
 - **One document keyed by several columns.**
 - **A keyless table with a column whose type isn't a [key type](#key-types)** (an array, `json`, an enum, a range): its documents are keyed by the whole row, that column included.
 
+### A root of a few pages
+
+A batch finds its rows with `key = ANY(…)`, which Postgres answers from the key's index on a table of any size worth one. On a table of a few pages Postgres 14 to 16 read the whole table instead and compare each row with the key list, which costs more than it looks:
+
+- **Every row is compared with every key.** 512 documents of a 1,000-row `citext` root took 381,184 comparisons; hashed, the same batch takes 512 and about 2,000 hash computations.
+- **A list of fewer than 16 keys is built again for each row.**
+- **A batch of 9 to 15 documents is planned on every call**, on a `uuid`, `text`, `varchar` or `bytea` key: the plan Postgres makes for the batch's own values always looks cheaper than the one it would keep.
+
+So on such a root the batch joins the table to its keys: `key IN (SELECT … FROM unnest(…))`. Postgres reads the table once, hashes the keys once and keeps the plan. The keys are compared with the same `=`, so the batch finds the same rows.
+
+A root takes this form when all of these hold:
+
+- It isn't partitioned.
+- Its root key is the table's one-column primary key.
+- Postgres has 1 to 16 pages (up to 128 kB) on record for it (`pg_class.relpages`). A table never vacuumed or analysed has none and keeps `= ANY(…)`.
+
+Past 16 pages the join stops paying: from about 20 pages Postgres runs it as one index probe per key, which Postgres 17 and 18 read with many times the pages of the single index search `= ANY(…)` is there.
+
+flusso reads a root's size when it first builds a document of it and again every 10 minutes, so a root that grows past the cut, or is vacuumed for the first time, changes form within that time with no restart. A read that fails keeps the size read before.
+
 ### A partitioned root
 
 A batch on a partitioned root is one statement, read in one of two ways:
@@ -338,7 +358,7 @@ So a root of 64 partitions switches at 16 documents and one of 512 at 128. The c
 
 Small partitions stay on all keys at once because Postgres reads a partition of a few pages whole for each probe (it takes the index from about 450 rows in 3 pages, or 8 pages of wide rows, on Postgres 14, 16 and 18 alike), so each key on its own would filter the partition once per document. The size is what Postgres has on record (`pg_class.relpages`), so a root never analysed or vacuumed counts as empty and stays on all keys at once.
 
-**The partitions and their size are read once per process**, when flusso first builds a document of the root. They are the leaf partitions, through every level of sub-partitioning. A root that grows past either cut, in partitions or in pages, switches at flusso's next restart, and until then is read as before. Neither changes which rows a batch finds.
+**The partitions and their size are read when flusso first builds a document of the root, and again every 10 minutes.** They are the leaf partitions, through every level of sub-partitioning. A root that grows past either cut, in partitions or in pages, switches within that time, and until then is read as before. Neither changes which rows a batch finds.
 
 When each key is looked up on its own, Postgres can only skip partitions while the statement runs, not while it plans it. That has two costs on a table of many partitions:
 
