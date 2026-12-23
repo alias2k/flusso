@@ -109,6 +109,45 @@ impl Scenario {
         self.dir.join("flusso.toml")
     }
 
+    /// The scenario's config with each `KEY=TOML` of `sink_set` added to its
+    /// `[sinks.primary]` table and every schema path made absolute, so the
+    /// result loads from any folder.
+    pub(crate) fn config_with(&self, sink_set: &[String]) -> anyhow::Result<String> {
+        const SINK: &str = "[sinks.primary]";
+        const SCHEMA: &str = "schema = \"";
+        let text = std::fs::read_to_string(self.config_path())?;
+        anyhow::ensure!(
+            text.lines().any(|line| line.trim() == SINK),
+            "{} has no {SINK} table",
+            self.config_path().display()
+        );
+        let mut out = String::new();
+        for line in text.lines() {
+            match line
+                .strip_prefix(SCHEMA)
+                .and_then(|rest| rest.strip_suffix('"'))
+            {
+                Some(relative) => {
+                    let path = self.dir.join(relative);
+                    out.push_str(&format!("{SCHEMA}{}\"\n", path.display()));
+                }
+                None => {
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            }
+            if line.trim() == SINK {
+                for entry in sink_set {
+                    let (key, value) = entry
+                        .split_once('=')
+                        .ok_or_else(|| anyhow::anyhow!("--sink-set takes KEY=TOML, got {entry}"))?;
+                    out.push_str(&format!("{} = {}\n", key.trim(), value.trim()));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub(crate) fn schema_sql(&self) -> &'static str {
         self.schema_sql
     }
@@ -334,5 +373,34 @@ fn complex_change(rng: &mut StdRng, scale: &Scale) -> Change {
             format!("DELETE FROM user_tags WHERE user_id = {user} AND tag_id = {tag}")
         };
         Change { sql, probe: None }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sink_option_lands_in_the_sink_table_and_schemas_resolve_from_anywhere() {
+        for name in [ScenarioName::Reference, ScenarioName::Complex] {
+            let scenario = Scenario::new(name);
+            let text = scenario
+                .config_with(&["batch_size=2048".to_owned()])
+                .unwrap();
+            assert!(
+                text.contains("[sinks.primary]\nbatch_size = 2048\n"),
+                "{text}"
+            );
+            let schemas: Vec<&str> = text
+                .lines()
+                .filter_map(|line| line.strip_prefix("schema = \""))
+                .map(|rest| rest.trim_end_matches('"'))
+                .collect();
+            assert!(!schemas.is_empty(), "{text}");
+            for schema in schemas {
+                assert!(Path::new(schema).is_file(), "{schema}");
+            }
+        }
     }
 }
