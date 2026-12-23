@@ -16,7 +16,7 @@ mod tls;
 pub use cdc::{ReportedGaps, WalChangeCapture};
 pub use config::{Connection, PostgresConfig, SslMode, Tls};
 pub use connection_url::{ConnectionUrl, ConnectionUrlError, Scheme};
-pub use document::{Built, ColumnTypes, PgDocumentBuilder};
+pub use document::{Built, ColumnTypes, PgDocumentBuilder, ROOT_SIZE_REFRESH};
 pub use source_health::{Cancelled, SourceHealth};
 pub use sql::{NOTICE_TARGET, QUIET_DRIVER_LOGS, names_the_driver};
 pub use tls::{replication_config, sql_connection_url};

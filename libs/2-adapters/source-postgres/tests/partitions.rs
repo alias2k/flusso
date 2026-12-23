@@ -1168,12 +1168,14 @@ fn is_joined(plan: &serde_json::Value) -> bool {
 /// A root whose partitions hold a few pages is joined at every size (issue
 /// #641): a probe of a partition that small is planned as a sequential scan
 /// of it, so a lookup per key would filter the whole partition for every id.
-/// A builder reads a root's partitions and their size once: the builder that
-/// found the root small keeps joining it after it has grown and been
-/// analysed, and a builder started then looks the same batch up per key.
+/// A builder keeps a root's partitions and their size for an interval: the
+/// builder that found the root small keeps joining it after it has grown and
+/// been analysed, and looks the same batch up per key once it reads the size
+/// again, as a builder started then does. One handle of the builder never
+/// reads the size again here and another always does, both over one cache.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires docker"]
-async fn a_root_of_small_partitions_is_joined_until_a_builder_finds_it_grown() {
+async fn a_root_of_small_partitions_is_joined_until_its_size_is_read_again() {
     let (container, url) = explained(&[
         "CREATE TABLE small (id int PRIMARY KEY, name text) PARTITION BY HASH (id)",
         "DO $$ BEGIN FOR i IN 0..3 LOOP EXECUTE format('CREATE TABLE small_%s PARTITION OF \
@@ -1186,7 +1188,9 @@ async fn a_root_of_small_partitions_is_joined_until_a_builder_finds_it_grown() {
     // 64 ids: past the eight from which four partitions are looked up per key.
     let keys: Vec<i32> = (0..64).map(|n| n * 15).collect();
 
-    let early = named_builder(&url, "small").await;
+    let early = named_builder(&url, "small")
+        .await
+        .with_root_size_refresh(std::time::Duration::from_secs(86_400));
     build_as_alone(&early, "small", &keys).await;
     for statement in [
         "INSERT INTO small SELECT g, 'n' || g FROM generate_series(1000, 39999) g",
@@ -1197,18 +1201,23 @@ async fn a_root_of_small_partitions_is_joined_until_a_builder_finds_it_grown() {
     build_as_alone(&early, "small", &keys).await;
     let late = named_builder(&url, "small").await;
     build_as_alone(&late, "small", &keys).await;
+    let rereading = early
+        .clone()
+        .with_root_size_refresh(std::time::Duration::ZERO);
+    build_as_alone(&rereading, "small", &keys).await;
+    build_as_alone(&early, "small", &keys).await;
 
-    let plans = batch_plans(&container, "small", 3).await;
+    let plans = batch_plans(&container, "small", 5).await;
     for (plan, case) in plans.iter().zip(["while small", "grown, the same builder"]) {
         assert!(is_joined(plan), "{case}: {}", plan["Query Text"]);
     }
-    assert_looked_up_per_key(
-        &plans[2],
-        "small",
-        keys.len(),
-        (4, 4),
+    for (plan, case) in plans[2..].iter().zip([
         "grown, a new builder",
-    );
+        "grown, its size read again",
+        "grown, the first builder after that read",
+    ]) {
+        assert_looked_up_per_key(plan, "small", keys.len(), (4, 4), case);
+    }
 }
 
 /// A root partitioned on two levels counts its leaves (issue #641): two

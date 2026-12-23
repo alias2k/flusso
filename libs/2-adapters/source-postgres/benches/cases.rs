@@ -12,6 +12,7 @@
 //! | `batch` | 1, 10, 100, 1000, 10000 ids of a plain `int` root |
 //! | `hit_ratio` | 0, 50, 100 % of 1000 ids exist |
 //! | `key` | `int`, `uuid`, `varchar`, `numeric`, `float8`, `char(n)`, `citext` |
+//! | `small_batch` | `<key>_<n>`: `n` ids of a root of `key`, 1,000 rows each, a root of a few pages. 10 ids of `uuid`, `varchar`, `citext` (under the 16 keys from which a batch's keys are an array parameter) and 16 ids of `int`, `uuid`, `varchar`, `citext` |
 //! | `root` | hash- and range-partitioned on the key, composite key (also hash-partitioned on `tenant` and range-partitioned on `id`), keyless, wide unread column, wide with a composite key, never analysed (see [`Shape`]); read them against `key/int`, the plain 1,000-row root |
 //! | `partitioned_batch` | 512 ids of an `int` root hash-partitioned on its key, built in statements of `<n>` ids over `<p>` partitions (`p<p>_by_<n>`): 4 partitions by 8, 64, 512; 16 by 2, 8, 64, 512; 64 by 2, 4, 8, 16, 64, 512; 512 by 2, 16, 64, 128, 512 |
 //!
@@ -126,6 +127,15 @@ const PARTITIONED: &[Partitioned] = &[
     },
 ];
 const HIT_PERCENTS: &[usize] = &[0, 50, 100];
+/// The `small_batch` cases: a `key` case's root and the batch sizes built of
+/// it, on both sides of the 16 keys from which a batch's keys are an array
+/// parameter.
+const SMALL_BATCHES: &[(&str, &[usize])] = &[
+    ("int", &[16]),
+    ("uuid", &[10, 16]),
+    ("varchar", &[10, 16]),
+    ("citext", &[10, 16]),
+];
 /// The connections a builder's pool opens at most.
 const POOL: usize = 10;
 /// The ids one statement of a batched build takes at most.
@@ -776,6 +786,23 @@ async fn setup() -> Setup {
                 wanted.len(),
             ));
         }
+        let sizes = SMALL_BATCHES
+            .iter()
+            .filter(|(key, _)| group == "key" && *key == name)
+            .flat_map(|(_, sizes)| sizes.iter());
+        for &size in sizes {
+            let wanted = wanted.get(..size).unwrap();
+            if let Some(ids) = resolve(&builder, root.table, wanted).await {
+                planned.push((
+                    Case {
+                        group: "small_batch",
+                        name: format!("{name}_{size}"),
+                        ids: Arc::new(ids),
+                    },
+                    wanted.len(),
+                ));
+            }
+        }
     }
     let mut cases = Vec::with_capacity(planned.len());
     for (case, hits) in planned {
@@ -804,7 +831,7 @@ fn bench(c: &mut Criterion) {
         cases,
     } = rt.block_on(setup());
 
-    for group_name in ["batch", "hit_ratio", "key", "root"] {
+    for group_name in ["batch", "hit_ratio", "key", "small_batch", "root"] {
         let mut group = c.benchmark_group(group_name);
         group.sample_size(20);
         group.warm_up_time(Duration::from_secs(1));
