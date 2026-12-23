@@ -4,7 +4,8 @@
 //! that passes is one line, a section with a problem prints in full, with its
 //! SQL, then the schema findings, warnings above errors, and a summary line.
 //! `show config` prints the deployment (source, stream, sinks, indexes, secrets
-//! redacted) and `show mapping` a field tree per index with the typed mapping.
+//! redacted) and `show mapping` a field tree per index with the typed mapping,
+//! then what the mapping costs to index.
 //!
 //! Color is emitted only when stdout is a terminal and `NO_COLOR` is unset, so
 //! piping the output to a file or `grep` stays clean. Alignment is computed on
@@ -15,6 +16,7 @@ use std::io::{IsTerminal, Write};
 use anyhow::Result;
 use config::{Config, IndexMapping, ResolvedField, SoftDelete};
 use kernel::{OptionValue, Port, PortEntry};
+use sink_opensearch::{LevelCost, MappingCost, StringFields};
 
 use crate::clusters;
 use source::{CoverageReport, Diagnostic, PreImageGap, PreImageReport, Severity};
@@ -642,6 +644,217 @@ pub(crate) fn resolved(out: &mut impl Write, pen: Pen, mappings: &[IndexMapping]
         print_rows(out, pen, &rows)?;
     }
     Ok(())
+}
+
+/// Where the manual explains the two opt-outs that shrink a mapping.
+const OPT_OUTS_PAGE: &str = "https://alias2k.github.io/flusso/author/keep-content-unindexed.html";
+
+/// What one index's mapping costs to index on `sinks`, which render it alike:
+/// the indexed fields of the document and of each `nested` level, by kind,
+/// then what `subfields: false` and `indexed: false` could take away.
+pub(crate) fn cost(
+    out: &mut impl Write,
+    pen: Pen,
+    index: &str,
+    sinks: &[String],
+    cost: &MappingCost,
+) -> Result<()> {
+    section(
+        out,
+        pen,
+        &format!("Indexing cost  {index}  ({})", sink_list(sinks)),
+    )?;
+    let subfields: usize = cost.levels.iter().map(|level| level.subfields).sum();
+    writeln!(
+        out,
+        "  {} per document, {} of them subfields",
+        pen.bold(&count(
+            cost.indexed_fields,
+            "indexed field",
+            "indexed fields"
+        )),
+        subfields
+    )?;
+    let rows: Vec<Row> = cost
+        .levels
+        .iter()
+        .map(|level| Row {
+            depth: level.depth,
+            name: if level.depth == 0 {
+                "document".to_owned()
+            } else {
+                level.path.clone()
+            },
+            cells: vec![
+                (
+                    if level.depth == 0 {
+                        count(level.indexed_fields, "field", "fields")
+                    } else {
+                        format!(
+                            "{} per nested row",
+                            count(level.indexed_fields, "field", "fields")
+                        )
+                    },
+                    "36",
+                ),
+                (kinds(level), "2"),
+            ],
+        })
+        .collect();
+    print_rows(out, pen, &rows)?;
+    for map in cost.levels.iter().flat_map(|level| &level.maps) {
+        writeln!(
+            out,
+            "  map {}: each key adds {} ({})",
+            pen.bold(&map.path),
+            count(map.fields_per_key, "field", "fields"),
+            map.values
+        )?;
+    }
+    let stored: usize = cost.levels.iter().map(|level| level.stored_only).sum();
+    if stored > 0 {
+        writeln!(
+            out,
+            "  {} stored only, not indexed",
+            count(stored, "field is", "fields are")
+        )?;
+    }
+    let optional: usize = cost
+        .levels
+        .iter()
+        .map(|level| level.subfields_optional)
+        .sum();
+    let droppable: usize = cost
+        .levels
+        .iter()
+        .map(|level| level.subfields_droppable)
+        .sum();
+    let nested = cost.levels.len().saturating_sub(1);
+    let objects: usize = cost.levels.iter().map(|level| level.objects).sum();
+    if optional > 0 {
+        writeln!(
+            out,
+            "  `subfields: false` drops {} from {}",
+            count(droppable, "subfield", "subfields"),
+            count(optional, "string field", "string fields")
+        )?;
+    }
+    if nested + objects > 0 {
+        writeln!(
+            out,
+            "  `indexed: false` on a join stores it unindexed: {} and {} are indexed",
+            count(nested, "nested field", "nested fields"),
+            count(objects, "object", "objects")
+        )?;
+    }
+    if optional + nested + objects > 0 {
+        writeln!(out, "  {}", pen.dim(OPT_OUTS_PAGE))?;
+    }
+    Ok(())
+}
+
+/// One line per index of what its mapping costs on `sinks`, largest first:
+/// its indexed fields, how many are strings and their subfields, and its
+/// `nested` fields and maps.
+pub(crate) fn cost_overview(
+    out: &mut impl Write,
+    pen: Pen,
+    sinks: &[String],
+    costs: &[(String, &MappingCost)],
+) -> Result<()> {
+    section(
+        out,
+        pen,
+        &format!("Indexing cost, largest first  ({})", sink_list(sinks)),
+    )?;
+    let mut costs: Vec<&(String, &MappingCost)> = costs.iter().collect();
+    costs.sort_by(|(a, a_cost), (b, b_cost)| {
+        b_cost
+            .indexed_fields
+            .cmp(&a_cost.indexed_fields)
+            .then_with(|| a.cmp(b))
+    });
+    let rows: Vec<Row> = costs
+        .iter()
+        .map(|(index, cost)| {
+            let strings: usize = cost
+                .levels
+                .iter()
+                .map(|level| level.text.total() + level.keyword.total())
+                .sum();
+            let subfields: usize = cost.levels.iter().map(|level| level.subfields).sum();
+            let maps: usize = cost.levels.iter().map(|level| level.maps.len()).sum();
+            let mut levels = vec![count(
+                cost.levels.len().saturating_sub(1),
+                "nested field",
+                "nested fields",
+            )];
+            if maps > 0 {
+                levels.push(count(maps, "map", "maps"));
+            }
+            Row {
+                depth: 0,
+                name: index.clone(),
+                cells: vec![
+                    (count(cost.indexed_fields, "field", "fields"), "36"),
+                    (
+                        format!(
+                            "{} + {}",
+                            count(strings, "string", "strings"),
+                            count(subfields, "subfield", "subfields")
+                        ),
+                        "2",
+                    ),
+                    (levels.join(", "), "2"),
+                ],
+            }
+        })
+        .collect();
+    print_rows(out, pen, &rows)?;
+    writeln!(
+        out,
+        "  `flusso show mapping <index>` breaks one index down; `subfields: false` and \
+         `indexed: false` shrink a mapping"
+    )?;
+    writeln!(out, "  {}", pen.dim(OPT_OUTS_PAGE))?;
+    Ok(())
+}
+
+/// `sink primary`, `sinks primary, backup`.
+fn sink_list(sinks: &[String]) -> String {
+    let noun = if sinks.len() == 1 { "sink" } else { "sinks" };
+    format!("{noun} {}", sinks.join(", "))
+}
+
+/// A level's fields by kind, the kinds it has none of left out.
+fn kinds(level: &LevelCost) -> String {
+    let strings = |name: &str, fields: StringFields| {
+        (fields.total() > 0).then(|| {
+            if fields.with_subfields > 0 {
+                format!(
+                    "{name} {} ({} with subfields)",
+                    fields.total(),
+                    fields.with_subfields
+                )
+            } else {
+                format!("{name} {}", fields.total())
+            }
+        })
+    };
+    let plain = |name: &str, n: usize| (n > 0).then(|| format!("{name} {n}"));
+    [
+        strings("text", level.text),
+        strings("keyword", level.keyword),
+        plain("number", level.numbers),
+        plain("date", level.dates),
+        plain("boolean", level.booleans),
+        plain("geo", level.geo),
+        plain("other", level.other),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(", ")
 }
 
 /// The disagreements found checking the declared schema against the database,
