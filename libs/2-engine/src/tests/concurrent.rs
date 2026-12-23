@@ -393,6 +393,35 @@ impl Rig {
         write_documents: usize,
         two: bool,
     ) -> Self {
+        Self::over_with(probe, writes, policies, write_documents, two, false)
+    }
+
+    /// As [`over`](Self::over), with every write on a task of its own when
+    /// `apart`, as a write of many documents runs.
+    fn apart(probe: Probe, writes: usize, merge: bool, two: bool) -> Self {
+        let write_documents = if merge {
+            crate::BatchPolicy::default().max_changes
+        } else {
+            1
+        };
+        Self::over_with(
+            probe,
+            writes,
+            FailurePolicies::default(),
+            write_documents,
+            two,
+            true,
+        )
+    }
+
+    fn over_with(
+        probe: Probe,
+        writes: usize,
+        policies: FailurePolicies,
+        write_documents: usize,
+        two: bool,
+        apart: bool,
+    ) -> Self {
         let name = sink_name("primary");
         let indexes: Vec<IndexName> = if two {
             vec![orders(), users()]
@@ -422,20 +451,23 @@ impl Rig {
                 ..mapping()
             })
             .collect();
-        let sink_engine = Arc::new(
-            SinkEngine::new(
-                name.clone(),
-                Arc::clone(&probe) as Arc<dyn Sink>,
-                Arc::clone(&stream) as Arc<dyn Stream>,
-                mappings,
-                Arc::clone(&progress),
-            )
-            .with_writes(writes)
-            .with_write_documents(write_documents)
-            .with_failure_policies(policies)
-            .with_stop(stop.clone())
-            .with_observer(Arc::clone(&observer) as Arc<dyn Observer>),
-        );
+        let sink_engine = SinkEngine::new(
+            name.clone(),
+            Arc::clone(&probe) as Arc<dyn Sink>,
+            Arc::clone(&stream) as Arc<dyn Stream>,
+            mappings,
+            Arc::clone(&progress),
+        )
+        .with_writes(writes)
+        .with_write_documents(write_documents)
+        .with_failure_policies(policies)
+        .with_stop(stop.clone())
+        .with_observer(Arc::clone(&observer) as Arc<dyn Observer>);
+        let sink_engine = Arc::new(if apart {
+            sink_engine.with_every_write_on_a_task()
+        } else {
+            sink_engine
+        });
         Self {
             probe,
             sink_engine,
@@ -666,7 +698,8 @@ fn seeds() -> Vec<u64> {
 /// holds one lock across its caught-up writes (as the OpenSearch sink holds
 /// its refresh) and leaves unforced writes `Deferred`. The merging schedules
 /// run with the default merge wait, so items ready while a write is out wait
-/// for it (bounded) before going out merged.
+/// for it (bounded) before going out merged. The schedules of four writes
+/// run again with every write on a task of its own.
 #[test]
 fn a_document_is_never_written_twice_at_once_and_its_versions_never_go_down() {
     let mut concurrent = false;
@@ -674,10 +707,10 @@ fn a_document_is_never_written_twice_at_once_and_its_versions_never_go_down() {
     for locked in [false, true] {
         for two in [false, true] {
             for merge in [false, true] {
-                for writes in [1, 2, 4] {
+                for (writes, apart) in [(1, false), (2, false), (4, false), (4, true)] {
                     for seed in seeds() {
                         let (at_once, failed) = super::paused_runtime()
-                            .block_on(one_schedule(seed, writes, merge, two, locked));
+                            .block_on(one_schedule(seed, writes, merge, two, locked, apart));
                         concurrent |= at_once;
                         restarted |= failed;
                     }
@@ -697,6 +730,7 @@ async fn one_schedule(
     merge: bool,
     two: bool,
     locked: bool,
+    apart: bool,
 ) -> (bool, bool) {
     const IDS: [&str; 6] = ["a", "b", "c", "d", "e", "f"];
     let mut restarted = false;
@@ -707,7 +741,9 @@ async fn one_schedule(
     } else {
         probe
     };
-    let mut rig = if two {
+    let mut rig = if apart {
+        Rig::apart(probe, writes, merge, two)
+    } else if two {
         Rig::two_indexes(probe, writes, merge)
     } else if merge {
         Rig::merging(probe, writes)
@@ -748,24 +784,24 @@ async fn one_schedule(
     }
     assert!(
         rig.stream.is_idle(),
-        "seed {seed}, writes {writes}, merge {merge}, two indexes {two}: the lane drains"
+        "seed {seed}, writes {writes}, merge {merge}, two indexes {two}, apart {apart}: the lane drains"
     );
 
     let probe = &rig.probe;
     assert!(
         !probe.overlapped.load(Ordering::SeqCst),
-        "seed {seed}, writes {writes}, merge {merge}, two indexes {two}: a document was written twice at once"
+        "seed {seed}, writes {writes}, merge {merge}, two indexes {two}, apart {apart}: a document was written twice at once"
     );
     assert!(
         !probe.regressed.load(Ordering::SeqCst),
-        "seed {seed}, writes {writes}, merge {merge}, two indexes {two}: a document's version went down"
+        "seed {seed}, writes {writes}, merge {merge}, two indexes {two}, apart {apart}: a document's version went down"
     );
     let written = probe.versions.lock().unwrap().clone();
     for (id, version) in &last {
         assert_eq!(
             written.get(*id),
             Some(version),
-            "seed {seed}, writes {writes}, merge {merge}, two indexes {two}: {id} ends at its last version"
+            "seed {seed}, writes {writes}, merge {merge}, two indexes {two}, apart {apart}: {id} ends at its last version"
         );
     }
     assert_eq!(super::covered(&rig.progress), Some(Position::new(position)));
@@ -774,7 +810,7 @@ async fn one_schedule(
     for (index, last) in &rig.last_live {
         assert!(
             rig.observer.searchable_on(index).contains(last),
-            "seed {seed}, writes {writes}, merge {merge}, two indexes {two}, locked {locked}: \
+            "seed {seed}, writes {writes}, merge {merge}, two indexes {two}, locked {locked}, apart {apart}: \
              {index}'s last live position {last} ends searchable with no new traffic"
         );
     }

@@ -53,6 +53,9 @@ struct Refresher {
     records: Mutex<Vec<String>>,
     /// Each non-empty write's `index/id`s, sorted, in the order they started.
     writes: Mutex<Vec<Vec<String>>>,
+    /// The `v` of each document written that carries one, in the order the
+    /// writes started.
+    versions: Mutex<Vec<i64>>,
 }
 
 impl Refresher {
@@ -86,6 +89,16 @@ impl Refresher {
                 .collect();
             labels.sort();
             self.writes.lock().unwrap().push(labels);
+            self.versions
+                .lock()
+                .unwrap()
+                .extend(envelopes().filter_map(|e| match &e.document {
+                    Some(GenericValue::Map(fields)) => match fields.get("v") {
+                        Some(GenericValue::BigInt(version)) => Some(*version),
+                        _ => None,
+                    },
+                    _ => None,
+                }));
         }
         if envelopes().any(|e| e.id.starts_with("slow")) {
             tokio::time::sleep(Duration::from_millis(self.slow_ms)).await;
@@ -339,6 +352,29 @@ impl Rig {
             .unwrap();
     }
 
+    /// Publish build `version` of `id` as a live item at `position`.
+    async fn publish_version(&self, index: &IndexName, id: &str, position: u64, version: i64) {
+        self.producer(index)
+            .publish(LaneItem::Batch(Batch {
+                key: Some(stream::ItemKey::new(position)),
+                position: Some(Position::new(position)),
+                envelopes: vec![Envelope::upsert(
+                    index.clone(),
+                    id.to_owned(),
+                    GenericValue::Map(BTreeMap::from([(
+                        "v".to_owned(),
+                        GenericValue::BigInt(version),
+                    )])),
+                    Some(Position::new(position)),
+                    chrono::Utc::now(),
+                )]
+                .into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+    }
+
     async fn complete(&self, index: &IndexName) {
         self.producer(index)
             .publish(LaneItem::SnapshotComplete {
@@ -554,6 +590,65 @@ async fn a_restarted_run_makes_a_quiet_lanes_written_positions_searchable() {
         rig.searchable.on(&users())
     );
     assert!(rig.searchable.reached(&orders(), 2));
+}
+
+/// Build 1 of a document lands and its acknowledgement waits for its lane's
+/// caught-up write. Build 2 arrives meanwhile, then the caught-up write
+/// fails: the run ends with build 1 unacknowledged, and the restarted run is
+/// delivered it again. Build 2 must not have been written in between, or the
+/// redelivered build 1 would be written over it.
+#[tokio::test(start_paused = true)]
+async fn a_later_build_waits_for_an_earlier_one_whose_caught_up_write_is_out() {
+    let sink = Refresher {
+        deferred_even_caught_up: true,
+        fails_a_refresh: true.into(),
+        ..Refresher::unlocked(200, 0)
+    };
+    let mut rig = Rig::new(sink, &[users()], 4, 1);
+    rig.start();
+    rig.publish_version(&users(), "a", 1, 1).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(*rig.sink.versions.lock().unwrap(), [1]);
+    rig.publish_version(&users(), "a", 2, 2).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        *rig.sink.versions.lock().unwrap(),
+        [1],
+        "build 2 waits while build 1 is unacknowledged"
+    );
+    assert!(
+        rig.ended().await.is_err(),
+        "the failed caught-up write ends the run"
+    );
+
+    rig.start();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(rig.stream.is_idle());
+    assert_eq!(
+        *rig.sink.versions.lock().unwrap(),
+        [1, 1, 2],
+        "build 1 is written again before build 2, never after it"
+    );
+    assert!(rig.searchable.reached(&users(), 2));
+}
+
+/// A document the waiting item doesn't hold is not held back by it.
+#[tokio::test(start_paused = true)]
+async fn another_document_is_written_while_a_caught_up_write_is_out() {
+    let sink = Refresher {
+        deferred_even_caught_up: true,
+        ..Refresher::unlocked(200, 0)
+    };
+    let mut rig = Rig::new(sink, &[users()], 4, 1);
+    rig.start();
+    rig.publish_version(&users(), "a", 1, 1).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    rig.publish_version(&users(), "b", 2, 2).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(*rig.sink.versions.lock().unwrap(), [1, 2]);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(rig.stream.is_idle());
+    assert!(rig.searchable.reached(&users(), 2));
 }
 
 /// A merged write lands `users` and parks `orders` on a `stop` refusal: with

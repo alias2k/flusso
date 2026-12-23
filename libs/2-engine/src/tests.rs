@@ -1928,6 +1928,7 @@ mod snapshot;
 mod spikes;
 mod staging;
 mod stop;
+mod tasks;
 mod timings;
 mod wait;
 

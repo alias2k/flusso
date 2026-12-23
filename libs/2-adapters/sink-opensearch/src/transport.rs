@@ -23,7 +23,7 @@ use sink::{RejectedDocument, Result, SinkError};
 use tracing::{debug, warn};
 
 use crate::OpensearchSink;
-use crate::bulk::{BulkAction, build_bulk_url, bulk_action_fragment, read_bulk_response};
+use crate::bulk::{BulkAction, BulkBody, build_bulk_url, bulk_action_fragment, read_bulk_response};
 use crate::mapping::build_index_body;
 
 /// What one bulk request's items came back as, past the busy ones it resent.
@@ -199,12 +199,10 @@ impl OpensearchSink {
                         read_at - headers,
                         bytes.len() as u64,
                     );
-                    let result: Value = serde_json::from_slice(&bytes).map_err(|e| {
-                        SinkError::Write(format!("failed to read bulk response: {e}"))
-                    })?;
+                    let result = BulkBody::parse(&bytes)?;
                     let parsed = std::time::Instant::now();
                     kernel::profile::add("sink.write.http.parse_response", label, parsed - read_at);
-                    if let Some(took) = result.get("took").and_then(Value::as_u64) {
+                    if let Some(took) = result.took {
                         kernel::profile::add(
                             "sink.write.opensearch_took",
                             label,
