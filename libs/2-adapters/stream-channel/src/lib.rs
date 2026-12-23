@@ -373,10 +373,13 @@ impl<T: Clone + Send + 'static> Channel<T> {
             ledger.due -= 1;
             self.due.store(ledger.due, Ordering::Release);
         }
-        // An item can be the last copy of what it carries: it is freed once
-        // the ledger is unlocked, so nothing else on the lane waits for that.
+        // An item can be the last copy of a batch of documents, and freeing
+        // them takes milliseconds: it is done once the ledger is unlocked, so
+        // nothing else that reads the ledger waits for it.
         drop(ledger);
+        let freeing = std::time::Instant::now();
         drop(entry);
+        kernel::profile::add("lane.free_acknowledged", "", freeing.elapsed());
     }
 }
 

@@ -183,7 +183,7 @@ use std::cmp::Ordering as Order;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hash, Hasher};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -451,29 +451,6 @@ struct Unacknowledged {
     seq: u64,
     build: Option<u64>,
     documents: Option<Documents>,
-    written: Option<Written>,
-}
-
-/// A written item's envelopes, kept past its acknowledgement: the lane then
-/// lets go of its copy without freeing a document, and the last copy is
-/// [freed](Run::free) where it holds up nothing.
-type Written = Arc<[Envelope]>;
-
-/// The most documents of an item the run frees itself once acknowledged.
-/// Freeing a few documents costs less than handing them to a task.
-const FREED_HERE: usize = 16;
-
-/// Envelopes being freed on a task of their own, counted until they are.
-struct Freeing {
-    envelopes: Option<Written>,
-    out: Arc<AtomicUsize>,
-}
-
-impl Drop for Freeing {
-    fn drop(&mut self) {
-        self.envelopes = None;
-        self.out.fetch_sub(1, Ordering::Release);
-    }
 }
 
 /// A held item to acknowledge: its handle, lane, receive order and build.
@@ -591,8 +568,6 @@ struct Refreshing {
     /// comes back if this write fails, so nothing sharing a document with
     /// it starts meanwhile.
     documents: Option<Documents>,
-    /// The waiting item's envelopes, when it was written.
-    written: Option<Written>,
     oldest: bool,
     covers_below: u64,
     /// Something of the lane landed while this was out: its position may be
@@ -666,8 +641,6 @@ pub(super) struct Run<'a> {
     lanes: Vec<LaneRun>,
     window: VecDeque<Queued>,
     flights: Flights<'a, Landed>,
-    /// Acknowledged items whose documents a task is freeing.
-    freeing: Arc<AtomicUsize>,
     flying: Vec<(u64, Flight)>,
     seeding: Vec<(u64, Seeding)>,
     /// Owed seeds in flight: the flight, the lane, the index and the ticket.
@@ -856,7 +829,6 @@ impl<'a> Run<'a> {
             stop_probed: false,
             window: VecDeque::new(),
             flights: Flights::new(),
-            freeing: Arc::new(AtomicUsize::new(0)),
             flying: Vec::new(),
             seeding: Vec::new(),
             owed_flying: Vec::new(),
@@ -4997,7 +4969,6 @@ impl<'a> Run<'a> {
             seq,
             build,
             documents: None,
-            written: None,
         };
         self.acknowledge_item(item, oldest, wants).await
     }
@@ -5017,10 +4988,9 @@ impl<'a> Run<'a> {
             seq: part.seq,
             build: part.batch.build,
             documents: Some(part.documents),
-            written: Some(Arc::clone(&part.batch.envelopes)),
         };
-        // Let go of the batch before acknowledging it, so its bytes are back
-        // in the budget as the acknowledgement lands.
+        // Let go of the batch before acknowledging it, so the lane frees it as
+        // the acknowledgement lands.
         drop(part.batch);
         self.acknowledge_item(item, oldest, wants).await
     }
@@ -5037,13 +5007,10 @@ impl<'a> Run<'a> {
             seq,
             build,
             documents,
-            written,
         } = item;
         if self.detached > 0 && self.lane_detached(lane) {
             drop(documents);
-            let acknowledged = self.acknowledged(handle, lane, Some(seq), false).await;
-            self.free(written);
-            return acknowledged;
+            return self.acknowledged(handle, lane, Some(seq), false).await;
         }
         let _acknowledging = AckTimer(std::time::Instant::now());
         if let Some(key) = self.owed_refresh(lane, wants) {
@@ -5053,7 +5020,6 @@ impl<'a> Run<'a> {
                 seq: Some(seq),
                 build,
                 documents,
-                written,
                 oldest,
                 covers_below: 0,
                 again: false,
@@ -5070,48 +5036,7 @@ impl<'a> Run<'a> {
                 }
             }
         }
-        let acknowledged = self.acknowledged(handle, lane, Some(seq), oldest).await;
-        self.free(written);
-        acknowledged
-    }
-
-    /// Let go of an acknowledged item's envelopes. The last copy of many
-    /// documents is freed on a task of its own: freeing a batch's document
-    /// trees takes milliseconds, which the run spends on its next grant
-    /// instead. Their bytes are back in the budget by then (the batch's hold
-    /// went with the acknowledgement), so at most `writes` items are out
-    /// being freed at once; past that the run frees one itself.
-    fn free(&self, written: Option<Written>) {
-        let Some(envelopes) = written else {
-            return;
-        };
-        let documents = envelopes.len() as u64;
-        let last = Arc::strong_count(&envelopes) == 1;
-        let apart = last
-            && envelopes.len() > FREED_HERE
-            && if self.freeing.fetch_add(1, Ordering::AcqRel) >= self.engine.writes {
-                self.freeing.fetch_sub(1, Ordering::Release);
-                false
-            } else {
-                true
-            };
-        if !apart {
-            let freeing = std::time::Instant::now();
-            drop(envelopes);
-            if last {
-                kernel::profile::add_units("sink.free.here", "", freeing.elapsed(), documents);
-            }
-            return;
-        }
-        let freeing = Freeing {
-            envelopes: Some(envelopes),
-            out: Arc::clone(&self.freeing),
-        };
-        tokio::spawn(async move {
-            let freed = std::time::Instant::now();
-            drop(freeing);
-            kernel::profile::add_units("sink.free.apart", "", freed.elapsed(), documents);
-        });
+        self.acknowledged(handle, lane, Some(seq), oldest).await
     }
 
     /// The lane's key, if it is quiet (nothing of it waiting, in flight or on
@@ -5148,7 +5073,6 @@ impl<'a> Run<'a> {
                         seq: None,
                         build: None,
                         documents: None,
-                        written: None,
                         oldest: false,
                         covers_below: 0,
                         again: false,
@@ -5288,11 +5212,8 @@ impl<'a> Run<'a> {
                 continue;
             }
             if let Some(handle) = refreshing.handle {
-                let acknowledged = self
-                    .acknowledged(handle, refreshing.lane, refreshing.seq, refreshing.oldest)
-                    .await;
-                self.free(refreshing.written);
-                acknowledged?;
+                self.acknowledged(handle, refreshing.lane, refreshing.seq, refreshing.oldest)
+                    .await?;
             }
         }
         Ok(())
