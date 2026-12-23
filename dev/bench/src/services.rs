@@ -34,6 +34,9 @@ pub(crate) struct Services {
     pub(crate) os_image: String,
     /// The round trip added between flusso and Postgres, and what it measured.
     pub(crate) pg_delay: Option<crate::delay::RoundTrip>,
+    /// The containers' ids, for their CPU time (profile, #654).
+    pub(crate) pg_container: Option<String>,
+    pub(crate) os_container: Option<String>,
     _delay: Option<crate::delay::Delay>,
     _pg: Option<test_postgres::Container>,
     _os: Option<ContainerAsync<GenericImage>>,
@@ -56,6 +59,13 @@ pub(crate) async fn start(pg_delay_ms: Option<u64>) -> Result<Services> {
                     "max_wal_senders=10",
                     "-c",
                     "max_replication_slots=10",
+                    // The backfill profile (#654) reads the statements' times.
+                    "-c",
+                    "shared_preload_libraries=pg_stat_statements",
+                    "-c",
+                    "pg_stat_statements.track_planning=on",
+                    "-c",
+                    "pg_stat_statements.max=10000",
                 ])
                 .start()
                 .await
@@ -105,6 +115,8 @@ pub(crate) async fn start(pg_delay_ms: Option<u64>) -> Result<Services> {
             .as_ref()
             .map_or_else(|| pg_url.clone(), |delay| delay.url.clone()),
         pg_delay: delay.as_ref().map(|delay| delay.round_trip.clone()),
+        pg_container: pg.as_ref().map(|container| container.id().to_owned()),
+        os_container: os.as_ref().map(|container| container.id().to_owned()),
         _delay: delay,
         pg_url,
         os_url,

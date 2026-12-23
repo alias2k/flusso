@@ -38,10 +38,11 @@
 //! flusso and Postgres through Toxiproxy (see `delay.rs`); the harness's own
 //! sessions stay direct.
 //!
-//! Three options serve backfill experiments (issue #652): `--backfill-only`
-//! stops after phase 2, `--rows-factor <N>` multiplies the preset's root
-//! tables, and `--sink-set <KEY=TOML>` (repeatable) adds an option to the
-//! scenario's `[sinks.primary]` table. The child inherits the environment, so
+//! Four options serve backfill experiments (issues #652, #654):
+//! `--backfill-only` stops after phase 2, `--rows-factor <N>` multiplies the
+//! preset's root tables, `--sink-set <KEY=TOML>` (repeatable) adds an option
+//! to the scenario's `[sinks.primary]` table, and `--profile` reads what
+//! surrounds the backfill into `summary.json` (`profile.rs`). The child inherits the environment, so
 //! `FLUSSO_WRITES`, `FLUSSO_BUILDS` and `FLUSSO_BATCH_MAX_CHANGES` reach it.
 //!
 //! Needs Docker (or the two env URLs) and the `flusso` binary: `--flusso-bin`
@@ -51,6 +52,7 @@ mod attribution;
 mod delay;
 mod flusso;
 mod probe;
+mod profile;
 mod report;
 mod scale;
 mod scenario;
@@ -119,6 +121,11 @@ struct Args {
     /// `batch_size=2048` or `index_settings={ translog = { durability = "async" } }`.
     #[arg(long, value_name = "KEY=TOML")]
     sink_set: Vec<String>,
+    /// Read what surrounds the backfill into `summary.json` (issue #654):
+    /// flusso's step recorder, `pg_stat_statements`, OpenSearch's statistics
+    /// and every process's CPU time.
+    #[arg(long)]
+    profile: bool,
 }
 
 /// What an experiment changes about a run of the four phases.
@@ -126,6 +133,7 @@ struct Args {
 struct Experiment {
     backfill_only: bool,
     sink_set: Vec<String>,
+    profile: bool,
 }
 
 #[tokio::main]
@@ -143,6 +151,7 @@ async fn main() -> Result<()> {
     let experiment = Experiment {
         backfill_only: args.backfill_only,
         sink_set: args.sink_set.clone(),
+        profile: args.profile,
     };
     let scenario = Arc::new(Scenario::new(args.scenario));
     let out = args.out.join(format!(
@@ -282,6 +291,11 @@ async fn run(
         std::fs::write(&path, scenario.config_with(&experiment.sink_set)?)?;
         path
     };
+    let profiling = if experiment.profile {
+        Some(profile::before(admin.as_ref(), &services).await)
+    } else {
+        None
+    };
     let spawned = Instant::now();
     let mut child = flusso::Flusso::spawn(
         bin,
@@ -296,6 +310,19 @@ async fn run(
     let backfill = match child.wait_seeded(spawned, remaining("backfill")?).await {
         Ok(backfill) => backfill,
         Err(error) => return Err(error.context(child.log_tail())),
+    };
+    let profiled = match profiling {
+        Some(before) => {
+            profile::after(
+                before,
+                &child,
+                admin.as_ref(),
+                &services,
+                backfill.as_secs_f64(),
+            )
+            .await
+        }
+        None => serde_json::Value::Null,
     };
     let backfill_docs_per_s = documents as f64 / backfill.as_secs_f64();
     let seeded = Scrape::parse(&child.metrics().await?);
@@ -324,6 +351,7 @@ async fn run(
                 "backfill_documents": documents,
                 "total_seconds": run_started.elapsed().as_secs_f64(),
                 "attribution": attributions,
+                "profile": profiled,
             }),
             smaller: Vec::new(),
             bigger: Vec::new(),

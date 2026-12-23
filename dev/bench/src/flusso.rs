@@ -146,6 +146,27 @@ impl Flusso {
         Ok(self.client.get(url).send().await?.json().await?)
     }
 
+    /// The child's pid.
+    pub(crate) fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// The child's own step recorder (`GET /profile`, issue #654); `null`
+    /// from a binary without one.
+    pub(crate) async fn profile(&self) -> serde_json::Value {
+        let url = format!("http://{}/profile", self.public);
+        let read = async {
+            self.client
+                .get(url)
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<serde_json::Value>()
+                .await
+        };
+        read.await.unwrap_or(serde_json::Value::Null)
+    }
+
     pub(crate) async fn metrics(&self) -> Result<String> {
         let url = format!("http://{}/metrics", self.public);
         Ok(self.client.get(url).send().await?.text().await?)
