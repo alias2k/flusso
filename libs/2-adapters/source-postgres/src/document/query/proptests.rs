@@ -486,7 +486,7 @@ proptest! {
             8..40,
         ),
     ) {
-        let root = RootLayout { partitions: Some(Leaves { count: 4, pages: 400 }), unique_key: true, pages: 0 };
+        let root = RootLayout { partitions: Some(Leaves { count: 4, pages: 400 }), unique_key: true, pages: 0, server_version: 160_000 };
         let (form, pairing) = KeyForm::for_batch(root, ids.len(), 1).unwrap();
         prop_assert_eq!(pairing, Pairing::PerKey);
         let columns = [ColumnName::try_new("id").unwrap()];
@@ -510,7 +510,7 @@ proptest! {
     ) {
         // Leaves of `per_leaf` pages each.
         let partitions = partitions.map(|(count, per_leaf)| Leaves { count, pages: per_leaf * count as u64 });
-        let found = KeyForm::for_batch(RootLayout { partitions, unique_key, pages }, keys, 1);
+        let found = KeyForm::for_batch(RootLayout { partitions, unique_key, pages, server_version: 160_000 }, keys, 1);
         let per_key = matches!(found, Some((_, Pairing::PerKey)));
         let expected = unique_key
             && partitions.is_some_and(|leaves| {
@@ -526,15 +526,21 @@ proptest! {
         keys in 1usize..800,
         pages in 0u64..40,
         columns in 1usize..3,
+        server_version in prop_oneof![Just(140_000u32), Just(160_004), Just(169_999), Just(170_000), Just(180_001)],
     ) {
         let partitions = partitions.map(|(count, per_leaf)| Leaves { count, pages: per_leaf * count as u64 });
-        let root = RootLayout { partitions, unique_key, pages };
+        let root = RootLayout { partitions, unique_key, pages, server_version };
         let found = KeyForm::for_batch(root, keys, columns);
         let semi_joined = matches!(found, Some((_, Pairing::Hashed)));
-        let expected = columns == 1 && unique_key && partitions.is_none() && (1..=16).contains(&pages);
+        let expected = columns == 1
+            && keys >= 16
+            && server_version < 170_000
+            && unique_key
+            && partitions.is_none()
+            && (1..=16).contains(&pages);
         prop_assert_eq!(semi_joined, expected, "{:?}", found);
-        // The pages on record choose that and nothing else.
-        let unsized_root = RootLayout { pages: 0, ..root };
+        // The pages on record and the server choose that and nothing else.
+        let unsized_root = RootLayout { pages: 0, server_version: 170_000, ..root };
         let form = |found: Option<(KeyForm, Pairing)>| found.map(|(form, pairing)| {
             (form, if pairing == Pairing::Hashed { Pairing::Join } else { pairing })
         });

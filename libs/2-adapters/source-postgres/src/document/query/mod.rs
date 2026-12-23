@@ -182,17 +182,19 @@ const PER_KEY_PARTITIONS_PER_ID: usize = 4;
 const PER_KEY_LEAF_PAGES: u64 = 8;
 
 /// The most pages an unpartitioned root holds for a batch of one key column
-/// to restrict it by a semi-join ([`Pairing::Hashed`]). Postgres 14 and 16
-/// read a root this small in full with the key list as a row filter, which a
-/// kept plan searches key by key for every row, building a constructor's
-/// array again per row, and which a batch of 9 to 15 keys plans afresh on
-/// every call (a plan made for the values hashes the list, so it looks
-/// cheaper than the kept one). Within 16 pages the semi-join is one scan of
-/// the root joined to the keys hashed once, on Postgres 14, 16 and 18 alike;
-/// from about 20 pages of narrow rows the planner turns it into an index
-/// probe per key, which Postgres 17 and later read with many times the
-/// buffers of the one index condition `= ANY(…)` is there.
+/// to restrict it by a semi-join ([`Pairing::Hashed`]). Postgres before
+/// [`INDEXED_SMALL_ROOTS_FROM`] reads a root this small in full with the key
+/// list as a row filter, which a kept plan searches key by key for every
+/// row. Within 16 pages the semi-join is one scan of the root joined to the
+/// keys hashed once; from about 20 pages of narrow rows the planner turns it
+/// into an index probe per key, where `= ANY(…)` is one index condition.
 const SMALL_ROOT_PAGES: u64 = 16;
+
+/// The first `server_version_num` whose planner reads a root of a few pages
+/// by its key index for `= ANY(…)` (Postgres 17): from it the semi-join has
+/// nothing to fix, and reading the whole root to hash it costs more than the
+/// index does, so every batch keeps `= ANY(…)` there.
+const INDEXED_SMALL_ROOTS_FROM: u32 = 170_000;
 
 /// A partitioned root's leaf partitions, as the catalog had them when the
 /// root was last read: partitions added and rows written since only shift
@@ -222,24 +224,41 @@ pub(super) struct RootLayout {
     /// `VACUUM` or `ANALYZE`; 0 before any, and for a partitioned table,
     /// which stores no rows itself).
     pub(super) pages: u64,
+    /// The server's `server_version_num` (160004 for 16.4).
+    pub(super) server_version: u32,
 }
 
 impl RootLayout {
-    pub(super) fn new(partitions: Option<Leaves>, pages: u64, root_key: &RootKey) -> Self {
+    pub(super) fn new(
+        partitions: Option<Leaves>,
+        (pages, server_version): (u64, u32),
+        root_key: &RootKey,
+    ) -> Self {
         Self {
             partitions,
             unique_key: *root_key == RootKey::Unique,
             pages,
+            server_version,
         }
     }
 
-    /// Whether a batch of one key column restricts this root by a semi-join
-    /// ([`Pairing::Hashed`]): an unpartitioned root of 1 to
-    /// [`SMALL_ROOT_PAGES`] pages whose whole primary key the column is. A
-    /// root with no pages on record may be of any size and keeps `= ANY(…)`,
-    /// as does one whose key several rows share.
-    fn hashed(self) -> bool {
-        self.partitions.is_none() && self.unique_key && (1..=SMALL_ROOT_PAGES).contains(&self.pages)
+    /// Whether a batch of `keys` ids of one key column restricts this root
+    /// by a semi-join ([`Pairing::Hashed`]): [`SMALL_BATCH`] keys or more, on
+    /// a server before [`INDEXED_SMALL_ROOTS_FROM`], on an unpartitioned root
+    /// of 1 to [`SMALL_ROOT_PAGES`] pages whose whole primary key the column
+    /// is.
+    ///
+    /// Fewer keys keep `= ANY(…)`: reading the whole root for a handful of
+    /// keys costs more than the index a kept plan may take for them (ten
+    /// `citext` keys of a 1,000-row root took a fifth longer semi-joined). A
+    /// root with no pages on record may be of any size and keeps it too, as
+    /// does one whose key several rows share.
+    fn hashed(self, keys: usize) -> bool {
+        keys >= SMALL_BATCH
+            && self.server_version < INDEXED_SMALL_ROOTS_FROM
+            && self.partitions.is_none()
+            && self.unique_key
+            && (1..=SMALL_ROOT_PAGES).contains(&self.pages)
     }
 
     fn partitioned(self) -> bool {
@@ -276,10 +295,10 @@ impl KeyForm {
     ///   or a quarter of the root's partitions where that is more): looked
     ///   up per key, a constructor
     ///   under [`SMALL_BATCH`] keys and parameters from there on.
-    /// - One column, on an unpartitioned root of 1 to [`SMALL_ROOT_PAGES`]
-    ///   pages whose whole primary key it is: joined, the root restricted by
-    ///   a semi-join ([`Pairing::Hashed`]); a constructor under
-    ///   [`SMALL_BATCH`] keys and parameters from there on.
+    /// - One column, [`SMALL_BATCH`] keys or more, on a server before
+    ///   Postgres 17, on an unpartitioned root of 1 to [`SMALL_ROOT_PAGES`]
+    ///   pages whose whole primary key it is: parameters, joined, the root
+    ///   restricted by a semi-join ([`Pairing::Hashed`]).
     /// - One column otherwise: joined; a constructor for a partitioned root
     ///   (pruning reads its keys one by one) and for fewer than
     ///   [`SMALL_BATCH`] keys, parameters otherwise. A partitioned root
@@ -309,7 +328,7 @@ impl KeyForm {
             } else {
                 Self::Parameters
             };
-            let pairing = if root.hashed() {
+            let pairing = if root.hashed(keys) {
                 Pairing::Hashed
             } else {
                 Pairing::Join

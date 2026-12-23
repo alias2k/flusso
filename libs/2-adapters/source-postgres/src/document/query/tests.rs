@@ -45,16 +45,22 @@ fn keyed(partitioned: bool) -> RootLayout {
         partitions: partitioned.then_some(leaves(4)),
         unique_key: true,
         pages: 0,
+        server_version: PG16,
     }
 }
 
-/// An unpartitioned root of `pages` pages whose batch key is its whole
-/// primary key.
+/// `server_version_num` of a Postgres 16 and of a Postgres 17.
+const PG16: u32 = 160_004;
+const PG17: u32 = 170_000;
+
+/// An unpartitioned root of `pages` pages on Postgres 16 whose batch key is
+/// its whole primary key.
 fn of_pages(pages: u64) -> RootLayout {
     RootLayout {
         partitions: None,
         unique_key: true,
         pages,
+        server_version: PG16,
     }
 }
 
@@ -65,6 +71,7 @@ fn partitioned_by_key(partitions: usize) -> RootLayout {
         partitions: Some(leaves(partitions)),
         unique_key: true,
         pages: 0,
+        server_version: PG16,
     }
 }
 
@@ -75,6 +82,7 @@ fn shared_partitioned() -> RootLayout {
         partitions: Some(leaves(4)),
         unique_key: false,
         pages: 0,
+        server_version: PG16,
     }
 }
 
@@ -2005,6 +2013,7 @@ fn a_root_of_small_partitions_is_joined_at_every_size() {
         partitions: Some(Leaves { count, pages }),
         unique_key: true,
         pages: 0,
+        server_version: PG16,
     };
     let joined = Some((KeyForm::Constructor, Pairing::Join));
     for root in [
@@ -2052,6 +2061,7 @@ fn a_shared_key_of_one_column_on_a_partitioned_root_is_joined_at_every_size() {
         partitions: None,
         unique_key: false,
         pages: 0,
+        server_version: PG16,
     };
     assert_eq!(
         KeyForm::for_batch(unpartitioned, 16, 1),
@@ -2059,23 +2069,24 @@ fn a_shared_key_of_one_column_on_a_partitioned_root_is_joined_at_every_size() {
     );
 }
 
-/// An unpartitioned root of 1 to 16 pages keyed by its whole primary key has
-/// a batch of one key column semi-joined to its keys, at every size and in
-/// both key forms. A page more, or no page on record, and it keeps `= ANY`.
+/// On Postgres before 17, an unpartitioned root of 1 to 16 pages keyed by its
+/// whole primary key has a batch of 16 keys or more of one column
+/// semi-joined to its keys. A page more, no page on record, a key fewer or
+/// Postgres 17, and the batch keeps `= ANY`.
 #[test]
 fn a_batch_of_one_column_is_semi_joined_on_a_root_of_a_few_pages() {
     for pages in [1, 2, 16] {
-        for (keys, form) in [
-            (1, KeyForm::Constructor),
-            (2, KeyForm::Constructor),
-            (10, KeyForm::Constructor),
-            (15, KeyForm::Constructor),
-            (16, KeyForm::Parameters),
-            (512, KeyForm::Parameters),
-        ] {
+        for keys in [16, 17, 512] {
             assert_eq!(
                 KeyForm::for_batch(of_pages(pages), keys, 1),
-                Some((form, Pairing::Hashed)),
+                Some((KeyForm::Parameters, Pairing::Hashed)),
+                "{pages} pages, {keys} keys"
+            );
+        }
+        for keys in [1, 2, 10, 15] {
+            assert_eq!(
+                KeyForm::for_batch(of_pages(pages), keys, 1),
+                Some((KeyForm::Constructor, Pairing::Join)),
                 "{pages} pages, {keys} keys"
             );
         }
@@ -2088,6 +2099,22 @@ fn a_batch_of_one_column_is_semi_joined_on_a_root_of_a_few_pages() {
                 "{pages} pages, {keys} keys"
             );
         }
+    }
+    for (server_version, pairing) in [
+        (140_000, Pairing::Hashed),
+        (169_999, Pairing::Hashed),
+        (PG17, Pairing::Join),
+        (180_001, Pairing::Join),
+    ] {
+        let root = RootLayout {
+            server_version,
+            ..of_pages(4)
+        };
+        assert_eq!(
+            KeyForm::for_batch(root, 16, 1),
+            Some((KeyForm::Parameters, pairing)),
+            "server {server_version}"
+        );
     }
 }
 
@@ -2132,26 +2159,20 @@ fn only_a_unique_key_of_one_column_on_an_unpartitioned_root_is_semi_joined() {
 }
 
 /// A semi-joined batch reads the root through `IN (SELECT … FROM unnest(…))`
-/// over the array `= ANY` compares with, each key cast as before, in the
-/// statement paired by key and the one paired by position, as a constructor
-/// and as an array parameter; the soft-delete condition follows it and the
-/// rest of the statement is the joined form's.
+/// over the array parameter `= ANY` compares with, each key cast as before,
+/// in the statement paired by key and the one paired by position; the rest
+/// of the statement is the joined form's.
 #[test]
 fn a_semi_joined_batch_unnests_the_array_the_joined_form_compares_with() {
     let schema = index(Some("id"), None, vec![col_field("id", "id")]);
     let unique = RootKey::Unique;
     let varchar = types(&[("users", "id", r#"pg_catalog."varchar""#)]);
     let read_back: &[ReadBack<'_>] = &[(r#"pg_catalog."varchar""#, "varchar")];
-    let keys: Vec<GenericValue> = (0..3)
+    let keys: Vec<GenericValue> = (0..16)
         .map(|n| GenericValue::String(format!("k{n}")))
         .collect();
-    for (form, array) in [
-        (
-            KeyForm::Constructor,
-            r#"ARRAY[$1::text::pg_catalog."varchar", $2::text::pg_catalog."varchar", $3::text::pg_catalog."varchar", $4::text::pg_catalog."varchar"]"#,
-        ),
-        (KeyForm::Parameters, r#"$1::text[]::pg_catalog."varchar"[]"#),
-    ] {
+    {
+        let (form, array) = (KeyForm::Parameters, r#"$1::text[]::pg_catalog."varchar"[]"#);
         let semi = format!(
             r#"WHERE "root"."id" IN (SELECT "flusso_member" FROM unnest({array}) AS "flusso_keys"("flusso_member"))"#
         );

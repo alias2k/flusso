@@ -379,7 +379,8 @@ async fn the_batched_build_serves_the_ids_a_single_build_serves() {
     // record, so it reads them with `= ANY`. `sized` reads the twins once
     // their leaves are on record as 64 pages each, so it looks a batch of
     // eight keys or more up one by one, and the unpartitioned tables once
-    // analysed, a page each, so it semi-joins them to their keys. The twins'
+    // analysed, a page each, so before Postgres 17 it semi-joins a batch of
+    // sixteen keys or more to its keys. The twins'
     // catalog is written directly: only the recorded size matters to the form
     // a batch takes, and rows of every key type to fill real pages would add
     // nothing the differential reads.
@@ -481,7 +482,7 @@ async fn the_batched_build_serves_the_ids_a_single_build_serves() {
             let (as_read, once_sized) = if table.starts_with('p') {
                 ("joined", "per key from eight")
             } else {
-                ("with no pages on record", "semi-joined")
+                ("with no pages on record", "semi-joined from sixteen")
             };
             let beside = outcome(
                 sized
@@ -526,6 +527,12 @@ async fn the_batched_build_serves_the_ids_a_single_build_serves() {
         }
     }
     assert!(pairs >= 4000, "{pairs} pairs");
+    let server_version: i32 =
+        sql::query_scalar("SELECT current_setting('server_version_num')::int4")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let scans_small_roots = server_version < 170_000;
     for (table, _) in tables().filter(|(table, _)| !table.starts_with('p')) {
         let (semi_joined, joined): (i64, i64) = sql::query_as(format!(
             "SELECT coalesce(sum(calls) FILTER (WHERE query LIKE '%flusso_member%'), 0)::int8, \
@@ -536,7 +543,7 @@ async fn the_batched_build_serves_the_ids_a_single_build_serves() {
         .await
         .unwrap();
         assert!(
-            semi_joined > 0 && joined > 0,
+            (semi_joined > 0) == scans_small_roots && joined > 0,
             "{table}: {semi_joined} batches semi-joined, {joined} joined"
         );
     }

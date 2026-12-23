@@ -589,6 +589,8 @@ struct RootSize {
     /// Its own pages (`pg_class.relpages`): 0 until its first `VACUUM` or
     /// `ANALYZE`, and for a partitioned table.
     pages: u64,
+    /// The server's `server_version_num` when the size was read.
+    server_version: u32,
 }
 
 /// How long a root table's size, once read from the catalog, decides the
@@ -1099,8 +1101,12 @@ impl PgDocumentBuilder {
             );
             return self.build_each(ids, out).await;
         }
-        let RootSize { partitions, pages } = catalog.size;
-        let root = query::RootLayout::new(partitions, pages, &catalog.root_key);
+        let RootSize {
+            partitions,
+            pages,
+            server_version,
+        } = catalog.size;
+        let root = query::RootLayout::new(partitions, (pages, server_version), &catalog.root_key);
         let chunk_len = query::chunk_len(BUILD_CHUNK, root, columns.len(), catalog.fixed_params);
         for ids in ids.chunks(chunk_len) {
             let Some((form, pairing)) = query::KeyForm::for_batch(root, ids.len(), columns.len())
@@ -2236,10 +2242,12 @@ pub(crate) const IS_PARTITIONED_SQL: &str =
 
 /// A table's size: whether it is partitioned, its own pages, and for a
 /// partitioned table its leaf partitions, through every level of
-/// sub-partitioning, and the pages they hold together. `$1` binds the
-/// qualified `schema.table` (cast to `regclass`).
+/// sub-partitioning, and the pages they hold together; and the server's
+/// version, which decides with them how a batch reads the table. `$1` binds
+/// the qualified `schema.table` (cast to `regclass`).
 const ROOT_SIZE_SQL: &str = "SELECT c.relkind = 'p', greatest(c.relpages, 0)::int8, \
-     count(l.oid), coalesce(sum(greatest(l.relpages, 0)), 0)::int8 \
+     count(l.oid), coalesce(sum(greatest(l.relpages, 0)), 0)::int8, \
+     current_setting('server_version_num')::int4 \
      FROM pg_class c \
      LEFT JOIN LATERAL pg_partition_tree(c.oid) t ON c.relkind = 'p' AND t.isleaf \
      LEFT JOIN pg_class l ON l.oid = t.relid \
@@ -2290,12 +2298,14 @@ async fn root_size(pool: &Pool, qualified: &str) -> Result<RootSize> {
     let pages: i64 = sql::get(&row, 1).map_err(query_err)?;
     let leaves: i64 = sql::get(&row, 2).map_err(query_err)?;
     let leaf_pages: i64 = sql::get(&row, 3).map_err(query_err)?;
+    let server_version: i32 = sql::get(&row, 4).map_err(query_err)?;
     Ok(RootSize {
         partitions: partitioned.then(|| query::Leaves {
             count: usize::try_from(leaves).unwrap_or(0),
             pages: u64::try_from(leaf_pages).unwrap_or(0),
         }),
         pages: u64::try_from(pages).unwrap_or(0),
+        server_version: u32::try_from(server_version).unwrap_or(u32::MAX),
     })
 }
 
