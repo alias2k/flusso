@@ -2184,8 +2184,7 @@ is the one concrete piece.
   (guard: the channel's `an_acknowledged_item_is_freed_with_the_ledger_unlocked`). **Don't move that
   free to another task**: tried in PR #672, it put the frees on another thread than the one that ran
   beside the next build, and CI's gate read `live_drain_held/sinks1/256` +71% and `snapshot/rows` +82%
-  (allocator contention with the ingest engine's builds), where freeing on the run's task after the
-  unlock read 21% to 34% faster than `main` on every engine bench. While there is room the `select!` awaits the lane's `recv` (the
+  (allocator contention with the ingest engine's builds; base and PR both on `162d049e5`). While there is room the `select!` awaits the lane's `recv` (the
   wake-up for the next item), through `next_delivery`, which makes the boxed `recv` future only when
   polled (`select!` evaluates a disabled branch's expression too); between waits, `fill` takes what
   is queued only when `is_empty` says something is (the channel answers from atomics, its due count
