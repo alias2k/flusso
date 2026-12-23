@@ -1,5 +1,6 @@
-//! The writes a sink engine's run has in flight, each polled only when its
-//! own waker fired.
+//! What a sink engine's run has in flight, each polled only when its own
+//! waker fired: a write's task being awaited, an empty caught-up write, a
+//! seed, a records read.
 //!
 //! `FuturesUnordered` would do the same job, but it wakes its task after any
 //! pass that polled every future it holds and left them pending ("to avoid
