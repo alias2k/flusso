@@ -304,6 +304,9 @@ enum Step {
     /// `reindex` and `ensure_index`, then `is_seeded` when asked. `fresh`: a
     /// `Fresh` source's staging, before any slot exists (#120).
     Rebuild { ask_seeded: bool, fresh: bool },
+    /// `start_empty` and `ensure_index`, then `is_seeded`: an unseeded index
+    /// at a `Fresh` source's staging, before its backfill is asked.
+    Empty,
     /// `ensure_index` after a write found the target missing, then
     /// `is_seeded` when the sink is backfilled.
     Restage,
@@ -1378,7 +1381,7 @@ impl SinkEngine {
             Staged::Unheld { .. } => return Ok(Restaged::WaitsForSlot),
             _ => {}
         }
-        let Staged::Unseeded { walked, target } = staged else {
+        let Staged::Unseeded { walked, target, .. } = staged else {
             return Ok(Restaged::Staged { seeded: true });
         };
         let unseeded = Restaged::Staged { seeded: false };
@@ -1526,7 +1529,7 @@ impl SinkEngine {
             Staged::Unheld { .. } => return Ok(Restaged::WaitsForSlot),
             _ => {}
         }
-        let Staged::Unseeded { walked, target } = staged else {
+        let Staged::Unseeded { walked, target, .. } = staged else {
             return Ok(Restaged::Staged { seeded: true });
         };
         let unseeded = Restaged::Staged { seeded: false };
@@ -2049,6 +2052,9 @@ impl SinkEngine {
         }
 
         if continuity == Continuity::Fresh {
+            // Before the stale seeds are rebuilt: what a rebuild stages is
+            // empty already.
+            self.empty_unseeded(&mut seeded).await?;
             self.rebuild_stale_seeds(&mut seeded).await?;
             self.forget_walks(&mut seeded).await?;
         }
@@ -2067,7 +2073,7 @@ impl SinkEngine {
                         cut.push((index, target.clone()));
                     }
                 }
-                Staged::Unseeded { walked, target } => {
+                Staged::Unseeded { walked, target, .. } => {
                     unseeded.push((index, walked.clone(), target.clone()));
                 }
             }
@@ -2308,6 +2314,37 @@ impl SinkEngine {
         Ok(())
     }
 
+    /// The source has no resume point, so what an unseeded index's target
+    /// already holds was written before changes were lost: a backfill, which
+    /// writes only rows that exist, would leave the documents of rows deleted
+    /// meanwhile. Each such index starts from an empty target
+    /// ([`Sink::start_empty`]) before its backfill is asked. A backfill may
+    /// rely on it: a key page leaves out the rows that are no document, and
+    /// nothing deletes what the target held of them.
+    ///
+    /// Not a target this staging created, which holds nothing. Not under
+    /// `skip_backfill`: no backfill is asked, and the index goes on being
+    /// served as it is.
+    async fn empty_unseeded(&self, staged: &mut [(&IndexMapping, Staged)]) -> Result<()> {
+        if self.skip_backfill {
+            return Ok(());
+        }
+        let unseeded: Vec<&IndexMapping> = staged
+            .iter()
+            .filter(|(_, staged)| matches!(staged, Staged::Unseeded { created: false, .. }))
+            .map(|(mapping, _)| *mapping)
+            .collect();
+        if unseeded.is_empty() {
+            return Ok(());
+        }
+        for (mapping, now) in self.each_index(unseeded, Step::Empty).await? {
+            if let Some((_, staged)) = staged.iter_mut().find(|(m, _)| m.index == mapping.index) {
+                *staged = now;
+            }
+        }
+        Ok(())
+    }
+
     /// Run `step` for each of `mappings`, at most [`STAGE_CONCURRENCY`] at
     /// once, and return each mapping staged with what staging learned of it
     /// (unseeded with no checkpoint when not asked), in the order given. Every
@@ -2480,8 +2517,19 @@ impl SinkEngine {
         if !matches!(step, Step::Restage) {
             self.decided(&lane);
         }
+        let mut moved = false;
         let (ask_seeded, restaged) = match step {
             Step::Ensure { ask_seeded } => (ask_seeded, false),
+            Step::Empty => {
+                moved = self.erasing().start_empty_at_a_fresh_start(mapping).await?;
+                if moved {
+                    // Reads keep the copy the sink left; a fence vouches for
+                    // nothing of it until the seed (#379).
+                    self.observer
+                        .on_index_rebuilding(&self.name, &mapping.index);
+                }
+                (true, false)
+            }
             Step::Restage => (self.options.backfill, true),
             Step::Rebuild { ask_seeded, fresh } => {
                 // Before the sink moves its writes: a fence must stop vouching
@@ -2504,16 +2552,17 @@ impl SinkEngine {
         self.check_target(&mapping.index, &ensured, restaged);
         // The reindex created its generation, or the records say a rebuild
         // was under way: the lane now writes a copy reads don't see.
-        if matches!(step, Step::Rebuild { .. })
+        if (moved || matches!(step, Step::Rebuild { .. }))
             && (ensured.created || self.records_say_rebuilding(&mapping.index))
         {
             self.writes_unseen(&mapping.index);
         }
-        let target = ensured.target;
+        let (target, created) = (ensured.target, ensured.created);
         if !ask_seeded {
             return Ok(Staged::Unseeded {
                 walked: None,
                 target,
+                created,
             });
         }
         Ok(match self.sink.seeding(&mapping.index).await? {
@@ -2542,10 +2591,12 @@ impl SinkEngine {
             sink::Seeding::Unseeded { walked } => Staged::Unseeded {
                 walked: walked.map(WalkMark::new),
                 target,
+                created,
             },
             _ => Staged::Unseeded {
                 walked: None,
                 target,
+                created,
             },
         })
     }
@@ -3051,6 +3102,8 @@ enum Staged {
     Unseeded {
         walked: Option<WalkMark>,
         target: Option<TargetId>,
+        /// Whether this staging created the target, so it holds nothing.
+        created: bool,
     },
 }
 

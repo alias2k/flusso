@@ -274,6 +274,10 @@ impl Sink for OpensearchSink {
         self.stage_reindex(mapping, None).await
     }
 
+    async fn start_empty(&self, mapping: &IndexMapping) -> Result<bool> {
+        self.stage_empty(mapping, None).await
+    }
+
     fn records(&self) -> Option<&dyn Records> {
         Some(self)
     }
@@ -337,6 +341,10 @@ impl Records for OpensearchSink {
 
     async fn reindex_as(&self, mapping: &IndexMapping, stamp: &Stamp) -> Result<()> {
         self.stage_reindex(mapping, Some(stamp)).await
+    }
+
+    async fn start_empty_as(&self, mapping: &IndexMapping, stamp: &Stamp) -> Result<bool> {
+        self.stage_empty(mapping, Some(stamp)).await
     }
 }
 
@@ -937,6 +945,42 @@ impl OpensearchSink {
             hash_alias, next, "staged reindex into a new generation"
         );
         Ok(())
+    }
+
+    /// Move an unseeded marker whose generation holds documents to a new
+    /// generation, as a reindex moves a seeded one: the backfill that follows
+    /// then writes into an empty index, and the seed drops the old one. The
+    /// old generation is left as it is until then, so reads see what they
+    /// saw.
+    ///
+    /// Nothing moves for a seeded index (a reindex's to stage), one with no
+    /// marker or no generation (`ensure_index` creates it empty), or a
+    /// generation holding no document: a start that stops before its seed
+    /// leaves no generation behind per attempt.
+    pub(crate) async fn stage_empty(
+        &self,
+        mapping: &IndexMapping,
+        stamp: Option<&Stamp>,
+    ) -> Result<bool> {
+        let logical = mapping.index.as_ref();
+        let hash_alias = self.hash_alias(logical, &mapping.hash.to_string());
+        let Some((generation, false)) = self.read_index_meta(&hash_alias).await? else {
+            return Ok(false);
+        };
+        let index = generation_name(&hash_alias, generation);
+        if !self.may_hold_documents(&index).await? {
+            return Ok(false);
+        }
+        let next = next_generation(&self.list_generations(&hash_alias).await?, &hash_alias);
+        self.rewrite_marker(&hash_alias, next, None, stamp).await?;
+        info!(
+            logical,
+            hash_alias,
+            next,
+            "the unseeded generation holds documents written before the source lost its resume \
+             point; backfilling into a new generation"
+        );
+        Ok(true)
     }
 }
 

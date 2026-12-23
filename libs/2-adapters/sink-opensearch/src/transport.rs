@@ -442,7 +442,30 @@ impl OpensearchSink {
         Ok(())
     }
 
-    /// The number of primary shards `index` has, if the cluster says.
+    /// Whether `index` may hold a document: `false` only for an index that is
+    /// missing, or open and counted empty once refreshed. One that can't be
+    /// counted (closed, blocked) may hold some.
+    pub(crate) async fn may_hold_documents(&self, index: &str) -> Result<bool> {
+        if self.index_uuid(index).await?.is_none() {
+            return Ok(false);
+        }
+        self.refresh_index_if_open(index).await?;
+        let url = format!("{}/{index}/_count", self.base_url);
+        let resp = self
+            .maybe_auth(self.client.get(&url))
+            .send()
+            .await
+            .map_err(|e| request_error("document count failed", e))?;
+        if !resp.status().is_success() {
+            return Ok(true);
+        }
+        let body: Value = resp
+            .json()
+            .await
+            .map_err(|e| request_error("failed to parse the document count", e))?;
+        Ok(body.get("count").and_then(Value::as_u64) != Some(0))
+    }
+
     pub(crate) async fn primary_shards(&self, index: &str) -> Result<Option<u32>> {
         let url = format!("{}/{index}/_settings/index.number_of_shards", self.base_url);
         let body: Value = self

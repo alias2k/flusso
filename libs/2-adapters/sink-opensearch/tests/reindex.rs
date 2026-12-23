@@ -911,6 +911,89 @@ async fn a_second_reindex_while_rebuilding_stages_nothing() {
     );
 }
 
+/// `start_empty` is what a start with no resume point asks before a backfill:
+/// an unseeded generation that holds documents is left for a new one, since
+/// a backfill writes only the rows that exist; one that holds nothing stays,
+/// and a seeded index is a reindex's to move.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Docker (starts an OpenSearch container)"]
+async fn an_unseeded_generation_holding_documents_is_left_for_an_empty_one() {
+    let (_container, base) = start_opensearch().await;
+    let client = reqwest::Client::new();
+    let index = IndexName::try_new(LOGICAL).unwrap();
+    let mapping = mapping();
+    let hash_alias = format!("{LOGICAL}_{}", mapping.hash);
+    let generation = |n: usize| format!("{hash_alias}_{n}");
+
+    let sink = sink(&base);
+    assert!(
+        !sink.start_empty(&mapping).await.unwrap(),
+        "nothing staged yet"
+    );
+    sink.ensure_index(&mapping).await.unwrap();
+    assert!(
+        !sink.start_empty(&mapping).await.unwrap(),
+        "an empty generation stays, however often a start is tried"
+    );
+    assert_eq!(
+        generations(&client, &base, &hash_alias).await,
+        vec![generation(1)]
+    );
+
+    // A backfill that stopped before its seed, unrefreshed.
+    sink.apply(&upsert(&index, "1", &document(1)))
+        .await
+        .unwrap();
+    sink.apply(&upsert(&index, "2", &document(2)))
+        .await
+        .unwrap();
+    sink.flush(false).await.unwrap();
+    sink.record_walked(&index, "a mark").await.unwrap();
+
+    assert!(sink.start_empty(&mapping).await.unwrap());
+    let ensured = sink.ensure_index(&mapping).await.unwrap();
+    assert!(ensured.created, "the new generation is created empty");
+    assert_eq!(
+        generations(&client, &base, &hash_alias).await,
+        vec![generation(1), generation(2)],
+    );
+    assert_eq!(
+        alias_targets(&client, &base, &hash_alias).await,
+        vec![generation(1)],
+        "reads keep what they saw until the seed"
+    );
+    assert_eq!(
+        sink.seeding(&index).await.unwrap(),
+        sink::Seeding::Unseeded { walked: None },
+        "the old generation's checkpoint is not the new one's"
+    );
+    assert!(
+        !sink.start_empty(&mapping).await.unwrap(),
+        "the new generation holds nothing"
+    );
+
+    // The backfill writes what exists now, and its seed drops the old copy.
+    sink.apply(&upsert(&index, "1", &document(1)))
+        .await
+        .unwrap();
+    sink.flush(true).await.unwrap();
+    sink.mark_seeded(&index).await.unwrap();
+    assert_eq!(
+        generations(&client, &base, &hash_alias).await,
+        vec![generation(2)]
+    );
+    assert!(doc_exists(&client, &base, &hash_alias, "1").await);
+    assert!(!doc_exists(&client, &base, &hash_alias, "2").await);
+    assert!(
+        !sink.start_empty(&mapping).await.unwrap(),
+        "a seeded index is not moved"
+    );
+    assert_eq!(
+        generations(&client, &base, &hash_alias).await,
+        vec![generation(2)]
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Docker (starts an OpenSearch container)"]
 async fn mark_seeded_sweeps_an_orphan_generation() {

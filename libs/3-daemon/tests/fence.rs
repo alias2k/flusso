@@ -1352,6 +1352,14 @@ impl sink::Records for SeedGated {
     ) -> sink::Result<()> {
         self.inner.reindex_as(mapping, stamp).await
     }
+
+    async fn start_empty_as(
+        &self,
+        mapping: &kernel::IndexMapping,
+        stamp: &sink::Stamp,
+    ) -> sink::Result<bool> {
+        self.inner.start_empty_as(mapping, stamp).await
+    }
 }
 
 /// Wait until the source follows live changes: fences can be asked.

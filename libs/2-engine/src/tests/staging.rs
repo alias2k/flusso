@@ -55,6 +55,10 @@ struct SlowSink {
     failing: BTreeSet<String>,
     healed: AtomicBool,
     rebuilding: BTreeSet<String>,
+    /// The unseeded indexes whose target holds documents.
+    holding: Mutex<BTreeSet<String>>,
+    /// The indexes whose next `ensure_index` creates their target.
+    to_create: Mutex<BTreeSet<String>>,
     calls: Mutex<Vec<String>>,
     in_flight: AtomicUsize,
     peak: AtomicUsize,
@@ -72,6 +76,16 @@ impl SlowSink {
 
     fn failing(mut self, indexes: impl IntoIterator<Item = String>) -> Self {
         self.failing = indexes.into_iter().collect();
+        self
+    }
+
+    fn holding(self, indexes: impl IntoIterator<Item = String>) -> Self {
+        *self.holding.lock().unwrap() = indexes.into_iter().collect();
+        self
+    }
+
+    fn creating(self, indexes: impl IntoIterator<Item = String>) -> Self {
+        *self.to_create.lock().unwrap() = indexes.into_iter().collect();
         self
     }
 
@@ -118,7 +132,21 @@ impl Sink for SlowSink {
                 "{index} refused (attempt {attempt})"
             )));
         }
-        Ok(sink::Ensured::default())
+        Ok(if self.to_create.lock().unwrap().remove(index) {
+            sink::Ensured::created(None)
+        } else {
+            sink::Ensured::default()
+        })
+    }
+
+    async fn start_empty(&self, mapping: &IndexMapping) -> sink::Result<bool> {
+        let index = mapping.index.as_ref();
+        self.call("empty?", index).await;
+        let moved = self.holding.lock().unwrap().remove(index);
+        if moved {
+            self.to_create.lock().unwrap().insert(index.to_owned());
+        }
+        Ok(moved)
     }
 
     async fn write(&self, _: &[Envelope], _: bool) -> sink::Result<WriteReport> {
@@ -233,7 +261,7 @@ async fn one_indexs_steps_never_overlap_and_keep_their_order() {
         let expected: &[&str] = if stale.contains(&name(i)) {
             &["ensure", "seeded?", "reindex", "ensure", "seeded?"]
         } else {
-            &["ensure", "seeded?"]
+            &["ensure", "seeded?", "empty?", "ensure", "seeded?"]
         };
         assert_eq!(staged.sink.calls_for(&name(i)), expected, "{}", name(i));
     }
@@ -241,6 +269,61 @@ async fn one_indexs_steps_never_overlap_and_keep_their_order() {
         staged.sink.peak.load(Ordering::SeqCst) > 1,
         "the rebuilds overlap too"
     );
+}
+
+/// A source with no resume point lost the changes since an unseeded target
+/// was last written, and a backfill writes only rows that exist: a target
+/// that may hold documents is asked to start empty before its backfill, then
+/// ensured again. Not a target
+/// this staging created, not a seeded index (rebuilt as before), not with a
+/// resume point, not when no backfill is asked.
+#[tokio::test(start_paused = true)]
+async fn a_fresh_source_starts_an_unseeded_index_from_an_empty_target() {
+    let sink = || {
+        SlowSink::seeded([name(0)])
+            .holding([name(1)])
+            .creating([name(3)])
+    };
+
+    let (fresh, stagings) = observed(staged(sink(), 4));
+    fresh.engine.stage(Continuity::Fresh).await.unwrap();
+    let asked = |i: usize| fresh.sink.calls_for(&name(i));
+    assert_eq!(
+        asked(0),
+        ["ensure", "seeded?", "reindex", "ensure", "seeded?"]
+    );
+    assert_eq!(
+        asked(1),
+        ["ensure", "seeded?", "empty?", "ensure", "seeded?"]
+    );
+    assert_eq!(
+        asked(2),
+        ["ensure", "seeded?", "empty?", "ensure", "seeded?"]
+    );
+    assert_eq!(asked(3), ["ensure", "seeded?"]);
+    assert_eq!(
+        stagings.last(),
+        (0..4)
+            .map(|i| (name(i), IndexStaging::Backfilling))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        fresh.requests().await,
+        vec![(0..4).map(name).collect::<Vec<_>>()]
+    );
+
+    let resumed = staged(sink(), 4);
+    resumed.engine.stage(Continuity::Resumed).await.unwrap();
+    let skipping = staged(sink(), 4);
+    let engine = skipping.engine.skip_backfill(true);
+    engine.stage(Continuity::Fresh).await.unwrap();
+    for sink in [&resumed.sink, &skipping.sink] {
+        assert!(
+            !sink.calls().iter().any(|call| call.starts_with("empty?")),
+            "{:?}",
+            sink.calls()
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]

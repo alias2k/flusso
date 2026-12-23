@@ -825,6 +825,22 @@ pub trait Sink: std::fmt::Debug + Send + Sync {
         Ok(())
     }
 
+    /// Make the backfill of `index`, which is unseeded, start from an empty
+    /// target, and answer whether its writes moved to a new one. Called at a
+    /// start that found no resume point in the source, before the backfill is
+    /// asked: the changes since the target was last written are lost, and a
+    /// backfill writes only rows that exist, so a document of a row deleted
+    /// meanwhile would outlive it. A backfill may rely on this: its target
+    /// holds nothing the live stream does not correct.
+    ///
+    /// A target that holds nothing stays (`false`). What serves reads is not
+    /// disturbed; the new target is created by the
+    /// [`ensure_index`](Self::ensure_index) that follows. The default answers
+    /// `false`: right for a sink that keeps no documents between runs.
+    async fn start_empty(&self, _: &IndexMapping) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Whether the destination is a stream its readers consume in order (an
     /// emitting sink, such as stdout): the engine then hands it lane items in
     /// exact lane order, one write at a time, whatever `[concurrency] writes`
@@ -957,4 +973,10 @@ pub trait Records: Send + Sync {
 
     /// [`Sink::reindex`], the marker it writes stamped `stamp`.
     async fn reindex_as(&self, mapping: &IndexMapping, stamp: &Stamp) -> Result<()>;
+
+    /// [`Sink::start_empty`], the marker it writes stamped `stamp`. The
+    /// default writes nothing and answers `false`.
+    async fn start_empty_as(&self, _: &IndexMapping, _: &Stamp) -> Result<bool> {
+        Ok(false)
+    }
 }

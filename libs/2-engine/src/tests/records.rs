@@ -90,6 +90,11 @@ impl Sink for Plain {
         self.calls.push("reindex", mapping.index.as_ref());
         Ok(())
     }
+
+    async fn start_empty(&self, mapping: &IndexMapping) -> sink::Result<bool> {
+        self.calls.push("empty?", mapping.index.as_ref());
+        Ok(false)
+    }
 }
 
 /// What [`Kept`] answers for one index's detachment read.
@@ -123,6 +128,10 @@ impl Sink for Kept {
 
     async fn reindex(&self, mapping: &IndexMapping) -> sink::Result<()> {
         self.plain.reindex(mapping).await
+    }
+
+    async fn start_empty(&self, mapping: &IndexMapping) -> sink::Result<bool> {
+        self.plain.start_empty(mapping).await
     }
 
     fn records(&self) -> Option<&dyn sink::Records> {
@@ -196,6 +205,10 @@ impl sink::Records for Kept {
 
     async fn reindex_as(&self, mapping: &IndexMapping, _: &sink::Stamp) -> sink::Result<()> {
         sink::Sink::reindex(self, mapping).await
+    }
+
+    async fn start_empty_as(&self, mapping: &IndexMapping, _: &sink::Stamp) -> sink::Result<bool> {
+        sink::Sink::start_empty(self, mapping).await
     }
 }
 
@@ -276,11 +289,22 @@ async fn the_records_are_read_before_anything_else_touches_the_index() {
             &["detachment", "ensure", "seeded?"]
         };
         assert_eq!(sink.plain.calls.of(&name(0)), rebuilt, "{continuity:?}");
-        assert_eq!(
-            sink.plain.calls.of(&name(1)),
-            ["detachment", "ensure", "seeded?"],
-            "{continuity:?}"
-        );
+        // Unseeded on a target this staging did not create: with no resume
+        // point it is asked to start empty, after its records were read.
+        let unseeded: &[&str] = if continuity == Continuity::Fresh {
+            &[
+                "detachment",
+                "ensure",
+                "seeded?",
+                "detachment",
+                "empty?",
+                "ensure",
+                "seeded?",
+            ]
+        } else {
+            &["detachment", "ensure", "seeded?"]
+        };
+        assert_eq!(sink.plain.calls.of(&name(1)), unseeded, "{continuity:?}");
     }
 }
 
