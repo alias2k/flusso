@@ -114,6 +114,17 @@
 //! starts (a later build landed meanwhile would be written over by the
 //! redelivered one).
 //!
+//! **Where a write runs.** A write of more than `POLLED_HERE` documents runs
+//! on a task of its own: rendering its documents, the request and reading
+//! the answer happen there, so the run goes on choosing, acknowledging and
+//! reporting while up to `writes` of them work, on other threads where the
+//! runtime has them. The run awaits each task as a flight, so what a write
+//! returns is handled as before, on the run's task, one at a time. A run
+//! that is dropped aborts its writes' tasks (each ends at its next wait); a
+//! write that panics unwinds the run. A smaller write is polled by the run
+//! itself, like an empty caught-up write, a seed and every other flight: its
+//! work is less than a task's two hops.
+//!
 //! **One lane's failure parks that lane** (ADR 0012 stage 9, see `health`).
 //! A `stop` refusal or a write block parks the lane: it is no longer granted,
 //! takes nothing more from its lane, and its unacknowledged items hold its
@@ -184,6 +195,7 @@ use stream::{
     AckHandle, Batch, Consumer, Delivery, ItemKey, LaneItem, LaneKey, Request, Substitute, Ticket,
 };
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::Instrument;
 
@@ -561,6 +573,40 @@ struct Refreshing {
     /// Something of the lane landed while this was out: its position may be
     /// one this write doesn't cover, so the lane is checked again on return.
     again: bool,
+}
+
+/// The most documents of a write the run polls itself, as it polls a seed:
+/// past it the write runs on a task of its own. A task costs a hop to another
+/// thread and back for each write, more than rendering and reading the answer
+/// for a few documents does, and a sink that only buffers answers at its
+/// first poll.
+pub(super) const POLLED_HERE: usize = 16;
+
+/// A write on its own task, aborted when dropped: a run that ends, by its
+/// future being dropped too, leaves no write going on behind it. An aborted
+/// write ends at its next wait, never mid-poll.
+struct Aborted(JoinHandle<sink::Result<WriteReport>>);
+
+impl Drop for Aborted {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl Aborted {
+    /// What the write returned. A write that panicked panics here, on the
+    /// run's task, as when the run polled it itself.
+    async fn join(mut self) -> sink::Result<WriteReport> {
+        match (&mut self.0).await {
+            Ok(result) => result,
+            Err(error) => match error.try_into_panic() {
+                Ok(panic) => std::panic::resume_unwind(panic),
+                Err(_) => Err(sink::SinkError::Write(
+                    "the write's task was cancelled before it returned".to_owned(),
+                )),
+            },
+        }
+    }
 }
 
 /// A flight that returned.
@@ -2428,7 +2474,7 @@ impl<'a> Run<'a> {
                 small: role.small,
             },
         ));
-        let sink = &self.engine.sink;
+        let sink = self.engine.sink.clone();
         let documents: usize = envelopes.iter().map(|part| part.len()).sum();
         let span = tracing::debug_span!(
             "sink.write",
@@ -2436,31 +2482,42 @@ impl<'a> Run<'a> {
             parts = envelopes.len(),
             caught_up
         );
+        let started = Instant::now();
         let write = async move {
-            let started = Instant::now();
             let slices: Vec<&[Envelope]> = envelopes.iter().map(|part| &part[..]).collect();
             let scope = if indexes.is_empty() {
                 CaughtUp::No
             } else {
                 CaughtUp::Indexes(&indexes)
             };
-            let result = sink.write_parts(&slices, scope).await;
-            Landed {
-                flight,
-                outcome: Outcome::Write(result),
-                took: started.elapsed(),
-            }
+            sink.write_parts(&slices, scope).await
         };
-        // A disabled span still costs an enter and exit per poll.
-        let write = if span.is_disabled() {
-            write.boxed()
+        let landed = move |result| Landed {
+            flight,
+            outcome: Outcome::Write(result),
+            took: started.elapsed(),
+        };
+        if documents <= self.engine.polled_here {
+            // A disabled span still costs an enter and exit per poll.
+            let write: BoxFuture<'static, sink::Result<WriteReport>> = if span.is_disabled() {
+                write.boxed()
+            } else {
+                write.instrument(span).boxed()
+            };
+            return self
+                .flights
+                .start(async move { landed(write.await) }.boxed());
+        }
+        // A task starts outside the run's span, which names the sink in
+        // whatever the write logs.
+        let span = if span.is_disabled() {
+            tracing::Span::current()
         } else {
-            write.instrument(span).boxed()
+            span
         };
-        // Start the write now rather than at the next turn of the loop: a
-        // request goes out at once, and a write that completes on its first
-        // poll is handled here.
-        self.flights.start(write)
+        let task = Aborted(tokio::spawn(write.instrument(span)));
+        self.flights
+            .start(async move { landed(task.join().await) }.boxed())
     }
 
     /// Seed `index` as a flight holding one write slot, its lane blocked
