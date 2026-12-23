@@ -221,6 +221,12 @@ pub trait DocumentBuilder: std::fmt::Debug + Send + Sync {
     /// gets a key behind the walk later is the live stream's to deliver, so a
     /// backfill needs no snapshot shared across pages.
     ///
+    /// A source may leave out the keys it knows build no document (a row the
+    /// index filters out), reading on until the page is full or the walk
+    /// ends: a backfill then writes nothing for them. That is sound because a
+    /// backfill's target holds nothing the stream doesn't correct
+    /// (`Sink::start_empty`).
+    ///
     /// An index the source can't walk answers an empty page.
     async fn keys(
         &self,

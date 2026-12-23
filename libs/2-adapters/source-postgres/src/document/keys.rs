@@ -21,6 +21,34 @@
 //! LIMIT 1024
 //! ```
 //!
+//! An index with root filters or a soft delete reads one more column, and
+//! names its table `"root"` as the document query does:
+//!
+//! ```text
+//! SELECT …, (<within>) AS "within",
+//!        ((NOT (<soft delete>) AND <root filters>) IS TRUE) AS "kept"
+//! FROM "public"."users" AS "root" WHERE … ORDER BY … LIMIT 1024
+//! ```
+//!
+//! - **A page is the keys whose rows are documents** (issue #667). `kept` is
+//!   the document query's own soft-delete predicate and root filters, raw
+//!   ones included, so a row it leaves out is a row a build would answer
+//!   with no document. Such a key is not handed to the walk: nothing is
+//!   built for it and no delete is written. That is safe because a backfill
+//!   writes into a target that holds nothing the stream won't correct: see
+//!   `Sink::start_empty`.
+//! - **The condition is in the select list, not the `WHERE`.** In the `WHERE`
+//!   a filter Postgres thinks selective is planned as a scan of the whole
+//!   table and a sort, on every page. Here the statement is the unfiltered
+//!   page's, an index-order scan, and the rows left out are dropped as they
+//!   are read.
+//! - **A page is read in windows.** One statement reads `limit` keys; while
+//!   the page holds fewer than `limit` kept keys and the walk hasn't ended,
+//!   the next window follows the last key read. A window that kept nothing
+//!   doubles the next one, up to [`WIDEST_WINDOW`] pages, so a filter that
+//!   keeps almost nothing costs few statements. Kept keys past `limit` are
+//!   left for the next page, which reads them again. An index with no
+//!   filter reads one window per page, the statement above.
 //! - **No snapshot across pages.** The slot exists before any backfill
 //!   (#120), so a row that gets a key behind the walk is in the WAL and built
 //!   live. A page holds no lock and no `xmin` past its own statement.
@@ -81,6 +109,19 @@ use crate::sql::{self, SqlError, Type};
 use super::query::{WalkKey, WalkOperators};
 use super::{PgDocumentBuilder, changed_result_type, query, refused_for_privilege, value};
 
+/// The most pages' worth of root keys one window of a filtered walk reads.
+const WIDEST_WINDOW: usize = 64;
+
+/// What one statement of a key walk read.
+struct Window {
+    /// The keys whose rows are documents, in key order.
+    kept: Vec<GenericValue>,
+    /// The last key read, to read the next window after; `None` when the
+    /// walk ends here (the root has no key after this window, or the window
+    /// passed the walk's bound).
+    last: Option<GenericValue>,
+}
+
 impl PgDocumentBuilder {
     /// `index`'s greatest root key, by its walk's order; `None` when it has
     /// none or can't be walked.
@@ -126,8 +167,15 @@ impl PgDocumentBuilder {
         }
     }
 
-    /// Up to `limit` of `index`'s root keys after `after`, at most `through`,
-    /// in key order.
+    /// Up to `limit` of the keys of `index`'s documents after `after`, at
+    /// most `through`, in key order; fewer only at the walk's end.
+    ///
+    /// Read in windows of the root's keys, each row saying whether it is a
+    /// document: one window where the index keeps every row. Where it
+    /// doesn't, windows are read until `limit` kept keys are found, each
+    /// after the last key the one before it read, and a window that kept
+    /// nothing is followed by one twice as long, up to [`WIDEST_WINDOW`]
+    /// pages, so a long stretch of rows left out costs few statements.
     pub(super) async fn key_page(
         &self,
         index: &IndexName,
@@ -139,38 +187,79 @@ impl PgDocumentBuilder {
         let Some(key) = self.walked_key(index, schema).await? else {
             return Ok(Vec::new());
         };
-        let after = match after {
-            None => None,
-            Some(after) => Some(walked_value(after, &key)?),
-        };
         let through = walked_value(through, &key)?;
-        match self
-            .read_page(index, schema, &key, after, through, limit)
-            .await?
-        {
-            Err(error) if changed_result_type(&error) => {
-                tracing::debug!(%index, "reading a key page again with the column types read afresh");
-                self.forget_walk(schema);
-                self.read_page(index, schema, &key, after, through, limit)
-                    .await?
-                    .map_err(|error| self.failed_walk(index, schema, error))
+        let mut cursor = match after {
+            None => None,
+            Some(after) => Some(walked_value(after, &key)?.clone()),
+        };
+        let mut page = Vec::new();
+        let mut rows = limit;
+        loop {
+            let window = self
+                .window(index, schema, &key, cursor.as_ref(), through, rows)
+                .await?;
+            let kept_none = window.kept.is_empty();
+            page.extend(
+                window
+                    .kept
+                    .into_iter()
+                    .map(|value| RowKey(vec![(key.clone(), value)])),
+            );
+            if page.len() >= limit {
+                // Keys read past the page are read again by the next one.
+                page.truncate(limit);
+                return Ok(page);
             }
-            Err(error) => Err(self.failed_walk(index, schema, error)),
-            Ok(page) => Ok(page),
+            let Some(last) = window.last else {
+                return Ok(page);
+            };
+            cursor = Some(last);
+            if kept_none {
+                rows = rows
+                    .saturating_mul(2)
+                    .min(limit.saturating_mul(WIDEST_WINDOW));
+            }
         }
     }
 
-    /// One page: an outer error is the builder's own, an inner one the
-    /// statement's, which the caller may retry.
-    async fn read_page(
+    /// One window, read again once with the column types read afresh when
+    /// one changed under it.
+    async fn window(
         &self,
         index: &IndexName,
         schema: &IndexSchema,
         key: &ColumnName,
         after: Option<&GenericValue>,
         through: &GenericValue,
-        limit: usize,
-    ) -> Result<std::result::Result<Vec<RowKey>, SqlError>> {
+        rows: usize,
+    ) -> Result<Window> {
+        match self
+            .read_window(index, schema, key, after, through, rows)
+            .await?
+        {
+            Err(error) if changed_result_type(&error) => {
+                tracing::debug!(%index, "reading a key page again with the column types read afresh");
+                self.forget_walk(schema);
+                self.read_window(index, schema, key, after, through, rows)
+                    .await?
+                    .map_err(|error| self.failed_walk(index, schema, error))
+            }
+            Err(error) => Err(self.failed_walk(index, schema, error)),
+            Ok(window) => Ok(window),
+        }
+    }
+
+    /// One window: an outer error is the builder's own, an inner one the
+    /// statement's, which the caller may retry.
+    async fn read_window(
+        &self,
+        index: &IndexName,
+        schema: &IndexSchema,
+        key: &ColumnName,
+        after: Option<&GenericValue>,
+        through: &GenericValue,
+        rows: usize,
+    ) -> Result<std::result::Result<Window, SqlError>> {
         let meta = self
             .column_meta(&schema.db_schema, &schema.table, key)
             .await?;
@@ -181,36 +270,52 @@ impl PgDocumentBuilder {
             base_name: &meta.base_name,
             operators: &operators,
         };
-        let text = query::key_page_query(schema, walk, after, through, limit)?;
-        let mut params = Vec::with_capacity(2);
+        let col_types = self.filter_column_types(schema).await?;
+        let statement = query::key_page_query(schema, walk, &col_types, after, through, rows)?;
+        let mut params = query::params(&statement.filters)?;
         if let Some(after) = after {
             params.push(query::param(after)?);
         }
         params.push(query::param(through)?);
-        let rows = match self
+        let read = match self
             .pool
             .query(
                 Purpose::Keys(index.clone()),
-                text.as_str(),
+                statement.sql.as_str(),
                 &query::binds(&params),
             )
             .await
         {
-            Ok(rows) => rows,
+            Ok(read) => read,
             Err(error) => return Ok(Err(error)),
         };
-        let mut page = Vec::with_capacity(rows.len());
-        for row in &rows {
+        let mut window = Window {
+            kept: Vec::with_capacity(read.len()),
+            last: None,
+        };
+        for row in &read {
             let within: bool = sql::get(row, query::KEY_PAGE_WITHIN).map_err(super::query_err)?;
             if !within {
-                break;
+                return Ok(Ok(Window {
+                    last: None,
+                    ..window
+                }));
             }
-            page.push(RowKey(vec![(
-                key.clone(),
-                value::decode_key(row, query::KEY_PAGE_KEY),
-            )]));
+            let value = value::decode_key(row, query::KEY_PAGE_KEY);
+            // A condition that is null keeps no row, as in a `WHERE`.
+            let kept = !statement.filtered
+                || sql::get::<Option<bool>>(row, query::KEY_PAGE_KEPT)
+                    .map_err(super::query_err)?
+                    .unwrap_or(false);
+            if kept {
+                window.kept.push(value.clone());
+            }
+            window.last = Some(value);
         }
-        Ok(Ok(page))
+        if read.len() < rows {
+            window.last = None;
+        }
+        Ok(Ok(window))
     }
 
     /// The mark a sink keeps for a walk of `index` that got to `key`.

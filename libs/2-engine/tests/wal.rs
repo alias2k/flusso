@@ -1699,17 +1699,20 @@ async fn an_aggregate_expression_rebuilds_from_each_operand() {
     engine.abort();
 }
 
-/// Issue #667, today's behaviour: two indexes rooted at one table, told apart
-/// by a root filter on `kind`. Every change to a row is resolved to its id in
+/// Issue #667: two indexes rooted at one table, told apart by a root filter
+/// on `kind`.
+///
+/// A backfill reads only the keys of the rows its index keeps, so it builds
+/// and deletes nothing for the others.
+///
+/// Live is today's behaviour: every change to a row is resolved to its id in
 /// both indexes, and the index whose filter leaves the row out builds no row
 /// for it, which is a delete: one per change, for a document it never held.
 /// The delete is needed only when the row has just left the filter (the last
 /// step); nothing tells the two apart, since the change carries no old row
-/// under the default replica identity.
-///
-/// The counts of needless deletes pin what happens now, not what is wanted:
-/// lower them when #667 is fixed. The last two steps are the ones a fix must
-/// keep.
+/// under the default replica identity. Those counts pin what happens now,
+/// not what is wanted: lower them when the live half of #667 is fixed. The
+/// last two steps are the ones a fix must keep.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires docker"]
 async fn a_change_to_a_row_a_root_filter_leaves_out_is_a_delete_in_that_index() {
@@ -1718,7 +1721,7 @@ async fn a_change_to_a_row_a_root_filter_leaves_out_is_a_delete_in_that_index() 
     for statement in [
         "CREATE TABLE items (id int PRIMARY KEY, kind text NOT NULL, name text)",
         "CREATE PUBLICATION flusso FOR TABLE items",
-        "INSERT INTO items VALUES (1, 'tool', 'hammer')",
+        "INSERT INTO items VALUES (1, 'tool', 'hammer'), (2, 'part', 'bolt'), (3, 'part', 'nut')",
     ] {
         sql::query(statement).execute(&pool).await.unwrap();
     }
@@ -1734,15 +1737,30 @@ async fn a_change_to_a_row_a_root_filter_leaves_out_is_a_delete_in_that_index() 
     );
     let recorded = Arc::new(Recorded::default());
     let sink = Arc::new(RecordingSink::new(&recorded));
+    let seeded = Arc::clone(&sink.seeded);
     let (mut engine, progress) = deploy(
         Arc::new(WalChangeCapture::new(replication(port), url.clone())),
         documents,
         sink,
     );
-    // The backfill walks every key of the table for each index: the tool is
-    // a delete in `parts`, a fresh index that holds nothing.
-    expect_op(&mut engine, &recorded, "upsert tools 1").await;
-    expect_op(&mut engine, &recorded, "delete parts 1").await;
+    // Each backfill wrote its own rows and nothing for the other index's.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while seeded.lock().unwrap().len() < 2 {
+        assert!(!engine.is_finished(), "the engine stopped in its backfill");
+        assert!(Instant::now() < deadline, "the backfills never completed");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        sorted(
+            &recorded
+                .lock()
+                .unwrap()
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+        ),
+        sorted(&["upsert parts 2", "upsert parts 3", "upsert tools 1"]),
+    );
 
     const MARKER: &str = "INSERT INTO items VALUES ($1, 'tool', 'marker')";
     let parts = |op: &str| -> Vec<String> { (10..15).map(|id| format!("{op} {id}")).collect() };
@@ -1779,7 +1797,7 @@ async fn a_change_to_a_row_a_root_filter_leaves_out_is_a_delete_in_that_index() 
         &progress,
         &recorded,
         &pool,
-        "UPDATE items SET name = 'nut' WHERE kind = 'part'",
+        "UPDATE items SET name = 'washer' WHERE id BETWEEN 10 AND 14",
         MARKER,
         101,
         "upsert tools 101",

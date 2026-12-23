@@ -2454,10 +2454,161 @@ fn key_page(after: Option<&GenericValue>, operators: &WalkOperators) -> String {
         base_name: "int8",
         operators,
     };
-    key_page_query(&walk_schema(), key, after, &GenericValue::BigInt(99), 1024)
-        .unwrap()
-        .as_str()
-        .to_owned()
+    key_page_of(&walk_schema(), &HashMap::new(), key, after).0
+}
+
+fn key_page_of(
+    schema: &IndexSchema,
+    col_types: &HashMap<(String, String), String>,
+    key: WalkKey<'_>,
+    after: Option<&GenericValue>,
+) -> (String, Vec<GenericValue>) {
+    let page = key_page_query(
+        schema,
+        key,
+        col_types,
+        after,
+        &GenericValue::BigInt(99),
+        1024,
+    )
+    .unwrap();
+    assert_eq!(page.filtered, page.sql.as_str().contains("AS \"kept\""));
+    (page.sql.as_str().to_owned(), page.filters)
+}
+
+/// `walk_schema` keeping the rows of `kind` "tool" with an owner that a raw
+/// filter lets through, soft-deleted by `deleted_at`.
+fn filtered_walk_schema() -> (IndexSchema, HashMap<(String, String), String>) {
+    let mut schema = walk_schema();
+    schema.soft_delete = Some(SoftDelete::Column(SoftDeleteColumn {
+        column: ColumnName::try_new("deleted_at").unwrap(),
+        when: None,
+    }));
+    schema.filters = Some(vec![
+        Filter::ValueOp(ValueOpFilter {
+            column: ColumnName::try_new("kind").unwrap(),
+            op: FilterOp::Eq,
+            value: FilterValue::Single("tool".into()),
+        }),
+        Filter::NullCheck(kernel::NullCheckFilter {
+            column: ColumnName::try_new("owner").unwrap(),
+            op: kernel::NullOp::IsNotNull,
+        }),
+        Filter::Raw(kernel::RawFilter {
+            raw: kernel::RawFilterValue::try_new("root.stock > reserved").unwrap(),
+        }),
+    ]);
+    (schema, types(&[("users", "kind", "pg_catalog.text")]))
+}
+
+/// The condition a key page reports each row by.
+fn kept_condition(page: &str) -> &str {
+    let (_, rest) = page.split_once("\"within\", ((").unwrap();
+    rest.split_once(") IS TRUE) AS \"kept\" FROM ").unwrap().0
+}
+
+fn int8_walk<'a>(column: &'a ColumnName, operators: &'a WalkOperators) -> WalkKey<'a> {
+    WalkKey {
+        column,
+        key_type: "pg_catalog.int8",
+        base_name: "int8",
+        operators,
+    }
+}
+
+/// A key is kept exactly when its build finds a row: the condition a page
+/// reports is the document query's, text and parameters, over the same
+/// alias. And it is reported, not filtered by: the statement's `WHERE` holds
+/// the cursor alone, so it is planned as the unfiltered page.
+#[test]
+fn a_key_page_reports_the_rows_the_document_query_keeps() {
+    let (schema, col_types) = filtered_walk_schema();
+    let column = ColumnName::try_new("id").unwrap();
+    let ops = WalkOperators::qualified("pg_catalog");
+    let (document, document_params) = document_query(
+        &schema,
+        &[],
+        &HashMap::new(),
+        &col_types,
+        &ValueColumns::default(),
+    )
+    .unwrap();
+    let document = document.as_str();
+    let (from, condition) = document.rsplit_once(" WHERE ").unwrap();
+    assert!(
+        from.ends_with("FROM \"app\".\"users\" AS \"root\""),
+        "{from}"
+    );
+
+    let (first, first_params) = key_page_of(&schema, &col_types, int8_walk(&column, &ops), None);
+    assert_eq!(kept_condition(&first), condition);
+    assert_eq!(first_params, document_params);
+    assert!(
+        first.ends_with(
+            "AS \"kept\" FROM \"app\".\"users\" AS \"root\" \
+             ORDER BY \"id\" USING OPERATOR(pg_catalog.<) LIMIT 1024"
+        ),
+        "{first}"
+    );
+    assert!(
+        first.contains("(\"id\" OPERATOR(pg_catalog.<=) $2::int8::pg_catalog.int8)"),
+        "{first}"
+    );
+
+    let after = GenericValue::BigInt(7);
+    let (later, later_params) =
+        key_page_of(&schema, &col_types, int8_walk(&column, &ops), Some(&after));
+    assert_eq!(kept_condition(&later), condition);
+    assert_eq!(later_params, document_params);
+    assert!(
+        later.ends_with(
+            "AS \"root\" WHERE \"id\" OPERATOR(pg_catalog.>) $2::int8::pg_catalog.int8 \
+             ORDER BY \"id\" USING OPERATOR(pg_catalog.<) LIMIT 1024"
+        ),
+        "{later}"
+    );
+    assert!(
+        later.contains("OPERATOR(pg_catalog.<=) $3::int8::pg_catalog.int8"),
+        "{later}"
+    );
+}
+
+/// Root filters with no soft delete, and soft delete with no root filter.
+#[test]
+fn a_key_page_reports_by_whichever_of_soft_delete_and_root_filters_there_is() {
+    let column = ColumnName::try_new("id").unwrap();
+    let ops = WalkOperators::bare();
+    let condition_of = |schema: &IndexSchema, col_types| {
+        let (document, _) = document_query(
+            schema,
+            &[],
+            &HashMap::new(),
+            col_types,
+            &ValueColumns::default(),
+        )
+        .unwrap();
+        document
+            .as_str()
+            .rsplit_once(" WHERE ")
+            .unwrap()
+            .1
+            .to_owned()
+    };
+
+    let (mut filters_only, col_types) = filtered_walk_schema();
+    filters_only.soft_delete = None;
+    let (page, _) = key_page_of(&filters_only, &col_types, int8_walk(&column, &ops), None);
+    assert_eq!(
+        kept_condition(&page),
+        condition_of(&filters_only, &col_types)
+    );
+
+    let (mut soft_only, col_types) = filtered_walk_schema();
+    soft_only.filters = None;
+    let (page, params) = key_page_of(&soft_only, &col_types, int8_walk(&column, &ops), None);
+    assert_eq!(kept_condition(&page), condition_of(&soft_only, &col_types));
+    assert!(params.is_empty());
+    assert!(page.contains("(\"id\" <= $1::int8"), "{page}");
 }
 
 #[test]

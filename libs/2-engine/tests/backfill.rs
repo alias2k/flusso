@@ -2,7 +2,8 @@
 //! recording sink, seeding several indexes that read each other's root
 //! tables. Each key a backfill page reads is its own document of the index
 //! walked: the backfill runs no reverse-resolution query, builds every
-//! document once, and writes exactly what a `build` of each root row gives.
+//! document once, and writes exactly what a `build` of each root row that is
+//! a document gives; a row its index leaves out is not read (issue #667).
 //!
 //! The indexes: `users` (soft-deleted by a column, embeds its orders),
 //! `accounts` (a second index on `users`, filtered to active rows, counts
@@ -249,8 +250,8 @@ async fn database() -> (test_postgres::Container, u16, String, Pool) {
     (container, port, url, pool)
 }
 
-/// What a `build` of every root row gives, in the sink's recorded form, for
-/// each of `indexes`.
+/// What a `build` of every root row that is a document gives, in the sink's
+/// recorded form, for each of `indexes`.
 async fn expected(url: &str, pool: &Pool, indexes: &[&str]) -> Vec<String> {
     let documents = PgDocumentBuilder::connect(url, Arc::new(spec()))
         .await
@@ -272,13 +273,14 @@ async fn expected(url: &str, pool: &Pool, indexes: &[&str]) -> Vec<String> {
                 })
                 .await
                 .unwrap();
-            out.push(match document {
+            match document {
                 Document::Upsert { body, .. } => {
-                    format!("upsert {name} {id} {}", sink::to_json(&body))
+                    out.push(format!("upsert {name} {id} {}", sink::to_json(&body)));
                 }
-                Document::Delete { .. } => format!("delete {name} {id} "),
+                // No document: a backfill's key pages leave the row out.
+                Document::Delete { .. } => {}
                 Document::Failed { failure, .. } => panic!("{failure:?}"),
-            });
+            }
         }
     }
     out.sort();
@@ -391,12 +393,15 @@ async fn a_backfill_of_related_indexes_reads_each_root_row_once_and_resolves_not
     assert_once(&applied);
     assert_eq!(applied, want);
     assert!(
-        applied.contains(&"delete users 3 ".to_owned()),
-        "the soft-deleted user is a tombstone, as a build gives it"
+        !applied.iter().any(|line| line.starts_with("delete ")),
+        "the soft-deleted user and the filtered-out account are not read, so nothing is written \
+         for them: {applied:#?}"
     );
     assert!(
-        applied.contains(&"delete accounts 4 ".to_owned()),
-        "the filtered-out account is a tombstone, as a build gives it"
+        !applied.iter().any(|line| {
+            line.starts_with("upsert users 3 ") || line.starts_with("upsert accounts 4 ")
+        }),
+        "neither is a document"
     );
 }
 

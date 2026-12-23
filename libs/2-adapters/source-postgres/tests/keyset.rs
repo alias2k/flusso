@@ -24,8 +24,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kernel::{
-    Column, ColumnName, DatabaseSchema, Field, FieldName, FieldSource, FlussoType, GenericValue,
-    IndexName, IndexSchema, TableName,
+    Column, ColumnName, DatabaseSchema, Field, FieldName, FieldSource, Filter, FilterOp,
+    FilterValue, FlussoType, GenericValue, IndexName, IndexSchema, NullCheckFilter, NullOp,
+    RawFilter, RawFilterValue, SoftDelete, SoftDeleteColumn, TableName, ValueOpFilter,
 };
 use source::document::{Document, DocumentBuilder, DocumentId};
 use source::{RowKey, SourceSpec};
@@ -569,6 +570,175 @@ async fn a_walk_ends_at_the_greatest_key_it_found_when_it_started() {
     })
     .await;
     assert_eq!(names_of(&builder, "shrinks", &keys).await, names(1..=9));
+}
+
+/// A walk reads the keys of the rows that are documents and no other: for
+/// every way an index leaves rows out (a value filter, a null check, a raw
+/// filter naming the root with and without its alias, soft delete with and
+/// without `when`, all of them, a filter no row passes), on a plain and a
+/// hash-partitioned root, at every page size, the keys paged are exactly the
+/// keys whose single build is a document, in key order. So a backfill builds
+/// no row its index leaves out, and still ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn a_walk_reads_only_the_keys_whose_rows_are_documents() {
+    const ROWS: i64 = 3000;
+    let container = test_postgres::image().start().await.unwrap();
+    let url = url(&container).await;
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
+    for (table, partition) in [("stock", ""), ("stock_parted", " PARTITION BY HASH (id)")] {
+        execute(
+            &pool,
+            &format!(
+                "CREATE TABLE {table} (id int8 PRIMARY KEY, name text, kind text, owner text, \
+                 held int, reserved int, deleted_at timestamptz, purged bool){partition}"
+            ),
+        )
+        .await
+        .unwrap();
+        if !partition.is_empty() {
+            for remainder in 0..4 {
+                execute(
+                    &pool,
+                    &format!(
+                        "CREATE TABLE {table}_{remainder} PARTITION OF {table} \
+                         FOR VALUES WITH (MODULUS 4, REMAINDER {remainder})"
+                    ),
+                )
+                .await
+                .unwrap();
+            }
+        }
+        // Long stretches of one kind, so whole pages hold no document; the
+        // greatest keys are left out too, so a walk ends past its last one.
+        execute(
+            &pool,
+            &format!(
+                "INSERT INTO {table} SELECT g, g::text, \
+                 CASE WHEN g BETWEEN 1200 AND 1260 OR g % 97 = 0 THEN 'tool' \
+                      WHEN g % 5 = 0 THEN NULL ELSE 'part' END, \
+                 CASE WHEN g % 7 = 0 THEN NULL ELSE 'ada' END, \
+                 g % 11, 5, \
+                 CASE WHEN g % 13 = 0 THEN now() END, \
+                 g % 26 = 0 \
+                 FROM generate_series(1, {ROWS}) g; \
+                 UPDATE {table} SET kind = 'part' WHERE id > {ROWS} - 40"
+            ),
+        )
+        .await
+        .unwrap();
+    }
+
+    let value = |column: &str, op: FilterOp, value: &str| {
+        Filter::ValueOp(ValueOpFilter {
+            column: self::column(column),
+            op,
+            value: FilterValue::Single(value.into()),
+        })
+    };
+    let raw = |text: &str| {
+        Filter::Raw(RawFilter {
+            raw: RawFilterValue::try_new(text).unwrap(),
+        })
+    };
+    let soft = |when: Option<Vec<Filter>>| {
+        Some(SoftDelete::Column(SoftDeleteColumn {
+            column: column("deleted_at"),
+            when,
+        }))
+    };
+    let tools = || value("kind", FilterOp::Eq, "tool");
+    let owned = || {
+        Filter::NullCheck(NullCheckFilter {
+            column: column("owner"),
+            op: NullOp::IsNotNull,
+        })
+    };
+    type Shape = (&'static str, Option<Vec<Filter>>, Option<SoftDelete>);
+    let shapes: Vec<Shape> = vec![
+        ("value", Some(vec![tools()]), None),
+        (
+            "other_value",
+            Some(vec![value("kind", FilterOp::Neq, "part")]),
+            None,
+        ),
+        ("null_check", Some(vec![owned()]), None),
+        (
+            "raw_aliased",
+            Some(vec![raw("root.held > root.reserved")]),
+            None,
+        ),
+        (
+            "raw_bare",
+            Some(vec![raw("held > reserved AND id % 2 = 0")]),
+            None,
+        ),
+        ("soft", None, soft(None)),
+        (
+            "soft_when",
+            None,
+            soft(Some(vec![value("purged", FilterOp::Eq, "true")])),
+        ),
+        (
+            "every",
+            Some(vec![tools(), owned(), raw("root.held > reserved")]),
+            soft(None),
+        ),
+        (
+            "none",
+            Some(vec![value("kind", FilterOp::Eq, "nothing")]),
+            None,
+        ),
+    ];
+    let mut indexes = Vec::new();
+    for table in ["stock", "stock_parted"] {
+        for (shape, filters, soft_delete) in &shapes {
+            let mut schema = schema(table);
+            schema.filters = filters.clone();
+            schema.soft_delete = soft_delete.clone();
+            indexes.push((format!("{table}_{shape}"), schema));
+        }
+    }
+    let spec = SourceSpec::new(
+        indexes
+            .iter()
+            .map(|(name, schema)| (index_name(name), schema.clone()))
+            .collect(),
+    );
+    let builder = PgDocumentBuilder::connect(&url, Arc::new(spec))
+        .await
+        .unwrap();
+
+    for (index, _) in &indexes {
+        let every: Vec<RowKey> = (1..=ROWS)
+            .map(|id| RowKey(vec![(column("id"), GenericValue::BigInt(id))]))
+            .collect();
+        let documents: Vec<RowKey> = build(&builder, index, &every)
+            .await
+            .into_iter()
+            .filter_map(|document| match document {
+                Document::Upsert { id, .. } => Some(id.key),
+                Document::Delete { .. } => None,
+                failed => panic!("{index}: {failed:?}"),
+            })
+            .collect();
+        if index.ends_with("_none") {
+            assert!(documents.is_empty(), "{index}");
+        } else {
+            assert!(
+                !documents.is_empty() && documents.len() < every.len(),
+                "{index} keeps some rows and leaves some out: {}",
+                documents.len()
+            );
+        }
+        for limit in [1, 7, 64, 1024] {
+            assert_eq!(
+                walk(&builder, index, limit).await,
+                documents,
+                "{index}, pages of {limit}"
+            );
+        }
+    }
 }
 
 fn names(range: std::ops::RangeInclusive<i64>) -> Vec<String> {
