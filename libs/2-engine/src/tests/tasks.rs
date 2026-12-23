@@ -6,11 +6,14 @@
 //! itself and costs no task. Whatever the size: a run that is dropped leaves
 //! no write running, and a write that panics unwinds the run.
 //!
+//! The same goes for freeing what a write wrote: the acknowledgement frees
+//! no document, and the documents of a large item are freed on a task.
+//!
 //! Each test drives one engine over a real channel lane on paused time.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -105,8 +108,119 @@ impl Observer for WriteTimes {
     }
 }
 
+/// A stream over a channel whose acknowledgements record, once the lane let
+/// the item go, which of the items received so far still have their
+/// documents.
+#[derive(Debug)]
+struct WatchedAcks {
+    inner: Arc<ChannelStream>,
+    seen: Seen,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Seen {
+    received: Arc<Mutex<Vec<Weak<[Envelope]>>>>,
+    /// Per acknowledgement, in order: whether each received item is alive.
+    at_ack: Arc<Mutex<Vec<Vec<bool>>>>,
+}
+
+impl Seen {
+    fn alive(&self) -> Vec<bool> {
+        self.received
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|item| item.strong_count() > 0)
+            .collect()
+    }
+
+    fn at_ack(&self) -> Vec<Vec<bool>> {
+        self.at_ack.lock().unwrap().clone()
+    }
+}
+
+impl Stream for WatchedAcks {
+    fn lane(&self, key: &LaneKey) -> stream::Result<stream::Lane> {
+        let lane = self.inner.lane(key)?;
+        Ok(stream::Lane {
+            producer: lane.producer,
+            consumer: Box::new(WatchedConsumer {
+                inner: lane.consumer,
+                seen: self.seen.clone(),
+            }),
+        })
+    }
+
+    fn lanes(&self, sink: &SinkName) -> Vec<LaneKey> {
+        self.inner.lanes(sink)
+    }
+
+    fn requests(&self) -> stream::Result<stream::RequestLane> {
+        self.inner.requests()
+    }
+
+    fn is_idle(&self) -> bool {
+        self.inner.is_idle()
+    }
+}
+
+#[derive(Debug)]
+struct WatchedConsumer {
+    inner: Box<dyn stream::Consumer<LaneItem>>,
+    seen: Seen,
+}
+
+#[async_trait]
+impl stream::Consumer<LaneItem> for WatchedConsumer {
+    async fn recv(&mut self) -> stream::Result<Option<stream::Delivery<LaneItem>>> {
+        let Some(delivery) = self.inner.recv().await? else {
+            return Ok(None);
+        };
+        if let LaneItem::Batch(batch) = delivery.item() {
+            self.seen
+                .received
+                .lock()
+                .unwrap()
+                .push(Arc::downgrade(&batch.envelopes));
+        }
+        let (item, handle) = delivery.into_parts();
+        Ok(Some(stream::Delivery::new(
+            item,
+            Box::new(WatchedAck {
+                inner: handle,
+                seen: self.seen.clone(),
+            }),
+        )))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+}
+
+#[derive(Debug)]
+struct WatchedAck {
+    inner: Box<dyn stream::AckHandle>,
+    seen: Seen,
+}
+
+#[async_trait]
+impl stream::AckHandle for WatchedAck {
+    async fn ack(self: Box<Self>) -> stream::Result<()> {
+        self.inner.ack().await?;
+        let alive = self.seen.alive();
+        self.seen.at_ack.lock().unwrap().push(alive);
+        Ok(())
+    }
+
+    async fn nack(self: Box<Self>) -> stream::Result<()> {
+        self.inner.nack().await
+    }
+}
+
 struct Rig {
     sink: Arc<Watched>,
+    seen: Seen,
     times: Arc<WriteTimes>,
     engine: Arc<SinkEngine>,
     stream: Arc<ChannelStream>,
@@ -116,6 +230,11 @@ struct Rig {
 
 impl Rig {
     fn new(sink: Watched) -> Self {
+        Self::writing(sink, 4, 1)
+    }
+
+    /// Up to `writes` writes at once, each of at most `write_documents`.
+    fn writing(sink: Watched, writes: usize, write_documents: usize) -> Self {
         let name: SinkName = sink_name("primary");
         let stream = Arc::new(ChannelStream::over(64, [users()], [name.clone()]));
         let producer = stream
@@ -124,24 +243,29 @@ impl Rig {
             .producer;
         let sink = Arc::new(sink);
         let times = Arc::new(WriteTimes::default());
+        let seen = Seen::default();
         let engine = Arc::new(
             SinkEngine::new(
                 name.clone(),
                 Arc::clone(&sink) as Arc<dyn Sink>,
-                Arc::clone(&stream) as Arc<dyn Stream>,
+                Arc::new(WatchedAcks {
+                    inner: Arc::clone(&stream),
+                    seen: seen.clone(),
+                }) as Arc<dyn Stream>,
                 vec![IndexMapping {
                     index: users(),
                     ..mapping()
                 }],
                 Arc::new(Progress::of([users()], [name])),
             )
-            .with_writes(4)
-            .with_write_documents(1)
+            .with_writes(writes)
+            .with_write_documents(write_documents)
             .with_observer(Arc::clone(&times) as Arc<dyn Observer>),
         );
         engine.set_blame(Blame::Nobody);
         Self {
             sink,
+            seen,
             times,
             engine,
             stream,
@@ -350,4 +474,60 @@ async fn a_write_on_its_own_task_reports_the_time_it_took() {
         .filter(|took| !took.is_zero())
         .collect();
     assert_eq!(times, vec![Duration::from_millis(50); 3]);
+}
+
+/// The lane lets go of a written item at its acknowledgement and frees none
+/// of its documents: the run still holds them, and lets go of them after.
+#[tokio::test(start_paused = true)]
+async fn an_acknowledgement_frees_no_document() {
+    let mut rig = Rig::new(Watched::default());
+    rig.start();
+    rig.publish("a", MANY, 1).await;
+    settle().await;
+    rig.publish("b", FEW, 2).await;
+    settle().await;
+    assert!(rig.stream.is_idle());
+    assert_eq!(rig.seen.at_ack(), vec![vec![true], vec![false, true]]);
+    assert_eq!(rig.seen.alive(), vec![false, false]);
+}
+
+/// Three large items land in one write on an engine of one write at a time,
+/// and are acknowledged in one poll of the run, before any task can free
+/// anything: the first is handed to a task, the others are over the bound
+/// and freed by the run, each right after its acknowledgement.
+#[tokio::test(start_paused = true)]
+async fn at_most_writes_items_are_out_being_freed() {
+    let mut rig = Rig::writing(Watched::default(), 1, 256);
+    settle().await;
+    let before = alive_tasks();
+    rig.publish("a", MANY, 1).await;
+    rig.publish("b", MANY, 2).await;
+    rig.publish("c", MANY, 3).await;
+    rig.start();
+    settle().await;
+    assert!(rig.stream.is_idle());
+    assert_eq!(
+        rig.seen.at_ack(),
+        vec![
+            vec![true, true, true],
+            vec![true, true, true],
+            vec![true, false, true]
+        ]
+    );
+    assert_eq!(rig.seen.alive(), vec![false, false, false]);
+    assert_eq!(alive_tasks(), before + 1, "only the run is left");
+}
+
+/// Small items are freed by the run itself, each right after its
+/// acknowledgement, and no task is started for them.
+#[tokio::test(start_paused = true)]
+async fn the_documents_of_a_small_item_are_freed_by_the_run() {
+    let mut rig = Rig::writing(Watched::default(), 1, 256);
+    rig.publish("a", FEW, 1).await;
+    rig.publish("b", FEW, 2).await;
+    rig.start();
+    settle().await;
+    assert!(rig.stream.is_idle());
+    assert_eq!(rig.seen.at_ack(), vec![vec![true, true], vec![false, true]]);
+    assert_eq!(rig.seen.alive(), vec![false, false]);
 }

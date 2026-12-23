@@ -368,10 +368,15 @@ impl<T: Clone + Send + 'static> Channel<T> {
         else {
             return;
         };
-        if ledger.in_flight.remove(index).due {
+        let entry = ledger.in_flight.remove(index);
+        if entry.due {
             ledger.due -= 1;
             self.due.store(ledger.due, Ordering::Release);
         }
+        // An item can be the last copy of what it carries: it is freed once
+        // the ledger is unlocked, so nothing else on the lane waits for that.
+        drop(ledger);
+        drop(entry);
     }
 }
 
