@@ -21,11 +21,27 @@
 //! holds 2,000 rows or more (128,000 rows a root, 1,024,000 over 512
 //! partitions). Its roots are created when its first case runs, so after
 //! every other group was measured and not at all when a filter leaves the
-//! group out, and it runs on a builder of its own: it shares neither a
-//! connection nor a table with the groups before it. A case that doesn't
-//! build its documents stops the run there, since by then its measurement
-//! has begun. Its iterations are
-//! long (256 statements at `by_2`), so it takes 10 samples over 3 s.
+//! group out, so it shares no table with the groups before it. A case that
+//! doesn't build its documents stops the run there, since by then its
+//! measurement has begun. Its iterations are long (256 statements at
+//! `by_2`), so it takes 10 samples over 3 s.
+//!
+//! # One builder per case
+//!
+//! Every case of every group is measured on a builder no other case used
+//! ([`warm_builder`]), made when Criterion first runs the case and dropped
+//! when the case is done. A connection keeps what it has run: its prepared
+//! statements, and under `plan_cache_mode = auto` whether Postgres still
+//! plans each of them per call or kept one plan. On a shared builder a
+//! case's number depended on which cases ran before it, in which order, and
+//! on which of the pool's connections they happened to land.
+//!
+//! Before a case is sampled its builder opens every connection of its pool,
+//! then builds the case until each connection has run the case's statement
+//! [`WARM_EXECUTIONS`] times, past the five executions Postgres plans afresh
+//! before it decides. So a case's number is its steady state: the cost of a
+//! call once every connection holds the statement and the plan it settles
+//! on. The first calls on a new connection are not in it.
 //!
 //! Not part of the PR gate nor the `main` history: `just bench-components` and
 //! `just review-ab` run it. Requires Docker; `just review-ab` instead hands it a
@@ -110,6 +126,17 @@ const PARTITIONED: &[Partitioned] = &[
     },
 ];
 const HIT_PERCENTS: &[usize] = &[0, 50, 100];
+/// The connections a builder's pool opens at most.
+const POOL: usize = 10;
+/// The ids one statement of a batched build takes at most.
+const STATEMENT_IDS: usize = 512;
+/// How often each connection runs a case's statement before the case is
+/// sampled. Under `plan_cache_mode = auto` Postgres plans a statement afresh
+/// for its first five executions on a connection, then decides whether to
+/// keep one plan for the rest.
+const WARM_EXECUTIONS: usize = 8;
+/// How long a case waits for the sessions of the case before it to end.
+const SESSIONS_END_WITHIN: Duration = Duration::from_secs(10);
 
 /// How a root key's text becomes a value, as `text_value::typed_value` does it
 /// for the WAL.
@@ -504,7 +531,81 @@ pub(crate) async fn resolve(
 struct Case {
     group: &'static str,
     name: String,
-    ids: Vec<DocumentId>,
+    ids: Arc<Vec<DocumentId>>,
+}
+
+/// Builds `ids`, `statement` of them per call of `build_many`.
+async fn build_by(
+    builder: &PgDocumentBuilder,
+    ids: &[DocumentId],
+    statement: usize,
+) -> source::Result<Vec<Document>> {
+    let mut documents = Vec::with_capacity(ids.len());
+    for batch in ids.chunks(statement) {
+        documents.extend(builder.build_many(batch).await?);
+    }
+    Ok(documents)
+}
+
+/// The sessions of the bench's database other than `client`'s own.
+async fn other_sessions(client: &Client) -> i64 {
+    client
+        .query_one(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND pid <> pg_backend_pid() \
+             AND backend_type = 'client backend'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0)
+}
+
+/// A builder for one case alone, in the state the case is sampled in: every
+/// connection of its pool open, each having run the case's statement
+/// [`WARM_EXECUTIONS`] times. A build that fails panics.
+///
+/// It waits for the sessions of the case before it to end first, so the
+/// server holds one case's connections at a time.
+async fn warm_builder(
+    client: &Client,
+    url: &str,
+    spec: &Arc<SourceSpec>,
+    ids: &Arc<Vec<DocumentId>>,
+    statement: usize,
+) -> Arc<PgDocumentBuilder> {
+    let waiting = tokio::time::Instant::now();
+    while other_sessions(client).await > 0 {
+        if waiting.elapsed() > SESSIONS_END_WITHIN {
+            eprintln!("sessions of an earlier case are still open; measuring beside them");
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let builder = Arc::new(PgDocumentBuilder::connect(url, spec.clone()).await.unwrap());
+    // The pool opens a connection only when every open one is lent, so the
+    // builds that open them run at once. Each builds one id: a full batch on
+    // every connection at once would take a 512-partition root's locks ten
+    // times over.
+    let opening: Vec<_> = (0..POOL)
+        .map(|_| {
+            let (builder, ids) = (builder.clone(), ids.clone());
+            tokio::spawn(async move {
+                let one = ids.get(..1.min(ids.len())).unwrap();
+                builder.build_many(one).await.unwrap();
+            })
+        })
+        .collect();
+    for build in opening {
+        build.await.unwrap();
+    }
+    // The pool lends its idle connections in turn, so builds one after
+    // another spread their statements evenly over them.
+    let statements = ids.len().div_ceil(statement.min(STATEMENT_IDS)).max(1);
+    for _ in 0..(POOL * WARM_EXECUTIONS).div_ceil(statements) {
+        build_by(&builder, ids, statement).await.unwrap();
+    }
+    builder
 }
 
 /// Whether the case builds exactly `hits` documents; a case that does not
@@ -538,7 +639,7 @@ async fn builds(builder: &PgDocumentBuilder, case: &Case, hits: usize) -> bool {
 /// A `partitioned_batch` case: `ids` built `statement` ids at a time.
 struct Chunked {
     name: String,
-    ids: Vec<DocumentId>,
+    ids: Arc<Vec<DocumentId>>,
     statement: usize,
 }
 
@@ -548,23 +649,18 @@ impl Chunked {
     }
 
     async fn build(&self, builder: &PgDocumentBuilder) -> source::Result<Vec<Document>> {
-        let mut documents = Vec::with_capacity(self.ids.len());
-        for batch in self.ids.chunks(self.statement) {
-            documents.extend(builder.build_many(batch).await?);
-        }
-        Ok(documents)
+        build_by(builder, &self.ids, self.statement).await
     }
 }
 
-/// Seeds the `partitioned_batch` roots and plans their cases on a builder of
-/// their own; a case that doesn't build every id is skipped with a message.
-async fn setup_partitioned(url: &str) -> (PgDocumentBuilder, Vec<Chunked>) {
-    let client = test_postgres::sql::connect(url).await.unwrap();
+/// Seeds the `partitioned_batch` roots and plans their cases, checked on a
+/// builder dropped before any is measured; a case that doesn't build every
+/// id is skipped with a message.
+async fn setup_partitioned(client: &Client, url: &str) -> (Arc<SourceSpec>, Vec<Chunked>) {
     let roots = partitioned_roots();
-    seed(&client, &roots).await;
-    let builder = PgDocumentBuilder::connect(url, Arc::new(spec(&roots)))
-        .await
-        .unwrap();
+    seed(client, &roots).await;
+    let spec = Arc::new(spec(&roots));
+    let builder = PgDocumentBuilder::connect(url, spec.clone()).await.unwrap();
     let mut cases = Vec::new();
     for root in PARTITIONED {
         // Evenly spread over the key range, so over the partitions. The keys
@@ -579,6 +675,7 @@ async fn setup_partitioned(url: &str) -> (PgDocumentBuilder, Vec<Chunked>) {
         let Some(ids) = resolve(&builder, root.table, &wanted).await else {
             continue;
         };
+        let ids = Arc::new(ids);
         for &statement in root.statements {
             let case = Chunked {
                 name: Chunked::name(root, statement),
@@ -606,20 +703,28 @@ async fn setup_partitioned(url: &str) -> (PgDocumentBuilder, Vec<Chunked>) {
             }
         }
     }
-    (builder, cases)
+    (spec, cases)
 }
 
-async fn setup() -> (
-    Option<test_postgres::Container>,
-    String,
-    PgDocumentBuilder,
-    Vec<Case>,
-) {
+/// The database, a session of the bench's own, and the cases of every group
+/// but `partitioned_batch`: checked on a builder dropped before any is
+/// measured, a case that doesn't build what it should skipped with a
+/// message.
+struct Setup {
+    _container: Option<test_postgres::Container>,
+    url: String,
+    client: Client,
+    spec: Arc<SourceSpec>,
+    cases: Vec<Case>,
+}
+
+async fn setup() -> Setup {
     let (container, url) = connect().await;
     let client = test_postgres::sql::connect(&url).await.unwrap();
     let roots = roots();
     seed(&client, &roots).await;
-    let builder = PgDocumentBuilder::connect(&url, Arc::new(spec(&roots)))
+    let spec = Arc::new(spec(&roots));
+    let builder = PgDocumentBuilder::connect(&url, spec.clone())
         .await
         .unwrap();
 
@@ -635,7 +740,7 @@ async fn setup() -> (
                 Case {
                     group: "batch",
                     name: n.to_string(),
-                    ids,
+                    ids: Arc::new(ids),
                 },
                 n,
             ));
@@ -650,7 +755,7 @@ async fn setup() -> (
                 Case {
                     group: "hit_ratio",
                     name: percent.to_string(),
-                    ids,
+                    ids: Arc::new(ids),
                 },
                 hits,
             ));
@@ -666,7 +771,7 @@ async fn setup() -> (
                 Case {
                     group,
                     name: name.to_owned(),
-                    ids,
+                    ids: Arc::new(ids),
                 },
                 wanted.len(),
             ));
@@ -678,14 +783,26 @@ async fn setup() -> (
             cases.push(case);
         }
     }
-    (container, url, builder, cases)
+    Setup {
+        _container: container,
+        url,
+        client,
+        spec,
+        cases,
+    }
 }
 
 fn bench(c: &mut Criterion) {
     let rt = runtime();
     // Keep the runtime entered so the container's async teardown has one.
     let _guard = rt.enter();
-    let (_container, url, builder, cases) = rt.block_on(setup());
+    let Setup {
+        _container,
+        url,
+        client,
+        spec,
+        cases,
+    } = rt.block_on(setup());
 
     for group_name in ["batch", "hit_ratio", "key", "root"] {
         let mut group = c.benchmark_group(group_name);
@@ -693,11 +810,17 @@ fn bench(c: &mut Criterion) {
         group.warm_up_time(Duration::from_secs(1));
         group.measurement_time(Duration::from_secs(4));
         for case in cases.iter().filter(|case| case.group == group_name) {
+            // Made by the first run of the case, so a case the filter leaves
+            // out opens no connection.
+            let own = std::cell::OnceCell::new();
             group.throughput(Throughput::Elements(case.ids.len() as u64));
             group.bench_with_input(
                 BenchmarkId::from_parameter(&case.name),
                 &case.ids,
                 |b, ids| {
+                    let builder: &Arc<PgDocumentBuilder> = own.get_or_init(|| {
+                        rt.block_on(warm_builder(&client, &url, &spec, ids, ids.len().max(1)))
+                    });
                     b.to_async(&rt)
                         .iter(|| async { builder.build_many(ids).await.unwrap() });
                 },
@@ -717,13 +840,17 @@ fn bench(c: &mut Criterion) {
     for root in PARTITIONED {
         for &statement in root.statements {
             let name = Chunked::name(root, statement);
+            let own = std::cell::OnceCell::new();
             group.bench_function(BenchmarkId::from_parameter(&name), |b| {
-                let (builder, cases): &(PgDocumentBuilder, Vec<Chunked>) =
-                    partitioned.get_or_init(|| rt.block_on(setup_partitioned(&url)));
+                let (spec, cases): &(Arc<SourceSpec>, Vec<Chunked>) =
+                    partitioned.get_or_init(|| rt.block_on(setup_partitioned(&client, &url)));
                 let case = cases
                     .iter()
                     .find(|case| case.name == name)
                     .unwrap_or_else(|| panic!("`partitioned_batch/{name}` was skipped"));
+                let builder: &Arc<PgDocumentBuilder> = own.get_or_init(|| {
+                    rt.block_on(warm_builder(&client, &url, spec, &case.ids, case.statement))
+                });
                 b.to_async(&rt)
                     .iter(|| async { case.build(builder).await.unwrap() });
             });
