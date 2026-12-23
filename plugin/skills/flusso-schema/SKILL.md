@@ -59,7 +59,7 @@ Validate before declaring done:
 ```sh
 flusso check --config flusso.toml            # validates; errors last, one summary line
 flusso check --config flusso.toml --offline  # skip the DB; format and rules only
-flusso show mapping --config flusso.toml     # prints the typed mapping (no DB)
+flusso show mapping --config flusso.toml     # typed mapping + indexed-field counts (no DB)
 ```
 
 Against a live DB this also confirms each declared type and nullability against the real columns.

@@ -150,13 +150,13 @@ Prints what the config declares, with no database: the deployment, or the typed 
 | Subcommand | Prints |
 | --- | --- |
 | `show config` | The source, the stream, the sinks and the indexes. Every value an adapter treats as a secret prints as `***` when written literally; an `{ env = "VAR" }` reference prints by name (`${VAR}`, or `{"env": "VAR"}` in JSON). A disabled index is listed as `disabled`. |
-| `show mapping [index]` | Each enabled index's fields with their mapped type and whether they're required, or only the index named. A disabled index named is shown, after a note that it's disabled; a name the config doesn't have fails, listing the indexes it has. A date field whose `format` flusso [completes](field-types.md#dates-and-times) gets a note first. |
+| `show mapping [index]` | Each enabled index's fields with their mapped type and whether they're required, or only the index named. A disabled index named is shown, after a note that it's disabled; a name the config doesn't have fails, listing the indexes it has. A date field whose `format` flusso [completes](field-types.md#dates-and-times) gets a note first. The [indexing cost](#what-a-mapping-costs-to-index) follows: one index named gets its breakdown, every index an overview. |
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `-c`, `--config <path>` | `flusso.toml` if present | Config to read. |
 | `--lock <path>` | `flusso.lock` | The lock to read when there's no config. |
-| `--format <human\|json>` | `human` | `json` prints one document: the config as it loads, or a list of `{index, hash, fields}` with each field's full mapping. |
+| `--format <human\|json>` | `human` | `json` prints one document: the config as it loads, or a list of `{index, hash, fields, cost}` with each field's full mapping and the [cost](#what-a-mapping-costs-to-index) per OpenSearch sink. |
 | `--color <auto\|always\|never>` | `auto` | As for `check`. |
 
 ```text
@@ -192,6 +192,50 @@ Index  users
     tier .......... keyword  required
 …
 ```
+
+### What a mapping costs to index
+
+OpenSearch's work per document follows the mapping, so `show mapping` counts the fields each index gives it. The counts are read off the mapping the sink renders, with the sink's [`auto_subfields`](sink-opensearch.md), so a string field counts once for itself and once per subfield.
+
+```text
+$ flusso show mapping products
+…
+Indexing cost  products  (sink primary)
+───────────────────────────────────────
+  39 indexed fields per document, 17 of them subfields
+  document .. 29 fields                text 2 (2 with subfields), keyword 4 (4 with subfields), number 7, date 2, boolean 1
+    tags .... 3 fields per nested row  keyword 1 (1 with subfields)
+    reviews . 7 fields per nested row  text 1 (1 with subfields), number 2, date 1, boolean 1
+  map title: each key adds 3 fields (text)
+  `subfields: false` drops 16 subfields from 8 string fields
+  `indexed: false` on a join stores it unindexed: 2 nested fields and 1 object are indexed
+  https://alias2k.github.io/flusso/author/keep-content-unindexed.html
+
+$ flusso show mapping
+…
+Indexing cost, largest first  (sink primary)
+────────────────────────────────────────────
+  users .... 51 fields  12 strings + 25 subfields  3 nested fields
+  products . 39 fields  8 strings + 17 subfields   2 nested fields, 1 map
+  orders ... 15 fields  1 string + 3 subfields     1 nested field
+```
+
+| Line | Counts |
+| --- | --- |
+| `document` | The fields of the root document. An `object` adds its fields here: it's no document of its own. |
+| a `nested` path | The fields of one row of that `has_many` or `many_to_many` join. Every row is indexed as a document of its own, so a parent with 40 rows pays them 40 times. A join inside it is its own line. |
+| `keyword` | `keyword`, `uuid` and `enum` fields. `with subfields` is how many carry one or more. |
+| `other` | `binary`, and any [`custom`](field-types.md#custom) type the other kinds don't cover. |
+| `map` | A [`map`](field-types.md) has no fields until documents arrive: each distinct key adds as many as the line says. Not in the totals. |
+| `stored only` | Fields with [`indexed: false`](joins.md#indexed). They and everything under them cost no indexed field. |
+| `` `subfields: false` drops `` | The subfields that would go if every string field that can took [`subfields: false`](field-types.md#subfields). An ordered `enum`'s `.sort` stays. |
+
+- **Counts only.** It states what the mapping holds, not how long a document takes: that depends on the values and the cluster.
+- **Per sink.** OpenSearch sinks that render the mappings alike share a section; one with `auto_subfields = false` gets its own. A `stdout` sink maps nothing, so it has no section.
+- **Not mapped, not counted.** An `emit: false` field isn't in the mapping.
+- **In JSON**, each index's `cost` is keyed by sink name: `indexed_fields`, then `levels` (the document first, `path` empty, then each nested path) with the same counts per level (`text`, `keyword`, `numbers`, `dates`, `booleans`, `geo`, `other`, `subfields`, `subfields_optional`, `subfields_droppable`, `objects`, `unmapped_objects`, `stored_only`, `maps`). The list keeps the config's order.
+
+[Keep content without indexing it](../author/keep-content-unindexed.md) is the how-to for shrinking a mapping.
 
 ## design
 

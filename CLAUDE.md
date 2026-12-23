@@ -808,7 +808,15 @@ can repair through `config::write` (temp file beside it, renamed; in place where
 `build`) after the config validated, reported `rewritten` with the state it found, and fixes nothing
 else; a plain `check` never writes (`check_report.rs`'s `a_plain_check_never_writes_the_lock`); `plan_config`, in `lock.rs`, decides for `run` and `check` alike), `show config|mapping [index]` (the deployment,
 secrets redacted, or the typed mapping; no DB; reads `--config` or the `--lock`; `--format json`;
-`commands/show.rs`, reusing `print::config`/`print::resolved`), `run`
+`commands/show.rs`, reusing `print::config`/`print::resolved`; `show mapping` ends with what each
+mapping costs to index per OpenSearch sink, issue #669: `sink_opensearch::mapping_cost`
+(`mapping/cost.rs`) counts the indexed fields, subfields included, per `nested` level and by kind off
+the properties `mapping.rs` renders, never from a second copy of the subfield rules, and what
+`subfields: false` would drop by rendering the field again without them; one index named prints the
+breakdown (`print::cost`), every index an overview, largest first (`print::cost_overview`), JSON a
+`cost` per sink on each entry; counts only, no timings or advice; guards `mapping::cost::tests`'
+`the_count_is_the_fields_of_the_rendered_mapping` and `each_map_is_counted_as_its_rendered_template`,
+`show::tests`' `show_mapping_*cost*`), `run`
 (cargo-style: when a `flusso.toml` is present — the default path, or `--config` — it
 recompiles and **rewrites the `flusso.lock`** (skipped when byte-identical) then runs that,
 so the committed lock stays current; with no config it loads the existing `--lock`;
