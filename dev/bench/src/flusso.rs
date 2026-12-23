@@ -108,6 +108,15 @@ impl Flusso {
         })
     }
 
+    /// The last lines of the child's log, for a failure's message.
+    pub(crate) fn log_tail(&self) -> String {
+        let text = std::fs::read_to_string(&self.log_path).unwrap_or_default();
+        let lines: Vec<&str> = text.lines().collect();
+        let tail = lines.len().saturating_sub(30);
+        let kept = lines.get(tail..).unwrap_or_default().join("\n");
+        format!("flusso's log ended with:\n{kept}")
+    }
+
     pub(crate) fn resources(&self) -> Resources {
         *self
             .resources
