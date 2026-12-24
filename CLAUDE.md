@@ -2480,12 +2480,17 @@ is the one concrete piece.
   `[concurrency] backfill_writes` (`--backfill-writes` / `FLUSSO_BACKFILL_WRITES`, flag > env > file,
   never in the lock; one judge, `daemon::backfill_writes`, which `check`, `build`, `run`
   (`lay_backfill_writes`) and `Daemon::start` share: 0, below `writes` or past 64 refused naming each
-  origin; `SinkEngine::with_backfill_writes`) when set, for every sink and with no question asked; else
+  origin; `SinkEngine::with_backfill_writes`) when set, for every sink and with no question asked; else,
+  **when `writes` was set** (`daemon::writes_set`: `Config.concurrency.writes` is `Some`, from the file,
+  `--writes` or `FLUSSO_WRITES`; `None` under `--locked` with no flag; `SinkEngine::with_writes_set`),
+  `writes` itself (`BackfillWrites::at_set_writes`, source `writes_set`), the sink not asked: an explicit
+  `writes` is never passed unasked; else
   the sink's `Sink::backfill_writes` (default `None`, no opinion), held within `writes` and
   `MAX_SUGGESTED_BACKFILL_WRITES` (16); else `writes`. **When it is read**: at every
   `SinkEngine::stage` (the daemon's first staging and each restart of the sink's run), before the
-  indexes are staged, unless a number is set, the sink has `backfill = false`, the sink is ordered (one
-  slot, always) or a stop is requested; no answer keeps the last suggestion of the process; a run takes
+  indexes are staged, unless either number is set, the sink has `backfill = false`, the sink is ordered (one
+  slot, always) or a stop is requested (`follows_the_sink`; the ask is raced against the stop, which is
+  no answer and reports nothing); no answer keeps the last suggestion of the process; a run takes
   the number once, at `Run::new`, so it never changes under a run. **The run** (`writes.rs`): writes and
   seeds in flight never pass the backfill number (`backfill_slots`), live writes among them never pass
   `writes` (`live_writing`, and per lane the lane's share of `writes`, `lane_live_cap`), so the slots
@@ -2502,11 +2507,12 @@ is the one concrete piece.
   evaluated: the run is the one before #665. The OpenSearch sink (`nodes.rs`) answers twice the
   processors of its **smallest** data node from `GET /_nodes/data:true/os?filter_path=nodes.*.os.allocated_processors`
   (`cluster:monitor/nodes/info`); the read is bounded by `NODES_WITHIN` (2 s, or the client's timeout when shorter: a staging awaits
-  it); a refusal (a `4xx` other than `408`/`429`) is a warning once per sink naming the permission and
-  the key (`nodes_refused`, spent by a refusal only), any other failure, a timeout or no data node a
+  it); a refusal (a `4xx` other than `408`/`429`) is a warning once per sink (`nodes_refused`, spent by a
+  refusal only): a `401`/`403` names the permission and the key, another status says the cluster does
+  not answer the nodes request (`ask_with_status`, `nodes::Unread`), any other failure, a timeout or no data node a
   `debug` line, all `None`, never a failed staging. An ordered sink is `BackfillWrites::ordered()`:
   limit 1, source `ordered`, its own log line. Reported by `Observer::on_backfill_writes` (when the number in force changes, with an `info!`
-  line) → `/status` `sinks.<s>.backfill_writes {limit, source}` (`set`/`suggested`/`writes`/`ordered`). Rig
+  line) → `/status` `sinks.<s>.backfill_writes {limit, source}` (`set`/`suggested`/`writes`/`writes_set`/`ordered`). Rig
   (OpenSearch on 4 processors, 7.75M documents): 59,371 documents a second at 4 writes, about 81,000 at
   8, 77,710 at 16; more builds didn't help. Not done (#665's second half): larger backfill bulks, backing
   off on `429` beyond the sink's bulk retry. Guards: `backfill_writes::tests`, `tests::concurrent`'s
@@ -2524,15 +2530,19 @@ is the one concrete piece.
   `a_live_item_waits_for_a_live_write_while_backfill_slots_are_free`,
   `a_sink_that_takes_no_backfill_and_a_staging_under_a_stop_ask_nothing`,
   `live_traffic_alone_holds_one_item_more_where_backfill_has_its_own_slots`,
-  `a_live_item_behind_which_a_backfill_page_waits_sits_out_no_merge_wait`, `tests::seeding`'s
+  `a_live_item_behind_which_a_backfill_page_waits_sits_out_no_merge_wait`,
+  `set_writes_are_the_backfill_writes_and_the_sink_is_not_asked`,
+  `a_stop_cuts_the_question_a_sink_has_not_answered`, `tests::seeding`'s
   `a_seed_runs_in_a_slot_past_writes_and_counts_toward_the_backfill_writes`, and the seeded schedule's sets with more
   backfill writes than live ones (total at most the backfill number, live at most `writes`); the
   daemon's `tests::backfill_writes`; `nodes::tests` and `seeding`'s
   `the_cluster_suggests_backfill_writes_from_its_data_nodes_processors`; `config_toml`'s
   `backfill_writes` cases, `golden_lock`'s `backfill_writes_never_reaches_the_lock`, the CLI's
   `run::tests` (`lay_backfill_writes`) and `tests/backfill_writes.rs` (the real binary: `check`/`build`/
-  `run` alike, env over file, flag over env). The e2e harness sets no number: a test that paces a walk
-  by a delay per bulk passes `live::PACED` (`--backfill-writes 4`).
+  `run` alike, env over file, flag over env, `writes` counted as set in its three forms). The e2e harness
+  sets no number: a test that paces a walk by a delay per bulk passes `live::PACED`
+  (`--backfill-writes 4`); `shutdown`'s killed-backfill test asserts `writes_set` under `--writes 1`,
+  `detach_rebuild`'s first test `suggested` with nothing set.
 - **One schedule for every engine-level retry (`[backoff]`).** `engine::Backoff` (`policy.rs`:
   `initial`, doubling, capped at `max`; 1 s / 60 s by default; equal values wait a constant interval)
   times a failed engine's restart (sink and ingest, `supervise.rs`'s `Backoff`), a parked lane's

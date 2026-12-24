@@ -69,7 +69,7 @@ Precedence is flag (`--batch-max-changes` / `--batch-max-delay-ms`), then `FLUSS
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `writes` | integer 1–64 | `4` | Bulk writes each sink runs at once. `1` writes one batch at a time. A sink that emits an ordered stream (stdout) always writes one at a time. |
-| `backfill_writes` | integer `writes`–64 | automatic | Bulk writes each sink runs at once while it writes backfill pages. Unset, each sink sizes it for its destination. See [Backfill writes](#backfill-writes). |
+| `backfill_writes` | integer `writes`–64 | automatic | Bulk writes each sink runs at once while it writes backfill pages. Unset, it is `writes` when that is set, else each sink sizes it for its destination. See [Backfill writes](#backfill-writes). |
 | `builds` | integer 1–32 | `4` | Batches of documents the ingest engine builds at once. `1` builds one batch at a time. The source's document builder keeps `builds` + 2 Postgres connections. |
 | `max_built_mib` | integer 16–1,048,576 | `512` | MiB of built documents held until every sink acknowledges them. Past it the ingest engine builds nothing more until a sink acknowledges some. |
 | `index_budget_share` | number above 0, at most 1 | `0.5` | The share of `max_built_mib` one index's live documents may hold while two or more indexes run. With one index it does nothing. |
@@ -95,13 +95,14 @@ Live before backfill still comes first: the rule orders indexes within each. The
 
 A backfill is bounded by how many bulk requests the destination takes at once, and that follows its processors, not flusso's. So backfill pages have a second number, apart from `writes`:
 
-- **Unset, each sink sizes it.** The OpenSearch sink reads the processors of its data nodes and takes twice those of the smallest one, at least `writes` and at most 16: [Backfill writes](sink-opensearch.md#backfill-writes). A sink with no opinion (a cluster that can't be asked) keeps `writes`.
+- **With `writes` set and `backfill_writes` not, backfill pages are written `writes` at once**, as before 0.21, and no sink is asked what would suit it. Setting `writes` (in the file, by `--writes` or by `FLUSSO_WRITES`, to any value, 4 included) says how many bulk requests the cluster should get at once; flusso sends no more of them on its own.
+- **With neither set, each sink sizes it.** The OpenSearch sink reads the processors of its data nodes and takes twice those of the smallest one, at least `writes` and at most 16: [Backfill writes](sink-opensearch.md#backfill-writes). A sink with no opinion (a cluster that can't be asked) keeps `writes`.
 - **Set, the number goes for every sink**, whatever the sink would suggest. At least `writes`, at most 64; `check`, `build` and `run` refuse a value outside that, naming where it was set.
 - **Live changes never take more than `writes` of them.** A free slot still goes to a live change first, by the same every-fourth rule, so a live change waits for one write to return, as before. The slots past `writes` only ever hold backfill pages and the seeds that end a backfill.
 - **A sink that emits an ordered stream (stdout) writes one item at a time**, whatever `writes` and `backfill_writes` say. `/status` shows it as `{"limit": 1, "source": "ordered"}`.
 - **Nothing else changes with it**: never two writes holding the same document, small and large indexes, the merge hold, a lane's one write at a time after a failure.
 
-| OpenSearch processors | Suggested | In force with `writes = 4` |
+| OpenSearch processors | Suggested | In force with `writes` unset (4) |
 | --- | --- | --- |
 | 1 or 2 | 2 or 4 | 4 |
 | 4 | 8 | 8 |
@@ -109,7 +110,7 @@ A backfill is bounded by how many bulk requests the destination takes at once, a
 
 Measured on a rig with OpenSearch held to 4 processors (`reference`, 7.75M documents, 4 builds): 29,594 documents a second at 2 writes, 59,371 at 4, 81,008 and 81,867 at 8, 77,710 at 16. More builds didn't help. A cluster of 2 processors was not measured, and keeps 4.
 
-More backfill writes means more bulk requests reach the cluster at once during a backfill or a reindex, and a few more built batches wait in each sink, inside the half of [`max_built_mib`](#concurrency) a backfill may hold. To pin it, set `backfill_writes` to the value of `writes`. `/status` shows the number in force per sink and where it came from ([`sinks.<name>.backfill_writes`](http.md#get-status)), and a log line says so when each sink starts.
+More backfill writes means more bulk requests reach the cluster at once during a backfill or a reindex, and a few more built batches wait in each sink, inside the half of [`max_built_mib`](#concurrency) a backfill may hold. To pin it, set `writes`, or set `backfill_writes` to the number wanted. `/status` shows the number in force per sink and where it came from ([`sinks.<name>.backfill_writes`](http.md#get-status)), and a log line says so when each sink starts.
 
 Several builds run at once, but never two holding the same document, and each sink gets one index's built batches in the order they were started, so a document's later version still lands after its earlier one. Indexes don't wait for each other: one index's batch can land before an older batch of another. Live batches go before backfill batches, except every fourth build slot both could take. A second live build of an index starts only while the batch waiting behind its first is full, so a trickle of changes still batches itself. A backfill gains while building is what holds it back. On the `reference` benchmark, 2 and 4 builds backfilled about 15% faster than one; past that the sink's writes bound it. Peak memory rose there, from about 120 to 300–400 MiB, because built batches wait in the sink's lane. Each build holds a Postgres connection; behind PgBouncer count `builds` + 2 server connections in transaction mode. Up to `2 × builds` built batches of an index wait behind a slow one before that index starts nothing more.
 

@@ -85,6 +85,8 @@ Every flag but `check --fix` and `reattach`'s `--sink` and `--accept-gap` reads 
 | `FLUSSO_SCRIPT_FIELD` | `--field` | `script run` |
 | `FLUSSO_SCRIPT_WATCH` | `--watch` | `script run` |
 
+Setting `FLUSSO_WRITES` (or `--writes`, or `[concurrency] writes`) and no backfill number makes backfill pages follow it too: [Backfill writes](config-toml.md#backfill-writes).
+
 Defaults and semantics are on the [CLI](cli.md) page.
 
 **The derive reads `FLUSSO_CONFIG` at compile time.** `#[derive(FlussoRoot)]` uses it to locate `flusso.toml` when walking up from the consuming crate's `CARGO_MANIFEST_DIR` finds nothing. Same name, consumed by the proc-macro instead of the binary.
