@@ -173,7 +173,47 @@ fn window_for(needed: usize, kept: usize, read: usize, before: usize) -> usize {
     }
 }
 
+/// The rows the planner's statistics count in the table `$1` names, summed
+/// over a partitioned table's leaves; null for a relation that keeps none
+/// (a view) and while a table or one of its leaves was never analysed or
+/// vacuumed (`reltuples` below 0).
+const ESTIMATED_ROWS_SQL: &str = "SELECT CASE \
+     WHEN c.relkind = 'p' THEN (\
+         SELECT CASE WHEN bool_and(l.reltuples >= 0) THEN sum(l.reltuples) END \
+         FROM pg_partition_tree(c.oid) t JOIN pg_class l ON l.oid = t.relid \
+         WHERE t.isleaf) \
+     WHEN c.relkind IN ('r', 'm') AND c.reltuples >= 0 THEN c.reltuples \
+     END::float8 \
+     FROM pg_class c WHERE c.oid = $1::regclass";
+
 impl PgDocumentBuilder {
+    /// About how many keys a walk of `index` reads: its root table's row
+    /// count by the planner's statistics. One catalog read, no scan; `None`
+    /// for a root that isn't walked or has no statistics.
+    pub(super) async fn estimated_rows(&self, index: &IndexName) -> Result<Option<u64>> {
+        let schema = self.schema_of(index)?;
+        if self.walked_key(index, schema).await?.is_none() {
+            return Ok(None);
+        }
+        let qualified = format!("{}.{}", schema.db_schema, schema.table);
+        let row = self
+            .pool
+            .query_first(
+                Purpose::CATALOG,
+                ESTIMATED_ROWS_SQL,
+                &[(&qualified, Type::TEXT)],
+            )
+            .await
+            .map_err(super::query_err)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let rows: Option<f64> = sql::get(&row, 0).map_err(super::query_err)?;
+        Ok(rows
+            .filter(|rows| rows.is_finite() && *rows >= 0.0)
+            .map(|rows| rows.round() as u64))
+    }
+
     /// `index`'s greatest root key, by its walk's order; `None` when it has
     /// none or can't be walked.
     pub(super) async fn greatest_key(&self, index: &IndexName) -> Result<Option<RowKey>> {

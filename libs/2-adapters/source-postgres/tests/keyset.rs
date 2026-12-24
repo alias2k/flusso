@@ -559,6 +559,53 @@ fn index_name(name: &str) -> IndexName {
     IndexName::try_new(name).unwrap()
 }
 
+/// A walk's size is estimated from the planner's statistics, with no scan:
+/// the rows of an analysed table, summed over a partitioned table's leaves,
+/// and nothing for a table never analysed, for a partitioned one with such
+/// a leaf, for a view and for a root that isn't walked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn a_walks_size_is_estimated_from_the_statistics_or_not_at_all() {
+    let container = test_postgres::image().start().await.unwrap();
+    let url = url(&container).await;
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
+    execute(
+        &pool,
+        "CREATE TABLE analysed (id int8 PRIMARY KEY, name text) WITH (autovacuum_enabled = off); \
+         INSERT INTO analysed SELECT g, g::text FROM generate_series(1, 3000) g; \
+         ANALYZE analysed; \
+         CREATE TABLE fresh (id int8 PRIMARY KEY, name text) WITH (autovacuum_enabled = off); \
+         INSERT INTO fresh SELECT g, g::text FROM generate_series(1, 3000) g; \
+         CREATE TABLE split (id int8 PRIMARY KEY, name text) PARTITION BY HASH (id); \
+         CREATE TABLE split_0 PARTITION OF split FOR VALUES WITH (MODULUS 2, REMAINDER 0) \
+             WITH (autovacuum_enabled = off); \
+         CREATE TABLE split_1 PARTITION OF split FOR VALUES WITH (MODULUS 2, REMAINDER 1) \
+             WITH (autovacuum_enabled = off); \
+         INSERT INTO split SELECT g, g::text FROM generate_series(1, 2000) g; \
+         ANALYZE split_0; \
+         CREATE TABLE keyless (id int8, name text); \
+         INSERT INTO keyless SELECT g, g::text FROM generate_series(1, 10) g; \
+         ANALYZE keyless; \
+         CREATE VIEW seen AS SELECT id, name FROM analysed",
+    )
+    .await
+    .unwrap();
+    let tables = ["analysed", "fresh", "split", "keyless", "seen"];
+    let builder = PgDocumentBuilder::connect(&url, Arc::new(spec(&tables)))
+        .await
+        .unwrap();
+    let estimated = async |table: &str| builder.estimated_keys(&index_name(table)).await.unwrap();
+
+    assert_eq!(estimated("analysed").await, Some(3000));
+    assert_eq!(estimated("fresh").await, None, "never analysed");
+    assert_eq!(estimated("split").await, None, "one leaf never analysed");
+    assert_eq!(estimated("keyless").await, None, "not walked");
+    assert_eq!(estimated("seen").await, None, "a view keeps no statistics");
+
+    execute(&pool, "ANALYZE split_1").await.unwrap();
+    assert_eq!(estimated("split").await, Some(2000));
+}
+
 /// The walk ends at the greatest key it found when it started: a writer
 /// adding a page of greater keys after every page read, and the bound's own row deleted mid-walk, both end it where it
 /// began, with every row that was there and is still there.
