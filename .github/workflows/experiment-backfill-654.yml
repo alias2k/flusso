@@ -22,7 +22,7 @@ env:
 
 jobs:
   profile:
-    name: backfill profile (${{ matrix.scenario }})
+    name: backfill (${{ matrix.scenario }}, against ${{ matrix.base.name }})
     if: github.head_ref == 'exp/backfill-profile-654'
     runs-on: ubuntu-latest
     # A cancelled job runs no Summary or Upload: the driver's deadline ends
@@ -31,17 +31,23 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # `reference` at factor 8 is 248,000 documents, `complex` at 55 is
+        # 110,000: about 35 s each on #652's runners.
+        scenario: [reference, complex]
+        base:
+          # `main` before the backfill work of #654 (the merge of #649).
+          - name: before-654
+            ref: 162d049e5
+          # `main` before #675 and #677: the scenario history fell after them.
+          - name: before-675
+            ref: 29d33974d
         include:
-          # `ci` is 31,000 documents; #652's runners did about 6,900 a second,
-          # so 8 times it (248,000) is about 36 s.
           - scenario: reference
             factor: 8
-          # `ci` is 2,000 documents; about 3,170 a second, so 55 times it
-          # (110,000) is about 35 s.
           - scenario: complex
             factor: 55
     concurrency:
-      group: experiment-backfill-654-${{ matrix.scenario }}
+      group: experiment-backfill-654-${{ matrix.scenario }}-${{ matrix.base.name }}
       cancel-in-progress: true
     env:
       # bench.yml's value: rust-cache keys on CARGO_* variables, and this job
@@ -72,11 +78,10 @@ jobs:
       # Its own target dir: one shared with this branch's build would hand
       # either side the other's binary. Started from a copy of the restored
       # cache so the dependencies are not built twice.
-      - name: Build origin/main's flusso (the un-instrumented baseline)
+      - name: Build the base's flusso (${{ matrix.base.ref }})
         timeout-minutes: 45
         run: |
-          git fetch --no-tags origin main
-          git worktree add --detach "$BASE" origin/main
+          git worktree add --detach "$BASE" "${{ matrix.base.ref }}"
           git -C "$BASE" log -1 --format='baseline: %H %s'
           if [ -d "$CARGO_TARGET_DIR" ]; then cp -a "$CARGO_TARGET_DIR" "$BASE_TARGET" || true; fi
           cd "$BASE"
@@ -120,7 +125,7 @@ jobs:
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
         with:
-          name: backfill-654-${{ matrix.scenario }}
+          name: backfill-654-${{ matrix.scenario }}-${{ matrix.base.name }}
           path: ${{ runner.temp }}/backfill-654/data/**
           if-no-files-found: ignore
           overwrite: true
@@ -132,7 +137,7 @@ jobs:
 
   perf:
     name: backfill CPU profile (reference, best effort)
-    if: github.head_ref == 'exp/backfill-profile-654'
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 90
     concurrency:
