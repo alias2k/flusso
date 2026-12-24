@@ -464,6 +464,7 @@ export const it: Record<string, string> = {
   // config panel
   "config.indexPrefix": "prefisso indice",
   "config.none": "(nessuno)",
+  "config.automatic": "auto",
   "config.source": "Origine",
   "config.stageIndexesHint": "documenti sincronizzati",
   "config.stageSinksHint": "dove scrivere i documenti",

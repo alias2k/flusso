@@ -136,6 +136,10 @@ impl BatchConfig {
 pub struct ConcurrencyConfig {
     /// Lane items each sink writes at once.
     pub writes: Option<NonZeroUsize>,
+    /// Writes each sink runs at once while it writes backfill, with where it
+    /// was set (`--backfill-writes` / `FLUSSO_BACKFILL_WRITES` over the
+    /// file). Unset: each sink sizes it for its destination.
+    pub backfill_writes: Option<CountValue>,
     /// Document builds the ingest engine runs at once.
     pub builds: Option<NonZeroUsize>,
     /// MiB of built documents held before the ingest engine waits.
@@ -213,7 +217,7 @@ impl BackoffValue {
 
 /// Where a setting of the machine that runs flusso (`[backoff]`,
 /// `[concurrency] index_budget_share`, `max_waiting_per_index`,
-/// `max_waiting`, `max_pending_documents`) was set, so a refusal can say how
+/// `max_waiting`, `max_pending_documents`, `backfill_writes`) was set, so a refusal can say how
 /// to change it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {

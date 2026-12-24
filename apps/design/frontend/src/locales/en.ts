@@ -450,6 +450,7 @@ export const en: Record<string, string> = {
   // config panel
   "config.indexPrefix": "index prefix",
   "config.none": "(none)",
+  "config.automatic": "auto",
   "config.source": "Source",
   "config.stageIndexesHint": "synced documents",
   "config.stageSinksHint": "destinations",

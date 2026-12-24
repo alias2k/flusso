@@ -132,6 +132,10 @@ impl Plain {
         self.0.ordered()
     }
 
+    pub(super) async fn backfill_writes(&self) -> Option<std::num::NonZeroUsize> {
+        self.0.backfill_writes().await
+    }
+
     pub(super) async fn seeding(&self, index: &IndexName) -> sink::Result<Seeding> {
         self.0.seeding(index).await
     }

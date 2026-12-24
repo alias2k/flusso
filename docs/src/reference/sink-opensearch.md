@@ -85,6 +85,7 @@ A refused connection ends in `tcp connect error: Connection refused` instead. Cr
 | A user that can create, alias, write, and delete flusso's indexes, and read their settings | Plus the small `{prefix}flusso_meta` index. Staging and seeding read each generation's `index.uuid` (`GET /{generation}/_settings/index.uuid`). Staging reads each index's [meta documents](#the-meta-documents) with `POST /{prefix}flusso_meta/_mget`, so the role needs `indices:data/read/mget` there (the `read` action group has it); without it the sink retries its staging and writes nothing. |
 | `cluster:monitor/state` | Only with [`backfill_tuning`](#backfill-tuning) on (the default): flusso reads each loading generation's primary terms with `GET /_cluster/state/metadata,routing_table/{generation}`. A role without it still works: its indexes are backfilled with their configured settings, and a warning says so. |
 | `indices:admin/flush` on flusso's indexes | Only with `backfill_tuning` on: a generation that loaded is flushed (`POST /{generation}/_flush`) before it is seeded, which no earlier version did. Asked once before a generation is tuned, so a role without it also keeps its configured settings, with a warning. The tuning's settings updates need what the seed's `refresh_interval` update already did. |
+| `cluster:monitor/nodes/info` | Only while neither [`[concurrency] backfill_writes`](config-toml.md#backfill-writes) nor `writes` is set (the default): flusso reads the data nodes' processors with `GET /_nodes/data:true/os`. A role without it still works: backfill pages are written `writes` at once, and one warning names the permission. See [Backfill writes](#backfill-writes). |
 | `analysis-icu` on every node | Only with `text_analysis = "icu"`. |
 | `GET /` (`cluster:monitor/main`) | Only with two or more OpenSearch sinks: `check` and `run` read each cluster's `cluster_uuid` there to refuse [two sinks on one cluster](checks.md#two-opensearch-sinks-on-one-cluster). Without it the comparison is skipped with a warning, and the run goes on. |
 | A cluster of its own | Per OpenSearch sink of a deployment: two on one cluster are [refused](checks.md#two-opensearch-sinks-on-one-cluster). |
@@ -304,6 +305,21 @@ backfill_tuning = false
 ```
 
 Every generation is then created, backfilled and seeded with its configured settings, as before 0.21. `refresh_interval` is still `-1` until the seed.
+
+## Backfill writes
+
+How many bulk requests a backfill sends at once follows the cluster. While neither [`[concurrency] backfill_writes`](config-toml.md#backfill-writes) nor `writes` is set, the sink asks the cluster for its data nodes' processors and suggests **twice those of the smallest data node**; flusso runs that many backfill writes at once, at least `writes` and at most 16. Live writes keep `writes`.
+
+| | |
+| --- | --- |
+| The request | `GET /_nodes/data:true/os?filter_path=nodes.*.os.allocated_processors`: one small answer, each data node's `allocated_processors`. It needs `cluster:monitor/nodes/info`. |
+| When it is sent | Each time the sink is staged: at start, and when the sink restarts after a failure. A node resized while flusso runs is picked up then. Never with `writes` or `backfill_writes` set; a stop requested meanwhile ends the wait. |
+| Several data nodes | The smallest decides: an index with one primary shard sends every bulk to one node. |
+| How long it may take | 2 seconds, or `timeout_secs` when that is shorter. A staging waits for the answer, so a cluster that doesn't answer holds a start up by no more. |
+| **Refused** (a `4xx` other than `408` and `429`) | No suggestion: a number read earlier in the process is kept, else backfill pages are written `writes` at once. The first refusal is the one warning: a `401` or `403` names `cluster:monitor/nodes/info` (grant it, or set `backfill_writes`); any other status (`404`, `400`, `405`: a managed service that doesn't expose the endpoint) says the cluster does not answer the nodes request, with the status. |
+| **Failed** (no answer in time, a `5xx`), or no data node answers | No suggestion this time, logged at `debug`; a number read earlier in the process is kept, else `writes`. It is read again at the next staging. |
+
+The read never fails a start or a staging. `/status` shows the number in force ([`sinks.<name>.backfill_writes`](http.md#get-status)).
 
 ## Seeding
 

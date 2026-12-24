@@ -399,6 +399,14 @@ pub trait Observer: std::fmt::Debug + Send + Sync {
         let _ = (sink, count);
     }
 
+    /// A sink engine settled how many backfill writes it runs at once, at a
+    /// staging: set for the deployment, suggested by the sink for its
+    /// destination, or its live writes. Reported at every staging that
+    /// settles it, changed or not.
+    fn on_backfill_writes(&self, sink: &SinkName, writes: crate::BackfillWrites) {
+        let _ = (sink, writes);
+    }
+
     /// A sink engine is about to stage a fresh generation of `index` (a
     /// reindex, or a rebuild after a `Fresh` source): from here until
     /// [`on_index_seeded`](Self::on_index_seeded), its live writes go to the
@@ -661,6 +669,12 @@ impl Observer for FanOut {
     fn on_indexes_ensured(&self, sink: &SinkName, count: usize) {
         for observer in &self.observers {
             observer.on_indexes_ensured(sink, count);
+        }
+    }
+
+    fn on_backfill_writes(&self, sink: &SinkName, writes: crate::BackfillWrites) {
+        for observer in &self.observers {
+            observer.on_backfill_writes(sink, writes);
         }
     }
 

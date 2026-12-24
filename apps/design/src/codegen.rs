@@ -708,6 +708,7 @@ mod tests {
 
             [concurrency]
             writes = 8
+            backfill_writes = 12
             builds = 6
             max_built_mib = 256
             index_budget_share = 0.25
@@ -723,6 +724,7 @@ mod tests {
         let regenerated = config_to_toml(&config).unwrap();
         let reparsed = ConfigToml::try_parse(&regenerated).unwrap();
         assert_eq!(reparsed.concurrency.writes, std::num::NonZeroUsize::new(8));
+        assert_eq!(reparsed.concurrency.backfill_writes, Some(12));
         assert_eq!(reparsed.concurrency.builds, std::num::NonZeroUsize::new(6));
         assert_eq!(
             reparsed.concurrency.max_built_mib,

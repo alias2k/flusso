@@ -336,7 +336,7 @@ async fn a_seed_owed_while_the_slot_is_lost_lands_once_it_is_held_again_with_no_
             }
         });
 
-        let mut flusso = Flusso::start(&project, &[]).await;
+        let mut flusso = Flusso::start(&project, live::PACED).await;
         flusso
             .until_log("snapshot complete", Duration::from_secs(60))
             .await;

@@ -38,6 +38,7 @@ impl From<ConfigToml> for Config {
             },
             concurrency: ConcurrencyConfig {
                 writes: toml.concurrency.writes,
+                backfill_writes: toml.concurrency.backfill_writes.map(CountValue::from_file),
                 builds: toml.concurrency.builds,
                 max_built_mib: toml.concurrency.max_built_mib,
                 index_budget_share: toml.concurrency.index_budget_share.map(|share| ShareValue {

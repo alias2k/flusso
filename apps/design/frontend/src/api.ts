@@ -306,6 +306,7 @@ export interface ConfigToml {
   batch?: { max_changes?: number; max_delay_ms?: number };
   concurrency?: {
     writes?: number;
+    backfill_writes?: number;
     builds?: number;
     max_built_mib?: number;
     index_budget_share?: number;

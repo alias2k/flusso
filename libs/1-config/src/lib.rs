@@ -21,8 +21,8 @@ pub use deployment::{
 pub use loader::{LoadError, load};
 pub use toml::SinkEntry;
 pub use toml::entities::{
-    MAX_BUILDS, MAX_BUILT_MIB, MAX_WRITES, MIN_BUILT_MIB, parse_backoff_ms, parse_builds,
-    parse_index_budget_share, parse_max_built_mib, parse_max_waiting, parse_writes,
+    MAX_BUILDS, MAX_BUILT_MIB, MAX_WRITES, MIN_BUILT_MIB, parse_backfill_writes, parse_backoff_ms,
+    parse_builds, parse_index_budget_share, parse_max_built_mib, parse_max_waiting, parse_writes,
 };
 
 // Re-export the kernel vocabulary so downstream crates depend only on `config`

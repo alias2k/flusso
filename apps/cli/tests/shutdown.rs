@@ -1239,6 +1239,7 @@ fn unique() -> u128 {
 async fn a_killed_backfill_resumes_and_reads_fewer_rows_than_a_full_one() {
     const ROWS: i64 = 1_000_000;
     // Slow enough for several checkpoints, ten seconds apart.
+    // A set `--writes` is the backfill writes too: one page at a time.
     const PACE: &[&str] = &["--writes", "1", "--batch-max-changes", "64"];
     let postgres = test_postgres::image()
         .with_cmd([
@@ -1298,6 +1299,17 @@ async fn a_killed_backfill_resumes_and_reads_fewer_rows_than_a_full_one() {
             );
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
+        let status: serde_json::Value = reqwest::get(format!("http://{public}/status"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            status["sinks"]["primary"]["backfill_writes"],
+            serde_json::json!({ "limit": 1, "source": "writes_set" }),
+            "a set `--writes` is the backfill writes, whatever the cluster would suggest"
+        );
         flusso.signal("KILL");
         let _ = flusso.exit_within(Duration::from_secs(10));
         read.push(key_page_rows(&pool).await);
