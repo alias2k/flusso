@@ -2892,7 +2892,6 @@ impl Pipeline {
         )
     }
 
-    /// The concrete indexes the alias `alias` currently points at.
     /// The documents written into the generation `alias` serves, and the
     /// refreshes clients asked of it (`refresh.external_total`).
     async fn written_and_forced_refreshes(&self, alias: &str) -> (u64, u64) {
@@ -2918,6 +2917,7 @@ impl Pipeline {
         )
     }
 
+    /// The concrete indexes the alias `alias` currently points at.
     async fn alias_targets(&self, alias: &str) -> Vec<String> {
         let resp = self
             .http
