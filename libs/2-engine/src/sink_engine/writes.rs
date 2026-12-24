@@ -19,7 +19,9 @@
 //! one index's), so a document is never written twice at once and a
 //! later build always lands after an earlier one. Documents are compared by a
 //! 64-bit hash of `(index, id)`, kept sorted per item so two items are
-//! compared in one merge walk: a collision only holds an item back. The
+//! compared in one merge walk: a collision only holds an item back. An item
+//! keeps the answer for each earlier item it was compared with, so a grant
+//! pass walks only pairs it has not seen, however many documents wait. The
 //! hashes are computed only when a comparison is needed: with nothing in
 //! flight and one kind waiting, the front item is granted as it is, so a
 //! sink writing one item at a time hashes nothing.
@@ -106,7 +108,22 @@
 //! nothing else queued or waiting in the window. Its refresh can't cover a write in
 //! flight beside it that returns later, so before the acknowledgement that
 //! leaves the engine idle, a position not yet searchable gets an empty
-//! caught-up write.
+//! caught-up write. The item waiting for it is written but not acknowledged:
+//! it is redelivered if that write fails, so until then it still counts as
+//! unfinished for admission, and no later item sharing a document with it
+//! starts (a later build landed meanwhile would be written over by the
+//! redelivered one).
+//!
+//! **Where a write runs.** A write of more than `POLLED_HERE` documents runs
+//! on a task of its own: rendering its documents, the request and reading
+//! the answer happen there, so the run goes on choosing, acknowledging and
+//! reporting while up to `writes` of them work, on other threads where the
+//! runtime has them. The run awaits each task as a flight, so what a write
+//! returns is handled as before, on the run's task, one at a time. A run
+//! that is dropped aborts its writes' tasks (each ends at its next wait); a
+//! write that panics unwinds the run. A smaller write is polled by the run
+//! itself, like an empty caught-up write, a seed and every other flight: its
+//! work is less than a task's two hops.
 //!
 //! **One lane's failure parks that lane** (ADR 0012 stage 9, see `health`).
 //! A `stop` refusal or a write block parks the lane: it is no longer granted,
@@ -164,9 +181,9 @@
 
 use std::cmp::Ordering as Order;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::hash::{Hash, Hasher};
-use std::sync::atomic::Ordering;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::hash::{BuildHasherDefault, Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -178,6 +195,7 @@ use stream::{
     AckHandle, Batch, Consumer, Delivery, ItemKey, LaneItem, LaneKey, Request, Substitute, Ticket,
 };
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::Instrument;
 
@@ -314,13 +332,31 @@ enum Queue {
 struct Documents {
     envelopes: Arc<[Envelope]>,
     hashes: OnceLock<Vec<u64>>,
+    /// Which set of documents this is: a new one whenever an item's
+    /// documents change, so an answer kept under it never goes stale.
+    identity: u64,
+    /// Whether it shares no document with other sets it was compared with,
+    /// by their identity: two sets are walked once, however many grant
+    /// passes ask.
+    compared: Compared,
 }
+
+/// Answers of [`Documents::shares_none_with`], by the other set's identity.
+type Compared = HashMap<u64, bool, BuildHasherDefault<Spread>>;
+
+/// Two sets no larger than this together are walked on every ask: the walk
+/// is cheaper than keeping its answer.
+const WALKED_EVERY_TIME: usize = 16;
+
+static NEXT_DOCUMENTS: AtomicU64 = AtomicU64::new(0);
 
 impl Documents {
     fn new(envelopes: &Arc<[Envelope]>) -> Self {
         Self {
             envelopes: Arc::clone(envelopes),
             hashes: OnceLock::new(),
+            identity: NEXT_DOCUMENTS.fetch_add(1, Ordering::Relaxed),
+            compared: Compared::default(),
         }
     }
 
@@ -334,8 +370,37 @@ impl Documents {
         })
     }
 
-    fn share_none_with(&self, other: &Documents) -> bool {
-        disjoint(self.hashes(), other.hashes())
+    /// Whether no document is in both sets, remembered in `compared` (this
+    /// set's answers, lent by the caller) under `other`'s identity.
+    fn shares_none_with(&self, compared: &mut Compared, other: &Documents) -> bool {
+        let (ours, theirs) = (self.hashes(), other.hashes());
+        if ours.len() + theirs.len() <= WALKED_EVERY_TIME {
+            return disjoint(ours, theirs);
+        }
+        *compared
+            .entry(other.identity)
+            .or_insert_with(|| disjoint(ours, theirs))
+    }
+}
+
+/// A hasher for keys that are counters: one multiplication spreads them over
+/// the table.
+#[derive(Default)]
+struct Spread(u64);
+
+impl Hasher for Spread {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.write_u64(self.0 ^ u64::from(*byte));
+        }
+    }
+
+    fn write_u64(&mut self, key: u64) {
+        self.0 = key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     }
 }
 
@@ -376,6 +441,16 @@ fn retire_blocked_reason(new: &str, old: &str, block: &str, deletable: bool) -> 
         "the new generation {new} is built, but the old generation {old} can't be retired: \
          {block}; {exits}. The seed then finishes on its own"
     )
+}
+
+/// An item to acknowledge: its handle, lane, receive order and build, and
+/// its documents when it was written.
+struct Unacknowledged {
+    handle: Box<dyn AckHandle>,
+    lane: usize,
+    seq: u64,
+    build: Option<u64>,
+    documents: Option<Documents>,
 }
 
 /// A held item to acknowledge: its handle, lane, receive order and build.
@@ -489,11 +564,49 @@ struct Refreshing {
     seq: Option<u64>,
     /// The waiting item's build number.
     build: Option<u64>,
+    /// The waiting item's documents, when it was written: unacknowledged, it
+    /// comes back if this write fails, so nothing sharing a document with
+    /// it starts meanwhile.
+    documents: Option<Documents>,
     oldest: bool,
     covers_below: u64,
     /// Something of the lane landed while this was out: its position may be
     /// one this write doesn't cover, so the lane is checked again on return.
     again: bool,
+}
+
+/// The most documents of a write the run polls itself, as it polls a seed:
+/// past it the write runs on a task of its own. A task costs a hop to another
+/// thread and back for each write, more than rendering and reading the answer
+/// for a few documents does, and a sink that only buffers answers at its
+/// first poll.
+pub(super) const POLLED_HERE: usize = 16;
+
+/// A write on its own task, aborted when dropped: a run that ends, by its
+/// future being dropped too, leaves no write going on behind it. An aborted
+/// write ends at its next wait, never mid-poll.
+struct Aborted(JoinHandle<sink::Result<WriteReport>>);
+
+impl Drop for Aborted {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl Aborted {
+    /// What the write returned. A write that panicked panics here, on the
+    /// run's task, as when the run polled it itself.
+    async fn join(mut self) -> sink::Result<WriteReport> {
+        match (&mut self.0).await {
+            Ok(result) => result,
+            Err(error) => match error.try_into_panic() {
+                Ok(panic) => std::panic::resume_unwind(panic),
+                Err(_) => Err(sink::SinkError::Write(
+                    "the write's task was cancelled before it returned".to_owned(),
+                )),
+            },
+        }
+    }
 }
 
 /// A flight that returned.
@@ -2006,6 +2119,7 @@ impl<'a> Run<'a> {
             && !(reads_pending && self.unread(0))
             && self.flying.is_empty()
             && self.seeding.is_empty()
+            && self.refreshing.is_empty()
             && !(self.live_waiting > 0 && self.backfill_waiting > 0)
             && matches!(
                 self.window.front(),
@@ -2041,14 +2155,34 @@ impl<'a> Run<'a> {
                     || (reads_pending && self.unread(lane))
             })
             .collect();
-        let mut earlier: Vec<HashSet<u64>> = vec![HashSet::new(); lanes];
-        let ordered = self.ordered();
-        for (at, queued) in self.window.iter().enumerate() {
+        // Each lane's batches before the one looked at, and its parts being
+        // written: what an item must share no document with.
+        let mut earlier: Vec<Vec<usize>> = vec![Vec::new(); lanes];
+        let mut written: Vec<Vec<&Documents>> = vec![Vec::new(); lanes];
+        for part in self.flying.iter().flat_map(|(_, flight)| &flight.parts) {
+            if let Some(parts) = written.get_mut(part.lane) {
+                parts.push(&part.documents);
+            }
+        }
+        // Written, but unacknowledged until its caught-up write returns: it
+        // comes back if that fails, and must not find a later build landed.
+        for (_, refreshing) in &self.refreshing {
+            if let (Some(documents), Some(parts)) =
+                (&refreshing.documents, written.get_mut(refreshing.lane))
+            {
+                parts.push(documents);
+            }
+        }
+        let ordered = self.engine.sink.ordered();
+        for at in 0..self.window.len() {
+            let Some(queued) = self.window.get(at) else {
+                break;
+            };
             let lane = queued.lane;
             if blocked.get(lane).copied().unwrap_or(true) {
                 continue;
             }
-            let Queue::Batch { batch, documents } = &queued.item else {
+            let Queue::Batch { batch, .. } = &queued.item else {
                 // A `SnapshotComplete` waits for what is before it on its
                 // lane, and nothing after it on the lane starts.
                 if let Some(flag) = blocked.get_mut(lane) {
@@ -2056,21 +2190,54 @@ impl<'a> Run<'a> {
                 }
                 continue;
             };
+            let live_item = batch.position.is_some();
             let lane_order = ordered || self.in_lane_order(lane);
             let admissible = if lane_order {
                 // Only the lane's front, alone.
                 !self.lane_in_flight(lane)
             } else {
-                let seen = earlier.get(lane);
-                self.parts_in_flight(lane)
-                    .all(|part| documents.share_none_with(&part.documents))
-                    && documents
-                        .hashes()
-                        .iter()
-                        .all(|hash| seen.is_none_or(|seen| !seen.contains(hash)))
+                let mut compared = match self.window.get_mut(at) {
+                    Some(Queued {
+                        item: Queue::Batch { documents, .. },
+                        ..
+                    }) => std::mem::take(&mut documents.compared),
+                    _ => Compared::default(),
+                };
+                let admissible = match self.window.get(at) {
+                    Some(Queued {
+                        item: Queue::Batch { documents, .. },
+                        ..
+                    }) => {
+                        written.get(lane).is_none_or(|parts| {
+                            parts
+                                .iter()
+                                .all(|part| documents.shares_none_with(&mut compared, part))
+                        }) && earlier.get(lane).is_none_or(|before| {
+                            before.iter().all(|before| match self.window.get(*before) {
+                                Some(Queued {
+                                    item:
+                                        Queue::Batch {
+                                            documents: other, ..
+                                        },
+                                    ..
+                                }) => documents.shares_none_with(&mut compared, other),
+                                _ => true,
+                            })
+                        })
+                    }
+                    _ => false,
+                };
+                if let Some(Queued {
+                    item: Queue::Batch { documents, .. },
+                    ..
+                }) = self.window.get_mut(at)
+                {
+                    documents.compared = compared;
+                }
+                admissible
             };
             if admissible {
-                let list = if batch.position.is_some() {
+                let list = if live_item {
                     live.get_mut(lane)
                 } else {
                     backfill.get_mut(lane)
@@ -2085,10 +2252,11 @@ impl<'a> Run<'a> {
                 }
                 continue;
             }
-            if let Some(seen) = earlier.get_mut(lane) {
-                seen.extend(documents.hashes().iter().copied());
+            if let Some(before) = earlier.get_mut(lane) {
+                before.push(at);
             }
         }
+        drop(written);
         let any_live = live.iter().any(|list| !list.is_empty());
         let any_backfill = backfill.iter().any(|list| !list.is_empty());
         let of_backfill = match (any_live, any_backfill) {
@@ -2306,7 +2474,7 @@ impl<'a> Run<'a> {
                 small: role.small,
             },
         ));
-        let sink = &self.engine.sink;
+        let sink = self.engine.sink.clone();
         let documents: usize = envelopes.iter().map(|part| part.len()).sum();
         let span = tracing::debug_span!(
             "sink.write",
@@ -2314,31 +2482,42 @@ impl<'a> Run<'a> {
             parts = envelopes.len(),
             caught_up
         );
+        let started = Instant::now();
         let write = async move {
-            let started = Instant::now();
             let slices: Vec<&[Envelope]> = envelopes.iter().map(|part| &part[..]).collect();
             let scope = if indexes.is_empty() {
                 CaughtUp::No
             } else {
                 CaughtUp::Indexes(&indexes)
             };
-            let result = sink.write_parts(&slices, scope).await;
-            Landed {
-                flight,
-                outcome: Outcome::Write(result),
-                took: started.elapsed(),
-            }
+            sink.write_parts(&slices, scope).await
         };
-        // A disabled span still costs an enter and exit per poll.
-        let write = if span.is_disabled() {
-            write.boxed()
+        let landed = move |result| Landed {
+            flight,
+            outcome: Outcome::Write(result),
+            took: started.elapsed(),
+        };
+        if documents <= self.engine.polled_here {
+            // A disabled span still costs an enter and exit per poll.
+            let write: BoxFuture<'static, sink::Result<WriteReport>> = if span.is_disabled() {
+                write.boxed()
+            } else {
+                write.instrument(span).boxed()
+            };
+            return self
+                .flights
+                .start(async move { landed(write.await) }.boxed());
+        }
+        // A task starts outside the run's span, which names the sink in
+        // whatever the write logs.
+        let span = if span.is_disabled() {
+            tracing::Span::current()
         } else {
-            write.instrument(span).boxed()
+            span
         };
-        // Start the write now rather than at the next turn of the loop: a
-        // request goes out at once, and a write that completes on its first
-        // poll is handled here.
-        self.flights.start(write)
+        let task = Aborted(tokio::spawn(write.instrument(span)));
+        self.flights
+            .start(async move { landed(task.join().await) }.boxed())
     }
 
     /// Seed `index` as a flight holding one write slot, its lane blocked
@@ -2860,12 +3039,8 @@ impl<'a> Run<'a> {
         }
         let mut acknowledged = Ok(());
         for (part, last) in landed_parts.into_iter().zip(last_of_lane) {
-            let build = part.batch.build;
-            // Let go of the batch before acknowledging it, so the lane frees it
-            // as the acknowledgement lands.
-            drop(part.documents);
-            drop(part.batch);
-            let oldest = self.is_oldest(part.lane, part.seq);
+            let lane = part.lane;
+            let oldest = self.is_oldest(lane, part.seq);
             // `wanting` names only lanes this write gave a keyed item: a
             // backfill part landing last on its lane asks the fences, since an
             // earlier live write of the lane may still want a caught-up write.
@@ -2880,14 +3055,11 @@ impl<'a> Run<'a> {
                         .is_some_and(|run| returned.wanting.contains(&run.key)),
                 )
             };
-            if let Err(error) = self
-                .acknowledge(part.handle, part.lane, part.seq, build, oldest, wants)
-                .await
-            {
+            if let Err(error) = self.acknowledge_written(part, oldest, wants).await {
                 acknowledged = Err(error);
                 break;
             }
-            if let Some(run) = self.lanes.get_mut(part.lane) {
+            if let Some(run) = self.lanes.get_mut(lane) {
                 run.barrier = false;
                 if run.health.landed() {
                     self.engine.store_lane(&run.key, &run.health, false);
@@ -4714,7 +4886,53 @@ impl<'a> Run<'a> {
         oldest: bool,
         wants: Option<bool>,
     ) -> Result<()> {
+        let item = Unacknowledged {
+            handle,
+            lane,
+            seq,
+            build,
+            documents: None,
+        };
+        self.acknowledge_item(item, oldest, wants).await
+    }
+
+    /// [`acknowledge`](Self::acknowledge) for a part that was written: while
+    /// its acknowledgement waits for a caught-up write, its documents still
+    /// count as unfinished for admission.
+    async fn acknowledge_written(
+        &mut self,
+        part: Part,
+        oldest: bool,
+        wants: Option<bool>,
+    ) -> Result<()> {
+        let item = Unacknowledged {
+            handle: part.handle,
+            lane: part.lane,
+            seq: part.seq,
+            build: part.batch.build,
+            documents: Some(part.documents),
+        };
+        // Let go of the batch before acknowledging it, so the lane frees it as
+        // the acknowledgement lands.
+        drop(part.batch);
+        self.acknowledge_item(item, oldest, wants).await
+    }
+
+    async fn acknowledge_item(
+        &mut self,
+        item: Unacknowledged,
+        oldest: bool,
+        wants: Option<bool>,
+    ) -> Result<()> {
+        let Unacknowledged {
+            handle,
+            lane,
+            seq,
+            build,
+            documents,
+        } = item;
         if self.detached > 0 && self.lane_detached(lane) {
+            drop(documents);
             return self.acknowledged(handle, lane, Some(seq), false).await;
         }
         if let Some(key) = self.owed_refresh(lane, wants) {
@@ -4723,12 +4941,14 @@ impl<'a> Run<'a> {
                 lane,
                 seq: Some(seq),
                 build,
+                documents,
                 oldest,
                 covers_below: 0,
                 again: false,
             };
             return self.start_refresh(vec![(waiting, key)]).await;
         }
+        drop(documents);
         // A caught-up write of the lane already out may not cover what just
         // landed: the lane is checked again when it returns.
         if self.failure.is_none() {
@@ -4774,6 +4994,7 @@ impl<'a> Run<'a> {
                         lane,
                         seq: None,
                         build: None,
+                        documents: None,
                         oldest: false,
                         covers_below: 0,
                         again: false,
@@ -5467,6 +5688,47 @@ mod tests {
             keys_of(&stripped),
             Some(vec![id("orders", 1).key, id("orders", 3).key])
         );
+    }
+
+    fn documents(index: &str, keys: std::ops::Range<i64>) -> Documents {
+        let envelopes: Arc<[Envelope]> = keys.map(|key| envelope(index, key)).collect();
+        Documents::new(&envelopes)
+    }
+
+    #[test]
+    fn two_sets_are_walked_once_and_answer_as_the_walk_does() {
+        let item = documents("users", 0..40);
+        let apart = documents("users", 40..80);
+        let sharing = documents("users", 39..60);
+        let mut compared = Compared::default();
+        for _ in 0..3 {
+            assert!(item.shares_none_with(&mut compared, &apart));
+            assert!(!item.shares_none_with(&mut compared, &sharing));
+        }
+        assert_eq!(compared.len(), 2);
+        assert_eq!(compared.get(&apart.identity), Some(&true));
+        assert_eq!(compared.get(&sharing.identity), Some(&false));
+    }
+
+    #[test]
+    fn an_items_changed_documents_are_compared_afresh() {
+        let item = documents("users", 0..40);
+        let sharing = documents("users", 39..60);
+        let mut compared = Compared::default();
+        assert!(!item.shares_none_with(&mut compared, &sharing));
+        // The same item written without the shared document: another set.
+        let stripped = documents("users", 40..60);
+        assert_ne!(stripped.identity, sharing.identity);
+        assert!(item.shares_none_with(&mut compared, &stripped));
+    }
+
+    #[test]
+    fn small_sets_keep_no_answer() {
+        let item = documents("users", 0..2);
+        let other = documents("users", 1..3);
+        let mut compared = Compared::default();
+        assert!(!item.shares_none_with(&mut compared, &other));
+        assert!(compared.is_empty());
     }
 
     #[test]

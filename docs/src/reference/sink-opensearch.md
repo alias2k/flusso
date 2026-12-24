@@ -16,9 +16,12 @@ A write sends its documents in bulk requests and retries what can succeed on a s
 | Single documents refused as **busy**: HTTP 429 (a full write queue, a circuit breaker, a flood-stage disk block) or 503 (a shard unavailable or timed out) | only those documents; the rest of the request is already written | the write fails |
 | Single documents refused because their **index** refuses writes (a [write block](#write-blocks), a role without write permission on it) or is gone (`index_not_found_exception`) | not inside the write | n/a: the index's lane parks, or is staged again (see [Write blocks](#write-blocks) and [Seeding](#seeding)) |
 | Single documents refused for any other reason (a mapping conflict, a malformed value, a version conflict) | never: the same document is refused again | n/a: each is an [item-level rejection](index-and-on-error.md#on_error), reported once |
+| An answer flusso can't read, or one that reports failures for another number of documents than the request held | never | the write fails at once: no document of it can be told written from refused |
 | The server's certificate | never | the write fails at once (see below) |
 
 A busy document never reaches [`on_error`](index-and-on-error.md#on_error): under `skip` it is not quarantined, and under `stop` it doesn't park its lane. When the write fails, the sink engine restarts with backoff (one second, doubling to 60 s while it keeps failing, back to one second once a restart writes a batch) and the batch it held comes back, so nothing it carried is confirmed or lost.
+
+**What flusso asks back.** Every bulk request carries `filter_path=errors,took,items.*.status,items.*.error`, so OpenSearch answers each document with its status, and its error when it has one, and leaves out the index, id, version and shard counts flusso never reads. Each document keeps its place in the answer, which is how a refused or busy one is matched to what was sent. When the answer says `"errors": false`, the per-document part isn't read at all. A proxy in front of the cluster that matches or rewrites bulk requests has to pass the parameter on and keep the answer's shape. A delete of a document OpenSearch doesn't hold is answered `404` with no error and counts as applied, never as a rejection.
 
 What a long busy spell costs:
 
@@ -41,7 +44,7 @@ A `blocked` lane writes its oldest batch again alone on the [`[backoff]`](config
 **A closed index** gets its own reason, `index [<generation>] is closed`, since OpenSearch's reads only `closed`. Opening that generation (`POST /<generation>/_open`, or through its alias) lets the next try land. It doesn't stop the sink from starting either: staging skips the refresh it can't make on a closed generation, and the lane parks at its first write. **`{prefix}flusso_meta` is not covered**: closed, it fails the sink's staging, so none of the sink's indexes is written until it's opened.
 
 ```text
-{"index":{"_index":"users_1a2b3c4d_1","_id":"42","status":403,
+{"index":{"status":403,
   "error":{"type":"cluster_block_exception","reason":"index [users_1a2b3c4d_1] blocked by: [FORBIDDEN/8/index write (api)];"}}}
 ```
 

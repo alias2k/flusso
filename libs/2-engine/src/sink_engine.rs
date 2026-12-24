@@ -377,6 +377,8 @@ pub struct SinkEngine {
     writes: usize,
     /// The most documents one write holds when ready items are merged.
     write_documents: usize,
+    /// The most documents of a write the run polls itself.
+    pub(crate) polled_here: usize,
     /// The longest a ready live item waits for the writes out, to go out
     /// merged with what else is ready.
     pub(crate) merge_wait: std::time::Duration,
@@ -485,6 +487,7 @@ impl SinkEngine {
             advanced: AtomicU64::new(0),
             writes: 1,
             write_documents: crate::BatchPolicy::default().max_changes,
+            polled_here: writes::POLLED_HERE,
             merge_wait: crate::BatchPolicy::default().max_delay,
             blame: Mutex::new(Blame::Everyone),
             pending_reindex: Mutex::new(None),
@@ -1732,6 +1735,13 @@ impl SinkEngine {
     /// lane per sink.
     pub fn with_write_documents(mut self, documents: usize) -> Self {
         self.write_documents = documents.max(1);
+        self
+    }
+
+    /// Every write on a task of its own, whatever its size.
+    #[cfg(test)]
+    pub(crate) fn with_every_write_on_a_task(mut self) -> Self {
+        self.polled_here = 0;
         self
     }
 

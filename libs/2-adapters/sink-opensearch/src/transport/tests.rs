@@ -414,8 +414,8 @@ async fn a_caught_up_write_refreshes_what_earlier_writes_left() {
     assert_eq!(
         *stub.lines.lock().unwrap(),
         [
-            "POST /_bulk",
-            "POST /_bulk?refresh=true",
+            "POST /_bulk?filter_path=errors,took,items.*.status,items.*.error",
+            "POST /_bulk?refresh=true&filter_path=errors,took,items.*.status,items.*.error",
             "POST /users/_refresh?ignore_unavailable=true"
         ],
         "the caught-up write refreshes what the first one left, once"
@@ -547,7 +547,10 @@ async fn a_caught_up_write_over_the_one_index_left_unrefreshed_sends_no_extra_re
     assert_eq!(report.visibility, Visibility::Immediate);
     assert_eq!(
         *stub.lines.lock().unwrap(),
-        ["POST /_bulk", "POST /_bulk?refresh=true"],
+        [
+            "POST /_bulk?filter_path=errors,took,items.*.status,items.*.error",
+            "POST /_bulk?refresh=true&filter_path=errors,took,items.*.status,items.*.error"
+        ],
         "the caught-up bulk's own refresh covers the single-shard index"
     );
 }
@@ -594,10 +597,10 @@ async fn every_chunk_of_a_caught_up_write_refreshes_what_it_wrote() {
     assert_eq!(
         *stub.lines.lock().unwrap(),
         [
-            "POST /_bulk",
-            "POST /_bulk",
-            "POST /_bulk?refresh=true",
-            "POST /_bulk?refresh=true",
+            "POST /_bulk?filter_path=errors,took,items.*.status,items.*.error",
+            "POST /_bulk?filter_path=errors,took,items.*.status,items.*.error",
+            "POST /_bulk?refresh=true&filter_path=errors,took,items.*.status,items.*.error",
+            "POST /_bulk?refresh=true&filter_path=errors,took,items.*.status,items.*.error",
         ],
         "both chunks of the caught-up write refreshed what they wrote, so no _refresh follows"
     );
@@ -627,8 +630,8 @@ async fn a_caught_up_write_over_a_multi_shard_index_still_refreshes_it() {
     assert_eq!(
         *stub.lines.lock().unwrap(),
         [
-            "POST /_bulk",
-            "POST /_bulk?refresh=true",
+            "POST /_bulk?filter_path=errors,took,items.*.status,items.*.error",
+            "POST /_bulk?refresh=true&filter_path=errors,took,items.*.status,items.*.error",
             "POST /users_1/_refresh?ignore_unavailable=true",
         ],
     );

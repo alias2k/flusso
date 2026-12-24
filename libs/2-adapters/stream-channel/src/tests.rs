@@ -510,3 +510,50 @@ async fn a_returned_delivery_comes_back_before_anything_not_yet_delivered() {
     );
     assert!(stream.is_idle());
 }
+
+/// An item that notes, when it is freed, whether its channel's ledger was
+/// locked at that moment.
+#[derive(Debug, Clone)]
+struct FreedWhere {
+    channel: Arc<std::sync::OnceLock<std::sync::Weak<Channel<FreedWhere>>>>,
+    under_the_lock: Arc<std::sync::atomic::AtomicBool>,
+    freed: Arc<AtomicUsize>,
+}
+
+impl Drop for FreedWhere {
+    fn drop(&mut self) {
+        self.freed.fetch_add(1, Ordering::SeqCst);
+        let channel = self.channel.get().and_then(std::sync::Weak::upgrade);
+        if channel.is_some_and(|channel| channel.state.try_lock().is_err()) {
+            self.under_the_lock.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+/// An acknowledged item can be the last copy of a batch of documents. It is
+/// freed after the ledger is unlocked, so nothing that reads or publishes on
+/// the lane waits for the documents to be freed.
+#[tokio::test]
+async fn an_acknowledged_item_is_freed_with_the_ledger_unlocked() {
+    let channel = Arc::new(Channel::<FreedWhere>::new(4));
+    let item = FreedWhere {
+        channel: Arc::default(),
+        under_the_lock: Arc::default(),
+        freed: Arc::default(),
+    };
+    item.channel.set(Arc::downgrade(&channel)).unwrap();
+    let (under_the_lock, freed) = (Arc::clone(&item.under_the_lock), Arc::clone(&item.freed));
+    channel.tx.send(item).await.unwrap();
+
+    let (ticket, delivered) = channel.recv().await.unwrap();
+    drop(delivered);
+    assert_eq!(freed.load(Ordering::SeqCst), 1, "the ledger keeps its copy");
+    channel.ack(ticket);
+
+    assert_eq!(
+        freed.load(Ordering::SeqCst),
+        2,
+        "the ledger's copy is freed"
+    );
+    assert!(!under_the_lock.load(Ordering::SeqCst));
+}

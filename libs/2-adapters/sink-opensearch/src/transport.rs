@@ -23,7 +23,7 @@ use sink::{RejectedDocument, Result, SinkError};
 use tracing::{debug, warn};
 
 use crate::OpensearchSink;
-use crate::bulk::{BulkAction, build_bulk_url, bulk_action_fragment, read_bulk_response};
+use crate::bulk::{BulkAction, BulkBody, build_bulk_url, bulk_action_fragment, read_bulk_response};
 use crate::mapping::build_index_body;
 
 /// What one bulk request's items came back as, past the busy ones it resent.
@@ -175,12 +175,11 @@ impl OpensearchSink {
 
             match self.maybe_auth(req).send().await {
                 Ok(resp) if resp.status().is_success() => {
-                    let result: Value = resp
-                        .json()
+                    let bytes = resp
+                        .bytes()
                         .await
                         .map_err(|e| request_error("failed to read bulk response", e))?;
-
-                    let read = read_bulk_response(&result, &sending)?;
+                    let read = read_bulk_response(&BulkBody::parse(&bytes)?, &sending)?;
                     debug!(
                         count = sending.len(),
                         rejected = read.rejected.len(),

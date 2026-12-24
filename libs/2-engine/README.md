@@ -60,7 +60,10 @@ whatever is still unseeded. The **loop** ([`run`](SinkEngine::run)) writes up
 to [`with_writes`](SinkEngine::with_writes) lane items at once, each with one
 [`write`](sink::Sink::write): an item starts only when no earlier unfinished
 item shares a document with it, and live items go before backfill items
-except every fourth grant both could take. When a write returns, the engine
+except every fourth grant both could take. A write of more than a few
+documents runs on a task of its own, so the loop goes on choosing and
+acknowledging while the sink renders, sends and reads its answer; a dropped
+run aborts those tasks. When a write returns, the engine
 decides item-level rejections by its failure policies (`stop` → no new write
 starts, the ones in flight finish, then the engine errors out with the item
 unacknowledged; `skip` → quarantine and continue) and acks. A
