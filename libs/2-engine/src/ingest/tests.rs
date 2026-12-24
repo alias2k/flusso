@@ -793,6 +793,8 @@ struct Recorder {
     failed_writes: AtomicUsize,
     /// When each index was marked seeded.
     marked_at: Mutex<BTreeMap<String, tokio::time::Instant>>,
+    /// Where an unseeded index's last backfill got, as the source's mark.
+    walked: Mutex<BTreeMap<String, String>>,
     /// When each document was first written.
     written_at: Mutex<BTreeMap<i64, tokio::time::Instant>>,
     /// Every write of a version: the document, the version, when.
@@ -960,6 +962,16 @@ impl Sink for Recorder {
     async fn is_seeded(&self, index: &IndexName) -> sink::Result<bool> {
         Ok(self.seeded.load(Ordering::SeqCst)
             || self.seeded_indexes.lock().unwrap().contains(index.as_ref()))
+    }
+
+    async fn seeding(&self, index: &IndexName) -> sink::Result<sink::Seeding> {
+        Ok(if self.is_seeded(index).await? {
+            sink::Seeding::Seeded
+        } else {
+            sink::Seeding::Unseeded {
+                walked: self.walked.lock().unwrap().get(index.as_ref()).cloned(),
+            }
+        })
     }
 
     async fn mark_seeded(&self, index: &IndexName) -> sink::Result<()> {
@@ -1177,6 +1189,17 @@ impl Deployment {
         capacity: usize,
     ) -> Self {
         let indexes = builder.indexes();
+        Self::over(feed, builder, indexes, recorder, capacity)
+    }
+
+    /// [`with_lanes`](Self::with_lanes) over any source building `indexes`.
+    fn over(
+        feed: Feed,
+        builder: Arc<dyn DocumentBuilder>,
+        indexes: Vec<IndexName>,
+        recorder: Arc<Recorder>,
+        capacity: usize,
+    ) -> Self {
         let count = indexes.len();
         let stream = Arc::new(ChannelStream::over(
             capacity,
@@ -1201,7 +1224,7 @@ impl Deployment {
         });
         let ingest = IngestEngine::new(
             Arc::clone(&feed) as Arc<dyn ChangeCapture>,
-            Arc::clone(&builder) as Arc<dyn DocumentBuilder>,
+            builder,
             spy as Arc<dyn Stream>,
             vec![sink_name()],
             progress,
@@ -1433,6 +1456,7 @@ mod exemption;
 mod reading;
 mod rebuilds;
 mod restart;
+mod sizes;
 mod states;
 mod walk_failures;
 mod walks;

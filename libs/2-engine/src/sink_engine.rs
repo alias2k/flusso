@@ -2720,6 +2720,19 @@ impl SinkEngine {
         }
     }
 
+    /// Record a backfill of `index` as asked under `ticket` (tests).
+    #[cfg(test)]
+    pub(crate) fn asked(&self, index: &IndexName, ticket: Ticket) {
+        self.lock_outstanding().insert(
+            index.clone(),
+            Asked {
+                ticket,
+                target: None,
+                cut: false,
+            },
+        );
+    }
+
     /// Whether `index`'s outstanding backfill is cut.
     fn is_cut(&self, index: &IndexName) -> bool {
         self.lock_outstanding()

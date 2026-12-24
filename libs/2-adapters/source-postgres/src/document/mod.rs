@@ -2213,6 +2213,11 @@ impl DocumentBuilder for PgDocumentBuilder {
         self.greatest_key(index).await
     }
 
+    #[tracing::instrument(name = "pg.estimated_keys", level = "debug", skip_all, fields(%index))]
+    async fn estimated_keys(&self, index: &IndexName) -> Result<Option<u64>> {
+        self.estimated_rows(index).await
+    }
+
     #[tracing::instrument(name = "pg.keys", level = "debug", skip_all, fields(%index, limit))]
     async fn keys(
         &self,

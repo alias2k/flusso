@@ -85,6 +85,9 @@ impl IngestEngine {
                 .as_ref()
                 .filter(|active| active.batch.count > 0 && (active.batch.is_full() || active.done))
                 .map(|active| active.batch.ids.as_slice());
+            if let Some(active) = snapshot.as_ref().filter(|_| builds.several()) {
+                builds.rank_backfill(active.left().unwrap_or(super::gate::UNRANKED));
+            }
             if self.stop.is_requested() {
                 builds.drop_rebuilds();
             }

@@ -256,6 +256,19 @@ pub trait DocumentBuilder: std::fmt::Debug + Send + Sync {
     /// and every such row is built twice.
     async fn last_key(&self, index: &IndexName) -> Result<Option<RowKey>>;
 
+    /// About how many root keys `index` has, when the source can say without
+    /// counting them (a figure it keeps already); `None` when it can't.
+    ///
+    /// With several indexes backfilling at once, the engine builds the one
+    /// with the fewest keys left first, so each is seeded as early as it can
+    /// be; it asks once per walk, as the walk starts. The figure only orders
+    /// builds: a wrong one costs order, never a document, and an index with
+    /// none is ordered by how far its walk has read. The default says
+    /// nothing; a decorator forwards it.
+    async fn estimated_keys(&self, _index: &IndexName) -> Result<Option<u64>> {
+        Ok(None)
+    }
+
     /// One page of `index`'s root keys for a backfill: up to `limit` keys,
     /// each the key of one document of `index`, from the start with `after`
     /// `None`, else the keys that follow `after` (the
