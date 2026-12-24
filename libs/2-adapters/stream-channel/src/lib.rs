@@ -368,10 +368,16 @@ impl<T: Clone + Send + 'static> Channel<T> {
         else {
             return;
         };
-        if ledger.in_flight.remove(index).due {
+        let entry = ledger.in_flight.remove(index);
+        if entry.due {
             ledger.due -= 1;
             self.due.store(ledger.due, Ordering::Release);
         }
+        // An item can be the last copy of a batch of documents, and freeing
+        // them takes milliseconds: it is done once the ledger is unlocked, so
+        // nothing else that reads the ledger waits for it.
+        drop(ledger);
+        drop(entry);
     }
 }
 
