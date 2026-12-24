@@ -1893,6 +1893,55 @@ async fn a_generation_loads_until_its_seed_restores_and_flushes_it() {
     }
 }
 
+/// An unseeded generation that loads and holds documents is left for an
+/// empty one when the source lost its resume point (issue #667). Reads stay
+/// on it until the seed, so it gets its configured settings back as the
+/// marker leaves it; the marker drops its baseline, and the new generation
+/// loads as any created one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Docker (starts an OpenSearch container)"]
+async fn a_loading_generation_left_for_an_empty_one_gets_its_settings_back() {
+    let (_container, base) = start_opensearch().await;
+    let client = reqwest::Client::new();
+    let mapping = mapping("users", 1);
+    let index = mapping.index.clone();
+    let hash_alias = format!("users_{}", mapping.hash);
+    let gen1 = format!("{hash_alias}_1");
+    let gen2 = format!("{hash_alias}_2");
+
+    let run = loading(&base);
+    assert!(run.ensure_index(&mapping).await.unwrap().created);
+    write(&run, &index, &[1, 2]).await;
+    let settings = index_settings(&client, &base, &gen1).await;
+    assert_eq!(settings["translog"]["durability"], "async", "{settings}");
+
+    assert!(run.start_empty(&mapping).await.unwrap());
+    let settings = index_settings(&client, &base, &gen1).await;
+    assert_eq!(settings["translog"]["durability"], "request", "{settings}");
+    assert_eq!(settings["translog"]["flush_threshold_size"], Value::Null);
+    assert_eq!(settings["number_of_replicas"], "1");
+    assert_eq!(baseline(&client, &base, &hash_alias).await, Value::Null);
+    assert_eq!(marker(&client, &base, &hash_alias).await, (2, false));
+    assert_eq!(
+        alias_targets(&client, &base, &hash_alias).await,
+        [gen1.clone()]
+    );
+
+    assert!(run.ensure_index(&mapping).await.unwrap().created);
+    let settings = index_settings(&client, &base, &gen2).await;
+    assert_eq!(settings["translog"]["durability"], "async", "{settings}");
+    assert_eq!(settings["refresh_interval"], "-1");
+    assert_eq!(
+        baseline(&client, &base, &hash_alias).await,
+        serde_json::json!({ "generation": 2, "primary_terms": [1], "lost": false, "left": false })
+    );
+
+    write(&run, &index, &[1]).await;
+    run.mark_seeded(&index).await.unwrap();
+    assert_eq!(alias_targets(&client, &base, &hash_alias).await, [gen2]);
+    assert_eq!(searchable(&client, &base, &hash_alias).await, ["1"]);
+}
+
 /// The guard, on a first backfill: the generation's primary is allocated
 /// again while it loads, so its seed is refused as a changed target, and the
 /// staging after it builds another generation from nothing while reads stay

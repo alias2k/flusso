@@ -2177,7 +2177,10 @@ is the one concrete piece.
   keeping a gap, each only once it holds documents: an empty one keeping a gap is tuned until the
   reindex of its rebuild restores its settings); the first generation loads at its creation and resumes through its baseline. **A generation the marker leaves gets its configured
   settings back first** (`restore_settings`, no flush: a replaced first generation that keeps serving
-  reads, `stage_reindex` over a marker with a baseline). **The seed** (`finish_loading`, only when
+  reads, `stage_reindex` over a marker with a baseline, and `stage_empty` leaving an unseeded
+  generation that holds documents under a fresh slot, #667, whose rewritten marker drops the
+  baseline and whose new generation loads as a created one; guard `seeding`'s
+  `a_loading_generation_left_for_an_empty_one_gets_its_settings_back`). **The seed** (`finish_loading`, only when
   the target loads, before the refresh and any alias move) and a run that does not load share one
   order (`leave_and_compare`): `PUT _settings` back to the configured values (the user's
   `index_settings`, else `request`, `null`, `number_of_replicas`), `POST _flush` that must fail on
