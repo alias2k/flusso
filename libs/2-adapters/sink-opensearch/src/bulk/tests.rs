@@ -2,7 +2,8 @@ use super::*;
 use serde_json::json;
 
 fn read(response: &Value, actions: &[BulkAction]) -> Result<BulkResponse> {
-    read_bulk_response(response, &actions.iter().collect::<Vec<_>>())
+    let body = BulkBody::parse(response.to_string().as_bytes())?;
+    read_bulk_response(&body, &actions.iter().collect::<Vec<_>>())
 }
 
 #[test]
@@ -69,7 +70,7 @@ fn bulk_body_mixed_operations_are_ordered() {
 fn bulk_url_no_pipeline_no_refresh() {
     assert_eq!(
         build_bulk_url("http://localhost:9200", None, false),
-        "http://localhost:9200/_bulk"
+        "http://localhost:9200/_bulk?filter_path=errors,took,items.*.status,items.*.error"
     );
 }
 
@@ -77,7 +78,7 @@ fn bulk_url_no_pipeline_no_refresh() {
 fn bulk_url_refresh_only() {
     assert_eq!(
         build_bulk_url("http://localhost:9200", None, true),
-        "http://localhost:9200/_bulk?refresh=true"
+        "http://localhost:9200/_bulk?refresh=true&filter_path=errors,took,items.*.status,items.*.error"
     );
 }
 
@@ -85,7 +86,7 @@ fn bulk_url_refresh_only() {
 fn bulk_url_pipeline_and_refresh() {
     assert_eq!(
         build_bulk_url("http://localhost:9200", Some("my-pipeline"), true),
-        "http://localhost:9200/_bulk?pipeline=my-pipeline&refresh=true"
+        "http://localhost:9200/_bulk?pipeline=my-pipeline&refresh=true&filter_path=errors,took,items.*.status,items.*.error"
     );
 }
 
@@ -104,11 +105,99 @@ fn read_bulk_response_reports_the_item_with_a_4xx_status_and_its_reason() {
             "error": { "type": "mapper_parsing_exception", "reason": "failed to parse field" }
         } }]
     });
-    let rejected = read(&resp, &[]).unwrap().rejected;
+    let rejected = read(&resp, &[index_action("1")]).unwrap().rejected;
     assert_eq!(rejected.len(), 1);
-    assert_eq!(rejected[0].index, "users_ab12");
+    assert_eq!(rejected[0].index, "users_1");
     assert_eq!(rejected[0].id, "1");
     assert_eq!(rejected[0].reason, "failed to parse field");
+}
+
+/// What OpenSearch 2 answers under [`RESPONSE_FILTER`]: an accepted action is
+/// its status alone, so the refused one is still the second.
+#[test]
+fn a_filtered_response_keeps_every_actions_place() {
+    let actions = [index_action("1"), index_action("2"), delete_action("3")];
+    let body = br#"{"took":107,"errors":true,"items":[{"index":{"status":201}},{"index":{"status":400,"error":{"type":"mapper_parsing_exception","reason":"failed to parse field [a]","caused_by":{"type":"illegal_argument_exception","reason":"For input string: \"x\""}}}},{"delete":{"status":200}}]}"#;
+    let body = BulkBody::parse(body).unwrap();
+    assert_eq!(body.took, Some(107));
+    let read = read_bulk_response(&body, &actions.iter().collect::<Vec<_>>()).unwrap();
+    let rejected: Vec<&str> = read.rejected.iter().map(|doc| doc.id.as_str()).collect();
+    assert_eq!(rejected, ["2"]);
+    assert_eq!(read.rejected[0].reason, "failed to parse field [a]");
+}
+
+/// OpenSearch answers a delete of a document that isn't there 404 with no
+/// error, and counts it no failure: beside a refused document it must not be
+/// reported as one. A delete refused for a reason of its own still is.
+#[test]
+fn a_delete_of_a_document_that_is_not_there_is_no_rejection() {
+    let actions = [delete_action("1"), index_action("2"), delete_action("3")];
+    let resp = json!({
+        "errors": true,
+        "items": [
+            { "delete": { "status": 404 } },
+            { "index": { "status": 400,
+                "error": { "type": "mapper_parsing_exception", "reason": "boom" } } },
+            { "delete": { "status": 409,
+                "error": { "type": "version_conflict_engine_exception", "reason": "conflict" } } }
+        ]
+    });
+    let rejected = read(&resp, &actions).unwrap().rejected;
+    let ids: Vec<&str> = rejected.iter().map(|doc| doc.id.as_str()).collect();
+    assert_eq!(ids, ["2", "3"]);
+}
+
+/// With `errors` false first, as OpenSearch writes it, `items` is skipped
+/// unread: whatever it holds, nothing is reported.
+#[test]
+fn the_items_of_a_response_without_errors_are_not_read() {
+    let body = br#"{"took":3,"errors":false,"items":"not even a list"}"#;
+    let body = BulkBody::parse(body).unwrap();
+    assert!(body.items.is_empty());
+    let read = read_bulk_response(&body, &[&index_action("1")]).unwrap();
+    assert!(read.rejected.is_empty() && read.busy.is_empty());
+}
+
+#[test]
+fn a_response_whose_items_come_before_errors_is_read_the_same() {
+    let body = br#"{"items":[{"index":{"status":429,"error":{"type":"x","reason":"busy"}}}],"errors":true}"#;
+    let body = BulkBody::parse(body).unwrap();
+    let read = read_bulk_response(&body, &[&index_action("1")]).unwrap();
+    assert_eq!(read.busy, [0]);
+}
+
+#[test]
+fn a_response_that_cannot_be_read_fails_the_write() {
+    for body in [
+        &br#"{"errors":true,"items":"nope"}"#[..],
+        br#"{"errors":true,"items":[7]}"#,
+        br#"[]"#,
+        br#"{"errors":true,"items":[{"index":{"status":400}}"#,
+    ] {
+        let error = BulkBody::parse(body).unwrap_err().to_string();
+        assert!(error.contains("failed to read bulk response"), "{error}");
+    }
+}
+
+/// Positions are all that ties a refusal to its document: a response with
+/// failures that answers fewer or more actions than were sent names none.
+#[test]
+fn a_failing_response_answering_another_number_of_actions_fails_the_write() {
+    let resp = json!({
+        "errors": true,
+        "items": [
+            { "index": { "status": 201 } },
+            { "index": { "status": 400, "error": { "type": "mapper_parsing_exception", "reason": "boom" } } }
+        ]
+    });
+    for actions in [
+        vec![index_action("1")],
+        vec![index_action("1"), index_action("2"), index_action("3")],
+    ] {
+        let error = read(&resp, &actions).unwrap_err().to_string();
+        assert!(error.contains("answers 2 actions"), "{error}");
+        assert!(error.contains("redelivered"), "{error}");
+    }
 }
 
 #[test]
@@ -147,7 +236,12 @@ fn read_bulk_response_is_empty_when_all_items_succeed() {
         "errors": true,
         "items": [{ "index": { "_index": "x", "_id": "1", "status": 200 } }]
     });
-    assert!(read(&resp, &[]).unwrap().rejected.is_empty());
+    assert!(
+        read(&resp, &[index_action("1")])
+            .unwrap()
+            .rejected
+            .is_empty()
+    );
 }
 
 #[test]
@@ -493,5 +587,5 @@ fn a_busy_item_no_action_answers_fails_the_flush() {
         .unwrap_err()
         .to_string();
 
-    assert!(error.contains("refused as busy"), "{error}");
+    assert!(error.contains("answers 3 actions"), "{error}");
 }
