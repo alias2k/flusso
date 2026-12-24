@@ -13,6 +13,8 @@
 //! is one `{"type": "object", "enabled": false}`: its content stays in
 //! `_source`, and nothing under it is mapped — no properties, no enum-sort
 //! analysis, no map templates.
+//!
+//! [`cost`] counts what a rendered mapping holds, for `flusso show mapping`.
 
 use kernel::{Mapping, MappingType, ResolvedField};
 
@@ -120,26 +122,37 @@ fn collect_map_templates(
     for field in fields.iter().filter(|field| field.mapping.indexed) {
         let path = field_path(prefix, field);
         if let Some(values) = &field.mapping.map_values {
-            let key = ResolvedField {
-                name: field.name.clone(),
-                mapping: values.as_ref().clone(),
-                nullable: true,
-                array: false,
-                children: Vec::new(),
-            };
-            let mut mapping = build_property(&key, options, &path);
-            if options.auto_subfields && values.subfields {
-                add_exact_key_subfield(&mut mapping, values);
-            }
             out.push(json!({
                 format!("{MAP_TEMPLATE_PREFIX}{path}"): {
                     "path_match": format!("{path}.*"),
-                    "mapping": mapping,
+                    "mapping": map_key_property(field, values, options, &path),
                 },
             }));
         }
         collect_map_templates(&field.children, options, &path, out);
     }
+}
+
+/// The property every key of the map `field` gets: what a plain field of its
+/// `values` type renders to, plus the exact `.keyword` of a keyword key.
+fn map_key_property(
+    field: &ResolvedField,
+    values: &Mapping,
+    options: &IndexOptions,
+    path: &str,
+) -> Value {
+    let key = ResolvedField {
+        name: field.name.clone(),
+        mapping: values.clone(),
+        nullable: true,
+        array: false,
+        children: Vec::new(),
+    };
+    let mut mapping = build_property(&key, options, path);
+    if options.auto_subfields && values.subfields {
+        add_exact_key_subfield(&mut mapping, values);
+    }
+    mapping
 }
 
 /// A field's dotted path from the index root.
@@ -419,6 +432,8 @@ fn keyword_subfields() -> Value {
 fn opensearch_type(mapping_type: &MappingType) -> String {
     mapping_type.name().to_owned()
 }
+
+pub(crate) mod cost;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]

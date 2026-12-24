@@ -46,6 +46,7 @@ rustls.workspace = true
 chrono = { workspace = true, features = ["clock"] }
 toml.workspace = true
 kernel.workspace = true
+config.workspace = true
 sink.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "net", "io-util"] }
 testcontainers-modules = { workspace = true, features = ["http_wait"] }

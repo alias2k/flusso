@@ -18,6 +18,7 @@ mod sink_impl;
 mod transport;
 
 pub use config::{OpensearchConfig, OpensearchIndexConfig, TextAnalysis};
+pub use mapping::cost::{LevelCost, MapCost, MappingCost, StringFields, mapping_cost};
 pub use settings::IndexSettings;
 
 /// Benchmark entry point: render `envelopes` into the NDJSON bulk body exactly
