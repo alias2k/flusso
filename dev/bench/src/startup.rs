@@ -195,7 +195,7 @@ async fn time_to_live(
 }
 
 /// No index, slot or publication: what a first start on a fresh cluster finds.
-async fn reset(admin: &Client, client: &reqwest::Client, os_url: &str) -> Result<()> {
+pub(crate) async fn reset(admin: &Client, client: &reqwest::Client, os_url: &str) -> Result<()> {
     admin
         .batch_execute(
             "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots \
@@ -274,7 +274,7 @@ fn value_of(block: &str, key: &str) -> Option<String> {
 }
 
 /// The one-minute load average, where `/proc/loadavg` exists.
-fn load_average() -> Option<f64> {
+pub(crate) fn load_average() -> Option<f64> {
     std::fs::read_to_string("/proc/loadavg")
         .ok()?
         .split_whitespace()
