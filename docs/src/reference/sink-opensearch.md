@@ -21,7 +21,7 @@ A write sends its documents in bulk requests and retries what can succeed on a s
 
 A busy document never reaches [`on_error`](index-and-on-error.md#on_error): under `skip` it is not quarantined, and under `stop` it doesn't park its lane. When the write fails, the sink engine restarts with backoff (one second, doubling to 60 s while it keeps failing, back to one second once a restart writes a batch) and the batch it held comes back, so nothing it carried is confirmed or lost.
 
-**What flusso asks back.** Every bulk request carries `filter_path=errors,took,items.*.status,items.*.error`, so OpenSearch answers each document with its status, and its error when it has one, and leaves out the index, id, version and shard counts flusso never reads. Each document keeps its place in the answer, which is how a refused or busy one is matched to what was sent. When the answer says `"errors": false`, the per-document part isn't read at all. A proxy in front of the cluster that rewrites bulk answers has to keep that shape.
+**What flusso asks back.** Every bulk request carries `filter_path=errors,took,items.*.status,items.*.error`, so OpenSearch answers each document with its status, and its error when it has one, and leaves out the index, id, version and shard counts flusso never reads. Each document keeps its place in the answer, which is how a refused or busy one is matched to what was sent. When the answer says `"errors": false`, the per-document part isn't read at all. A proxy in front of the cluster that matches or rewrites bulk requests has to pass the parameter on and keep the answer's shape. A delete of a document OpenSearch doesn't hold is answered `404` with no error and counts as applied, never as a rejection.
 
 What a long busy spell costs:
 

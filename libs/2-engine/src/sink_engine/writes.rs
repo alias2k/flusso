@@ -2543,23 +2543,30 @@ impl<'a> Run<'a> {
             };
             sink.write_parts(&slices, scope).await
         };
-        // A disabled span still costs an enter and exit per poll.
-        let write: BoxFuture<'static, sink::Result<WriteReport>> = if span.is_disabled() {
-            write.boxed()
-        } else {
-            write.instrument(span).boxed()
-        };
         let landed = move |result| Landed {
             flight,
             outcome: Outcome::Write(result),
             took: started.elapsed(),
         };
         if documents <= self.engine.polled_here {
+            // A disabled span still costs an enter and exit per poll.
+            let write: BoxFuture<'static, sink::Result<WriteReport>> = if span.is_disabled() {
+                write.boxed()
+            } else {
+                write.instrument(span).boxed()
+            };
             return self
                 .flights
                 .start(async move { landed(write.await) }.boxed());
         }
-        let task = Aborted(tokio::spawn(write));
+        // A task starts outside the run's span, which names the sink in
+        // whatever the write logs.
+        let span = if span.is_disabled() {
+            tracing::Span::current()
+        } else {
+            span
+        };
+        let task = Aborted(tokio::spawn(write.instrument(span)));
         self.flights
             .start(async move { landed(task.join().await) }.boxed())
     }

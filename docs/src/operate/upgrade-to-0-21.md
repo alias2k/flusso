@@ -17,6 +17,7 @@
 - **Errors from Postgres read as Postgres wrote them**, with its detail and hint: [Error messages](#error-messages).
 - **sqlx's log lines are gone**, notices have a new target, and the driver stays at `info`: [Log lines](#log-lines).
 - **Postgres sees other statement names and a few statements per new connection**: [What Postgres sees](#what-postgres-sees).
+- **Every bulk request asks OpenSearch for errors only**, and a delete of a missing document is no longer a rejection: [Bulk answers are read by position](#bulk-answers-are-read-by-position).
 
 **Code that embeds the crates**
 
@@ -154,6 +155,18 @@ Wrapping text flusso adds (`failed to set REPLICA IDENTITY FULL on …`, `connec
 - **`statement-cache-capacity=0`** in the URL prepares, runs and closes each statement, rather than using the unnamed statement.
 
 **What to do.** Nothing, unless a monitor counts statements by name.
+
+## Bulk answers are read by position
+
+**What changed.**
+
+- **Every `_bulk` request carries `filter_path=errors,took,items.*.status,items.*.error`.** OpenSearch answers each document with its status, and its error when it has one, in the order sent: [What flusso asks back](../reference/sink-opensearch.md#retries).
+- **An answer that reports failures for another number of documents than the request held fails the write** at once, with no bulk retry: the sink restarts with its backoff and the batch is delivered again. Up to 0.20 flusso matched such an answer by the index and id it carried, which the filter leaves out.
+- **A delete of a document OpenSearch doesn't hold is no longer a rejection.** OpenSearch answers it `404` with no error. Up to 0.20, when the same request held a real failure, that delete was reported as rejected too: quarantined under `on_error = "skip"`, its lane parked under `stop`.
+
+**Who is affected.** A proxy or gateway in front of OpenSearch that matches `_bulk` by its exact URL, drops query parameters or rewrites the answer. An alert on quarantined documents may count fewer.
+
+**What to do.** Let the proxy pass the parameter and the answer through unchanged. Otherwise nothing.
 
 ## Sharing the connection health
 

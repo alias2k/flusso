@@ -20,6 +20,8 @@ use stream::{Batch, LaneItem, LaneKey, Producer, Stream};
 use stream_channel::ChannelStream;
 use tokio::sync::mpsc;
 use tokio::task::Id;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::registry::{LookupSpan, Registry};
 
 use super::{mapping, sink_name, users};
 use crate::sink_engine::Blame;
@@ -47,6 +49,21 @@ struct Watched {
     returned: AtomicUsize,
     dropped: AtomicUsize,
     panics_at_once: AtomicBool,
+    scopes: Mutex<Vec<Vec<&'static str>>>,
+}
+
+/// The spans a log line written here would carry, innermost first; none
+/// without a subscriber that keeps spans.
+fn span_scope() -> Vec<&'static str> {
+    let Some(id) = tracing::Span::current().id() else {
+        return Vec::new();
+    };
+    tracing::dispatcher::get_default(|dispatch| {
+        let registry = dispatch.downcast_ref::<Registry>()?;
+        let scope = registry.span(&id)?.scope();
+        Some(scope.map(|span| span.name()).collect())
+    })
+    .unwrap_or_default()
 }
 
 struct CountsDrop<'a>(&'a AtomicUsize);
@@ -64,6 +81,7 @@ impl Sink for Watched {
             return Ok(WriteReport::clean());
         }
         let first = tokio::task::id();
+        self.scopes.lock().unwrap().push(span_scope());
         self.started.fetch_add(1, Ordering::SeqCst);
         let _dropped = CountsDrop(&self.dropped);
         let panics = envelopes.iter().any(|e| e.id.starts_with("panic"));
@@ -220,6 +238,23 @@ async fn a_write_of_many_documents_is_never_polled_on_the_runs_task() {
     assert_ne!(polls[0].first, run, "its first poll ran on the run's task");
     assert_eq!(polls[0].first, polls[0].last);
     assert!(rig.stream.is_idle());
+}
+
+/// At the default log level the write's own span is off, and what the sink
+/// logs is told apart by the run's span alone.
+#[tokio::test(start_paused = true)]
+async fn a_write_on_its_own_task_logs_under_the_runs_span() {
+    let subscriber = tracing_subscriber::registry().with(tracing::level_filters::LevelFilter::INFO);
+    let _logging = tracing::subscriber::set_default(subscriber);
+    let mut rig = Rig::new(Watched::default());
+    rig.start();
+    rig.publish("a", MANY, 1).await;
+    rig.publish("b", FEW, 2).await;
+    settle().await;
+    assert_eq!(
+        *rig.sink.scopes.lock().unwrap(),
+        vec![vec!["sink.run"], vec!["sink.run"]]
+    );
 }
 
 #[tokio::test(start_paused = true)]

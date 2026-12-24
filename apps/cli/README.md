@@ -21,7 +21,7 @@ server's private control surface.
 | `flusso build` | Compile a `flusso.toml` + its schemas into one portable `flusso.lock`. No database, no secrets baked in (`{ env = "VAR" }` refs are carried through). |
 | `flusso run` | Stream Postgres changes through the engine to the configured sink(s). |
 | `flusso check` | Validate the config + every schema. With a database (drop `--offline`), it also confirms declared types/nullability match the live DB, and reports the source server, publication and replica identities. Passing sections are one line; errors print last; exits non-zero on any error. |
-| `flusso show config\|mapping [index]` | Print the deployment (secrets redacted) or the fully-typed mapping. No database. |
+| `flusso show config\|mapping [index]` | Print the deployment (secrets redacted) or the fully-typed mapping with what it costs to index. No database. |
 | `flusso schema config\|index` | Print the embedded editor-assist JSON Schema for `flusso.toml` or `*.schema.yml`. |
 | `flusso indexes` | List a running server's indexes and their lifecycle state. |
 | `flusso reindex <name>` | Trigger a from-scratch rebuild of one index on a running server (reads stay on the old copy until the rebuild swaps in). |
@@ -83,6 +83,12 @@ separate from the config's override variables (`SOURCE_POSTGRES_CONNECTION_URL`,
   clients for this surface.
 
 Logging honors `RUST_LOG` (default `info`); `FLUSSO_LOG_FORMAT=json` for structured logs.
+
+## Cargo features
+
+| Feature | Default | Effect |
+| --- | --- | --- |
+| `mimalloc` | on | The binary allocates with [mimalloc](https://github.com/microsoft/mimalloc) in place of the system allocator. It compiles C; `--no-default-features` builds without it. |
 
 ## Where it sits
 

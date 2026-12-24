@@ -789,6 +789,14 @@ it via the same `host.docker.internal:9464` it uses for a host-run flusso — on
 modes. Same project as the base, so it shares its volumes; don't run a host `cargo run` flusso
 and the container at once (same replication slot).
 
+**The release profile is built for speed** (issue #660): `[profile.release]` is `opt-level = 3`, thin LTO, one
+codegen unit, `panic = "abort"`, stripped; `[profile.dist]` (the release binaries), the Docker images, the
+scenario benches' `flusso` child and, through cargo's `bench` profile, every Criterion bench inherit it. The
+`flusso` binary allocates with mimalloc (`flusso-cli`'s default-on `mimalloc` feature, a `#[global_allocator]`
+in `apps/cli/src/main.rs`; the 0.1 crate line, which compiles C with `cc`, as `aws-lc-sys` and `ring` already
+do on every release target); `flusso-design` and `flusso-dashboard` keep the system allocator. Peak RSS is the
+allocator's to move: `bench.yml`'s budget check caps it at 224 MiB (`--max-peak-rss-mib`).
+
 `default-members = ["apps/cli"]`, so bare `cargo run` is the `flusso` binary. CLI
 subcommands: `build` (compile config+schemas → portable `flusso.lock`, no DB, no secrets
 baked in), `check` (validate only; `--offline` skips the DB; a passing section is one line, a
@@ -808,7 +816,22 @@ can repair through `config::write` (temp file beside it, renamed; in place where
 `build`) after the config validated, reported `rewritten` with the state it found, and fixes nothing
 else; a plain `check` never writes (`check_report.rs`'s `a_plain_check_never_writes_the_lock`); `plan_config`, in `lock.rs`, decides for `run` and `check` alike), `show config|mapping [index]` (the deployment,
 secrets redacted, or the typed mapping; no DB; reads `--config` or the `--lock`; `--format json`;
-`commands/show.rs`, reusing `print::config`/`print::resolved`), `run`
+`commands/show.rs`, reusing `print::config`/`print::resolved`; `show mapping` ends with what each
+mapping costs to index per OpenSearch sink, issue #669: `sink_opensearch::mapping_cost`
+(`mapping/cost.rs`) counts the indexed fields, subfields included, per `nested` level and by kind off
+the properties `mapping.rs` renders, never from a second copy of the subfield rules, and what
+`subfields: false` would drop by rendering the field again without them, only for a field that takes
+the key (`kernel::Field::takes_subfields` / `FlussoType::takes_subfields`, the one rule the YAML
+conversion refuses by too: `text`/`keyword`/`uuid` columns and scripts, never an enum, identifier,
+custom type, constant or aggregate); the schema's fields are walked beside the resolved ones, paired
+by position among the emitted ones, which also tells a join (takes `indexed: false`) from a group;
+of fields sharing a name only the last, the one rendered, counts; one index named prints the
+breakdown (`print::cost`), every index an overview, largest first (`print::cost_overview`), JSON a
+`cost` per sink on each entry; counts only, no timings or advice; guards `mapping::cost::tests`'
+`the_count_is_the_fields_of_the_rendered_mapping` and `each_map_is_counted_as_its_rendered_template`
+(a YAML schema of every kind, namesakes included, against `build_index_body`),
+`a_field_that_cannot_take_subfields_false_has_nothing_to_drop`,
+`show::tests`' `show_mapping_*cost*`), `run`
 (cargo-style: when a `flusso.toml` is present — the default path, or `--config` — it
 recompiles and **rewrites the `flusso.lock`** (skipped when byte-identical) then runs that,
 so the committed lock stays current; with no config it loads the existing `--lock`;
@@ -2166,12 +2189,14 @@ is the one concrete piece.
   the request and reading the answer happen there, up to `writes` at once on other threads, and the
   run awaits the task as a flight, so everything decided when a write returns stays on the run's task,
   one write at a time; `Aborted` aborts the task when the run is dropped (it ends at its next wait) and
-  re-raises a write's panic on the run's task. A smaller write is polled by the run at once, and one
+  re-raises a write's panic on the run's task; the task carries the run's `sink.run` span when the
+  write's own debug span is off, so what the sink logs there names its sink. A smaller write is polled by the run at once, and one
   that completes on its first poll is handled there: a task is two hops per write, more than a few
   documents' work, and one hop per write is what failed the gate at `live_drain_held/sinks2/1` before
   (guards: `tests::tasks`' `a_write_of_many_documents_is_never_polled_on_the_runs_task`,
   `a_small_write_is_polled_by_the_run_and_costs_no_task`, `a_dropped_run_leaves_no_write_running`,
-  `a_write_panicking_on_its_own_task_panics_the_run`, `a_write_on_its_own_task_reports_the_time_it_took`;
+  `a_write_panicking_on_its_own_task_panics_the_run`, `a_write_on_its_own_task_reports_the_time_it_took`,
+  `a_write_on_its_own_task_logs_under_the_runs_span`;
   the seeded schedule runs its four-write schedules again with every write on a task,
   `SinkEngine::with_every_write_on_a_task`). A flight still running
   waits in `sink_engine/flights.rs`'s `Flights`, polled only when its own waker fired: `FuturesUnordered`

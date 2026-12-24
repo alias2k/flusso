@@ -33,6 +33,12 @@
 #[cfg(test)]
 use {flusso_query as _, test_postgres as _, testcontainers_modules as _};
 
+/// A backfill builds and frees document trees on several tasks at once, where
+/// the system allocator's time shows (issue #660).
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod backends;
 mod clusters;
 mod commands;
