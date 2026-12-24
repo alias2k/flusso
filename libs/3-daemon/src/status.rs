@@ -1708,7 +1708,9 @@ pub struct BackfillWritesSnapshot {
     pub limit: usize,
     /// `set` (`[concurrency] backfill_writes`), `suggested` (by the sink,
     /// for its destination), `writes` (nothing set, no suggestion: the
-    /// live writes) or `ordered` (the sink writes one item at a time).
+    /// live writes), `writes_set` (`[concurrency] writes` was set and this
+    /// was not: the same number, the sink not asked) or `ordered` (the sink
+    /// writes one item at a time).
     pub source: &'static str,
 }
 

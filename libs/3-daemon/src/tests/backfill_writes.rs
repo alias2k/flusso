@@ -165,6 +165,28 @@ async fn the_status_shows_each_sinks_backfill_writes_and_where_they_came_from() 
         [snapshot(12, "set"), snapshot(12, "set")],
         "a set number goes for every sink"
     );
+
+    for writes in [1, 4, 6] {
+        let mut config = two_indexes();
+        config.concurrency.writes = NonZeroUsize::new(writes);
+        assert_eq!(
+            shown(config).await,
+            [
+                snapshot(writes, "writes_set"),
+                snapshot(writes, "writes_set")
+            ],
+            "`writes` set and `backfill_writes` not: no sink's suggestion is taken"
+        );
+    }
+
+    let mut config = two_indexes();
+    config.concurrency.writes = NonZeroUsize::new(2);
+    config.concurrency.backfill_writes = set(12, config::Origin::File);
+    assert_eq!(
+        shown(config).await,
+        [snapshot(12, "set"), snapshot(12, "set")],
+        "both set: the backfill number"
+    );
 }
 
 #[tokio::test]

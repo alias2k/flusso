@@ -3,8 +3,10 @@
 //! Live writes keep `writes`. Backfill writes may run up to a second, larger
 //! number: the one set for the deployment, else what the sink suggests for
 //! its destination, held within [`writes`, [`MAX_SUGGESTED_BACKFILL_WRITES`]],
-//! else `writes` itself. Never below `writes`, so nothing gets slower. An
-//! ordered sink writes one item at a time, whatever either number says.
+//! else `writes` itself. Never below `writes`, so nothing gets slower. A
+//! deployment that set `writes` and no backfill number keeps `writes` for
+//! both, and its sinks are not asked. An ordered sink writes one item at a
+//! time, whatever either number says.
 //!
 //! ```
 //! use engine::{BackfillWrites, BackfillWritesSource};
@@ -48,6 +50,9 @@ pub enum BackfillWritesSource {
     Suggested,
     /// Nothing set and no suggestion: the live writes.
     Writes,
+    /// The live writes were set for the deployment and the backfill writes
+    /// were not: backfill follows that number, and the sink is not asked.
+    WritesSet,
     /// The sink takes its items in order, one write at a time, whatever is
     /// set or suggested.
     Ordered,
@@ -60,12 +65,23 @@ impl BackfillWritesSource {
             Self::Set => "set",
             Self::Suggested => "suggested",
             Self::Writes => "writes",
+            Self::WritesSet => "writes_set",
             Self::Ordered => "ordered",
         }
     }
 }
 
 impl BackfillWrites {
+    /// The backfill writes beside live `writes` that were set for the
+    /// deployment while the backfill writes were not: the same number. A
+    /// deployment that chose its `writes` gets no more of them unasked.
+    pub fn at_set_writes(writes: usize) -> Self {
+        Self {
+            limit: writes.max(1),
+            source: BackfillWritesSource::WritesSet,
+        }
+    }
+
     /// An ordered sink's: one write at a time, live or backfill.
     pub fn ordered() -> Self {
         Self {
@@ -119,6 +135,12 @@ mod tests {
             (writes.limit, writes.source),
             (4, BackfillWritesSource::Writes)
         );
+    }
+
+    #[test]
+    fn set_writes_are_the_backfill_writes_and_say_so() {
+        let writes = BackfillWrites::at_set_writes(1);
+        assert_eq!((writes.limit, writes.source.as_str()), (1, "writes_set"));
     }
 
     #[test]

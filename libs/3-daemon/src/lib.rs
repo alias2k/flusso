@@ -306,6 +306,14 @@ pub fn writes(config: &Config) -> usize {
         .map_or(DEFAULT_WRITES, NonZeroUsize::get)
 }
 
+/// Whether `[concurrency] writes` was set (file, `--writes` or
+/// `FLUSSO_WRITES`) and not left at [`DEFAULT_WRITES`]. A deployment that
+/// set it and no `backfill_writes` writes backfill `writes` at once, and its
+/// sinks are not asked what suits their destination.
+pub fn writes_set(config: &Config) -> bool {
+    config.concurrency.writes.is_some()
+}
+
 /// The most backfill writes a sink may be set to run at once: the cap on
 /// `[concurrency] writes`, which it is never below.
 pub const MAX_BACKFILL_WRITES: usize = config::MAX_WRITES;
@@ -313,7 +321,8 @@ pub const MAX_BACKFILL_WRITES: usize = config::MAX_WRITES;
 /// Writes each sink runs at once while it writes backfill, when set:
 /// `[concurrency] backfill_writes` (flag > env > file). `None`, the default,
 /// leaves it to each sink (its suggestion for its destination, from
-/// [`writes`] up to [`engine::MAX_SUGGESTED_BACKFILL_WRITES`]). Refused at 0,
+/// [`writes`] up to [`engine::MAX_SUGGESTED_BACKFILL_WRITES`]) unless
+/// [`writes_set`], where it is [`writes`]. Refused at 0,
 /// below [`writes`] and past [`MAX_BACKFILL_WRITES`], naming where it came
 /// from and how to change it. The one judge `run`, `check`, `build` and
 /// [`Daemon::start`] share.
@@ -568,6 +577,7 @@ impl Daemon {
                 )
                 .with_options(parts.options)
                 .with_writes(writes(&config))
+                .with_writes_set(writes_set(&config))
                 .with_backfill_writes(backfill_writes)
                 .with_write_documents(batch_policy(&config).max_changes)
                 .with_merge_wait(batch_policy(&config).max_delay)

@@ -69,6 +69,8 @@ struct Probe {
     /// asked.
     suggests: Mutex<Option<usize>>,
     asked: AtomicUsize,
+    /// Never answer what is asked about backfill writes.
+    silent: AtomicBool,
     held: Mutex<HashSet<String>>,
     released: Notify,
     fail_once: Mutex<HashSet<String>>,
@@ -99,6 +101,7 @@ impl Probe {
             live_most: AtomicUsize::new(0),
             suggests: Mutex::default(),
             asked: AtomicUsize::new(0),
+            silent: AtomicBool::new(false),
             held: Mutex::default(),
             released: Notify::new(),
             fail_once: Mutex::default(),
@@ -338,6 +341,9 @@ impl Sink for Probe {
 
     async fn backfill_writes(&self) -> Option<std::num::NonZeroUsize> {
         self.asked.fetch_add(1, Ordering::SeqCst);
+        if self.silent.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         self.suggests
             .lock()
             .unwrap()
@@ -386,6 +392,8 @@ struct Shape {
     backfill: Option<usize>,
     /// Whether the sink is ever backfilled (`backfill = false` when not).
     takes_backfill: bool,
+    /// Whether `writes` was set for the deployment, not defaulted.
+    writes_set: bool,
 }
 
 impl Rig {
@@ -456,6 +464,7 @@ impl Rig {
                 apart: false,
                 backfill,
                 takes_backfill: true,
+                writes_set: false,
             },
         )
     }
@@ -496,6 +505,7 @@ impl Rig {
                 apart,
                 backfill: None,
                 takes_backfill: true,
+                writes_set: false,
             },
         )
     }
@@ -507,6 +517,7 @@ impl Rig {
             apart,
             backfill,
             takes_backfill,
+            writes_set,
         } = shape;
         let name = sink_name("primary");
         let indexes: Vec<IndexName> = if two {
@@ -545,6 +556,7 @@ impl Rig {
             Arc::clone(&progress),
         )
         .with_writes(writes)
+        .with_writes_set(writes_set)
         .with_backfill_writes(backfill)
         .with_options(sink::SinkOptions {
             backfill: takes_backfill,
@@ -884,6 +896,7 @@ async fn one_schedule(
                 apart,
                 backfill,
                 takes_backfill: true,
+                writes_set: false,
             },
         )
     } else if apart {
@@ -2191,6 +2204,7 @@ async fn a_sink_that_takes_no_backfill_and_a_staging_under_a_stop_ask_nothing() 
         apart: false,
         backfill: None,
         takes_backfill,
+        writes_set: false,
     };
     let live_only = Rig::assembled(
         Probe::new().suggesting(8),
@@ -2277,6 +2291,7 @@ async fn a_live_item_behind_which_a_backfill_page_waits_sits_out_no_merge_wait()
             apart: false,
             backfill: Some(4),
             takes_backfill: true,
+            writes_set: false,
         },
     )
     .warm_two()
@@ -2299,4 +2314,79 @@ async fn a_live_item_behind_which_a_backfill_page_waits_sits_out_no_merge_wait()
         rig.probe.release(id);
     }
     until("the lanes to drain", || rig.stream.is_idle()).await;
+}
+
+/// A deployment that set `writes` and no backfill number writes backfill
+/// `writes` at once, whatever its sink would suggest, and the sink is not
+/// asked. With both set, the backfill number is the one set.
+#[tokio::test(start_paused = true)]
+async fn set_writes_are_the_backfill_writes_and_the_sink_is_not_asked() {
+    use crate::BackfillWritesSource::{Set, WritesSet};
+    let shape = |backfill| Shape {
+        write_documents: 1,
+        two: false,
+        apart: false,
+        backfill,
+        takes_backfill: true,
+        writes_set: true,
+    };
+    let held = ["b0", "b1", "b2", "b3"];
+    let rig = Rig::assembled(
+        Probe::new().holding(&held).suggesting(16),
+        2,
+        FailurePolicies::default(),
+        shape(None),
+    );
+    rig.sink_engine
+        .stage(source::cdc::Continuity::Resumed)
+        .await
+        .unwrap();
+    assert_eq!(rig.probe.asked.load(Ordering::SeqCst), 0);
+    assert_eq!(rig.observer.backfill_writes(), [(2, WritesSet)]);
+    let mut rig = rig.warm().await;
+    for id in held {
+        rig.backfill(&[id]).await;
+    }
+    settle().await;
+    assert_eq!(
+        rig.probe.starts(),
+        ["b0", "b1"],
+        "`writes` at once, no more"
+    );
+    for id in held {
+        rig.probe.release(id);
+    }
+    until("the lane to drain", || rig.stream.is_idle()).await;
+    assert_eq!(rig.probe.most_at_once(), 2);
+
+    let both = Rig::assembled(
+        Probe::new().suggesting(16),
+        2,
+        FailurePolicies::default(),
+        shape(Some(5)),
+    );
+    both.sink_engine
+        .stage(source::cdc::Continuity::Resumed)
+        .await
+        .unwrap();
+    assert_eq!(both.probe.asked.load(Ordering::SeqCst), 0);
+    assert_eq!(both.observer.backfill_writes(), [(5, Set)]);
+}
+
+/// A stop requested while the sink is asked ends the wait: the staging goes
+/// on, taking no answer, and reports nothing.
+#[tokio::test(start_paused = true)]
+async fn a_stop_cuts_the_question_a_sink_has_not_answered() {
+    let rig = Rig::backfilling(Probe::new().suggesting(8), 2, None, false);
+    rig.probe.silent.store(true, Ordering::SeqCst);
+    let engine = Arc::clone(&rig.sink_engine);
+    let staging = tokio::spawn(async move { engine.stage(source::cdc::Continuity::Resumed).await });
+    settle().await;
+    assert_eq!(rig.probe.asked.load(Ordering::SeqCst), 1);
+    assert!(!staging.is_finished(), "the staging waits for the sink");
+    rig.stop.request();
+    settle().await;
+    assert!(staging.is_finished(), "the stop ended the wait");
+    staging.await.unwrap().unwrap();
+    assert_eq!(rig.observer.backfill_writes(), []);
 }
