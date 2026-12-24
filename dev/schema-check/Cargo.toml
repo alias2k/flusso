@@ -19,5 +19,5 @@ workspace = true
 [dependencies]
 # No default features: they add an HTTP client to fetch remote schemas, and both
 # editor schemas resolve every reference inside themselves.
-jsonschema = { version = "0.65", default-features = false }
+jsonschema = { version = "0.67", default-features = false }
 serde_json.workspace = true
