@@ -597,6 +597,10 @@ impl Project {
             config
                 .push_str("\n[[index]]\nname = \"u\"\nschema = \"u.schema.yml\"\nenabled = true\n");
         }
+        // The tests pace a rebuild's walk with a delay per page, sized for
+        // four pages at once; the cluster's own suggestion would end the walk
+        // before its first checkpoint.
+        config.push_str("\n[concurrency]\nbackfill_writes = 4\n");
         std::fs::write(self.dir.join("flusso.toml"), config).unwrap();
     }
 

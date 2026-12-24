@@ -1239,7 +1239,14 @@ fn unique() -> u128 {
 async fn a_killed_backfill_resumes_and_reads_fewer_rows_than_a_full_one() {
     const ROWS: i64 = 1_000_000;
     // Slow enough for several checkpoints, ten seconds apart.
-    const PACE: &[&str] = &["--writes", "1", "--batch-max-changes", "64"];
+    const PACE: &[&str] = &[
+        "--writes",
+        "1",
+        "--backfill-writes",
+        "1",
+        "--batch-max-changes",
+        "64",
+    ];
     let postgres = test_postgres::image()
         .with_cmd([
             "postgres",
