@@ -344,8 +344,22 @@ impl OpensearchSink {
         request: reqwest::RequestBuilder,
         context: &str,
     ) -> std::result::Result<String, Unanswered> {
-        let failed =
-            |error: reqwest::Error| Unanswered::Failed(request_error(context, error).to_string());
+        self.ask_with_status(request, context)
+            .await
+            .map_err(|(_, unanswered)| unanswered)
+    }
+
+    /// As [`ask`](Self::ask), an unanswered request with the status the
+    /// cluster gave, when it gave one.
+    pub(crate) async fn ask_with_status(
+        &self,
+        request: reqwest::RequestBuilder,
+        context: &str,
+    ) -> std::result::Result<String, (Option<reqwest::StatusCode>, Unanswered)> {
+        let failed = |error: reqwest::Error| {
+            let unanswered = Unanswered::Failed(request_error(context, error).to_string());
+            (None, unanswered)
+        };
         let response = self.maybe_auth(request).send().await.map_err(failed)?;
         let status = response.status();
         let text = response.text().await.map_err(failed)?;
@@ -358,9 +372,9 @@ impl OpensearchSink {
                 reqwest::StatusCode::REQUEST_TIMEOUT | reqwest::StatusCode::TOO_MANY_REQUESTS
             )
         {
-            Err(Unanswered::Refused(why()))
+            Err((Some(status), Unanswered::Refused(why())))
         } else {
-            Err(Unanswered::Failed(why()))
+            Err((Some(status), Unanswered::Failed(why())))
         }
     }
 

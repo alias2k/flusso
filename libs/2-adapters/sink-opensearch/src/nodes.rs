@@ -49,21 +49,41 @@ pub(crate) fn suggested(processors: NonZeroUsize) -> NonZeroUsize {
 /// waits for it, so it gets far less than a write's timeout.
 const NODES_WITHIN: Duration = Duration::from_secs(2);
 
+/// Why the nodes read gave no processors.
+enum Unread {
+    /// The role may not read the nodes (`401`, `403`).
+    Forbidden(String),
+    /// The cluster answers the request with another `4xx`, as a service
+    /// that doesn't expose its nodes does, and will again.
+    Unsupported(reqwest::StatusCode, String),
+    /// No answer in time, a `5xx`, an answer that can't be read: read again
+    /// at the next staging.
+    Failed(String),
+}
+
 impl OpensearchSink {
     /// The processors of the cluster's smallest data node; `None` when no
     /// data node names any. Bounded by [`NODES_WITHIN`], or by the client's
     /// own timeout when that is shorter.
-    async fn data_node_processors(&self) -> Result<Option<NonZeroUsize>, Unanswered> {
+    async fn data_node_processors(&self) -> Result<Option<NonZeroUsize>, Unread> {
         let url = format!("{}/{NODES}", self.base_url);
         let request = self
             .client
             .get(&url)
             .timeout(NODES_WITHIN.min(self.timeout));
         let text = self
-            .ask(request, "reading the cluster's nodes failed")
-            .await?;
+            .ask_with_status(request, "reading the cluster's nodes failed")
+            .await
+            .map_err(|(status, unanswered)| match (status, unanswered) {
+                (
+                    Some(reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN),
+                    Unanswered::Refused(why),
+                ) => Unread::Forbidden(why),
+                (Some(status), Unanswered::Refused(why)) => Unread::Unsupported(status, why),
+                (_, Unanswered::Refused(why) | Unanswered::Failed(why)) => Unread::Failed(why),
+            })?;
         let answer: Value = serde_json::from_str(&text).map_err(|error| {
-            Unanswered::Failed(format!(
+            Unread::Failed(format!(
                 "the cluster's nodes can't be read: {error}: {text}"
             ))
         })?;
@@ -71,39 +91,61 @@ impl OpensearchSink {
     }
 
     /// Twice the processors of the smallest data node, or `None` with the
-    /// reason logged: a refusal at `warn` once per process, naming the
-    /// permission, and at `debug` after it; a read that failed, timed out or
-    /// named no data node at `debug`, since the next staging reads again.
+    /// reason logged. A cluster that refuses the request is a `warn` once
+    /// per process and a `debug` after it: a `401` or `403` names the
+    /// permission, another `4xx` says the cluster doesn't answer the request.
+    /// A read that failed, timed out or named no data node is a `debug`,
+    /// since the next staging reads again.
     pub(crate) async fn suggested_backfill_writes(&self) -> Option<NonZeroUsize> {
-        match self.data_node_processors().await {
+        let refused = match self.data_node_processors().await {
             Ok(Some(processors)) => {
                 let writes = suggested(processors);
                 tracing::debug!(%processors, %writes, "the cluster's smallest data node suggests its backfill writes");
                 return Some(writes);
             }
-            Ok(None) => tracing::debug!(
-                "the cluster names no data node with its processors: no backfill writes are \
-                 suggested at this staging"
-            ),
-            Err(Unanswered::Failed(why)) => tracing::debug!(
-                "the cluster's processors could not be read, so no backfill writes are \
-                 suggested at this staging: {why}"
-            ),
-            Err(Unanswered::Refused(why)) => {
-                if self.nodes_refused.swap(true, Ordering::Relaxed) {
-                    tracing::debug!("the cluster refused the read of its processors again: {why}");
-                } else {
-                    tracing::warn!(
-                        "the cluster refused the read of its processors, so this sink suggests \
-                         no backfill writes for it: {why}. The read needs \
-                         cluster:monitor/nodes/info: grant it, or set [concurrency] \
-                         backfill_writes"
-                    );
-                }
+            Ok(None) => {
+                tracing::debug!(
+                    "the cluster names no data node with its processors: no backfill writes are \
+                     suggested at this staging"
+                );
+                return None;
             }
+            Err(Unread::Failed(why)) => {
+                tracing::debug!(
+                    "the cluster's processors could not be read, so no backfill writes are \
+                     suggested at this staging: {why}"
+                );
+                return None;
+            }
+            Err(Unread::Forbidden(why)) => forbidden_warning(&why),
+            Err(Unread::Unsupported(status, why)) => unsupported_warning(status, &why),
+        };
+        if self.nodes_refused.swap(true, Ordering::Relaxed) {
+            tracing::debug!("the cluster refused the read of its processors again");
+        } else {
+            tracing::warn!("{refused}");
         }
         None
     }
+}
+
+/// The one warning for a role that may not read the nodes.
+fn forbidden_warning(why: &str) -> String {
+    format!(
+        "the cluster refused the read of its processors, so this sink suggests no backfill \
+         writes for it: {why}. The read needs cluster:monitor/nodes/info: grant it, or set \
+         [concurrency] backfill_writes"
+    )
+}
+
+/// The one warning for a cluster that doesn't answer the nodes request.
+fn unsupported_warning(status: reqwest::StatusCode, why: &str) -> String {
+    format!(
+        "the cluster does not answer the nodes request (HTTP {}), so this sink suggests no \
+         backfill writes for it: {why}. To run more backfill writes than `writes`, set \
+         [concurrency] backfill_writes",
+        status.as_u16()
+    )
 }
 
 #[cfg(test)]
@@ -218,6 +260,34 @@ mod tests {
         status.store(403, Ordering::SeqCst);
         assert_eq!(sink.backfill_writes().await, None);
         assert!(warned(), "the refusal is the one warned about");
+    }
+
+    /// Only a `401` or `403` is told to grant the permission: a service that
+    /// doesn't expose its nodes (`404`, `400`, `405`) is told the cluster
+    /// doesn't answer the request, with the status.
+    #[test]
+    fn the_warning_names_the_permission_only_for_a_role_that_may_not() {
+        let forbidden = super::forbidden_warning("HTTP 403 Forbidden: no permissions");
+        assert!(forbidden.contains("cluster:monitor/nodes/info: grant it"));
+        for code in [400_u16, 404, 405] {
+            let status = reqwest::StatusCode::from_u16(code).unwrap();
+            let warning = super::unsupported_warning(status, "no handler found");
+            assert!(
+                warning.contains(&format!("does not answer the nodes request (HTTP {code})")),
+                "{warning}"
+            );
+            assert!(!warning.contains("grant"), "{warning}");
+            assert!(!warning.contains("cluster:monitor"), "{warning}");
+        }
+    }
+
+    /// Every refusal spends the one warning, whatever its status.
+    #[tokio::test]
+    async fn a_cluster_without_the_nodes_request_spends_the_one_warning_too() {
+        let stub = Stub::start(|_, _| (404, "no handler found".to_owned())).await;
+        let sink = stub.sink();
+        assert_eq!(sink.backfill_writes().await, None);
+        assert!(sink.nodes_refused.load(Ordering::SeqCst));
     }
 
     /// A cluster that accepts the request and never answers gives no
