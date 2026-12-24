@@ -1845,7 +1845,7 @@ async fn a_generation_loads_until_its_seed_restores_and_flushes_it() {
         let number = if generation == &gen1 { 1 } else { 2 };
         assert_eq!(
             baseline(&client, &base, &hash_alias).await,
-            serde_json::json!({ "generation": number, "primary_terms": [1], "lost": false })
+            serde_json::json!({ "generation": number, "primary_terms": [1], "lost": false, "left": false })
         );
 
         write(&run, &index, &[1, 2]).await;
@@ -2038,15 +2038,17 @@ async fn a_run_that_does_not_load_gives_no_loading_settings_and_takes_them_back(
         baseline(&client, &base, &hash_alias("created")).await,
         Value::Null
     );
-    // Reads see that generation (a live-only index): a later run that loads
-    // never gives it the loading settings.
+    // Reads see that generation, and it holds nothing yet (as a first
+    // generation whose creating staging failed before its baseline): a
+    // later run that loads still tunes it. One that holds documents, below,
+    // is what readers rely on and keeps its settings.
     assert!(!loading(&base).ensure_index(&created).await.unwrap().created);
     let settings = index_settings(&client, &base, &gen1).await;
-    assert_eq!(settings["translog"], Value::Null, "{settings}");
-    assert_eq!(settings["number_of_replicas"], "1");
+    assert_eq!(settings["translog"]["durability"], "async", "{settings}");
+    assert_eq!(settings["number_of_replicas"], "0");
     assert_eq!(
-        baseline(&client, &base, &hash_alias("created")).await,
-        Value::Null
+        baseline(&client, &base, &hash_alias("created")).await["generation"],
+        1
     );
 
     for (logical, later) in [("skipped", skipping()), ("off", sink(&base))] {
@@ -2070,7 +2072,7 @@ async fn a_run_that_does_not_load_gives_no_loading_settings_and_takes_them_back(
         let settings = index_settings(&client, &base, &generation).await;
         assert_eq!(
             settings["translog"]["durability"], "request",
-            "{logical}: reads see it, so it is not given the loading settings again"
+            "{logical}: reads see its documents, so it is not given the loading settings again"
         );
     }
 
@@ -2222,4 +2224,54 @@ async fn an_index_template_setting_async_durability_never_restarts_the_backfill(
             "{logical}: the template's value is left as it is"
         );
     }
+}
+
+/// A rebuild's seed that took the loading settings back and then could not
+/// finish (the old generation is blocked): the complete generation stays
+/// unseeded, and a later staging leaves it with its configured settings, so
+/// its replicas are not dropped and copied again each time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Docker (starts an OpenSearch container)"]
+async fn a_generation_whose_seed_could_not_finish_is_not_tuned_again() {
+    let (_container, base) = start_opensearch().await;
+    let client = reqwest::Client::new();
+    let mapping = mapping("users", 1);
+    let index = mapping.index.clone();
+    let hash_alias = format!("users_{}", mapping.hash);
+    let gen1 = format!("{hash_alias}_1");
+    let gen2 = format!("{hash_alias}_2");
+    let block = |blocked: Value| {
+        let request = client
+            .put(format!("{base}/{gen1}/_settings"))
+            .json(&serde_json::json!({ "index.blocks.read_only": blocked }));
+        async move {
+            let answer = request.send().await.unwrap();
+            assert!(answer.status().is_success(), "{answer:?}");
+        }
+    };
+
+    let run = loading(&base);
+    rebuilt(&loading(&base), &run, &mapping).await;
+    let settings = index_settings(&client, &base, &gen2).await;
+    assert_eq!(settings["translog"]["durability"], "async", "{settings}");
+
+    block(Value::Bool(true)).await;
+    let refused = run.mark_seeded(&index).await;
+    assert!(
+        matches!(refused, Err(sink::SinkError::RetireBlocked { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(marker(&client, &base, &hash_alias).await, (2, false));
+    assert_eq!(baseline(&client, &base, &hash_alias).await["left"], true);
+
+    let restarted = loading(&base);
+    assert!(!restarted.ensure_index(&mapping).await.unwrap().created);
+    let settings = index_settings(&client, &base, &gen2).await;
+    assert_eq!(settings["translog"]["durability"], "request", "{settings}");
+    assert_eq!(settings["number_of_replicas"], "1", "{settings}");
+
+    block(Value::Null).await;
+    restarted.mark_seeded(&index).await.unwrap();
+    assert_eq!(marker(&client, &base, &hash_alias).await, (2, true));
+    assert_serves_with_its_configured_settings(&client, &base, &hash_alias, &gen2).await;
 }

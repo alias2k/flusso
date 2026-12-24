@@ -44,11 +44,17 @@
 //! yet. Once a generation loads, a refused read or flush fails the staging or
 //! the seed, never skips the guard.
 //!
-//! **Never a generation reads see**, but the first one from its creation:
-//! an existing unseeded generation the hash alias serves (a live-only index
-//! later run with backfill on, one keeping a gap) keeps its settings. And a
+//! **Never a generation readers rely on.** The first generation loads from
+//! its creation, or at a later staging while it is still untouched (no
+//! checkpoint, no document: the staging that created it failed first). Any
+//! other unseeded generation the hash alias serves (a live-only index later
+//! run with backfill on, one keeping a gap) keeps its settings. And a
 //! generation the marker leaves while it loads gets its configured settings
 //! back first.
+//!
+//! **Once.** A seed that took the settings back says so in the marker
+//! (`left`), so a seed that then fails or waits never tunes the generation
+//! again: its replicas are copied once.
 //!
 //! ```
 //! use kernel::{AdapterConfig, Options};
@@ -168,6 +174,10 @@ pub(crate) enum Baseline {
     /// The generation may have lost writes, found by a run that could not
     /// replace it (one that backfills nothing).
     Lost,
+    /// The generation loaded and its seed took the settings back, flushed
+    /// and found no primary allocated again: it is never tuned again, so a
+    /// seed that then fails or waits costs its replicas no second copy.
+    Left,
 }
 
 impl Baseline {
@@ -180,6 +190,9 @@ impl Baseline {
         if loading.get("lost").and_then(Value::as_bool) == Some(true) {
             return Some(Self::Lost);
         }
+        if loading.get("left").and_then(Value::as_bool) == Some(true) {
+            return Some(Self::Left);
+        }
         let terms = loading.get("primary_terms")?.as_array()?;
         terms
             .iter()
@@ -191,12 +204,12 @@ impl Baseline {
     /// The `loading` field that reads back as this baseline of `generation`.
     /// Every key is written: the marker's partial update merges objects.
     fn to_value(&self, generation: u64) -> Value {
-        match self {
-            Self::Terms(terms) => {
-                json!({ "generation": generation, "primary_terms": terms, "lost": false })
-            }
-            Self::Lost => json!({ "generation": generation, "primary_terms": null, "lost": true }),
-        }
+        let (terms, lost, left) = match self {
+            Self::Terms(terms) => (json!(terms), false, false),
+            Self::Lost => (Value::Null, true, false),
+            Self::Left => (Value::Null, false, true),
+        };
+        json!({ "generation": generation, "primary_terms": terms, "lost": lost, "left": left })
     }
 }
 
@@ -547,6 +560,32 @@ impl OpensearchSink {
         Ok(false)
     }
 
+    /// Whether the generation reads see, `index`, may still get the loading
+    /// settings: only one provably untouched, with no backfill checkpoint
+    /// (`walked`) and no document, as a first generation is when the staging
+    /// that created it failed before its baseline was recorded. Anything
+    /// else there is what readers rely on (a live-only index, one keeping a
+    /// gap), and so is one whose count can't be read.
+    pub(crate) async fn untouched(&self, index: &str, walked: bool) -> bool {
+        if walked {
+            return false;
+        }
+        let url = format!("{}/{index}/_count", self.base_url);
+        let count = match self
+            .ask(self.client.get(&url), "document count failed")
+            .await
+        {
+            Ok(text) => serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|body| body.get("count").and_then(Value::as_u64)),
+            Err(none) => {
+                debug!(index, why = %none.why(), "could not count the generation's documents");
+                None
+            }
+        };
+        count == Some(0)
+    }
+
     /// Give `index` its configured settings, with no flush: for a generation
     /// the marker leaves, which reads may still see.
     pub(crate) async fn restore_settings(&self, index: &str, options: &IndexOptions) -> Result<()> {
@@ -591,7 +630,8 @@ impl OpensearchSink {
 
     /// The seed's half of the guard, for a generation loading from
     /// `baseline`. Lost writes are [`SinkError::TargetChanged`]; passed, the
-    /// baseline is cleared.
+    /// marker says the generation left loading ([`Baseline::Left`]) until
+    /// the seed's own marker write drops the field.
     pub(crate) async fn finish_loading(
         &self,
         index: &str,
@@ -606,7 +646,8 @@ impl OpensearchSink {
                  index.translog.durability = async ({why}); it is not seeded"
             )));
         }
-        self.update_loading(hash_alias, generation, None).await
+        self.update_loading(hash_alias, generation, Some(&Baseline::Left))
+            .await
     }
 
     /// Decide what staging does about the settings of `index`, an existing
@@ -635,7 +676,7 @@ impl OpensearchSink {
             Some(Baseline::Lost) if self.backfills => Ok(Judged::Replace(
                 "an earlier run found a primary allocated again".to_owned(),
             )),
-            Some(Baseline::Lost) => Ok(Judged::Live),
+            Some(Baseline::Lost | Baseline::Left) => Ok(Judged::Live),
             Some(Baseline::Terms(terms)) if self.loads() => {
                 let shards = self
                     .shards(index)
@@ -644,14 +685,29 @@ impl OpensearchSink {
                 if let Some(why) = shards.lost_since(&terms) {
                     return Ok(Judged::Replace(why));
                 }
-                // A seed cut short after its settings left the configured
-                // ones on: the loading ones go back.
                 let loaded = !configured_async(options)
                     && self.durability(index).await?.as_deref() == Some("async");
-                if !loaded
-                    && !self
-                        .put_loading(index, hash_alias, generation, options)
-                        .await?
+                if loaded {
+                    return Ok(Judged::Loading(terms));
+                }
+                // A seed or a take-back cut short after its settings left
+                // the configured ones on, perhaps before its flush. The
+                // loading ones go back, which the cluster may refuse, and a
+                // refusal drops the baseline: so what was written under
+                // `async` is flushed and compared first, as at a seed.
+                self.flush(index)
+                    .await
+                    .map_err(|none| SinkError::Write(none.why()))?;
+                let shards = self
+                    .shards(index)
+                    .await
+                    .map_err(|none| none.into_error(index))?;
+                if let Some(why) = shards.lost_since(&terms) {
+                    return Ok(Judged::Replace(why));
+                }
+                if !self
+                    .put_loading(index, hash_alias, generation, options)
+                    .await?
                 {
                     return Ok(Judged::Live);
                 }

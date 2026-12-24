@@ -615,8 +615,9 @@ impl OpensearchSink {
         // writes since: it is never filled further. The one reads see stays,
         // with its configured settings, until the seed of the generation
         // built in its place; any other is deleted and created again under
-        // its name. An existing generation reads see is never given the
-        // loading settings: only the first one, at its creation.
+        // its name. An existing generation reads see is given the loading
+        // settings only while it is untouched (decided below, once it is
+        // refreshed): a first generation whose creating staging failed.
         let options = self.index_options_for(&mapping.index);
         let mut loading = None;
         let mut enter = false;
@@ -630,9 +631,7 @@ impl OpensearchSink {
                 .await?
             {
                 Judged::Live => {}
-                Judged::Enter => {
-                    enter = !self.alias_holders(&hash_alias).await?.contains(&index);
-                }
+                Judged::Enter => enter = true,
                 Judged::Loading(terms) => loading = Some(terms),
                 Judged::Replace(why) => {
                     warn!(
@@ -689,6 +688,19 @@ impl OpensearchSink {
         // slice 3, C2).
         if exists && (seeded || held(&holders, &hash_alias).contains(&index)) {
             self.refresh_index_if_open(&index).await?;
+        }
+
+        if enter && held(&holders, &hash_alias).contains(&index) {
+            let walked = meta.as_ref().is_some_and(|meta| meta.walked.is_some());
+            enter = self.untouched(&index, walked).await;
+            if !enter {
+                info!(
+                    index,
+                    "reads see this unseeded generation and it is not empty; it is backfilled \
+                     with its configured settings (backfill_tuning tunes an index reads see only \
+                     while it holds nothing)"
+                );
+            }
         }
 
         if !exists {

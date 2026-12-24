@@ -305,7 +305,7 @@ async fn the_baseline_is_recorded_before_the_loading_settings_go_on() {
     assert_eq!(stub.lines(), [STATE, DURABILITY, FLUSH, MARKER, SETTINGS]);
     assert_eq!(
         stub.body(3),
-        json!({ "doc": { "loading": { "generation": 1, "primary_terms": [1, 1], "lost": false } } })
+        json!({ "doc": { "loading": { "generation": 1, "primary_terms": [1, 1], "lost": false, "left": false } } })
     );
     assert_eq!(stub.body(4), loading_settings(&plain()));
 }
@@ -378,9 +378,11 @@ async fn a_cluster_that_refuses_the_loading_settings_backfills_with_the_configur
     );
     assert_eq!(
         staged.lines(),
-        [STATE, DURABILITY, SETTINGS, DURABILITY, MARKER]
+        [
+            STATE, DURABILITY, FLUSH, STATE, SETTINGS, DURABILITY, MARKER
+        ]
     );
-    assert_eq!(staged.body(4), json!({ "doc": { "loading": null } }));
+    assert_eq!(staged.body(6), json!({ "doc": { "loading": null } }));
 
     let down = refusing(None, (200, state(&[1], "STARTED")), SETTINGS, 503).await;
     let failed = sink(&down, true, true)
@@ -476,7 +478,73 @@ async fn a_seed_restores_flushes_then_compares_and_clears_the_baseline() {
         .unwrap();
     assert_eq!(stub.lines(), [SETTINGS, FLUSH, STATE, MARKER]);
     assert_eq!(stub.body(0), live_settings(&options));
-    assert_eq!(stub.body(3), json!({ "doc": { "loading": null } }));
+    assert_eq!(
+        stub.body(3),
+        json!({ "doc": { "loading": {
+            "generation": 1, "primary_terms": null, "lost": false, "left": true,
+        } } })
+    );
+}
+
+/// A seed that took the settings back and then failed or waits (a blocked
+/// old generation) leaves a complete generation unseeded. It is never tuned
+/// again: its replicas would be dropped and copied at every staging.
+#[tokio::test]
+async fn a_generation_that_left_loading_is_never_tuned_again() {
+    let stub = cluster(None, (200, state(&[1], "STARTED"))).await;
+    for (tuning, backfills) in [(true, true), (false, true), (true, false)] {
+        assert_eq!(
+            judged(&stub, tuning, backfills, Some(Baseline::Left), &plain())
+                .await
+                .unwrap(),
+            Judged::Live,
+            "tuning {tuning}, backfills {backfills}"
+        );
+    }
+    assert_eq!(
+        stub.lines(),
+        Vec::<String>::new(),
+        "nothing is asked or set"
+    );
+    let marker = json!({ "loading": Baseline::Left.to_value(2) });
+    assert_eq!(Baseline::read(&marker, 2), Some(Baseline::Left));
+    assert_eq!(Baseline::read(&marker, 3), None, "another generation's");
+}
+
+/// The generation reads see gets the loading settings at a later staging
+/// only while it is untouched: no checkpoint and no document, as when the
+/// staging that created it failed before its baseline was recorded.
+#[tokio::test]
+async fn only_an_untouched_generation_reads_see_may_still_load() {
+    const COUNT: &str = "GET /users_00000001_1/_count";
+    async fn counting(status: u16, count: u64) -> Stub {
+        Stub::start(move |line, _| match line {
+            COUNT => (status, json!({ "count": count }).to_string()),
+            _ => (200, "{}".to_owned()),
+        })
+        .await
+    }
+    let empty = counting(200, 0).await;
+    assert!(sink(&empty, true, true).untouched(INDEX, false).await);
+    assert_eq!(empty.lines(), [COUNT]);
+    assert!(
+        !sink(&empty, true, true).untouched(INDEX, true).await,
+        "a backfill that recorded a checkpoint wrote to it"
+    );
+    assert_eq!(empty.lines(), [COUNT], "a checkpoint needs no count");
+
+    let live_only = counting(200, 3).await;
+    assert!(
+        !sink(&live_only, true, true).untouched(INDEX, false).await,
+        "a live-only index readers rely on"
+    );
+    for status in [403, 503] {
+        let unread = counting(status, 0).await;
+        assert!(
+            !sink(&unread, true, true).untouched(INDEX, false).await,
+            "{status}: a count that can't be read proves nothing"
+        );
+    }
 }
 
 #[tokio::test]
@@ -581,10 +649,44 @@ async fn staging_resumes_a_loading_generation_whose_terms_stand() {
     );
     assert_eq!(
         restored.lines(),
-        [STATE, DURABILITY, SETTINGS],
-        "a seed cut short after its settings: the loading settings go back on"
+        [STATE, DURABILITY, FLUSH, STATE, SETTINGS],
+        "a seed cut short after its settings: flushed and compared, then loading again"
     );
-    assert_eq!(restored.body(2), loading_settings(&plain()));
+    assert_eq!(restored.body(4), loading_settings(&plain()));
+}
+
+/// A seed or a take-back cut between its settings and its flush leaves the
+/// configured durability on and writes that may not be on disk. Putting the
+/// loading settings back can end with the baseline dropped (the cluster
+/// refuses them), so the flush and a comparison after it come first.
+#[tokio::test]
+async fn a_generation_resumed_after_a_cut_short_seed_is_flushed_and_compared_first() {
+    let baseline = Some(Baseline::Terms(vec![1]));
+    let refused = refusing(None, (200, state(&[1], "STARTED")), SETTINGS, 403).await;
+    assert_eq!(
+        judged(&refused, true, true, baseline.clone(), &plain())
+            .await
+            .unwrap(),
+        Judged::Live
+    );
+    assert_eq!(
+        refused.lines(),
+        [
+            STATE, DURABILITY, FLUSH, STATE, SETTINGS, DURABILITY, MARKER
+        ]
+    );
+
+    let moved = allocated_again_during_the_flush(None).await;
+    let judged_moved = judged(&moved, true, true, baseline, &plain()).await;
+    assert!(
+        matches!(judged_moved, Ok(Judged::Replace(_))),
+        "{judged_moved:?}"
+    );
+    assert_eq!(
+        moved.lines(),
+        [STATE, DURABILITY, FLUSH, STATE],
+        "the baseline stays and no setting is put"
+    );
 }
 
 #[tokio::test]
@@ -695,7 +797,7 @@ async fn a_run_that_does_not_load_compares_the_terms_only_after_its_flush() {
         assert_eq!(stub.lines(), [SETTINGS, FLUSH, STATE, MARKER], "{live:?}");
         assert_eq!(
             stub.body(3),
-            json!({ "doc": { "loading": { "generation": 1, "primary_terms": null, "lost": true } } }),
+            json!({ "doc": { "loading": { "generation": 1, "primary_terms": null, "lost": true, "left": false } } }),
             "{live:?}: marked, not cleared"
         );
     }
@@ -716,7 +818,7 @@ async fn a_run_that_backfills_nothing_marks_lost_writes_and_keeps_the_generation
     assert_eq!(stub.lines(), [SETTINGS, FLUSH, STATE, MARKER]);
     assert_eq!(
         stub.body(3),
-        json!({ "doc": { "loading": { "generation": 1, "primary_terms": null, "lost": true } } })
+        json!({ "doc": { "loading": { "generation": 1, "primary_terms": null, "lost": true, "left": false } } })
     );
 
     let later = cluster(None, (200, state(&[2], "STARTED"))).await;

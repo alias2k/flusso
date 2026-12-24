@@ -2080,21 +2080,28 @@ is the one concrete piece.
   index template or an operator restarts no backfill, and `enter_loading` leaves such an index
   untuned (unless `index_settings` names `async`). So every whole-marker write that puts the marker
   back on a generation keeps its `loading` (`plan.rs`'s `detaching_from`, `put_back`, `restored`;
-  `rewritten`, for a generation created anew, drops it). **Never an existing generation reads see**:
-  `ensure_generation` enters an existing unseeded generation only when the hash alias doesn't serve
-  it (a live-only index later run with backfill on, one keeping a gap); the first generation loads at
-  its creation and resumes through its baseline. **A generation the marker leaves gets its configured
+  `rewritten`, for a generation created anew, drops it). **Never a generation readers rely on**:
+  `ensure_generation` enters an existing unseeded generation the hash alias serves only while it is
+  untouched (`untouched`: no `walked` checkpoint and a `_count` of 0 after the staging's refresh, as
+  a first generation whose creating staging failed before its baseline; a count that can't be read
+  is not empty), else logs at `info` and leaves it (a live-only index later run with backfill on, one
+  keeping a gap); the first generation loads at its creation and resumes through its baseline. **A generation the marker leaves gets its configured
   settings back first** (`restore_settings`, no flush: a replaced first generation that keeps serving
   reads, `stage_reindex` over a marker with a baseline). **The seed** (`finish_loading`, only when
   the target loads, before the refresh and any alias move) and a run that does not load share one
   order (`leave_and_compare`): `PUT _settings` back to the configured values (the user's
   `index_settings`, else `request`, `null`, `number_of_replicas`), `POST _flush` that must fail on
-  no shard, the terms read **after** it, then the baseline cleared; a term that moved or a primary
+  no shard, the terms read **after** it; then the seed writes `Baseline::Left` (`left: true`:
+  `judge_loading` answers `Live` for it, so a seed that then fails or parks on `RetireBlocked` never
+  tunes the complete generation again and its replicas are copied once; the seed's whole marker
+  write drops the field) and a take-back clears the baseline; a term that moved or a primary
   not started is `SinkError::TargetChanged` at the seed (the #428 path: completion put back, lane
   staged again), an unreadable one `SinkError::Read` (a refused read names the permission and the
   option, a failed one says it is read again), never a seed. Replicas are not waited for.
   **Staging** (`judge_loading` → `Judged`): a loading generation whose terms hold keeps loading
-  (checkpoint kept; the loading settings put back after a seed cut short); one whose terms moved is
+  (checkpoint kept; where the durability is no longer `async`, a seed or take-back cut short after
+  its settings, it is flushed and its terms compared again before the loading settings go back,
+  since a refused `PUT` there drops the baseline); one whose terms moved is
   **replaced, never refilled** (a lost delete would leave its document): deleted and created again
   under its name, or, when the hash alias serves it, left serving while the marker moves to the next
   number; both answer `created`, which cuts the backfill and its checkpoint. A run that does not load
@@ -2106,13 +2113,17 @@ is the one concrete piece.
   while its first generation loads keeps the loading settings on it until its rebuild's seed (no
   threshold detaches yet). Guards: `loading::tests` (bodies, restore targets, order, each refusal,
   `an_async_durability_flusso_did_not_set_is_never_taken_for_loading`,
-  `a_run_that_does_not_load_compares_the_terms_only_after_its_flush`, over the detach stub),
+  `a_run_that_does_not_load_compares_the_terms_only_after_its_flush`,
+  `a_generation_resumed_after_a_cut_short_seed_is_flushed_and_compared_first`,
+  `a_generation_that_left_loading_is_never_tuned_again`,
+  `only_an_untouched_generation_reads_see_may_still_load`, over the detach stub),
   `plan::tests`' `a_marker_put_back_on_a_loading_generation_keeps_its_baseline`, `seeding`'s
   `a_generation_loads_until_its_seed_restores_and_flushes_it`, the loading variants of the two crash
   matrices, `a_generation_whose_primary_was_allocated_again_while_loading_is_never_seeded`,
   `a_restart_mid_backfill_replaces_a_generation_whose_primary_was_allocated_again`,
   `a_run_that_does_not_load_gives_no_loading_settings_and_takes_them_back` (also: a generation reads
-  see is never tuned), `a_first_generation_replaced_at_a_restart_serves_reads_with_its_configured_settings`,
+  see is tuned while empty, never once it holds documents),
+  `a_generation_whose_seed_could_not_finish_is_not_tuned_again`, `a_first_generation_replaced_at_a_restart_serves_reads_with_its_configured_settings`,
   `an_index_template_setting_async_durability_never_restarts_the_backfill`, and `lane_parking`'s
   `a_primary_allocated_again_during_a_backfill_builds_the_index_again` (both engines). Manual:
   `docs/src/reference/sink-opensearch.md` ("Backfill tuning").
