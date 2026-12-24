@@ -126,7 +126,7 @@ cargo +nightly fuzz run pgoutput_decode    # fuzz the WAL decoder (from libs/2-a
   docker set lists it; review-ab passes it in `BENCH_ONLY` only in a mode), so `cases.rs` must use nothing old
   bases lack (the setup client aside, which is laid over with it) and plain `review-ab` keeps building any base it built before (guard: `test_review_modes.py`'s
   `HarnessSplit`, a proxy that checks names, not a compile of `cases.rs` against an old base); what `review.rs` needs is one `// review-ab requires: <text>` line each, looked up with
-  `git grep` in the base's `source-postgres/src`, and a base without it is refused by name (from #357 on today).
+  `git grep` in the base's `source-postgres/src`, and a base without it is refused by name (from #675 on today, its `fn walk_window` line: `keys` takes a `KeyScope` and answers a `KeyPage`; an older base takes `--own-review`).
   A mode refuses `--bench`, `--rounds`, `--limit`, `--own-benches`; `--own-review` lays nothing over the base,
   each side running its own `review.rs` over its own `cases.rs` (for a change to what a form calls: the
   backfill form pages `keys` since #386 stage 3, which bases before it lack; refused without the base's harness). **`just review-digest`** (`--digest`): each side builds every
@@ -1775,8 +1775,8 @@ is the one concrete piece.
   resolves each to `DocumentId`s, dedups, then `build_many` assembles each touched document
   **once** for all sinks. A backfill (a *snapshot*) goes through the same build but is **never
   resolved** (issue #385): it walks each requested index's root keys in pages
-  (`DocumentBuilder::keys(index, after, through, limit)`, `engine::KEY_PAGE` = 1,024, the engine
-  holding the last key read; issue #386 stage 3) up to `through`, the index's greatest key read
+  (`DocumentBuilder::keys(index, after, through, limit, scope)`, `engine::KEY_PAGE` = 1,024, the engine
+  holding the page's `read_through`; issue #386 stage 3) up to `through`, the index's greatest key read
   once when its walk starts (`DocumentBuilder::last_key`): a row past it got its key after the slot
   existed, so the live stream delivers it, and writers inserting greater keys can't keep a walk going
   (guards: `tests::snapshot`'s `a_walk_ends_at_the_greatest_key_its_index_had_when_it_started`,
@@ -1793,6 +1793,57 @@ is the one concrete piece.
   each page, warned once per index (guards: `keyset`'s
   `a_key_whose_operators_are_off_the_search_path_is_paged_once` and
   `…_is_walked_through_its_index`, by `pg_stat_user_tables`).
+  `ORDER BY` names the key column through its relation (`query::walk_order_column`: a bare name is
+  an output column first, and the page selects `key`, `within`, `kept`; guard `keyset`'s
+  `a_key_column_named_as_a_page_names_its_output_is_walked_whole`).
+  **A walk leaves rows out only into a target created for it (issue #667).** `DocumentBuilder::keys`
+  takes a `source::document::KeyScope` and answers a `KeyPage { keys, read_through, ended }`.
+  `Documents` on an index with root filters or a `soft_delete` reads one more select-list column,
+  `kept`: the document query's own soft-delete predicate and root filters (the `Builder`'s, the
+  table aliased `root` as there), `IS TRUE`; its parameters come first, then the cursor
+  and the bound. A key not kept is dropped by the source, so nothing is built and no delete written
+  for it. `Every`, and an index with neither, read the unfiltered statement, and so does an index
+  whose root filters or soft-delete `when` hold a raw fragment (`query::leaves_out_by_raw_sql`): raw
+  SQL can change its answer with no change the index resolves (`root.expires_at > now()`), so a live
+  upsert written before the walk reaches its row is corrected only by the walk building the row
+  (guard `query::tests`' `a_key_page_of_an_index_filtered_by_raw_sql_reports_no_row_as_left_out`). **Never in the
+  `WHERE`**: Postgres plans a filter it thinks selective as a scan of the whole table and a sort, per
+  page (seen on 16). **Who may ask for `Documents`**: a delete for a row that is no document is what
+  corrects a target that already holds documents, so the sink engine sets
+  `Request::Backfill.from_empty` only when the staging that asks created the target
+  (`Ensured.created`, `Staged::Unseeded.created`) and the walk starts at its first key
+  (`SinkEngine::request_backfill`), and the walk reads `Documents` for an index only when every lane
+  asking says so (`Walk::reading_every_key_of`). So a walk resumed after a process restart, a
+  `backfill = false` sink turned on, an index enabled again, a start after `--skip-backfill`, a
+  restored generation, a walk begun by an older binary, a rebuild's attach and a sink that never
+  says `created` (stdout) all read every key, as `main`. `from_empty` is the sink engine's own word
+  about its target, valid for an in-process stream only. **A page is bounded work** (`keys.rs`'s
+  `key_page`): windows (one statement each) until it has `limit` kept keys, the walk ends or
+  `limit × WIDEST_WINDOW` (64) rows were read, then it answers with what it has, even nothing;
+  `window_for` sizes each window from the rows seen (doubling while nothing was kept, else what the
+  rate says the missing keys take; power-of-two pages, seven statement texts), and the next page
+  starts at the window the last one would have needed (`walk_windows`, per index). Kept keys past
+  `limit` are read again by the next page. The engine's walk follows `read_through`, ends on
+  `ended` (never on a short page), gives the key-read permit back between pages, and **moves the
+  walk mark over a stretch that kept nothing**: `Snapshot.read` holds an index's read position while
+  it has no key buffered, `walk_marks` prefers it, an empty page counts `1/EMPTY_PAGES_A_BATCH` (16)
+  of a batch, and `publish_backfill` publishes an item with no envelope carrying the mark, which the
+  sink engine lands and records like any other. Live changes still write a delete per change to a row
+  an index leaves out (`resolve_change` names every index rooted at the table; `wal`'s
+  `a_change_to_a_row_a_root_filter_leaves_out_is_a_delete_in_that_index`). Guards: `keyset`'s
+  `a_walk_reads_only_the_keys_whose_rows_are_documents` (ten filter shapes, the raw ones read whole, plain and partitioned,
+  pages of 1 to 1,024, against a `build` of every row, and every key under `Every`),
+  `a_page_of_a_sparse_walk_answers_after_a_bounded_read` (`pg_stat_statements`), `keys::tests`'
+  `a_window_follows_the_rate_of_rows_kept`, `query::tests`'
+  `a_key_page_reports_the_rows_the_document_query_keeps` and
+  `a_key_page_of_every_key_reports_no_row_as_left_out`, `tests::snapshot`'s
+  `a_walk_reads_on_past_pages_that_bring_few_keys_or_none`,
+  `a_stretch_that_keeps_no_row_still_moves_the_walk_mark`,
+  `a_walk_reads_every_key_unless_every_lane_started_from_an_empty_target`, `tests::resume`'s
+  `a_batch_with_no_document_still_moves_the_record`, `tests::staging`'s
+  `only_a_target_the_asking_staging_created_is_asked_as_empty` and
+  `a_backfill_in_place_after_a_start_that_asked_none_is_not_asked_as_empty`, `wal`'s
+  `a_backfill_into_a_target_that_may_hold_documents_deletes_what_its_filter_leaves_out`.
   **An interrupted backfill resumes (ADR 0012 stage 8b, `docs/adr/0012-stage-notes/stage-8b-resume.md`).**
   Each snapshot item carries `Batch.walked` (a `stream::WalkMark`, the source's opaque text of the
   batch's greatest key of that index: `DocumentBuilder::walk_mark`, set in `commit.rs`'s
@@ -2061,8 +2112,22 @@ is the one concrete piece.
   rebuilds are staged *before* `prepare` creates the slot (a crash in between comes back `Fresh`
   and re-stages) and `prepare` runs *before* any snapshot (a write no key page sees is in the
   stream). The daemon enforces it by finishing every sink's first `stage` before
-  spawning the ingest engine. Only *seeded* indexes are staged (#121). Under `--skip-backfill`
-  staging warns only. Both trait methods are required. The sink-side half: the OpenSearch
+  spawning the ingest engine. Only *seeded* indexes are rebuilt (#121). **An unseeded
+  index starts empty under `Fresh` (issue #667):** before the rebuilds, `empty_unseeded` runs
+  `Step::Empty` (`Sink::start_empty`, `Records::start_empty_as` stamped, no default on `Records`; `Sink::start_empty`'s default: nothing to do) for
+  each unseeded index whose target this staging didn't create (`Staged::Unseeded.created`), then
+  ensures it again; a backfill builds only rows that exist, so a document the target kept of a row
+  deleted while the slot was gone would stay (as on `main`), and the target created here is what
+  lets the walk leave rows out (`from_empty`, above). OpenSearch (`stage_empty`): an unseeded marker whose generation may hold a
+  document (refresh, `_count`; missing: no; uncountable: yes) is rewritten to the next generation
+  (`rewrite_marker`, gaps kept), reads stay where they were, the seed sweeps the old one; the lane
+  is announced rebuilding and marked as writing unseen. Not on a `backfill = false` sink, and not
+  under `--skip-backfill`, where staging warns only: the next start, `Resumed`, backfills the
+  unseeded generation in place and reads every key, so only documents of rows hard-deleted during the
+  lost stretch stay until a reindex, as on `main` (the manual's dropped-slot page says so). Guards: `tests::staging`'s `a_fresh_source_starts_an_unseeded_index_from_an_empty_target`,
+  the sink's `reindex` e2e `an_unseeded_generation_holding_documents_is_left_for_an_empty_one`,
+  `pipeline`'s `restart_backfills_an_unseeded_index_from_empty_when_the_slot_was_dropped` (fails with
+  `empty_unseeded` off). Both trait methods are required. The sink-side half: the OpenSearch
   `ensure_index` retracts a seeded marker whose generation index is missing; while running,
   seeded writes go through the hash alias with `require_alias`, so a deleted generation is a
   write-wide `Err` and the restart re-stages it (#123). Its `reindex` no-ops while unseeded and
@@ -2112,7 +2177,10 @@ is the one concrete piece.
   keeping a gap, each only once it holds documents: an empty one keeping a gap is tuned until the
   reindex of its rebuild restores its settings); the first generation loads at its creation and resumes through its baseline. **A generation the marker leaves gets its configured
   settings back first** (`restore_settings`, no flush: a replaced first generation that keeps serving
-  reads, `stage_reindex` over a marker with a baseline). **The seed** (`finish_loading`, only when
+  reads, `stage_reindex` over a marker with a baseline, and `stage_empty` leaving an unseeded
+  generation that holds documents under a fresh slot, #667, whose rewritten marker drops the
+  baseline and whose new generation loads as a created one; guard `seeding`'s
+  `a_loading_generation_left_for_an_empty_one_gets_its_settings_back`). **The seed** (`finish_loading`, only when
   the target loads, before the refresh and any alias move) and a run that does not load share one
   order (`leave_and_compare`): `PUT _settings` back to the configured values (the user's
   `index_settings`, else `request`, `null`, `number_of_replicas`), `POST _flush` that must fail on

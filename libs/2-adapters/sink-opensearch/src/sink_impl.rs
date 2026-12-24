@@ -318,6 +318,10 @@ impl Sink for OpensearchSink {
         self.stage_reindex(mapping, None).await
     }
 
+    async fn start_empty(&self, mapping: &IndexMapping) -> Result<bool> {
+        self.stage_empty(mapping, None).await
+    }
+
     fn records(&self) -> Option<&dyn Records> {
         Some(self)
     }
@@ -381,6 +385,10 @@ impl Records for OpensearchSink {
 
     async fn reindex_as(&self, mapping: &IndexMapping, stamp: &Stamp) -> Result<()> {
         self.stage_reindex(mapping, Some(stamp)).await
+    }
+
+    async fn start_empty_as(&self, mapping: &IndexMapping, stamp: &Stamp) -> Result<bool> {
+        self.stage_empty(mapping, Some(stamp)).await
     }
 }
 
@@ -1093,14 +1101,9 @@ impl OpensearchSink {
             );
             return Ok(());
         }
-        // The marker leaves a generation that loads, which reads may see
-        // until the next seed: it serves them with its configured settings.
         if let Some(meta) = meta.filter(|meta| meta.loading.is_some()) {
-            let leaving = generation_name(&hash_alias, meta.generation);
-            if self.index_uuid(&leaving).await?.is_some() {
-                let options = self.index_options_for(&mapping.index);
-                self.restore_settings(&leaving, &options).await?;
-            }
+            self.restore_left(mapping, &hash_alias, meta.generation)
+                .await?;
         }
         // Past everything that currently exists, so a crashed earlier reindex
         // can't make us reuse a live generation's name.
@@ -1111,6 +1114,67 @@ impl OpensearchSink {
             hash_alias, next, "staged reindex into a new generation"
         );
         Ok(())
+    }
+
+    /// Give a loading generation the marker is about to leave its configured
+    /// settings back: reads may see it until the next seed.
+    async fn restore_left(
+        &self,
+        mapping: &IndexMapping,
+        hash_alias: &str,
+        generation: u64,
+    ) -> Result<()> {
+        let leaving = generation_name(hash_alias, generation);
+        if self.index_uuid(&leaving).await?.is_some() {
+            let options = self.index_options_for(&mapping.index);
+            self.restore_settings(&leaving, &options).await?;
+        }
+        Ok(())
+    }
+
+    /// Move an unseeded marker whose generation holds documents to a new
+    /// generation, as a reindex moves a seeded one: the backfill that follows
+    /// then writes into an empty index, and the seed drops the old one. The
+    /// old generation keeps its documents until then, so reads see what they
+    /// saw; one that was loading gets its configured settings back first, as
+    /// a reindex gives them, and the marker it leaves drops the baseline.
+    ///
+    /// Nothing moves for a seeded index (a reindex's to stage), one with no
+    /// marker or no generation (`ensure_index` creates it empty), or a
+    /// generation holding no document: a start that stops before its seed
+    /// leaves no generation behind per attempt.
+    pub(crate) async fn stage_empty(
+        &self,
+        mapping: &IndexMapping,
+        stamp: Option<&Stamp>,
+    ) -> Result<bool> {
+        let logical = mapping.index.as_ref();
+        let hash_alias = self.hash_alias(logical, &mapping.hash.to_string());
+        let Some(meta) = self
+            .read_meta(&hash_alias)
+            .await?
+            .filter(|meta| !meta.seeded)
+        else {
+            return Ok(false);
+        };
+        let index = generation_name(&hash_alias, meta.generation);
+        if !self.may_hold_documents(&index).await? {
+            return Ok(false);
+        }
+        if meta.loading.is_some() {
+            self.restore_left(mapping, &hash_alias, meta.generation)
+                .await?;
+        }
+        let next = next_generation(&self.list_generations(&hash_alias).await?, &hash_alias);
+        self.rewrite_marker(&hash_alias, next, None, stamp).await?;
+        info!(
+            logical,
+            hash_alias,
+            next,
+            "the unseeded generation holds documents written before the source lost its resume \
+             point; backfilling into a new generation"
+        );
+        Ok(true)
     }
 }
 

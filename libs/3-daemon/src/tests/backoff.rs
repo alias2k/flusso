@@ -413,18 +413,23 @@ impl DocumentBuilder for BackfillFailingAtOnePage {
         after: Option<&RowKey>,
         _through: &RowKey,
         limit: usize,
-    ) -> source::Result<Vec<RowKey>> {
-        if after.is_some() {
-            self.times.failed.lock().unwrap().push(Instant::now());
-            return Err(source::SourceError::Connection(
-                "simulated failure at the second page".to_owned(),
-            ));
+        _scope: source::document::KeyScope,
+    ) -> source::Result<source::document::KeyPage> {
+        let keys: source::Result<Vec<RowKey>> = async {
+            if after.is_some() {
+                self.times.failed.lock().unwrap().push(Instant::now());
+                return Err(source::SourceError::Connection(
+                    "simulated failure at the second page".to_owned(),
+                ));
+            }
+            self.times.opened.lock().unwrap().push(Instant::now());
+            let first = i64::try_from(limit).unwrap();
+            Ok((1..=first)
+                .map(|id| row_event(false, id).key().clone())
+                .collect())
         }
-        self.times.opened.lock().unwrap().push(Instant::now());
-        let first = i64::try_from(limit).unwrap();
-        Ok((1..=first)
-            .map(|id| row_event(false, id).key().clone())
-            .collect())
+        .await;
+        Ok(source::document::KeyPage::of(keys?, limit))
     }
 }
 

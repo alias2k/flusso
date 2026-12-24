@@ -394,8 +394,9 @@ impl IngestEngine {
         );
         snapshot.batch.clear();
         let marking = std::time::Instant::now();
+        let read = std::mem::take(&mut snapshot.read);
         let marks = {
-            let marks = self.walk_marks(&ids);
+            let marks = self.walk_marks(&ids, &read);
             tokio::pin!(marks);
             match futures::poll!(marks.as_mut()) {
                 Poll::Ready(marks) => marks,
@@ -422,18 +423,22 @@ impl IngestEngine {
             .await;
     }
 
-    /// Each index's mark for this batch: its greatest key, the last of the
-    /// index's ids (a walk buffers them in key order), as the source writes
-    /// it. An index the source can't mark gets none, and its lanes record
-    /// nothing for this batch.
+    /// Each index's mark for this batch, as the source writes it: where its
+    /// walk had read to with every key buffered (`read`), which may be past
+    /// the batch's keys, or for none of the index's; else its greatest key,
+    /// the last of the index's ids (a walk buffers them in key order). An
+    /// index the source can't mark gets none, and its lanes record nothing
+    /// for this batch.
     async fn walk_marks(
         &self,
         ids: &[source::document::DocumentId],
+        read: &BTreeMap<IndexName, source::RowKey>,
     ) -> BTreeMap<IndexName, stream::WalkMark> {
         let mut last: BTreeMap<&IndexName, &source::RowKey> = BTreeMap::new();
         for id in ids {
             last.insert(&id.index, &id.key);
         }
+        last.extend(read);
         let mut marks = BTreeMap::new();
         for (index, key) in last {
             match self.documents.walk_mark(index, key).await {
@@ -774,10 +779,16 @@ impl IngestEngine {
         let documents: usize = groups.values().map(|group| group.len()).sum();
         let mut publishes = Vec::new();
         let detached = self.progress.any_detached();
+        // A batch that built nothing of an index still carries its mark:
+        // the walk read a stretch of rows that are no document, and a lane
+        // that records the mark resumes past it.
+        let nothing: Arc<[kernel::Envelope]> = Arc::from(Vec::new());
         for (sink, indexes) in requested {
             for (index, ticket) in indexes {
-                let Some(group) = groups.get(index) else {
-                    continue;
+                let group = match groups.get(index) {
+                    Some(group) => group,
+                    None if marks.contains_key(index) => &nothing,
+                    None => continue,
                 };
                 let key = LaneKey::new(index.clone(), sink.clone());
                 // R7: nothing of a walk reaches a detached lane.

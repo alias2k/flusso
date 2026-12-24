@@ -135,8 +135,9 @@ impl DocumentBuilder for ScriptedBuilder {
         after: Option<&RowKey>,
         through: &RowKey,
         limit: usize,
-    ) -> Result<Vec<RowKey>> {
-        self.inner.keys(index, after, through, limit).await
+        scope: source::document::KeyScope,
+    ) -> Result<source::document::KeyPage> {
+        self.inner.keys(index, after, through, limit, scope).await
     }
 
     async fn walk_mark(&self, index: &IndexName, key: &RowKey) -> Result<Option<String>> {

@@ -46,16 +46,21 @@ impl DocumentBuilder for Fixed {
         after: Option<&RowKey>,
         through: &RowKey,
         limit: usize,
-    ) -> Result<Vec<RowKey>> {
-        let number = |key: &RowKey| match key.0.first() {
-            Some((_, GenericValue::BigInt(n))) => *n,
-            _ => 4,
-        };
-        let start = after.map_or(1, |after| number(after) + 1);
-        Ok((start..=number(through))
-            .take(limit)
-            .map(|n| id(n).key)
-            .collect())
+        _scope: source::document::KeyScope,
+    ) -> Result<source::document::KeyPage> {
+        let keys: Result<Vec<RowKey>> = async {
+            let number = |key: &RowKey| match key.0.first() {
+                Some((_, GenericValue::BigInt(n))) => *n,
+                _ => 4,
+            };
+            let start = after.map_or(1, |after| number(after) + 1);
+            Ok((start..=number(through))
+                .take(limit)
+                .map(|n| id(n).key)
+                .collect())
+        }
+        .await;
+        Ok(source::document::KeyPage::of(keys?, limit))
     }
 }
 
@@ -114,11 +119,17 @@ async fn a_backfill_walks_the_inner_builders_keys() {
     assert_eq!(builder.backfill_indexes(), [index.clone()]);
     let through = builder.last_key(&index).await.unwrap().unwrap();
     assert_eq!(through, id(3).key);
-    let first = builder.keys(&index, None, &through, 2).await.unwrap();
-    assert_eq!(first, [id(1).key, id(2).key]);
-    let rest = builder
-        .keys(&index, first.last(), &through, 2)
+    let scope = source::document::KeyScope::Documents;
+    let first = builder
+        .keys(&index, None, &through, 2, scope)
         .await
         .unwrap();
-    assert_eq!(rest, [id(3).key]);
+    assert_eq!(first.keys, [id(1).key, id(2).key]);
+    assert!(!first.ended);
+    let rest = builder
+        .keys(&index, first.read_through.as_ref(), &through, 2, scope)
+        .await
+        .unwrap();
+    assert_eq!(rest.keys, [id(3).key]);
+    assert!(rest.ended);
 }

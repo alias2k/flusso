@@ -244,6 +244,23 @@ impl Rig {
             .unwrap();
     }
 
+    /// A backfill item of a stretch that kept no row: no document, and the
+    /// walk's mark where it read to.
+    async fn read_past(&self, key: &str) {
+        self.lane
+            .publish(LaneItem::Batch(Batch {
+                key: None,
+                position: None,
+                envelopes: Vec::new().into(),
+                hold: Default::default(),
+                walked: Some(WalkMark::new(key)),
+                ticket: None,
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+    }
+
     async fn complete(&self) {
         self.lane
             .publish(LaneItem::SnapshotComplete {
@@ -316,6 +333,26 @@ async fn a_record_is_the_landed_prefix_never_past_an_item_still_out() {
     rig.page("k06").await;
     until("a second record", || rig.store.records().len() == 2).await;
     assert_eq!(rig.store.records(), ["k01", "k06"]);
+    assert!(rig.store.ahead.lock().unwrap().is_empty());
+}
+
+/// A walk reads a long stretch of rows that are no document: its batches
+/// hold nothing but the mark of where it read to. Each lands as any other
+/// item and moves the record, so a restart resumes past the stretch.
+#[tokio::test(start_paused = true)]
+async fn a_batch_with_no_document_still_moves_the_record() {
+    let mut rig = Rig::new(Store::default(), 4);
+    rig.start();
+    rig.page("k01").await;
+    until("k01", || rig.store.written.lock().unwrap().contains("k01")).await;
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    rig.read_past("k40").await;
+    until("a record", || !rig.store.records().is_empty()).await;
+    assert_eq!(rig.store.records(), ["k40"]);
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    rig.read_past("k80").await;
+    until("a second record", || rig.store.records().len() == 2).await;
+    assert_eq!(rig.store.records(), ["k40", "k80"]);
     assert!(rig.store.ahead.lock().unwrap().is_empty());
 }
 

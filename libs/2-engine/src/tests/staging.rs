@@ -55,6 +55,10 @@ struct SlowSink {
     failing: BTreeSet<String>,
     healed: AtomicBool,
     rebuilding: BTreeSet<String>,
+    /// The unseeded indexes whose target holds documents.
+    holding: Mutex<BTreeSet<String>>,
+    /// The indexes whose next `ensure_index` creates their target.
+    to_create: Mutex<BTreeSet<String>>,
     calls: Mutex<Vec<String>>,
     in_flight: AtomicUsize,
     peak: AtomicUsize,
@@ -72,6 +76,16 @@ impl SlowSink {
 
     fn failing(mut self, indexes: impl IntoIterator<Item = String>) -> Self {
         self.failing = indexes.into_iter().collect();
+        self
+    }
+
+    fn holding(self, indexes: impl IntoIterator<Item = String>) -> Self {
+        *self.holding.lock().unwrap() = indexes.into_iter().collect();
+        self
+    }
+
+    fn creating(self, indexes: impl IntoIterator<Item = String>) -> Self {
+        *self.to_create.lock().unwrap() = indexes.into_iter().collect();
         self
     }
 
@@ -118,7 +132,21 @@ impl Sink for SlowSink {
                 "{index} refused (attempt {attempt})"
             )));
         }
-        Ok(sink::Ensured::default())
+        Ok(if self.to_create.lock().unwrap().remove(index) {
+            sink::Ensured::created(None)
+        } else {
+            sink::Ensured::default()
+        })
+    }
+
+    async fn start_empty(&self, mapping: &IndexMapping) -> sink::Result<bool> {
+        let index = mapping.index.as_ref();
+        self.call("empty?", index).await;
+        let moved = self.holding.lock().unwrap().remove(index);
+        if moved {
+            self.to_create.lock().unwrap().insert(index.to_owned());
+        }
+        Ok(moved)
     }
 
     async fn write(&self, _: &[Envelope], _: bool) -> sink::Result<WriteReport> {
@@ -149,7 +177,11 @@ struct Staged {
 }
 
 fn staged(sink: SlowSink, indexes: usize) -> Staged {
-    let sink = Arc::new(sink);
+    staged_over(Arc::new(sink), indexes)
+}
+
+/// A new process's engine over a sink an earlier one staged.
+fn staged_over(sink: Arc<SlowSink>, indexes: usize) -> Staged {
     let mappings = mappings(indexes);
     let names: Vec<IndexName> = mappings.iter().map(|m| m.index.clone()).collect();
     let stream = Arc::new(ChannelStream::over(
@@ -174,6 +206,28 @@ fn staged(sink: SlowSink, indexes: usize) -> Staged {
 impl Staged {
     async fn requests(&self) -> Vec<Vec<String>> {
         requests(&self.stream).await
+    }
+
+    /// Every backfill request published so far, by index, with whether it
+    /// says its target started empty.
+    async fn from_empty(&self) -> Vec<(String, bool)> {
+        let mut consumer = self.stream.requests().unwrap().consumer;
+        let mut requests = Vec::new();
+        while let Ok(Ok(Some(delivery))) =
+            tokio::time::timeout(Duration::from_millis(1), consumer.recv()).await
+        {
+            let (request, handle) = delivery.into_parts();
+            handle.ack().await.unwrap();
+            let Request::Backfill {
+                index, from_empty, ..
+            } = request
+            else {
+                panic!("a backfill request")
+            };
+            requests.push((index.as_ref().to_owned(), from_empty));
+        }
+        requests.sort();
+        requests
     }
 }
 
@@ -233,7 +287,7 @@ async fn one_indexs_steps_never_overlap_and_keep_their_order() {
         let expected: &[&str] = if stale.contains(&name(i)) {
             &["ensure", "seeded?", "reindex", "ensure", "seeded?"]
         } else {
-            &["ensure", "seeded?"]
+            &["ensure", "seeded?", "empty?", "ensure", "seeded?"]
         };
         assert_eq!(staged.sink.calls_for(&name(i)), expected, "{}", name(i));
     }
@@ -241,6 +295,112 @@ async fn one_indexs_steps_never_overlap_and_keep_their_order() {
         staged.sink.peak.load(Ordering::SeqCst) > 1,
         "the rebuilds overlap too"
     );
+}
+
+/// A source with no resume point lost the changes since an unseeded target
+/// was last written, and a backfill writes only rows that exist: a target
+/// that may hold documents is asked to start empty before its backfill, then
+/// ensured again. Not a target
+/// this staging created, not a seeded index (rebuilt as before), not with a
+/// resume point, not when no backfill is asked.
+#[tokio::test(start_paused = true)]
+async fn a_fresh_source_starts_an_unseeded_index_from_an_empty_target() {
+    let sink = || {
+        SlowSink::seeded([name(0)])
+            .holding([name(1)])
+            .creating([name(3)])
+    };
+
+    let (fresh, stagings) = observed(staged(sink(), 4));
+    fresh.engine.stage(Continuity::Fresh).await.unwrap();
+    let asked = |i: usize| fresh.sink.calls_for(&name(i));
+    assert_eq!(
+        asked(0),
+        ["ensure", "seeded?", "reindex", "ensure", "seeded?"]
+    );
+    assert_eq!(
+        asked(1),
+        ["ensure", "seeded?", "empty?", "ensure", "seeded?"]
+    );
+    assert_eq!(
+        asked(2),
+        ["ensure", "seeded?", "empty?", "ensure", "seeded?"]
+    );
+    assert_eq!(asked(3), ["ensure", "seeded?"]);
+    assert_eq!(
+        stagings.last(),
+        (0..4)
+            .map(|i| (name(i), IndexStaging::Backfilling))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        fresh.requests().await,
+        vec![(0..4).map(name).collect::<Vec<_>>()]
+    );
+
+    let resumed = staged(sink(), 4);
+    resumed.engine.stage(Continuity::Resumed).await.unwrap();
+    let skipping = staged(sink(), 4);
+    let engine = skipping.engine.skip_backfill(true);
+    engine.stage(Continuity::Fresh).await.unwrap();
+    for sink in [&resumed.sink, &skipping.sink] {
+        assert!(
+            !sink.calls().iter().any(|call| call.starts_with("empty?")),
+            "{:?}",
+            sink.calls()
+        );
+    }
+}
+
+/// Issue #667: a walk may leave out the rows that are no document only
+/// into a target that holds nothing but what this process's lane writes:
+/// one the staging that asks created. Any other unseeded target may hold
+/// the document of a row that stopped being one while no change of it
+/// reached the lane, which only the walk's delete removes, so its request
+/// doesn't say it started empty and its walk builds every key.
+#[tokio::test(start_paused = true)]
+async fn only_a_target_the_asking_staging_created_is_asked_as_empty() {
+    // An index found unseeded as it is, and one created now.
+    let resumed = staged(SlowSink::default().creating([name(1)]), 2);
+    resumed.engine.stage(Continuity::Resumed).await.unwrap();
+    assert_eq!(
+        resumed.from_empty().await,
+        [(name(0), false), (name(1), true)]
+    );
+
+    // With the slot lost: the index holding documents is moved to a new
+    // target, created; one holding none stays, and is not known empty.
+    let fresh = staged(SlowSink::default().holding([name(1)]), 2);
+    fresh.engine.stage(Continuity::Fresh).await.unwrap();
+    assert_eq!(
+        fresh.from_empty().await,
+        [(name(0), false), (name(1), true)]
+    );
+}
+
+/// The review of #675, (a): the slot is lost while a sink takes no
+/// backfill, so nothing empties or rebuilds its unseeded index; a later
+/// start with the backfill on finds the slot, and backfills in place. That
+/// walk builds every key: the index may hold documents of rows soft-deleted
+/// or filtered out while the slot was gone. The same for a start under
+/// `skip_backfill` followed by one without.
+#[tokio::test(start_paused = true)]
+async fn a_backfill_in_place_after_a_start_that_asked_none_is_not_asked_as_empty() {
+    for skipping in [false, true] {
+        let sink = Arc::new(SlowSink::default().holding([name(0)]));
+        let first = staged_over(Arc::clone(&sink), 1);
+        let engine = if skipping {
+            first.engine.skip_backfill(true)
+        } else {
+            first.engine.with_options(SinkOptions { backfill: false })
+        };
+        engine.stage(Continuity::Fresh).await.unwrap();
+        assert!(requests(&first.stream).await.is_empty());
+
+        let second = staged_over(sink, 1);
+        second.engine.stage(Continuity::Resumed).await.unwrap();
+        assert_eq!(second.from_empty().await, [(name(0), false)]);
+    }
 }
 
 #[tokio::test(start_paused = true)]

@@ -30,6 +30,7 @@
 
 // review-ab requires: fn connect_with_max_connections
 // review-ab requires: fn backfill_indexes
+// review-ab requires: fn walk_window
 
 #![allow(
     clippy::unwrap_used,
@@ -58,7 +59,7 @@ use std::sync::Arc;
 use kernel::GenericValue;
 use regex::Regex;
 use source::RowKey;
-use source::document::{Document, DocumentBuilder, DocumentId};
+use source::document::{Document, DocumentBuilder, DocumentId, KeyScope};
 use source_postgres::PgDocumentBuilder;
 use test_postgres::sql::tokio_postgres::Client;
 use test_postgres::sql::tokio_postgres::types::Type;
@@ -210,14 +211,16 @@ async fn backfill(builder: &PgDocumentBuilder, root: &Root) -> Vec<Document> {
     let index = kernel::IndexName::try_new(root.table).unwrap();
     let mut keys: Vec<RowKey> = Vec::new();
     if let Some(through) = builder.last_key(&index).await.unwrap() {
+        let mut after: Option<RowKey> = None;
         loop {
+            // Every key, so a base that pages every key is compared alike.
             let page = builder
-                .keys(&index, keys.last(), &through, KEY_PAGE)
+                .keys(&index, after.as_ref(), &through, KEY_PAGE, KeyScope::Every)
                 .await
                 .unwrap();
-            let last = page.len() < KEY_PAGE;
-            keys.extend(page);
-            if last {
+            keys.extend(page.keys);
+            after = page.read_through.or(after);
+            if page.ended {
                 break;
             }
         }

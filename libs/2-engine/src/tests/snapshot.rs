@@ -15,9 +15,9 @@ use kernel::{
 };
 use sink::{Sink, WriteReport};
 use source::cdc::{ChangeCapture, ChangeEvent, Continuity, LiveChange};
-use source::document::{Document, DocumentBuilder, DocumentId};
+use source::document::{Document, DocumentBuilder, DocumentId, KeyPage, KeyScope};
 use source::{RowImage, RowKey};
-use stream::Stream;
+use stream::{LaneItem, LaneKey, Request, Stream, Ticket};
 use stream_channel::ChannelStream;
 
 use super::sink_name;
@@ -115,6 +115,10 @@ struct RelatedDocuments {
     refuses: Mutex<BTreeSet<String>>,
     /// Whether this source can't tell how two keys compare.
     unordered: bool,
+    /// Only every n-th row is a document, the others left out of the pages.
+    keep_every: Option<i64>,
+    /// The scope each page was asked with.
+    scopes: Mutex<Vec<KeyScope>>,
 }
 
 impl RelatedDocuments {
@@ -208,14 +212,16 @@ impl DocumentBuilder for RelatedDocuments {
         after: Option<&RowKey>,
         through: &RowKey,
         limit: usize,
-    ) -> source::Result<Vec<RowKey>> {
+        scope: KeyScope,
+    ) -> source::Result<KeyPage> {
         self.pages
             .lock()
             .unwrap()
             .push((index_name.to_string(), after.map(id_of)));
+        self.scopes.lock().unwrap().push(scope);
         // By value, as a source pages: a key that is gone still bounds.
         let (after, through) = (after.map(id_of), id_of(through));
-        let page: Vec<RowKey> = self
+        let read: Vec<RowKey> = self
             .root_keys(index_name)
             .into_iter()
             .filter(|key| after.is_none_or(|after| id_of(key) > after) && id_of(key) <= through)
@@ -230,6 +236,12 @@ impl DocumentBuilder for RelatedDocuments {
             .unwrap_or(0);
         for user in 1..=i64::try_from(self.grow).unwrap() {
             rows.push(row("users", next + user));
+        }
+        // A page reads `limit` rows and hands over the ones that are
+        // documents: fewer than `limit`, even none, with more to read.
+        let mut page = KeyPage::of(read, limit);
+        if let Some(every) = self.keep_every {
+            page.keys.retain(|key| id_of(key) % every == 0);
         }
         Ok(page)
     }
@@ -263,6 +275,10 @@ struct IndexSink {
     seeded: Mutex<BTreeSet<String>>,
     /// Where each index's last backfill durably got, by index.
     walked: Mutex<BTreeMap<String, String>>,
+    /// Whether each index's target is created, empty, the first time it is
+    /// ensured; else the sink never says what its targets hold.
+    creates: bool,
+    created: Mutex<BTreeSet<String>>,
 }
 
 impl IndexSink {
@@ -296,6 +312,19 @@ impl IndexSink {
 
 #[async_trait]
 impl Sink for IndexSink {
+    async fn ensure_index(&self, mapping: &IndexMapping) -> sink::Result<sink::Ensured> {
+        let first = self
+            .created
+            .lock()
+            .unwrap()
+            .insert(mapping.index.to_string());
+        Ok(if self.creates && first {
+            sink::Ensured::created(None)
+        } else {
+            sink::Ensured::existing(None)
+        })
+    }
+
     async fn write(&self, envelopes: &[Envelope], _caught_up: bool) -> sink::Result<WriteReport> {
         for envelope in envelopes {
             self.applied.lock().unwrap().push(format!(
@@ -703,5 +732,144 @@ async fn a_point_the_source_cannot_place_starts_from_the_first_key() {
             let after: Vec<i64> = got.into_iter().filter(|user| user > point).collect();
             assert_eq!(after, span(point + 1, 500), "{points:?}");
         }
+    }
+}
+
+/// A page that brings fewer keys than asked, or none, is not the walk's end
+/// (issue #667: a source leaves out the rows that are no document and
+/// answers after a bounded read). The walk reads on from where the page
+/// read to, until a page says it ended.
+#[tokio::test]
+async fn a_walk_reads_on_past_pages_that_bring_few_keys_or_none() {
+    let page = i64::try_from(KEY_PAGE).unwrap();
+    let documents = Arc::new(RelatedDocuments {
+        keep_every: Some(2 * page),
+        ..RelatedDocuments::new(users(5 * page))
+    });
+    let sinks = [(
+        sink_name("a"),
+        Arc::new(IndexSink::seeded(&["accounts", "orders"])),
+    )];
+    backfill(&documents, &sinks, 256).await;
+
+    assert_eq!(sinks[0].1.users(), [2 * page, 4 * page]);
+    let read: Vec<Option<i64>> = documents
+        .pages
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, after)| *after)
+        .collect();
+    assert_eq!(
+        read,
+        [
+            None,
+            Some(page),
+            Some(2 * page),
+            Some(3 * page),
+            Some(4 * page),
+            Some(5 * page)
+        ],
+        "each page follows where the one before read to"
+    );
+}
+
+/// Forty pages of rows of which only the last is a document. The walk has
+/// nothing to build for thirty-nine of them, and still tells its lane how
+/// far it read: a batch with no document carries the mark on, so a walk
+/// that resumes doesn't read the stretch again.
+#[tokio::test]
+async fn a_stretch_that_keeps_no_row_still_moves_the_walk_mark() {
+    let page = i64::try_from(KEY_PAGE).unwrap();
+    let documents = Arc::new(RelatedDocuments {
+        keep_every: Some(40 * page),
+        ..RelatedDocuments::new(users(40 * page))
+    });
+    let name = sink_name("a");
+    let indexes: Vec<IndexName> = mappings().into_iter().map(|m| m.index).collect();
+    let stream = Arc::new(ChannelStream::over(64, indexes.clone(), [name.clone()]));
+    let progress = Arc::new(crate::Progress::of(indexes, [name.clone()]));
+    stream
+        .requests()
+        .unwrap()
+        .producer
+        .publish(Request::Backfill {
+            index: index("users"),
+            sink: name.clone(),
+            after: None,
+            ticket: Ticket::new(1),
+            from_empty: true,
+        })
+        .await
+        .unwrap();
+    let ingest = IngestEngine::new(
+        Arc::new(QuietSource) as Arc<dyn ChangeCapture>,
+        Arc::clone(&documents) as Arc<dyn DocumentBuilder>,
+        Arc::clone(&stream) as Arc<dyn Stream>,
+        vec![name.clone()],
+        progress,
+    )
+    .with_batch(BatchPolicy {
+        max_changes: 256,
+        max_delay: Duration::from_millis(10),
+    });
+    let running = tokio::spawn(async move { ingest.run().await });
+
+    let mut lane = stream
+        .lane(&LaneKey::new(index("users"), name))
+        .unwrap()
+        .consumer;
+    let mut batches = Vec::new();
+    loop {
+        let (item, handle) = lane.recv().await.unwrap().unwrap().into_parts();
+        handle.ack().await.unwrap();
+        match item {
+            LaneItem::Batch(batch) => batches.push((
+                batch.envelopes.len(),
+                batch.walked.map(|mark| mark.as_str().to_owned()),
+            )),
+            LaneItem::SnapshotComplete { .. } => break,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    running.abort();
+    assert_eq!(
+        batches,
+        [
+            (0, Some((16 * page).to_string())),
+            (0, Some((32 * page).to_string())),
+            (1, Some((40 * page).to_string())),
+        ]
+    );
+}
+
+/// A walk leaves out the rows that are no document only when every lane it
+/// serves asked from a target created empty for it. One lane whose target
+/// may hold documents needs every key, for the deletes.
+#[tokio::test]
+async fn a_walk_reads_every_key_unless_every_lane_started_from_an_empty_target() {
+    for (creates, scope) in [
+        ([true, true], KeyScope::Documents),
+        ([true, false], KeyScope::Every),
+        ([false, false], KeyScope::Every),
+    ] {
+        let documents = Arc::new(RelatedDocuments::new(rows()));
+        let sink = |creates| {
+            Arc::new(IndexSink {
+                creates,
+                ..IndexSink::default()
+            })
+        };
+        let sinks = [
+            (sink_name("a"), sink(creates[0])),
+            (sink_name("b"), sink(creates[1])),
+        ];
+        backfill(&documents, &sinks, 256).await;
+        let scopes = documents.scopes.lock().unwrap().clone();
+        assert!(!scopes.is_empty());
+        assert!(
+            scopes.iter().all(|asked| *asked == scope),
+            "{creates:?}: {scopes:?}"
+        );
     }
 }

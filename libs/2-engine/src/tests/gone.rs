@@ -127,8 +127,11 @@ impl DocumentBuilder for Table {
         after: Option<&RowKey>,
         through: &RowKey,
         limit: usize,
-    ) -> source::Result<Vec<RowKey>> {
-        Ok(page_of(&self.rows, after, through, limit))
+        _scope: source::document::KeyScope,
+    ) -> source::Result<source::document::KeyPage> {
+        let keys: source::Result<Vec<RowKey>> =
+            async { Ok(page_of(&self.rows, after, through, limit)) }.await;
+        Ok(source::document::KeyPage::of(keys?, limit))
     }
 
     async fn walk_mark(&self, _: &IndexName, key: &RowKey) -> source::Result<Option<String>> {
@@ -895,6 +898,7 @@ async fn one_walk_answers_a_lanes_two_requests_under_the_later_ticket() {
                 sink,
                 after: None,
                 ticket: Ticket::new(ticket),
+                from_empty: false,
             })
             .await
             .unwrap();
@@ -1013,6 +1017,15 @@ impl Targets {
         self.live.lock().unwrap().remove(index);
     }
 
+    /// Puts another target in the index's place without the sink saying it
+    /// created one: a target made outside the engine, which may hold
+    /// documents.
+    fn replace(&self, index: &IndexName) {
+        let mut made = self.made.lock().unwrap();
+        *made += 1;
+        self.live.lock().unwrap().insert(index.clone(), *made);
+    }
+
     fn fail_ensure(&self, index: &IndexName, times: usize) {
         self.ensure_failures
             .lock()
@@ -1091,6 +1104,7 @@ struct Asked {
     index: IndexName,
     ticket: Ticket,
     after: Option<String>,
+    from_empty: bool,
 }
 
 impl Pair {
@@ -1123,6 +1137,7 @@ impl Pair {
                 index,
                 after,
                 ticket,
+                from_empty,
                 ..
             } = request
             else {
@@ -1132,6 +1147,7 @@ impl Pair {
                 index,
                 ticket,
                 after: after.map(|mark| mark.as_str().to_owned()),
+                from_empty,
             });
         }
         seen
@@ -1178,6 +1194,34 @@ fn ticket_of(requests: &[Asked], index: &IndexName) -> Ticket {
         .find(|asked| &asked.index == index)
         .map(|asked| asked.ticket)
         .unwrap()
+}
+
+/// A backfill asked again after a cut says its target is empty only when the
+/// staging that asks created it (issue #667): a target put in the index's
+/// place from outside may hold documents, so its walk must read every key.
+#[tokio::test(start_paused = true)]
+async fn a_backfill_asked_again_is_asked_as_empty_only_onto_a_target_its_staging_created() {
+    let mut pair = Pair::new(Targets::default());
+    pair.engine.stage(Continuity::Resumed).await.unwrap();
+    let first = pair.requests().await;
+    assert_eq!(first.len(), 2, "{first:?}");
+    assert!(first.iter().all(|asked| asked.from_empty), "{first:?}");
+
+    pair.sink.replace(&users());
+    pair.engine.stage(Continuity::Resumed).await.unwrap();
+    let replaced = pair.requests().await;
+    assert_eq!(replaced.len(), 1, "{replaced:?}");
+    assert_eq!(replaced[0].index, users());
+    assert_eq!(replaced[0].after, None);
+    assert!(!replaced[0].from_empty, "{replaced:?}");
+
+    pair.sink.delete(&users());
+    pair.engine.stage(Continuity::Resumed).await.unwrap();
+    let created = pair.requests().await;
+    assert_eq!(created.len(), 1, "{created:?}");
+    assert_eq!(created[0].index, users());
+    assert_eq!(created[0].after, None);
+    assert!(created[0].from_empty, "{created:?}");
 }
 
 /// (c) Staging finds the `users` target new while `orders` fails to stage,
@@ -1356,6 +1400,7 @@ async fn a_resumed_request_and_a_fresh_one_of_a_lane_are_walked_once_from_the_fi
                 sink: primary(),
                 after: after.map(stream::WalkMark::new),
                 ticket: Ticket::new(ticket),
+                from_empty: false,
             })
             .await
             .unwrap();

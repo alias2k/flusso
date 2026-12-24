@@ -430,6 +430,7 @@ mod tests {
             sink: SinkName::try_new("primary").unwrap(),
             after: None,
             ticket: stream::Ticket::default(),
+            from_empty: false,
         }
     }
 
