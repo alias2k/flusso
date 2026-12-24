@@ -20,6 +20,7 @@
 - **sqlx's log lines are gone**, notices have a new target, and the driver stays at `info`: [Log lines](#log-lines).
 - **Postgres sees other statement names and a few statements per new connection**: [What Postgres sees](#what-postgres-sees).
 - **A backfill into a new index writes no delete for a row its filters leave out**, and an unseeded index starts from an empty copy after a lost slot: [Backfills skip rows that are no documents](#backfills-skip-rows-that-are-no-documents).
+- **Of several indexes backfilling, the smallest are built and seeded first**: [Small indexes are seeded first](#small-indexes-are-seeded-first).
 - **Every bulk request asks OpenSearch for errors only**, and a delete of a missing document is no longer a rejection: [Bulk answers are read by position](#bulk-answers-are-read-by-position).
 
 **Code that embeds the crates**
@@ -241,10 +242,19 @@ Server notices log under `source_postgres::NOTICE_TARGET`.
 
 **What to do.** Nothing.
 
+## Small indexes are seeded first
+
+**What changed.** When several indexes backfill at once, a free build slot goes to the index with the fewest documents left, and each sink writes an index whose last backfill batch is delivered before the others'. Before, the indexes took turns batch by batch, so a small index waited a round of every other index for each of its batches. Every fourth such slot still goes to the backfill that waited longest, so a large index keeps moving. The rule and its limits: [`[concurrency]`](../reference/config-toml.md#concurrency).
+
+**Who is affected.** A deployment that backfills or reindexes several indexes of different sizes together. One index, and live indexing, are unchanged.
+
+**What to do.** Nothing. The whole backfill takes as long as before; the small indexes are searchable earlier in it. On Postgres the order uses each table's row count from the planner's statistics: one more catalog read per index at the start of its backfill, and `ANALYZE` after a bulk load makes the order exact from the first batch.
+
 ## Key pages and backfill requests
 
 **What changed.**
 
+- **`DocumentBuilder::estimated_keys` is new**, with a default that answers `None`: about how many keys a walk of an index reads. A builder that knows cheaply may answer; a decorator forwards it.
 - **`DocumentBuilder::keys` takes a `KeyScope` and answers a `KeyPage { keys, read_through, ended }`.** `KeyScope::Documents` may leave out keys whose rows are no documents; `KeyScope::Every` must return every key. A page may hold fewer than `limit` keys, even none, without the walk being over.
 - **`Request::Backfill` has `from_empty`.** A sink engine sets it when the staging that asks created the target and the walk starts at its first key.
 - **`Sink::start_empty` is new**, with a default that does nothing, and **`Records::start_empty_as` is required**.
