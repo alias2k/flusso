@@ -1827,6 +1827,100 @@ async fn restart_rebuilds_when_the_replication_slot_was_dropped() {
     second.shutdown();
 }
 
+/// A backfill that stopped before its seed left an unseeded generation
+/// holding documents; then the slot is lost and rows are deleted, and one
+/// leaves the root filter. The next backfill pages only the rows that are
+/// documents and writes only rows that exist, so into the same generation it
+/// would leave both documents for good: the start moves the index to an
+/// empty generation first (`Sink::start_empty`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires docker"]
+async fn restart_backfills_an_unseeded_index_from_empty_when_the_slot_was_dropped() {
+    let pg = start_postgres().await;
+    let os = start_opensearch().await;
+    create_table(
+        &pg.pool,
+        "CREATE TABLE things (id int PRIMARY KEY, name text)",
+    )
+    .await;
+    exec(
+        &pg.pool,
+        "INSERT INTO things (id, name) VALUES (1, 'one'), (3, 'three'), (5, 'five')",
+    )
+    .await;
+    exec(&pg.pool, "CREATE PUBLICATION flusso FOR TABLE things").await;
+    let mut schema = simple_schema("things", None);
+    schema.filters = Some(vec![Filter::NullCheck(NullCheckFilter {
+        column: column("name"),
+        op: NullOp::IsNotNull,
+    })]);
+    let spec = SourceSpec::new(BTreeMap::from([(index_name("things"), schema)]));
+
+    // ── What an interrupted backfill leaves: documents, no seed ──────────────
+    let documents = PgDocumentBuilder::connect(&pg.url, Arc::new(spec.clone()))
+        .await
+        .unwrap();
+    let sink = opensearch_sink(&os.url);
+    for mapping in documents.index_mappings().await.unwrap() {
+        sink.ensure_index(&mapping).await.unwrap();
+    }
+    let mut envelopes = Vec::new();
+    for id in [1, 3, 5] {
+        let id = source::document::DocumentId {
+            index: index_name("things"),
+            key: source::RowKey(vec![(column("id"), GenericValue::Int(id))]),
+        };
+        let source::document::Document::Upsert { body, .. } = documents.build(&id).await.unwrap()
+        else {
+            panic!("row {id:?} is a document")
+        };
+        let key = match &id.key.0[..] {
+            [(_, GenericValue::Int(key))] => key.to_string(),
+            other => panic!("an int key, not {other:?}"),
+        };
+        envelopes.push(kernel::Envelope::upsert(
+            index_name("things"),
+            key,
+            body,
+            None,
+            chrono::Utc::now(),
+        ));
+    }
+    sink.write(&envelopes, true).await.unwrap();
+    drop((sink, documents));
+    let http = reqwest::Client::new();
+    let held = http
+        .get(format!("{}/things/_count", os.url))
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert_eq!(held["count"], 3, "the unseeded generation holds the rows");
+
+    // ── No slot, and the data moves on ───────────────────────────────────────
+    exec(&pg.pool, "DELETE FROM things WHERE id = 3").await;
+    exec(&pg.pool, "UPDATE things SET name = NULL WHERE id = 5").await;
+    exec(&pg.pool, "INSERT INTO things (id, name) VALUES (4, 'four')").await;
+
+    // ── Start: no slot → what the generation holds can't be trusted ──────────
+    let run = spawn_pipeline(&pg, &os, spec).await;
+    run.await_seeded(1).await;
+    for (id, name) in [("1", Some("one")), ("4", Some("four"))] {
+        run.assert_eventually("things", id, name)
+            .await
+            .unwrap_or_else(|got| panic!("[things] row {id} is indexed, saw {got}"));
+    }
+    run.assert_eventually("things", "3", None)
+        .await
+        .unwrap_or_else(|got| panic!("[things] row 3 was deleted with no slot, saw {got}"));
+    run.assert_eventually("things", "5", None)
+        .await
+        .unwrap_or_else(|got| panic!("[things] row 5 left the filter with no slot, saw {got}"));
+    run.shutdown();
+}
+
 // ───────────────────── an id OpenSearch refuses (issue #301) ─────────────────────
 
 /// The slot's `confirmed_flush_lsn` has reached `lsn`.

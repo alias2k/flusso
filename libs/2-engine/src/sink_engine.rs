@@ -304,6 +304,9 @@ enum Step {
     /// `reindex` and `ensure_index`, then `is_seeded` when asked. `fresh`: a
     /// `Fresh` source's staging, before any slot exists (#120).
     Rebuild { ask_seeded: bool, fresh: bool },
+    /// `start_empty` and `ensure_index`, then `is_seeded`: an unseeded index
+    /// at a `Fresh` source's staging, before its backfill is asked.
+    Empty,
     /// `ensure_index` after a write found the target missing, then
     /// `is_seeded` when the sink is backfilled.
     Restage,
@@ -1381,7 +1384,12 @@ impl SinkEngine {
             Staged::Unheld { .. } => return Ok(Restaged::WaitsForSlot),
             _ => {}
         }
-        let Staged::Unseeded { walked, target } = staged else {
+        let Staged::Unseeded {
+            walked,
+            target,
+            created,
+        } = staged
+        else {
             return Ok(Restaged::Staged { seeded: true });
         };
         let unseeded = Restaged::Staged { seeded: false };
@@ -1396,11 +1404,11 @@ impl SinkEngine {
         }
         if self.outstanding().contains(index) {
             return self
-                .ask_again(vec![(index.clone(), target)])
+                .ask_again(vec![(index.clone(), target, created)])
                 .await
                 .map(|()| unseeded);
         }
-        self.request_backfill(vec![(index.clone(), walked, target)])
+        self.request_backfill(vec![(index.clone(), walked, target, created)])
             .await
             .map(|()| unseeded)
     }
@@ -1529,7 +1537,12 @@ impl SinkEngine {
             Staged::Unheld { .. } => return Ok(Restaged::WaitsForSlot),
             _ => {}
         }
-        let Staged::Unseeded { walked, target } = staged else {
+        let Staged::Unseeded {
+            walked,
+            target,
+            created,
+        } = staged
+        else {
             return Ok(Restaged::Staged { seeded: true });
         };
         let unseeded = Restaged::Staged { seeded: false };
@@ -1540,14 +1553,14 @@ impl SinkEngine {
         if self.outstanding().contains(index) {
             if self.is_cut(index) {
                 return self
-                    .ask_again(vec![(index.clone(), target)])
+                    .ask_again(vec![(index.clone(), target, created)])
                     .await
                     .map(|()| unseeded);
             }
             return Ok(unseeded);
         }
         self.announce_rebuilds(std::slice::from_ref(index)).await?;
-        self.request_backfill(vec![(index.clone(), walked, target)])
+        self.request_backfill(vec![(index.clone(), walked, target, created)])
             .await
             .map(|()| unseeded)
     }
@@ -1654,8 +1667,8 @@ impl SinkEngine {
     /// a restart never resumes the old walk, and ask for each again from the
     /// first key, for `target`; the new ticket is the one their seed now
     /// waits for. A failure leaves them cut, for the next staging.
-    async fn ask_again(&self, indexes: Vec<(IndexName, Option<TargetId>)>) -> Result<()> {
-        for (index, _) in &indexes {
+    async fn ask_again(&self, indexes: Vec<(IndexName, Option<TargetId>, bool)>) -> Result<()> {
+        for (index, _, _) in &indexes {
             self.sink
                 .forget_walked(index)
                 .await
@@ -1664,7 +1677,7 @@ impl SinkEngine {
         self.request_backfill(
             indexes
                 .into_iter()
-                .map(|(index, target)| (index, None, target))
+                .map(|(index, target, created)| (index, None, target, created))
                 .collect(),
         )
         .await
@@ -2059,6 +2072,9 @@ impl SinkEngine {
         }
 
         if continuity == Continuity::Fresh {
+            // Before the stale seeds are rebuilt: what a rebuild stages is
+            // empty already.
+            self.empty_unseeded(&mut seeded).await?;
             self.rebuild_stale_seeds(&mut seeded).await?;
             self.forget_walks(&mut seeded).await?;
         }
@@ -2066,19 +2082,25 @@ impl SinkEngine {
         // An index already asked for is not asked again (a restart of this
         // engine), unless its backfill was cut: then what it wrote is gone.
         let already_requested = self.outstanding();
-        let mut unseeded: Vec<(IndexName, Option<WalkMark>, Option<TargetId>)> = Vec::new();
-        let mut cut: Vec<(IndexName, Option<TargetId>)> = Vec::new();
+        let mut unseeded: Vec<Unseeded> = Vec::new();
+        let mut cut: Vec<(IndexName, Option<TargetId>, bool)> = Vec::new();
         for (mapping, staged) in &seeded {
             let index = mapping.index.clone();
             match staged {
                 Staged::Seeded | Staged::Detached | Staged::Unheld { .. } => {}
-                Staged::Unseeded { target, .. } if already_requested.contains(&index) => {
+                Staged::Unseeded {
+                    target, created, ..
+                } if already_requested.contains(&index) => {
                     if self.is_cut(&index) {
-                        cut.push((index, target.clone()));
+                        cut.push((index, target.clone(), *created));
                     }
                 }
-                Staged::Unseeded { walked, target } => {
-                    unseeded.push((index, walked.clone(), target.clone()));
+                Staged::Unseeded {
+                    walked,
+                    target,
+                    created,
+                } => {
+                    unseeded.push((index, walked.clone(), target.clone(), *created));
                 }
             }
         }
@@ -2088,7 +2110,10 @@ impl SinkEngine {
         // A start in the middle of a rebuild: reads still see the old copy,
         // so a fence must vouch for nothing of it (#379), backfilled or not
         // (#493).
-        let indexes: Vec<IndexName> = unseeded.iter().map(|(index, _, _)| index.clone()).collect();
+        let indexes: Vec<IndexName> = unseeded
+            .iter()
+            .map(|(index, _, _, _)| index.clone())
+            .collect();
         let rebuilding = self.announce_rebuilds(&indexes).await?;
         if self.skip_backfill {
             let stay: Vec<&str> = indexes
@@ -2318,6 +2343,37 @@ impl SinkEngine {
         Ok(())
     }
 
+    /// The source has no resume point, so what an unseeded index's target
+    /// already holds was written before changes were lost: a backfill, which
+    /// writes only rows that exist, would leave the documents of rows deleted
+    /// meanwhile. Each such index starts from an empty target
+    /// ([`Sink::start_empty`]) before its backfill is asked. A backfill may
+    /// rely on it: a key page leaves out the rows that are no document, and
+    /// nothing deletes what the target held of them.
+    ///
+    /// Not a target this staging created, which holds nothing. Not under
+    /// `skip_backfill`: no backfill is asked, and the index goes on being
+    /// served as it is.
+    async fn empty_unseeded(&self, staged: &mut [(&IndexMapping, Staged)]) -> Result<()> {
+        if self.skip_backfill {
+            return Ok(());
+        }
+        let unseeded: Vec<&IndexMapping> = staged
+            .iter()
+            .filter(|(_, staged)| matches!(staged, Staged::Unseeded { created: false, .. }))
+            .map(|(mapping, _)| *mapping)
+            .collect();
+        if unseeded.is_empty() {
+            return Ok(());
+        }
+        for (mapping, now) in self.each_index(unseeded, Step::Empty).await? {
+            if let Some((_, staged)) = staged.iter_mut().find(|(m, _)| m.index == mapping.index) {
+                *staged = now;
+            }
+        }
+        Ok(())
+    }
+
     /// Run `step` for each of `mappings`, at most [`STAGE_CONCURRENCY`] at
     /// once, and return each mapping staged with what staging learned of it
     /// (unseeded with no checkpoint when not asked), in the order given. Every
@@ -2490,8 +2546,19 @@ impl SinkEngine {
         if !matches!(step, Step::Restage) {
             self.decided(&lane);
         }
+        let mut moved = false;
         let (ask_seeded, restaged) = match step {
             Step::Ensure { ask_seeded } => (ask_seeded, false),
+            Step::Empty => {
+                moved = self.erasing().start_empty_at_a_fresh_start(mapping).await?;
+                if moved {
+                    // Reads keep the copy the sink left; a fence vouches for
+                    // nothing of it until the seed (#379).
+                    self.observer
+                        .on_index_rebuilding(&self.name, &mapping.index);
+                }
+                (true, false)
+            }
             Step::Restage => (self.options.backfill, true),
             Step::Rebuild { ask_seeded, fresh } => {
                 // Before the sink moves its writes: a fence must stop vouching
@@ -2514,16 +2581,17 @@ impl SinkEngine {
         self.check_target(&mapping.index, &ensured, restaged);
         // The reindex created its generation, or the records say a rebuild
         // was under way: the lane now writes a copy reads don't see.
-        if matches!(step, Step::Rebuild { .. })
+        if (moved || matches!(step, Step::Rebuild { .. }))
             && (ensured.created || self.records_say_rebuilding(&mapping.index))
         {
             self.writes_unseen(&mapping.index);
         }
-        let target = ensured.target;
+        let (target, created) = (ensured.target, ensured.created);
         if !ask_seeded {
             return Ok(Staged::Unseeded {
                 walked: None,
                 target,
+                created,
             });
         }
         Ok(match self.sink.seeding(&mapping.index).await? {
@@ -2552,10 +2620,12 @@ impl SinkEngine {
             sink::Seeding::Unseeded { walked } => Staged::Unseeded {
                 walked: walked.map(WalkMark::new),
                 target,
+                created,
             },
             _ => Staged::Unseeded {
                 walked: None,
                 target,
+                created,
             },
         })
     }
@@ -2565,15 +2635,22 @@ impl SinkEngine {
     /// ticket that its seed then waits for. An index counts as asked for
     /// once its request is published, so a failure part way leaves the rest
     /// to be asked for again.
-    async fn request_backfill(
-        &self,
-        requests: Vec<(IndexName, Option<WalkMark>, Option<TargetId>)>,
-    ) -> Result<()> {
+    ///
+    /// A request says its walk starts from an empty target
+    /// (`Request::Backfill.from_empty`) only for a target the staging that
+    /// asks created: it then holds nothing but what this process's lane
+    /// writes from here on, and the walk may leave out the rows that are no
+    /// document (issue #667). Any other target may hold a document of a row
+    /// that stopped being one while no change of it reached the lane (the
+    /// slot was lost, the index or its sink was off for a run, a restored
+    /// copy), which only the walk's own delete removes: its walk builds
+    /// every key, as every walk did before.
+    async fn request_backfill(&self, requests: Vec<Unseeded>) -> Result<()> {
         tracing::info!(indexes = requests.len(), "requesting backfill");
         let producer = self.stream.requests()?.producer;
         let mut indexes = Vec::with_capacity(requests.len());
         let mut rebuilds = Vec::new();
-        for (index, mut after, target) in requests {
+        for (index, mut after, target, created) in requests {
             // A seed drops a gap only on a generation created after it (the
             // review of round 14, B-1): a backfill writes only the rows that
             // exist, so a row deleted in the gap keeps its document in the
@@ -2605,6 +2682,7 @@ impl SinkEngine {
                 .publish(Request::Backfill {
                     index: index.clone(),
                     sink: self.name.clone(),
+                    from_empty: created && after.is_none(),
                     after,
                     ticket,
                 })
@@ -2955,9 +3033,11 @@ impl SinkEngine {
                     .push((index, STAGING_AT_THE_STOP.to_owned()));
                 continue;
             }
-            let target = match staged {
-                Staged::Unseeded { target, .. } => target,
-                Staged::Seeded => None,
+            let (target, created) = match staged {
+                Staged::Unseeded {
+                    target, created, ..
+                } => (target, created),
+                Staged::Seeded => (None, false),
                 // Detached by what staging found: the run takes the lane as
                 // detached, nothing is rebuilt.
                 Staged::Detached => {
@@ -2980,9 +3060,9 @@ impl SinkEngine {
             };
             let asked = if outstanding.contains(&index) {
                 tracing::warn!(%index, sink = %self.name, "reindex during a backfill: the backfill is cut and asked for again");
-                self.ask_again(vec![(index.clone(), target)]).await
+                self.ask_again(vec![(index.clone(), target, created)]).await
             } else {
-                self.request_backfill(vec![(index.clone(), None, target)])
+                self.request_backfill(vec![(index.clone(), None, target, created)])
                     .await
             };
             match asked {
@@ -3061,8 +3141,14 @@ enum Staged {
     Unseeded {
         walked: Option<WalkMark>,
         target: Option<TargetId>,
+        /// Whether this staging created the target, so it holds nothing.
+        created: bool,
     },
 }
+
+/// An unseeded index to ask a backfill of: where its last walk durably got,
+/// the target staging found, and whether that staging created the target.
+type Unseeded = (IndexName, Option<WalkMark>, Option<TargetId>, bool);
 
 /// What staging a lane again ([`SinkEngine::restage`],
 /// [`SinkEngine::ensure_again`]) found.

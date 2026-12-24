@@ -80,7 +80,9 @@ use kernel::{
     ColumnName, DatabaseSchema, Filter, IndexMapping, IndexName, IndexSchema, SoftDelete,
     TableName, Transform,
 };
-use source::document::{BuildFailure, Document, DocumentBuilder, DocumentId, ResolveScope};
+use source::document::{
+    BuildFailure, Document, DocumentBuilder, DocumentId, KeyPage, KeyScope, ResolveScope,
+};
 use source::{Catalog, ColumnInfo, Result, RowDiff, RowImage, RowKey, SourceError, SourceSpec};
 use tokio_postgres::error::SqlState;
 
@@ -551,6 +553,9 @@ pub struct PgDocumentBuilder {
     /// Indexes whose backfill was skipped (`keys`), so the warning is logged
     /// once per index.
     unwalked_warned: Arc<Mutex<HashSet<IndexName>>>,
+    /// How many root keys the last page of each filtered walk had to read
+    /// for a full page (`keys.rs`): where its next page starts.
+    walk_windows: Arc<Mutex<HashMap<IndexName, usize>>>,
     /// Each walked root table's key operators (`keys.rs`), cached until a
     /// page fails.
     walk_operators: Arc<Mutex<HashMap<(String, String), query::WalkOperators>>>,
@@ -645,6 +650,7 @@ impl PgDocumentBuilder {
             unread_warned: Arc::new(RwLock::new(HashSet::new())),
             keyless_warned: Arc::new(Mutex::new(HashSet::new())),
             unwalked_warned: Arc::new(Mutex::new(HashSet::new())),
+            walk_windows: Arc::new(Mutex::new(HashMap::new())),
             walk_operators: Arc::default(),
             walk_orders: Arc::default(),
             sorting_warned: Arc::default(),
@@ -2163,8 +2169,9 @@ impl DocumentBuilder for PgDocumentBuilder {
         after: Option<&RowKey>,
         through: &RowKey,
         limit: usize,
-    ) -> Result<Vec<RowKey>> {
-        self.key_page(index, after, through, limit).await
+        scope: KeyScope,
+    ) -> Result<KeyPage> {
+        self.key_page(index, after, through, limit, scope).await
     }
 
     async fn walk_mark(&self, index: &IndexName, key: &RowKey) -> Result<Option<String>> {

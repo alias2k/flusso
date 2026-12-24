@@ -19,12 +19,14 @@
 - **Errors from Postgres read as Postgres wrote them**, with its detail and hint: [Error messages](#error-messages).
 - **sqlx's log lines are gone**, notices have a new target, and the driver stays at `info`: [Log lines](#log-lines).
 - **Postgres sees other statement names and a few statements per new connection**: [What Postgres sees](#what-postgres-sees).
+- **A backfill into a new index writes no delete for a row its filters leave out**, and an unseeded index starts from an empty copy after a lost slot: [Backfills skip rows that are no documents](#backfills-skip-rows-that-are-no-documents).
 - **Every bulk request asks OpenSearch for errors only**, and a delete of a missing document is no longer a rejection: [Bulk answers are read by position](#bulk-answers-are-read-by-position).
 
 **Code that embeds the crates**
 
 - **`WalChangeCapture` takes the document builder's connection health**, so one heartbeat watches both: [Sharing the connection health](#sharing-the-connection-health).
 - **A binary that embeds the source adds the driver's log filter**: [Keeping row values out of the log](#keeping-row-values-out-of-the-log).
+- **`DocumentBuilder::keys`, `Request::Backfill` and `Records` changed shape**: [Key pages and backfill requests](#key-pages-and-backfill-requests).
 
 ## The URL is the whole connection
 
@@ -224,6 +226,38 @@ if !source_postgres::names_the_driver(&rust_log) {
 ```
 
 Server notices log under `source_postgres::NOTICE_TARGET`.
+
+## Backfills skip rows that are no documents
+
+**What was wrong.** A backfill built every row of the root table. For each row the index's root `filters` leave out, or its `soft_delete` marks, it sent a delete for a document that was never indexed (issue #667).
+
+**What changed.**
+
+- **A backfill into a physical index flusso just created skips those rows.** Nothing is built and no delete is sent for them. That covers a first start, a reindex, a schema change and a dropped slot.
+- **Every other backfill is unchanged.** One that continues after a restart, one into an index that already existed, the rebuild of a detached index, any backfill of an index with a `raw` root filter or soft-delete condition, and any backfill of the `stdout` sink read every row and send the deletes, since those deletes are what corrects an index that already holds documents. [Capture](../reference/source-postgres.md#capture) has the list.
+- **After a lost slot, an unseeded index that holds documents starts from an empty copy.** Its backfill goes into a new generation; reads stay on the old one until the seed, which drops it. Before, it was backfilled in place and kept the documents of rows deleted while the slot was gone. See [Recover from a dropped slot](dropped-slot.md#options-and-variations).
+
+**Who is affected.** Indexes with root `filters` or `soft_delete`: fewer deletes and a shorter backfill. A consumer of the `stdout` sink sees no change.
+
+**What to do.** Nothing.
+
+## Key pages and backfill requests
+
+**What changed.**
+
+- **`DocumentBuilder::keys` takes a `KeyScope` and answers a `KeyPage { keys, read_through, ended }`.** `KeyScope::Documents` may leave out keys whose rows are no documents; `KeyScope::Every` must return every key. A page may hold fewer than `limit` keys, even none, without the walk being over.
+- **`Request::Backfill` has `from_empty`.** A sink engine sets it when the staging that asks created the target and the walk starts at its first key.
+- **`Sink::start_empty` is new**, with a default that does nothing, and **`Records::start_empty_as` is required**.
+
+**Who is affected.** Code that implements `DocumentBuilder`, `Sink` with `Records`, or builds a `Request::Backfill` itself.
+
+**What to do.**
+
+- **A builder that pages every key** returns `KeyPage::of(keys, limit)` and ignores the scope.
+- **A decorator** forwards the scope and returns the inner page as it is.
+- **Code that walks keys** continues after `read_through`, not after the last key, and stops on `ended`, not on a short page.
+- **A hand-built request** sets `from_empty: false`, which keeps the old behaviour.
+- **A `Records` implementation** writes `start_empty_as` as it writes its other stamped marker writes.
 
 ## Related
 

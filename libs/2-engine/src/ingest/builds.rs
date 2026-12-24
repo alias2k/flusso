@@ -1555,9 +1555,11 @@ mod tests {
             _: &IndexName,
             _: Option<&source::RowKey>,
             _: &source::RowKey,
-            _: usize,
-        ) -> source::Result<Vec<source::RowKey>> {
-            Ok(Vec::new())
+            limit: usize,
+            _scope: source::document::KeyScope,
+        ) -> source::Result<source::document::KeyPage> {
+            let keys: source::Result<Vec<source::RowKey>> = async { Ok(Vec::new()) }.await;
+            Ok(source::document::KeyPage::of(keys?, limit))
         }
     }
 }

@@ -183,8 +183,9 @@ impl DocumentBuilder for GatedDocuments {
         after: Option<&RowKey>,
         through: &RowKey,
         limit: usize,
-    ) -> source::Result<Vec<RowKey>> {
-        self.inner.keys(index, after, through, limit).await
+        scope: source::document::KeyScope,
+    ) -> source::Result<source::document::KeyPage> {
+        self.inner.keys(index, after, through, limit, scope).await
     }
 
     async fn index_mappings(&self) -> source::Result<Vec<kernel::IndexMapping>> {
@@ -230,10 +231,15 @@ impl DocumentBuilder for HangingKeys {
         _index: &kernel::IndexName,
         _after: Option<&RowKey>,
         _through: &RowKey,
-        _limit: usize,
-    ) -> source::Result<Vec<RowKey>> {
-        self.asked.store(true, Ordering::SeqCst);
-        std::future::pending().await
+        limit: usize,
+        _scope: source::document::KeyScope,
+    ) -> source::Result<source::document::KeyPage> {
+        let keys: source::Result<Vec<RowKey>> = async {
+            self.asked.store(true, Ordering::SeqCst);
+            std::future::pending().await
+        }
+        .await;
+        Ok(source::document::KeyPage::of(keys?, limit))
     }
 
     async fn index_mappings(&self) -> source::Result<Vec<kernel::IndexMapping>> {
@@ -525,6 +531,7 @@ async fn a_request_arriving_mid_snapshot_waits_for_it() {
             sink: sink_name("primary"),
             after: None,
             ticket: stream::Ticket::default(),
+            from_empty: false,
         })
         .await
         .unwrap();
@@ -993,8 +1000,9 @@ impl DocumentBuilder for StopsWhileResolving {
         after: Option<&RowKey>,
         through: &RowKey,
         limit: usize,
-    ) -> source::Result<Vec<RowKey>> {
-        self.inner.keys(index, after, through, limit).await
+        scope: source::document::KeyScope,
+    ) -> source::Result<source::document::KeyPage> {
+        self.inner.keys(index, after, through, limit, scope).await
     }
 
     async fn index_mappings(&self) -> source::Result<Vec<kernel::IndexMapping>> {

@@ -47,6 +47,7 @@
 //! | `forget_detachment` of a rebuild a newer seeded generation finished (`forget_finished`) | safe: the record is obsolete, and the tombstone is conditional on the version read, so any write since fails it |
 //! | `reindex` (the marker moved to a new generation) | gated: the reindex waits, its lane restaging |
 //! | `reindex` at a `Fresh` source's staging (`reindex_at_a_fresh_start`) | safe: it runs before `prepare` creates the slot (#120), so no slot exists for another process to hold |
+//! | `start_empty` at a `Fresh` source's staging (`start_empty_at_a_fresh_start`: an unseeded marker whose generation holds documents moved to a new generation) | safe, as the reindex above: it runs before `prepare` creates the slot, and only for an index staging found attached and unseeded |
 //! | `begin_rebuild` (every generation but the serving one deleted, the marker moved, the record rewritten) | gated: the rebuild is owed |
 //! | `demote` (every generation but the serving one deleted with its checkpoint, the marker and the record rewritten) | gated (the sixth re-check, S-2): what it deletes may be the rebuild the holder walks. A staging with no slot takes the lane as detached, its decision left to the first read while the slot is held, which demotes (`LaneState.undecided`): a pass of the read again begins only while held, and one of its reads that lands with no slot decides nothing that needs it |
 //! | `detach` (the marker moved, the record written, every generation but the serving one deleted), staging's `DetachAgain`, and its `PutBack` of a rebuild nothing recorded on a sink that can't seed it (#493) | gated, as `demote`: a refused lane stays as it was; a staging with no slot takes it as detached and undecided, as for `demote` |
@@ -503,6 +504,20 @@ impl Erasing<'_> {
         self.reindex_stamped(mapping).await
     }
 
+    /// [`Sink::start_empty`] at a `Fresh` source's staging, ungated as
+    /// [`reindex_at_a_fresh_start`](Self::reindex_at_a_fresh_start) is: no
+    /// slot exists yet for anyone to hold. The marker it moves is stamped
+    /// where the sink keeps records.
+    pub(super) async fn start_empty_at_a_fresh_start(
+        &self,
+        mapping: &IndexMapping,
+    ) -> sink::Result<bool> {
+        match self.sink.records() {
+            Some(records) => records.start_empty_as(mapping, &self.known.stamp()).await,
+            None => self.sink.start_empty(mapping).await,
+        }
+    }
+
     /// Begin a rebuild: other generations deleted, the marker moved, the
     /// record rewritten into `rebuilding`.
     pub(super) async fn begin_rebuild(
@@ -684,6 +699,11 @@ mod tests {
             Ok(())
         }
 
+        async fn start_empty_as(&self, _: &IndexMapping, _: &Stamp) -> sink::Result<bool> {
+            self.sent("start_empty");
+            Ok(false)
+        }
+
         async fn reindex_as(&self, _: &IndexMapping, _: &Stamp) -> sink::Result<()> {
             self.sent("reindex");
             Ok(())
@@ -856,6 +876,11 @@ mod tests {
             Ok(Ensured::default())
         }
 
+        async fn start_empty(&self, _: &IndexMapping) -> sink::Result<bool> {
+            self.found.lock().unwrap().marker_stamp = None;
+            Ok(true)
+        }
+
         fn records(&self) -> Option<&dyn sink::Records> {
             Some(self)
         }
@@ -909,6 +934,11 @@ mod tests {
         async fn reindex_as(&self, _: &IndexMapping, _: &Stamp) -> sink::Result<()> {
             Ok(())
         }
+
+        async fn start_empty_as(&self, _: &IndexMapping, stamp: &Stamp) -> sink::Result<bool> {
+            self.found.lock().unwrap().marker_stamp = Some(stamp.clone());
+            Ok(true)
+        }
     }
 
     /// The review of round 11, m-2: a sink that keeps records has every
@@ -937,6 +967,24 @@ mod tests {
             known.judge(&mapping.index, &found, at, false),
             Change::Same,
             "this process's own unstamped marker write is taken for another process's"
+        );
+        // The marker `start_empty` moves is stamped the same way.
+        let mappings = std::slice::from_ref(&mapping);
+        assert!(
+            plain
+                .erasing(&rereads, mappings)
+                .start_empty_at_a_fresh_start(&mapping)
+                .await
+                .unwrap()
+        );
+        rereads.closed();
+        rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+        let at = rereads.read_begins();
+        let found = plain.detachment(&mapping).await.unwrap();
+        assert_eq!(
+            known.judge(&mapping.index, &found, at, false),
+            Change::Same,
+            "this process's own marker move to an empty target is taken for another process's"
         );
     }
 

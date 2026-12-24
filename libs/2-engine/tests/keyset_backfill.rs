@@ -190,10 +190,13 @@ impl DocumentBuilder for WritesAfterEachPage {
         after: Option<&RowKey>,
         through: &RowKey,
         limit: usize,
-    ) -> source::Result<Vec<RowKey>> {
-        let page = self.inner.keys(index, after, through, limit).await?;
+        scope: source::document::KeyScope,
+    ) -> source::Result<source::document::KeyPage> {
+        let page = self.inner.keys(index, after, through, limit, scope).await?;
         let walked_by_writes = matches!(index.as_ref(), "items" | "live_items");
-        if let (true, true, Some(last)) = (walked_by_writes, page.len() == limit, page.last()) {
+        if let (true, true, Some(last)) =
+            (walked_by_writes, page.keys.len() == limit, page.keys.last())
+        {
             let n = self.pages.fetch_add(1, Ordering::SeqCst);
             self.walks
                 .lock()

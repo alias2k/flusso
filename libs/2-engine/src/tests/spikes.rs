@@ -151,6 +151,7 @@ async fn spike_s6_a_dying_runs_request_and_progress_reach_the_next_run() {
             sink: sink_name("primary"),
             after: None,
             ticket: Ticket::new(7),
+            from_empty: false,
         })
         .await
         .unwrap();

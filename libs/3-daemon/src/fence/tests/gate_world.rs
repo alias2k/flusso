@@ -1156,6 +1156,11 @@ impl sink::Records for Store {
         Self::landed(fails, ())
     }
 
+    /// The world's source always has its resume point, so no staging asks.
+    async fn start_empty_as(&self, _: &IndexMapping, _: &sink::Stamp) -> sink::Result<bool> {
+        Ok(false)
+    }
+
     async fn reindex_as(&self, mapping: &IndexMapping, stamp: &sink::Stamp) -> sink::Result<()> {
         let of = mapping.index.as_ref();
         self.touch(of, "a reindex");
@@ -2593,6 +2598,7 @@ impl World {
                         sink,
                         after,
                         ticket,
+                        ..
                     } => {
                         let key = LaneKey::new(index, sink);
                         if let Some(lane) = self.lane_of(&key) {

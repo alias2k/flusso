@@ -115,9 +115,10 @@ impl DocumentBuilder for SlowDocuments {
         after: Option<&RowKey>,
         through: &RowKey,
         limit: usize,
-    ) -> source::Result<Vec<RowKey>> {
+        scope: source::document::KeyScope,
+    ) -> source::Result<source::document::KeyPage> {
         tokio::time::sleep(PAGE_FETCH).await;
-        self.0.keys(index, after, through, limit).await
+        self.0.keys(index, after, through, limit, scope).await
     }
 
     async fn index_mappings(&self) -> source::Result<Vec<IndexMapping>> {

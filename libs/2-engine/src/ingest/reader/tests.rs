@@ -124,9 +124,11 @@ impl DocumentBuilder for Resolver {
         _: &IndexName,
         _: Option<&RowKey>,
         _: &RowKey,
-        _: usize,
-    ) -> source::Result<Vec<RowKey>> {
-        Ok(Vec::new())
+        limit: usize,
+        _scope: source::document::KeyScope,
+    ) -> source::Result<source::document::KeyPage> {
+        let keys: source::Result<Vec<RowKey>> = async { Ok(Vec::new()) }.await;
+        Ok(source::document::KeyPage::of(keys?, limit))
     }
 }
 
@@ -1289,9 +1291,11 @@ impl DocumentBuilder for Both {
         _: &IndexName,
         _: Option<&RowKey>,
         _: &RowKey,
-        _: usize,
-    ) -> source::Result<Vec<RowKey>> {
-        Ok(Vec::new())
+        limit: usize,
+        _scope: source::document::KeyScope,
+    ) -> source::Result<source::document::KeyPage> {
+        let keys: source::Result<Vec<RowKey>> = async { Ok(Vec::new()) }.await;
+        Ok(source::document::KeyPage::of(keys?, limit))
     }
 }
 
@@ -1499,9 +1503,11 @@ impl DocumentBuilder for Split {
         _: &IndexName,
         _: Option<&RowKey>,
         _: &RowKey,
-        _: usize,
-    ) -> source::Result<Vec<RowKey>> {
-        Ok(Vec::new())
+        limit: usize,
+        _scope: source::document::KeyScope,
+    ) -> source::Result<source::document::KeyPage> {
+        let keys: source::Result<Vec<RowKey>> = async { Ok(Vec::new()) }.await;
+        Ok(source::document::KeyPage::of(keys?, limit))
     }
 }
 

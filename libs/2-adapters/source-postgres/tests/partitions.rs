@@ -134,16 +134,24 @@ async fn changes_on_partitions_resolve_to_the_partitioned_tables_documents() {
         .unwrap()
         .unwrap();
     assert_eq!(through, row_key(1500), "the greatest key across partitions");
+    let scope = source::document::KeyScope::Documents;
     let first = builder
-        .keys(&index_name("events"), None, &through, 1)
+        .keys(&index_name("events"), None, &through, 1, scope)
         .await
         .unwrap();
     let rest = builder
-        .keys(&index_name("events"), first.last(), &through, 1024)
+        .keys(
+            &index_name("events"),
+            first.read_through.as_ref(),
+            &through,
+            1024,
+            scope,
+        )
         .await
         .unwrap();
-    assert_eq!(first, [row_key(1)]);
-    assert_eq!(rest, [row_key(1500)]);
+    assert_eq!(first.keys, [row_key(1)]);
+    assert_eq!(rest.keys, [row_key(1500)]);
+    assert!(rest.ended);
 
     let mut stream = capture.live().await.unwrap();
 

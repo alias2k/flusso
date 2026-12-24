@@ -157,9 +157,11 @@ impl DocumentBuilder for Fanning {
         _: &IndexName,
         _: Option<&RowKey>,
         _: &RowKey,
-        _: usize,
-    ) -> source::Result<Vec<RowKey>> {
-        Ok(Vec::new())
+        limit: usize,
+        _scope: source::document::KeyScope,
+    ) -> source::Result<source::document::KeyPage> {
+        let keys: source::Result<Vec<RowKey>> = async { Ok(Vec::new()) }.await;
+        Ok(source::document::KeyPage::of(keys?, limit))
     }
 }
 
@@ -541,9 +543,11 @@ impl DocumentBuilder for HangingWalks {
         _: &IndexName,
         _: Option<&RowKey>,
         _: &RowKey,
-        _: usize,
-    ) -> source::Result<Vec<RowKey>> {
-        std::future::pending().await
+        limit: usize,
+        _scope: source::document::KeyScope,
+    ) -> source::Result<source::document::KeyPage> {
+        let keys: source::Result<Vec<RowKey>> = async { std::future::pending().await }.await;
+        Ok(source::document::KeyPage::of(keys?, limit))
     }
 }
 
@@ -931,9 +935,11 @@ impl DocumentBuilder for PlanningReads {
         _: &IndexName,
         _: Option<&RowKey>,
         _: &RowKey,
-        _: usize,
-    ) -> source::Result<Vec<RowKey>> {
-        self.read(Vec::new()).await
+        limit: usize,
+        _scope: source::document::KeyScope,
+    ) -> source::Result<source::document::KeyPage> {
+        let keys: source::Result<Vec<RowKey>> = async { self.read(Vec::new()).await }.await;
+        Ok(source::document::KeyPage::of(keys?, limit))
     }
 }
 
@@ -959,6 +965,7 @@ async fn planning_reads_of_walks_at_once_run_one_at_a_time() {
                     sink: sink.clone(),
                     after: Some(stream::WalkMark::new((n + 1).to_string())),
                     ticket: stream::Ticket::default(),
+                    from_empty: false,
                 })
                 .await
                 .unwrap();
@@ -1030,9 +1037,11 @@ impl DocumentBuilder for SlowOrdersWalk {
         _: &IndexName,
         _: Option<&RowKey>,
         _: &RowKey,
-        _: usize,
-    ) -> source::Result<Vec<RowKey>> {
-        Ok(Vec::new())
+        limit: usize,
+        _scope: source::document::KeyScope,
+    ) -> source::Result<source::document::KeyPage> {
+        let keys: source::Result<Vec<RowKey>> = async { Ok(Vec::new()) }.await;
+        Ok(source::document::KeyPage::of(keys?, limit))
     }
 }
 
@@ -1102,6 +1111,7 @@ async fn a_request_queued_for_one_index_after_live_ends_is_served() {
             sink: primary,
             after: None,
             ticket: stream::Ticket::default(),
+            from_empty: false,
         })
         .await
         .unwrap();
@@ -1246,12 +1256,17 @@ impl DocumentBuilder for BackfillBesideLive {
         after: Option<&RowKey>,
         _: &RowKey,
         limit: usize,
-    ) -> source::Result<Vec<RowKey>> {
-        let from = match after.and_then(|key| key.0.first()) {
-            Some((_, GenericValue::BigInt(after))) => after + 1,
-            _ => 0,
-        };
-        Ok((from..100).take(limit).map(row).collect())
+        _scope: source::document::KeyScope,
+    ) -> source::Result<source::document::KeyPage> {
+        let keys: source::Result<Vec<RowKey>> = async {
+            let from = match after.and_then(|key| key.0.first()) {
+                Some((_, GenericValue::BigInt(after))) => after + 1,
+                _ => 0,
+            };
+            Ok((from..100).take(limit).map(row).collect())
+        }
+        .await;
+        Ok(source::document::KeyPage::of(keys?, limit))
     }
 }
 

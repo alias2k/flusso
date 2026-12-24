@@ -261,7 +261,14 @@ pub enum Request {
     /// after that marker is published, so a crash mid-snapshot redelivers it.
     /// `after`: where the sink's last walk of the index durably got, if it
     /// recorded one; the snapshot resumes after it. `ticket`: this request's
-    /// number, which every item of the snapshot names back.
+    /// number, which every item of the snapshot names back. `from_empty`:
+    /// the sink's target was created empty for this request, so it holds
+    /// only what this walk and the changes since write to it, and the walk
+    /// may leave out the rows that are no document. Without it the walk
+    /// builds every root key, and a row that is no document is a delete,
+    /// which removes what the target may hold of it. It says so only for the
+    /// process that asked: a stream that outlives the process must not
+    /// carry it into another.
     Backfill {
         index: IndexName,
         sink: SinkName,
@@ -269,6 +276,8 @@ pub enum Request {
         after: Option<WalkMark>,
         #[serde(default)]
         ticket: Ticket,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        from_empty: bool,
     },
     /// Build the documents of `keys` of `index` again now, and send them to
     /// `sink` as a [`Substitute`] naming `ticket`, on its substitute lane

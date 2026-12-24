@@ -882,15 +882,20 @@ impl DocumentBuilder for ScriptedDocuments {
         _: &IndexName,
         after: Option<&RowKey>,
         _: &RowKey,
-        _: usize,
-    ) -> source::Result<Vec<RowKey>> {
-        if after.is_some() {
-            return Ok(Vec::new());
+        limit: usize,
+        _scope: source::document::KeyScope,
+    ) -> source::Result<source::document::KeyPage> {
+        let keys: source::Result<Vec<RowKey>> = async {
+            if after.is_some() {
+                return Ok(Vec::new());
+            }
+            self.events.lock().unwrap().push("keys users".to_owned());
+            Ok([10, 11]
+                .map(|id| row_event(false, id).key().clone())
+                .to_vec())
         }
-        self.events.lock().unwrap().push("keys users".to_owned());
-        Ok([10, 11]
-            .map(|id| row_event(false, id).key().clone())
-            .to_vec())
+        .await;
+        Ok(source::document::KeyPage::of(keys?, limit))
     }
 
     async fn index_mappings(&self) -> source::Result<Vec<IndexMapping>> {
@@ -1660,9 +1665,11 @@ impl DocumentBuilder for PanickingDocuments {
         _: &IndexName,
         _: Option<&RowKey>,
         _: &RowKey,
-        _: usize,
-    ) -> source::Result<Vec<RowKey>> {
-        Ok(Vec::new())
+        limit: usize,
+        _scope: source::document::KeyScope,
+    ) -> source::Result<source::document::KeyPage> {
+        let keys: source::Result<Vec<RowKey>> = async { Ok(Vec::new()) }.await;
+        Ok(source::document::KeyPage::of(keys?, limit))
     }
 
     async fn index_mappings(&self) -> source::Result<Vec<IndexMapping>> {
@@ -1795,8 +1802,9 @@ impl DocumentBuilder for HeldWalk {
         after: Option<&RowKey>,
         through: &RowKey,
         limit: usize,
-    ) -> source::Result<Vec<RowKey>> {
-        self.inner.keys(index, after, through, limit).await
+        scope: source::document::KeyScope,
+    ) -> source::Result<source::document::KeyPage> {
+        self.inner.keys(index, after, through, limit, scope).await
     }
 
     async fn index_mappings(&self) -> source::Result<Vec<IndexMapping>> {
@@ -1984,6 +1992,10 @@ impl sink::Records for ChangedAfterTheFirstRead {
 
     async fn reindex_as(&self, mapping: &IndexMapping, _: &sink::Stamp) -> sink::Result<()> {
         sink::Sink::reindex(self, mapping).await
+    }
+
+    async fn start_empty_as(&self, mapping: &IndexMapping, _: &sink::Stamp) -> sink::Result<bool> {
+        sink::Sink::start_empty(self, mapping).await
     }
 }
 
