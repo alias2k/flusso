@@ -123,18 +123,18 @@ Rows appear per `sink` and per `index` where the engine reports them, so a chang
 
 ### What a phase cost OpenSearch
 
-The **refreshes** table counts the refresh requests flusso sent (`flusso.sink.refreshes`). It can't see the refreshes OpenSearch schedules by itself, nor the merges either kind causes. So each phase's attribution ends with OpenSearch's own counters: the harness reads `GET /<index>/_stats/refresh,merge,indexing,segments` for each of the scenario's indexes at the phase's boundaries and reports what moved in between (also `phases.attribution[].opensearch` in `summary.json`). It isn't a data point either.
+The **refresh requests** table counts the refresh requests flusso sent (`flusso.sink.refreshes`). It can't see the refreshes OpenSearch schedules by itself, nor the merges either kind causes. So each phase's attribution ends with OpenSearch's own counters, after every table of flusso's: the harness reads `GET /<index>/_stats/refresh,merge,indexing,segments` for each of the scenario's indexes at the phase's boundaries and reports what moved in between (also `phases.attribution[].opensearch` in `summary.json`). It isn't a data point either.
 
 ```text
-| opensearch | index | external refreshes | refreshes | refresh s | merges | merged docs | merge s | indexed docs | indexing s | segments |
+| opensearch | index | external shard refreshes | shard refreshes | refresh s | merges | merged docs | merge s | indexed docs | indexing s | segments |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | | orders | 12 | 14 | 0.310 | 1 | 40 | 0.052 | 20 | 0.480 | 7 (+3) |
 ```
 
 | Column | OpenSearch counter | Reads as |
 | --- | --- | --- |
-| `external refreshes` | `refresh.external_total` | Refreshes that made documents searchable: the ones flusso forced and the ones OpenSearch scheduled, together. Compare it with flusso's own count to split them. |
-| `refreshes`, `refresh s` | `refresh.total`, `refresh.total_time_in_millis` | Every refresh, internal ones included, and their time. |
+| `external shard refreshes` | `refresh.external_total` | Refreshes that made documents searchable: the ones flusso forced and the ones OpenSearch scheduled, together. One per refresh of one shard copy. |
+| `shard refreshes`, `refresh s` | `refresh.total`, `refresh.total_time_in_millis` | Every refresh, internal ones included, and their time. |
 | `merges`, `merged docs`, `merge s` | `merges.total`, `merges.total_docs`, `merges.total_time_in_millis` | Merges completed in the phase. `merged docs` counts Lucene documents, so each `nested` element is one. |
 | `indexed docs`, `indexing s` | `indexing.index_total`, `indexing.index_time_in_millis` | Documents written (one per flusso document) and the time indexing them. |
 | `segments` | `segments.count` | Segments at the end of the phase, and the change over it in brackets. |
@@ -145,6 +145,33 @@ How to read it:
 - **A counter moves when its work completes.** A merge still running at a boundary is counted in the next phase; the table says how many were.
 - **The trickle phase is not a clean reading of the live path's cost.** Its latency probe searches the indexes some 200 times a second. For refresh and merge counts on a sparse stream, run [`just bench-trickle`](#running-locally), which sends no search.
 - **A stats request is no search**: it refreshes nothing and wakes no idle shard.
+- **A row whose counter went down is not a cost.** The counters are read through the index's alias. When the alias moves to another generation inside a phase (a reindex, a rebuild), the row compares two indexes. The table says so under it, and `made_anew` is `true` in the JSON. A move to a generation whose every total is higher isn't caught.
+
+#### Two refresh counts, two units
+
+flusso's count and OpenSearch's are **not the same unit**, so don't subtract one from the other.
+
+| Count | One is |
+| --- | --- |
+| flusso's `refresh requests` | One request that refreshes: a `?refresh=true` bulk or a `_refresh`, whatever number of indexes and shards it covers. |
+| OpenSearch's `external shard refreshes` | One refresh of one shard copy. |
+
+Observed on `opensearchproject/opensearch:2` (2.19.7), reading `refresh.external_total` around single requests:
+
+| Request | `external_total` moved by |
+| --- | ---: |
+| `_refresh` of a one-shard index with nothing to refresh | 1 |
+| `_refresh` of a three-shard index | 3 |
+| `?refresh=true` bulk of one document into a three-shard index | 1 (the shard it touched) |
+| one `?refresh=true` bulk writing to two indexes | 1 in each |
+| a scheduled refresh with a document waiting | 1 |
+| a scheduled refresh with nothing waiting | 0 |
+| creating an index | 2 per shard |
+
+So a refresh request with nothing to refresh still counts, once per shard copy it reaches, and a scheduled one with nothing to do doesn't. The two counts are equal only for requests that each reach one shard copy of one index. Two tiny [`bench-trickle`](#running-locally) runs on the same image show both sides:
+
+- **One index, one shard copy** (`complex`): 4 changes per shape gave 4 refresh requests and 4 external shard refreshes in every shape, at a gap below the `refresh_interval` and above it. The units coincide.
+- **Three indexes, one shard copy each** (`reference`): 9 changes at a 500 ms gap, 3 to each index, gave 6 refresh requests (a write that carried two indexes' documents is one request) and 9 external shard refreshes, 3 in each index. Per index that is one refresh per change to it, where the two totals read 0.67 and 1.00 per change.
 
 Every point carries the container image tags and the scale parameters in its `extra` field. A component bench point carries the Postgres image (`extra.images.postgres`, printed by `cargo run -q -p flusso-test-postgres`), so a tag change restarts its window too. The stamp lands on every component point, the OpenSearch-only `opensearch` series included, so their windows restart with the rest.
 
@@ -192,20 +219,29 @@ just load                          # the soak tool: watch it, it produces no com
 | a gap per `--trickle-gaps-ms` value (200, 2,000 and 20,000 ms: below, around and above the sink's 10 s [`refresh_interval`](../reference/sink-opensearch.md#refresh)) | `--trickle-changes` rounds (20), each one commit to every index's root table, a gap apart |
 | clumps | 4 commits within 100 ms to the first index's root table, every 3 s, for about `--trickle-changes` commits |
 
-It writes `target/bench/<scenario>-<scale>-trickle/trickle.json` and `trickle.md`: per shape the four headline numbers, then each shape's attribution with [OpenSearch's counters](#what-a-phase-cost-opensearch).
+It writes `target/bench/<scenario>-<scale>-trickle/trickle.json` and `trickle.md`: per shape the headline numbers, then OpenSearch's refreshes per index, then each shape's attribution with [OpenSearch's counters](#what-a-phase-cost-opensearch).
 
-| Number | Meaning |
-| --- | --- |
-| external refreshes / change | OpenSearch's `refresh.external_total` per commit: forced and scheduled together. |
-| flusso refreshes / change | `flusso.sink.refreshes` per commit: the forced ones alone. |
-| merged docs / indexed doc | `merges.total_docs` over `indexing.index_total`: how many times over the written documents were merged. |
-| (refresh + merge) / indexing time | Refresh plus merge time over indexing time. |
+| Number | Unit | Meaning |
+| --- | --- | --- |
+| shard copies | shard copies | What OpenSearch's counters are summed over, across the scenario's indexes: the copies that answered the stats request (`_shards.successful`). A replica with no node to live on isn't one. |
+| OpenSearch external shard refreshes / change | refreshes of one shard copy, per commit | `refresh.external_total` over every index: forced and scheduled together. |
+| flusso refresh requests / change | refresh requests, per commit | `flusso.sink.refreshes`: the requests flusso sent, whatever each covered. |
+| merged docs / indexed doc | | `merges.total_docs` over `indexing.index_total`: how many times over the written documents were merged. |
+| (refresh + merge) / indexing time | | Refresh plus merge time over indexing time. |
 
 It also gives indexed documents per change, which is 1 unless a change reaches several documents.
 
+The two refresh numbers are in [different units](#two-refresh-counts-two-units). The number to read against the changes is the per-index one: for each index, its `number_of_shards`, `number_of_replicas` and shard copies counted, the commits the shape made to its root table, and its own `external_total` over the shape (`shapes[].indexes.<index>` in the JSON). For an index of one shard copy that is its refreshes per change to it. An index a shape left alone (every index but the first, in the clumps) has refreshes and no ratio.
+
 > **No search is sent.** The latency probe would keep every shard awake, so this mode never runs it. A shape waits on flusso's own `/status` until every change it committed was captured and no sink has a change in flight, and the report says so in its `probe` field.
 
-Before each reading the mode **settles**: the shape drained, then `--trickle-settle-ms` (12,000) so the refresh OpenSearch schedules for the last change is counted with the shape that wrote it, then no merge running (waited for at most two minutes). Raise the settle with the sink's `refresh_interval`. A merge the first shape's new segment triggers folds the backfill's segments in, so the first shape can show a large `merged docs`; put a gap you don't read first, or read the per-shape tables. The run takes about 9 minutes at the defaults (the 20 s gap is most of it). A by-hand check: `bench.yml` doesn't run it and it adds no history series. `sync-standby` is refused.
+Before each reading the mode **settles**: the shape drained, then the settle, so the refresh OpenSearch schedules for the last change is counted with the shape that wrote it, then no merge running (waited for at most two minutes). The settle is read from the seeded indexes: their longest `index.refresh_interval` plus 2 s, so 12 s with the sink's default and whatever the scenario's `flusso.toml` sets otherwise; with no scheduled refresh (`-1`) it is 2 s. `--trickle-settle-ms` sets it instead. The report says which it was (`settle_ms`, `settle_from`).
+
+Before the first shape comes a **warm-up**: 3 commits to every root table, settled like a shape. The first segments written after a backfill can start a merge of the backfill's own segments, and the warm-up is there to take that one. Its numbers are in the report under `warm_up` and after the backfill's attribution, never among the shapes.
+
+> **The warm-up takes the first merge, not every merge of backfill segments.** On `complex`/`ci` the warm-up's 3 changes showed 50,910 merged documents and the first shape none. On `reference`/`ci` the warm-up merged nothing and the next shape's 3 changes to `orders` showed 58,908. An index this small keeps segments the merge policy treats as small, so a later merge of a few new one-document segments can fold them in again. Read `merged docs` per shape and per index beside `segments`, and treat `merged docs / indexed doc` at the `ci` scale as dominated by it.
+
+The run takes about 9 minutes at the defaults (the 20 s gap is most of it). A by-hand check: `bench.yml` doesn't run it and it adds no history series. `sync-standby` is refused.
 
 To compare a branch by hand: run `just bench main` on `main`, `just bench pr` on the branch, then `just bench-compare main pr`. Criterion keeps both under `target/criterion`.
 
