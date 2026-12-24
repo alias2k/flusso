@@ -277,7 +277,7 @@ async fn another_processs_rebuild_met_without_the_slot_stops_this_one_and_is_res
         let mut b = Flusso::start(&b_project, &[]).await;
         b.until_seeded().await;
         let alias = live::hash_alias(&os_url).await;
-        let mut a = Flusso::spawn(&a_project, &[]);
+        let mut a = Flusso::spawn(&a_project, live::PACED);
         a.until_log("is in use by Postgres backend", Duration::from_secs(60))
             .await;
 
@@ -401,7 +401,7 @@ async fn another_processs_rebuild_met_without_the_slot_stops_this_one_and_is_res
             }
         });
         let b_restarted_at = proxy_b.seen().len();
-        let mut b = Flusso::start(&b_project, &[]).await;
+        let mut b = Flusso::start(&b_project, live::PACED).await;
         b.until_log(
             "a rebuild under way: the lane is attached and its walk resumes",
             Duration::from_secs(60),
@@ -871,7 +871,7 @@ async fn a_rebuild_demoted_by_a_start_with_no_backfill_lets_no_seed_land_over_it
 
     // A detaches the lane and walks a slow rebuild, past a checkpoint, then
     // dies.
-    let mut a = Flusso::start(&a_project, &[]).await;
+    let mut a = Flusso::start(&a_project, live::PACED).await;
     a.until_seeded().await;
     let alias = live::hash_alias(&os_url).await;
     live::detach_while_running(&mut a, &proxy_a, &os_url, &pool, 50_000).await;

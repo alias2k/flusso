@@ -558,6 +558,11 @@ impl PgProxy {
     }
 }
 
+/// Flags for a `flusso run` whose walk a test paces with a delay per bulk,
+/// sized for four pages at once: the cluster's own suggestion would end the
+/// walk before the checkpoint or the stream's end the test waits for.
+pub(crate) const PACED: &[&str] = &["--backfill-writes", "4"];
+
 /// A one-index deployment over `t` in its own folder.
 #[derive(Debug, Clone)]
 pub(crate) struct Project {
@@ -597,10 +602,6 @@ impl Project {
             config
                 .push_str("\n[[index]]\nname = \"u\"\nschema = \"u.schema.yml\"\nenabled = true\n");
         }
-        // The tests pace a rebuild's walk with a delay per page, sized for
-        // four pages at once; the cluster's own suggestion would end the walk
-        // before its first checkpoint.
-        config.push_str("\n[concurrency]\nbackfill_writes = 4\n");
         std::fs::write(self.dir.join("flusso.toml"), config).unwrap();
     }
 
