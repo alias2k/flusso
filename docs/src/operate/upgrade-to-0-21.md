@@ -22,6 +22,7 @@
 - **A backfill into a new index writes no delete for a row its filters leave out**, and an unseeded index starts from an empty copy after a lost slot: [Backfills skip rows that are no documents](#backfills-skip-rows-that-are-no-documents).
 - **Of several indexes backfilling, the smallest are built and seeded first**: [Small indexes are seeded first](#small-indexes-are-seeded-first).
 - **A backfill sends more bulk requests at once**, as many as the OpenSearch cluster's processors suggest, up to 16: [Backfill writes follow the cluster](#backfill-writes-follow-the-cluster).
+- **A backfill sends no `refresh=true`**: its documents become searchable with the seed: [A backfill forces no refresh](#a-backfill-forces-no-refresh).
 - **Every bulk request asks OpenSearch for errors only**, and a delete of a missing document is no longer a rejection: [Bulk answers are read by position](#bulk-answers-are-read-by-position).
 
 **Code that embeds the crates**
@@ -268,6 +269,14 @@ Server notices log under `source_postgres::NOTICE_TARGET`.
 - **Code that implements `Sink`** may answer `backfill_writes()` with what suits its destination; the default has no opinion. `SinkEngine::with_backfill_writes(Some(n))` sets the number and skips the question; `with_writes_set(true)` says `writes` was chosen, which skips it too and keeps `writes` for backfill.
 
 `/status` shows what each sink runs: `sinks.<name>.backfill_writes` (a stdout sink reads `ordered`: it writes one item at a time, as before).
+
+## A backfill forces no refresh
+
+**What changed.** Up to 0.20 a backfill page with nothing queued behind it was written with `refresh=true`, like a live change on a quiet index: a refresh, and a small segment to merge, per page on a generation no reader may search yet. Now only a live change makes a write refresh. A backfill's documents become searchable with the seed, which refreshes the index before reads move to it, as before. The rule: [Refresh](../reference/sink-opensearch.md#refresh).
+
+**Who is affected.** Every deployment's backfills and reindexes send fewer refreshes. One case reads differently: a backfill into the copy searches already read, which is a new index's first backfill and an index started with `--skip-backfill` and backfilled by a later start. A search during it used to find the documents of the pages written so far, whenever the sink had kept up; now it finds them at the seed, or when a live change of that index refreshes it. A reindex builds a copy searches don't read, so nothing changes there, and a `searchable` wait answers `backfilling` until the seed in both versions.
+
+**What to do.** Nothing, unless something searches an index during its first backfill and expects partial results: wait for the index to read `seeded` in [`/status`](../reference/http.md), or read by id. Code that drives a `Sink` through the engine sees `CaughtUp::No` on every write of backfill pages; a live write that page followed still gets its caught-up write once the lane is quiet.
 
 ## Key pages and backfill requests
 

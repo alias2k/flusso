@@ -199,13 +199,19 @@ index_settings = { "mapping.total_fields.limit" = 5000, "mapping.nested_objects.
 
 | Phase | `refresh_interval` | Why |
 | --- | --- | --- |
-| Backfill | `-1` | Bulk seeding without per-write refresh churn. The other settings a backfill changes are in [Backfill tuning](#backfill-tuning). |
+| Backfill | `-1`, and no forced refresh | Bulk seeding without refresh churn: a backfill's writes never refresh, and the [seed](#seeding) refreshes the index once before reads move to it. The other settings a backfill changes are in [Backfill tuning](#backfill-tuning). |
 | Seeded, backlog draining | the configured value | Bounds staleness under sustained load. |
 | Seeded, caught up | immediate refresh on each caught-up write | Search is fresh when traffic is light. |
 
 The configured value therefore only matters while a backlog is draining. Raise it for throughput under load; lower it toward `1s` for fresher reads while behind.
 
 A write is **caught up** when nothing else is queued behind it. It carries `refresh=true`, and refreshes every index the writes before it left unrefreshed, so everything written before it is searchable when it returns. Several writes run at once ([`[concurrency] writes`](config-toml.md#concurrency)), so the last ones of a burst can finish after the caught-up one; when the sink goes idle with something not yet searchable, flusso sends it an empty caught-up write, which refreshes what is left. So a burst is searchable as it ends, not `refresh_interval` later.
+
+Only a live change makes a write caught up. A backfill's write never is, whatever is queued behind it:
+
+- **A backfill sends no refresh of its own.** Its documents become searchable with the seed, which refreshes the index before the aliases move.
+- **A live change written during a backfill is refreshed as on any index**: by its own write when nothing is queued behind it, else by one empty caught-up write once its index goes quiet.
+- **A backfill into the copy searches already read shows no progress until its seed**, unless a live change of that index refreshes it meanwhile. That is a new index's first backfill, and one that was started with `--skip-backfill` and is backfilled by a later start: a search finds the index as it was until the seed, then all of it. A document read by id (`GET <index>/_doc/<id>`) is there as soon as it is written. A reindex builds a copy searches don't read, so nothing changes for it. A [`searchable` fence](http.md#get-waitpositionposition) on a backfilling index answers `backfilling` until the seed either way.
 
 Each write also reports when its documents become searchable, which is what a [`searchable` fence](http.md#get-waitpositionposition) waits on: at once for a caught-up write, within `refresh_interval` otherwise, or at the next caught-up write with `refresh_interval = "-1"`. flusso never refreshes because a reader is waiting.
 

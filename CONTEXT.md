@@ -85,7 +85,7 @@ The port that writes documents to a destination and reports which it accepted, r
 _Avoid_: destination, target, output, writer
 
 **Write**:
-One `Sink::write` call: one batch's envelopes sent to the sink. A sink engine runs up to `writes` of them at once, never two holding the same document, live batches before backfill pages. A write is *caught up* when nothing is queued behind it; a caught-up write makes everything written before it searchable.
+One `Sink::write` call: one batch's envelopes sent to the sink. A sink engine runs up to `writes` of them at once, never two holding the same document, live batches before backfill pages. A write of live changes is *caught up* when nothing is queued behind it, a write of backfill pages never; a caught-up write makes everything written before it searchable.
 _Avoid_: flush, apply, request (a write may take several bulk requests)
 
 **Admission**:

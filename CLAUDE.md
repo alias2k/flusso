@@ -1459,7 +1459,7 @@ is the one concrete piece.
   write; the engine calls `Sink::write_parts(&[&[Envelope]], caught_up)` (default: `write` per part,
   `caught_up` on the last, reports folded; OpenSearch overrides it with one `_bulk`). Each part is
   decided alone: a `stop` rejection keeps that part unacknowledged and blames its lane only, the others
-  land and are acknowledged; an `Err` blames every part's lane. Caught up when some lane of the write
+  land and are acknowledged; an `Err` blames every part's lane. A live write is caught up when some lane of it
   has nothing else waiting. A barrier lane and an ordered sink write one item alone. Guards:
   `tests::merge`, and `tests::concurrent`'s seeded schedule run with merging off and on (its other
   tests keep one item per write: `Rig::new` sets `with_write_documents(1)`).
@@ -1631,9 +1631,32 @@ is the one concrete piece.
   sink engine keeps the live items it received per lane in item-key order, each with its position
   (`sink_engine/fences.rs`, kept across restarts of its run), reports each item landed and how far it
   is searchable to `Progress` by key **before the ack**, and `Observer::on_position_applied` /
-  `on_position_searchable` with the item's position, in key order (the daemon's `FenceObserver` only wakes waiters on them), with a timer arm for searchable. A **caught-up** write (nothing else
+  `on_position_searchable` with the item's position, in key order (the daemon's `FenceObserver` only wakes waiters on them), with a timer arm for searchable. A **caught-up** write (a live one, nothing else
   queued or waiting) makes every write that returned before its grant searchable (the
-  `Sink::write` contract; each returned write gets a sequence number), and before the ack that
+  `Sink::write` contract; each returned write gets a sequence number). **A backfill write is never
+  caught up (issue #668)**: `writes.rs` counts a lane as caught up only for a part with a position,
+  in `grant` and for a substitute probe (`substituted`) alike, so a backfill page forces no refresh of a
+  copy nothing vouches for before its seed, whose `mark_seeded` refreshes it. The rule is the
+  engine's, since only the engine knows a part's kind; the sink's half is that the seed drops the
+  generation's and the hash alias's unrefreshed marks made before its refresh was sent
+  (`refresh.rs`'s `Unrefreshed::refreshed`), or the first caught-up write after it would refresh the
+  generation again. A live item on a backfilling lane is caught up as on any lane. A backfill part
+  landing last on its lane asks the fences for the lane's empty caught-up write when a live
+  position still waits for one (`wants_a_caught_up_write`) **or** a live write of the lane forced
+  no refresh and no caught-up write of the lane covered it since, its interval passed or not
+  (`Fences::owes_a_caught_up_write`, `LaneFences.unforced`): on a pure live lane the next caught-up
+  live write covers such a write, behind a backfill page nothing else would. So a pure backfill
+  sends no caught-up write at all, and a backfill into the copy reads see (a first backfill, one in place after `--skip-backfill`) shows its pages
+  to a search at the seed or with a live change's refresh (guards: `tests::refresh`'s
+  `a_backfill_write_is_never_caught_up`, `a_live_write_on_a_backfilling_lane_is_still_caught_up`,
+  `a_live_write_whose_interval_passed_behind_a_backfill_page_is_still_refreshed`,
+  `a_backfill_part_landing_last_on_its_lane_keeps_the_lanes_caught_up_write`, `tests`'
+  `a_snapshot_flush_releases_no_deferred_position_itself`, `tests::parking`'s
+  `a_fixed_row_unparks_its_lane` (a backfill page's substitutes), the sink's
+  `a_seed_leaves_the_next_caught_up_write_nothing_to_refresh` and
+  `refresh::tests`' `a_refresh_drops_only_the_earlier_marks_of_its_indexes`, and `pipeline`'s
+  `a_backfill_forces_no_refresh_before_its_seed`, which reads `refresh.external_total` of a
+  backfilled index against an empty one's). Before the ack that
   leaves its lane quiet a position not yet searchable gets an **empty caught-up write**, since
   the last writes of a burst can return after the caught-up one. It is a flight, never awaited in
   the run loop (which alone drives the other writes, one of which may hold the sink's one refresh);
@@ -2448,7 +2471,7 @@ is the one concrete piece.
   admissible backfill item; a `SnapshotComplete` starts once nothing before it on its lane is waiting or
   in flight, and nothing behind it on its lane starts until its seed returned; a reindex waits for the
   writes and seeds in flight.
-  A write is **caught up** when the window and the lane have nothing else. A **failure** (a write
+  A live write is **caught up** when the window and the lane have nothing else; a backfill write never is (#668, the fence bullet). A **failure** (a write
   `Err`; a `stop` rejection parks its lane instead, see the stage 9 bullet) starts nothing new: the writes in flight are awaited and acked when they
   succeeded, then the run ends with the first error and the lane redelivers only what is unacked;
   the engine remembers the failed run (`failed_run`, also set on a fresh engine, so every process
