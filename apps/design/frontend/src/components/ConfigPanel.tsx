@@ -215,7 +215,7 @@ export function ConfigPanel({
             <Num
               value={config.concurrency?.backfill_writes}
               onChange={(v) => onChange({ ...config, concurrency: { ...config.concurrency, backfill_writes: v } })}
-              placeholder="auto"
+              placeholder={t("config.automatic")}
               min={config.concurrency?.writes ?? 4}
               max={64}
             />
