@@ -153,7 +153,10 @@ impl Flusso {
             // the host's, so a copy naming the mounted tree goes beside the lock.
             Err(_) => {
                 let text = std::fs::read_to_string(&config)?;
-                let mounted = text.replace(&tree.display().to_string(), TREE);
+                let mounted = text
+                    .replace(&tree.display().to_string(), TREE)
+                    .replace(&workdir.canonicalize()?.display().to_string(), "/work")
+                    .replace(&workdir.display().to_string(), "/work");
                 std::fs::write(workdir.join("flusso.container.toml"), mounted)?;
                 PathBuf::from("/work/flusso.container.toml")
             }

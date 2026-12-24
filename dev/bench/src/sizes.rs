@@ -130,7 +130,7 @@ pub(crate) async fn run(
             &config,
             workdir.path(),
             &services.flusso_pg_url,
-            &services.os_url,
+            &services.flusso_os_url,
             RSS_CAP_MIB,
             &[],
         )
