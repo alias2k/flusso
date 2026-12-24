@@ -121,6 +121,10 @@ impl DocumentBuilder for ScriptedBuilder {
         self.inner.last_key(index).await
     }
 
+    async fn estimated_keys(&self, index: &IndexName) -> Result<Option<u64>> {
+        self.inner.estimated_keys(index).await
+    }
+
     async fn keys(
         &self,
         index: &IndexName,

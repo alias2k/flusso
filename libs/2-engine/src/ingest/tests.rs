@@ -1177,6 +1177,17 @@ impl Deployment {
         capacity: usize,
     ) -> Self {
         let indexes = builder.indexes();
+        Self::over(feed, builder, indexes, recorder, capacity)
+    }
+
+    /// [`with_lanes`](Self::with_lanes) over any source building `indexes`.
+    fn over(
+        feed: Feed,
+        builder: Arc<dyn DocumentBuilder>,
+        indexes: Vec<IndexName>,
+        recorder: Arc<Recorder>,
+        capacity: usize,
+    ) -> Self {
         let count = indexes.len();
         let stream = Arc::new(ChannelStream::over(
             capacity,
@@ -1201,7 +1212,7 @@ impl Deployment {
         });
         let ingest = IngestEngine::new(
             Arc::clone(&feed) as Arc<dyn ChangeCapture>,
-            Arc::clone(&builder) as Arc<dyn DocumentBuilder>,
+            builder,
             spy as Arc<dyn Stream>,
             vec![sink_name()],
             progress,
@@ -1433,6 +1444,7 @@ mod exemption;
 mod reading;
 mod rebuilds;
 mod restart;
+mod sizes;
 mod states;
 mod walk_failures;
 mod walks;

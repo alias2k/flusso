@@ -45,6 +45,16 @@
 //! and one for backfill grants (a shared one let the backfill grants take
 //! every large turn), so a lone small item that meets the fourth such start
 //! waits for that large write.
+//! **A backfill that ends in sight goes first** (issue #666): among the
+//! other lanes' backfill items, a lane whose `SnapshotComplete` is in the
+//! window (a backfill lane is read up to [`LOOKAHEAD`] items ahead) has
+//! exactly the documents before it left to write, and the lane with the
+//! fewest goes ahead of the lane whose turn it is, so of several indexes
+//! backfilling together the one closest to its seed is written and seeded
+//! first. Every fourth start such a lane takes from the lane whose turn it
+//! was goes to that lane ([`TURN_EVERY`]), and the turn moves only when a
+//! start went by it, so each of `G` large lanes with an admissible item
+//! still starts within `4·G` of the starts it wanted.
 //! Within a lane, its earliest admissible item. A `SnapshotComplete` is a barrier on its lane: once
 //! everything before it on the lane is written, it seeds its index
 //! ([`mark_seeded`](sink::Sink::mark_seeded)) as a flight holding one write
@@ -226,6 +236,11 @@ const SMALL_LANE: usize = 16;
 /// Of the write starts a small and a large lane both wanted, how many until
 /// one goes to a large lane.
 const LARGE_EVERY: u64 = 4;
+
+/// Of the backfill write starts a lane whose backfill ends in sight could
+/// take from the lane whose turn it is, how many until one goes by the turn
+/// (#666).
+const TURN_EVERY: u64 = 4;
 
 /// When the merge wait of each class of lane ends, if it is held, and of
 /// each lane held for a write of its own.
@@ -698,6 +713,9 @@ pub(super) struct Run<'a> {
     /// The same count for backfill grants, so neither kind takes the other's
     /// large turns.
     preferred_backfill: u64,
+    /// Backfill grants a lane ending in sight took, or could take, from the
+    /// lane whose turn it was; every fourth goes by the turn.
+    ending: u64,
     /// The lane whose turn is next among large lanes with a candidate.
     turn: usize,
     failure: Option<EngineError>,
@@ -821,6 +839,7 @@ impl<'a> Run<'a> {
             contested: 0,
             preferred_live: 0,
             preferred_backfill: 0,
+            ending: 0,
             turn: 0,
             failure: None,
             failed_lanes: Vec::new(),
@@ -2291,6 +2310,13 @@ impl<'a> Run<'a> {
                 .copied()
                 .filter(|_| free(lane))
         };
+        let ends_in_sight = |lane: usize| {
+            self.window
+                .iter()
+                .any(|queued| queued.lane == lane && matches!(queued.item, Queue::Complete { .. }))
+        };
+        // Whether the large lane picked is the one whose turn it was.
+        let mut by_turn = true;
         let first = if ordered {
             // The live front with the lowest position; a backfill front in
             // lane order.
@@ -2331,10 +2357,33 @@ impl<'a> Run<'a> {
                 })
             });
             let turn = self.turn;
-            let large = (0..lanes)
+            let in_turn = (0..lanes)
                 .map(|offset| (turn + offset) % lanes)
                 .filter(|lane| !is_small(*lane))
                 .find_map(front);
+            // The backfill lane closest to its seed: its `SnapshotComplete`
+            // is in the window, so what it has unwritten is all it has left.
+            let ending = of_backfill
+                .then(|| {
+                    (0..lanes)
+                        .filter(|lane| !is_small(*lane) && ends_in_sight(*lane))
+                        .filter_map(|lane| Some((unwritten.get(lane).copied()?, front(lane)?)))
+                        .min()
+                        .map(|(_, at)| at)
+                })
+                .flatten();
+            let large = match (ending, in_turn) {
+                (Some(ending), Some(in_turn)) if ending != in_turn => {
+                    self.ending += 1;
+                    if self.ending.is_multiple_of(TURN_EVERY) {
+                        Some(in_turn)
+                    } else {
+                        by_turn = false;
+                        Some(ending)
+                    }
+                }
+                (_, in_turn) => in_turn,
+            };
             match (small, large) {
                 (Some(small), Some(large)) => {
                     let preferred = if of_backfill {
@@ -2359,7 +2408,7 @@ impl<'a> Run<'a> {
             return Pick::default();
         };
         let small = is_small(first_lane);
-        if !small {
+        if !small && by_turn {
             self.turn = (first_lane + 1) % lanes.max(1);
         }
         if ordered || self.in_lane_order(first_lane) {

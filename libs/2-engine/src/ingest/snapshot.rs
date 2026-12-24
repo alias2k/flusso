@@ -39,6 +39,22 @@
 //! the lanes' recorded points back and ordering them) takes the permit too,
 //! on the builder's task, for as long as its reads last.
 //!
+//! **Fewest left first** (issue #666). With walks at once, each builder
+//! ranks its backfill batches in the gate's line by how many documents its
+//! walk has left ([`Snapshot::left`], the gate's G4″), so the index closest
+//! to its end is built first and seeded as early as it can be. What is left
+//! is exact once the walk read its last page; before that it is the
+//! source's estimate of the index's keys
+//! ([`DocumentBuilder::estimated_keys`], read once with the walk's bound)
+//! less the keys read; with no estimate, or one the walk has read past, as
+//! many again as it has read, at least a page: the longer a walk of unknown
+//! length has run, the longer it is taken to go on. The rank orders builds
+//! only: a wrong estimate costs order, never a document.
+//!
+//! ```text
+//! left:   tiny 50 (exact)   mid ≈ 6,400 − 2,048 read   unknown, 3 pages read ≈ 3,072
+//! ```
+//!
 //! ```text
 //! orders' walk: read ──permit──▶ page (kept on its task)   builder blocked
 //! users' walk:        wait ─────▶ read ──permit──▶ page ──▶ batch ──▶ …
@@ -329,6 +345,28 @@ impl Snapshot {
             .collect()
     }
 
+    /// About how many documents the walk has left to build, the batch in
+    /// hand included: what its batches are ranked by among the walks running
+    /// at once (see the module docs). `None` while other indexes of the
+    /// snapshot are still to walk: nothing is known of them.
+    pub(super) fn left(&self) -> Option<u64> {
+        let in_hand = (self.walk.keys.len() + self.batch.count) as u64;
+        if self.done {
+            return Some(in_hand);
+        }
+        if self.walk.indexes.len() > 1 {
+            return None;
+        }
+        if self.walk.last {
+            return Some(in_hand);
+        }
+        let read = self.walk.keys_read;
+        Some(match self.walk.estimate {
+            Some(estimate) if estimate > read => in_hand.saturating_add(estimate - read),
+            _ => in_hand.saturating_add(read.max(KEY_PAGE as u64)),
+        })
+    }
+
     /// Whether the loop should read keys for it: its walk goes on and its
     /// batch has room. A full batch waits for a build slot.
     pub(super) fn wants_keys(&self) -> bool {
@@ -390,6 +428,12 @@ pub(super) struct Walk {
     /// ([`KeyPage::read_through`]), past the last key they brought where the
     /// rows after it are no document.
     pub(super) read: Option<RowKey>,
+    /// About how many keys the index being walked has, as the source
+    /// estimates it; `None` when it can't say, or nobody asked (one builder
+    /// ranks nothing).
+    pub(super) estimate: Option<u64>,
+    /// How many keys the pages of the index being walked have brought.
+    pub(super) keys_read: u64,
     /// The indexes walked by every root key ([`KeyScope::Every`]); the
     /// others by their documents' keys.
     every: HashSet<IndexName>,
@@ -468,8 +512,9 @@ impl Read {
 
 /// What a walk's read brings back.
 pub(super) enum Fetched {
-    /// The index's greatest key when its walk starts; `None` for none.
-    Through(Option<RowKey>),
+    /// The index's greatest key when its walk starts, `None` for none, and
+    /// the source's estimate of how many keys it has.
+    Through(Option<RowKey>, Option<u64>),
     Page(KeyPage),
 }
 
@@ -493,6 +538,8 @@ impl Walk {
             through: None,
             after: None,
             read: None,
+            estimate: None,
+            keys_read: 0,
             every: HashSet::new(),
             keys: VecDeque::new(),
             last: false,
@@ -564,6 +611,8 @@ impl Walk {
                 self.through = None;
                 self.after = None;
                 self.read = None;
+                self.estimate = None;
+                self.keys_read = 0;
                 self.last = false;
                 self.started = false;
             }
@@ -584,10 +633,18 @@ impl Walk {
                 let documents = Arc::clone(&self.documents);
                 let index = index.clone();
                 let key_reads = Arc::clone(&self.key_reads);
+                // Only walks at once are ranked by what they have left.
+                let ranked = self.apart;
                 let read: BoxFuture<'static, source::Result<Fetched>> = match &self.through {
                     None => Box::pin(async move {
                         let _read = key_reads.acquire_owned().await;
-                        documents.last_key(&index).await.map(Fetched::Through)
+                        let through = documents.last_key(&index).await?;
+                        let estimate = if ranked && through.is_some() {
+                            estimated_keys(documents.as_ref(), &index).await
+                        } else {
+                            None
+                        };
+                        Ok(Fetched::Through(through, estimate))
                     }),
                     Some(through) => {
                         let after = self.after.clone();
@@ -615,10 +672,14 @@ impl Walk {
             let fetched = fetch.result().await;
             self.fetch = None;
             match fetched? {
-                Fetched::Through(None) => self.last = true,
-                Fetched::Through(Some(through)) => self.through = Some(through),
+                Fetched::Through(None, _) => self.last = true,
+                Fetched::Through(Some(through), estimate) => {
+                    self.through = Some(through);
+                    self.estimate = estimate;
+                }
                 Fetched::Page(page) => {
                     let ended = page.ended;
+                    self.keys_read += page.keys.len() as u64;
                     self.after = page.read_through.or(self.after.take());
                     self.read.clone_from(&self.after);
                     self.keys.extend(page.keys);
@@ -641,6 +702,18 @@ impl Walk {
                     return Ok(Step::Keys);
                 }
             }
+        }
+    }
+}
+
+/// The source's estimate of `index`'s keys; none when it fails to say: the
+/// walk is then ranked as one of unknown length.
+async fn estimated_keys(documents: &dyn DocumentBuilder, index: &IndexName) -> Option<u64> {
+    match documents.estimated_keys(index).await {
+        Ok(estimate) => estimate,
+        Err(error) => {
+            tracing::debug!(%index, %error, "could not read an estimate of the index's size; its backfill is ordered as one of unknown length");
+            None
         }
     }
 }

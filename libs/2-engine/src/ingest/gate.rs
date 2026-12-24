@@ -35,6 +35,18 @@
 //!   an older waiter still holding a refusal by the limit, of any generation,
 //!   until that one was asked again: room a release brought is offered to
 //!   the waiter that waited for it first.
+//! - **G4″.** Within the backfill line, the waiter with the least *rank*
+//!   ([`Waiter::set_rank`]: the documents its walk has left to build, as far
+//!   as its builder knows) goes ahead of older backfill waiters (issue
+//!   #666): of several indexes backfilling together, the one closest to its
+//!   end is built first, so each is seeded as early as it can be and a small
+//!   index doesn't take turns with a large one. Waiters of one rank, and
+//!   waiters without one, keep line order: they take turns as before. Every
+//!   fourth time such a waiter stands behind an older eligible one, the
+//!   permit goes to the oldest instead, so every walk keeps a share however
+//!   many smaller ones arrive. Budget standing stays in line order, as
+//!   under G4′: a ranked waiter is behind (G6) by its place, and passes no
+//!   older waiter the limit refused the last time it was asked.
 //! - **G5.** The gate's own budget is asked at grant, under the gate's lock
 //!   (gate, then budget): refused, the waiter keeps its place, becomes
 //!   ineligible, and the permit goes on. The gate makes every refusal itself,
@@ -97,6 +109,13 @@ const BACKFILL_EVERY: u64 = 4;
 /// the oldest (G4′).
 const OLDEST_EVERY: u64 = 4;
 
+/// How many of every backfill grant with a waiter of a lesser rank behind an
+/// older one go to the oldest (G4″).
+const OLDEST_BACKFILL_EVERY: u64 = 4;
+
+/// The rank of a waiter that has none: it goes ahead of no one (G4″).
+pub(crate) const UNRANKED: u64 = u64::MAX;
+
 /// The permits of every build of the ingest side.
 #[derive(Debug)]
 pub(crate) struct Gate {
@@ -132,6 +151,9 @@ struct State {
     /// How many live grants were made with a root waiter behind an older
     /// eligible one (G4′).
     passed: u64,
+    /// How many backfill grants were made with a waiter of a lesser rank
+    /// behind an older eligible one (G4″).
+    passed_backfill: u64,
     /// The waiters of each kind, oldest first.
     live: VecDeque<Waiting>,
     backfill: VecDeque<Waiting>,
@@ -143,6 +165,9 @@ struct Waiting {
     id: u64,
     /// Its batch holds a change of its index's root table (G4′).
     first: bool,
+    /// How much its walk has left, for a backfill waiter that knows (G4″);
+    /// [`UNRANKED`] otherwise.
+    rank: u64,
     /// Its last refusal: standing only at that generation (G3).
     refused: Option<Refusal>,
     /// The refusal came while it was behind (G6): standing only while it
@@ -216,6 +241,7 @@ impl State {
                     eligible,
                     behind,
                     first: waiting.first,
+                    rank: waiting.rank,
                     claims: waiting.claims,
                 })
             })
@@ -228,7 +254,14 @@ impl State {
     /// room a release brought is its to be asked for first (G6), and once
     /// asked it is granted, refused again (the root waiter is then behind
     /// it) or refused by its share (passed).
+    ///
+    /// In the backfill line the second is the eligible waiter of the least
+    /// rank, when that is not the oldest (G4″), under the same rule: it
+    /// passes no waiter holding a refusal by the limit.
     fn fronts(&self, work: Work, now: u64) -> (Option<u64>, Option<u64>) {
+        if work == Work::Backfill {
+            return self.backfill_fronts(now);
+        }
         let mut oldest = None;
         let mut first = None;
         for standing in self
@@ -250,20 +283,47 @@ impl State {
         }
     }
 
+    /// [`fronts`](Self::fronts) of the backfill line: the oldest eligible
+    /// waiter, and the one of the least rank among it and the eligible
+    /// waiters after it, up to the first holding a refusal by the limit,
+    /// when that is another. Of equal ranks the older stands.
+    fn backfill_fronts(&self, now: u64) -> (Option<u64>, Option<u64>) {
+        let mut oldest = None;
+        let mut least: Option<(u64, u64)> = None;
+        for standing in self
+            .standing(Work::Backfill, now)
+            .filter(|standing| standing.eligible)
+        {
+            oldest.get_or_insert(standing.id);
+            if least.is_none_or(|(rank, _)| standing.rank < rank) {
+                least = Some((standing.rank, standing.id));
+            }
+            if standing.claims {
+                break;
+            }
+        }
+        let least = least.map(|(_, id)| id).filter(|id| Some(*id) != oldest);
+        (oldest, least)
+    }
+
     /// The waiter of `work`'s line the next permit is offered to: the oldest
-    /// eligible one, or the root waiter behind it, except every
-    /// [`OLDEST_EVERY`]th time (G4′).
+    /// eligible one, or the waiter that goes ahead of it (a root waiter, G4′;
+    /// the backfill waiter of the least rank, G4″), except every fourth time.
     fn front(&self, work: Work, now: u64) -> Option<u64> {
+        let (passed, every) = match work {
+            Work::Live => (self.passed, OLDEST_EVERY),
+            Work::Backfill => (self.passed_backfill, OLDEST_BACKFILL_EVERY),
+        };
         match self.fronts(work, now) {
-            (_, Some(first)) if !(self.passed + 1).is_multiple_of(OLDEST_EVERY) => Some(first),
+            (_, Some(ahead)) if !(passed + 1).is_multiple_of(every) => Some(ahead),
             (oldest, _) => oldest,
         }
     }
 
-    /// Whether a root waiter of the live line stands behind an older
-    /// eligible one.
-    fn is_passing(&self, now: u64) -> bool {
-        self.fronts(Work::Live, now).1.is_some()
+    /// Whether a waiter of `work`'s line that goes ahead (G4′, G4″) stands
+    /// behind an older eligible one.
+    fn is_passing(&self, work: Work, now: u64) -> bool {
+        self.fronts(work, now).1.is_some()
     }
 
     /// Whether both lines have an eligible waiter.
@@ -318,6 +378,7 @@ struct Standing {
     eligible: bool,
     behind: bool,
     first: bool,
+    rank: u64,
     /// It holds a refusal by the limit, current or not.
     claims: bool,
 }
@@ -331,6 +392,7 @@ pub(crate) struct Waiter {
     /// What it reserves from the gate's budget when offered a permit.
     parts: Vec<(IndexName, usize)>,
     first: bool,
+    rank: u64,
     granted: bool,
 }
 
@@ -387,6 +449,19 @@ impl Waiter {
         }
         if let Some(waiting) = self.gate.state().waiting_mut(self.work, self.id) {
             waiting.first = first;
+        }
+        self.gate.notify_changed();
+    }
+
+    /// Its walk has `rank` documents left to build, as far as its builder
+    /// knows (G4″): it keeps its place in the line, and its refusal. The
+    /// others are woken only when it changed.
+    pub(crate) fn set_rank(&mut self, rank: u64) {
+        if std::mem::replace(&mut self.rank, rank) == rank {
+            return;
+        }
+        if let Some(waiting) = self.gate.state().waiting_mut(self.work, self.id) {
+            waiting.rank = rank;
         }
         self.gate.notify_changed();
     }
@@ -449,8 +524,11 @@ impl Waiter {
                     if state.is_contested(now) {
                         state.contested += 1;
                     }
-                    if self.work == Work::Live && state.is_passing(now) {
-                        state.passed += 1;
+                    if state.is_passing(self.work, now) {
+                        match self.work {
+                            Work::Live => state.passed += 1,
+                            Work::Backfill => state.passed_backfill += 1,
+                        }
                     }
                     state.free -= 1;
                     let id = self.id;
@@ -489,6 +567,7 @@ impl Gate {
                 free: permits.max(1),
                 contested: 0,
                 passed: 0,
+                passed_backfill: 0,
                 live: VecDeque::new(),
                 backfill: VecDeque::new(),
                 next_id: 0,
@@ -643,6 +722,16 @@ impl Gate {
     /// budget when offered a permit (G2). The waiter watches the budget until
     /// it leaves the line, granted or dropped (G3, G8).
     pub(crate) fn join(self: &Arc<Self>, work: Work, parts: Vec<(IndexName, usize)>) -> Waiter {
+        self.join_ranked(work, parts, UNRANKED)
+    }
+
+    /// [`join`](Self::join) with a rank from the start (G4″).
+    pub(crate) fn join_ranked(
+        self: &Arc<Self>,
+        work: Work,
+        parts: Vec<(IndexName, usize)>,
+        rank: u64,
+    ) -> Waiter {
         #[cfg(test)]
         JOINS.with(|joins| joins.set(joins.get() + 1));
         let id = {
@@ -653,6 +742,7 @@ impl Gate {
             state.line_mut(work).push_back(Waiting {
                 id,
                 first: false,
+                rank,
                 refused: None,
                 behind: false,
                 claims: false,
@@ -666,6 +756,7 @@ impl Gate {
             id,
             parts,
             first: false,
+            rank,
             granted: false,
         }
     }

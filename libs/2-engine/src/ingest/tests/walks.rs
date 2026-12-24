@@ -1,6 +1,6 @@
 //! Walks at once (ADR 0012 stage 8a, slice 6b-3) against the harness of the
 //! engine's own tests: a stuck index's walk holds no healthy index's walk,
-//! and walking indexes take backfill grants in turn. `users` is the even
+//! and walking indexes share the backfill grants, fewest left first. `users` is the even
 //! ids, `orders` the odd. Every wait is bounded.
 
 use super::*;
@@ -151,11 +151,12 @@ async fn a_stuck_walk_at_the_limit_holds_no_healthy_walk_whose_batches_pass_half
     );
 }
 
-/// Fairness (§3.9 §7): two indexes walking at once, one build at a time.
-/// Each builder keeps one backfill waiter, FIFO (G2), so while both walk
-/// they take the grants in turn; neither waits for the other's whole walk.
+/// Fairness (§3.9 §7, and the gate's G4″): two indexes walking at once, one
+/// build at a time. The walk with fewer documents left goes first, so one of
+/// two alike finishes before the other, and the other still gets every
+/// fourth grant: neither waits for the other's whole walk.
 #[tokio::test(start_paused = true)]
-async fn two_backfilling_indexes_take_backfill_grants_in_turn() {
+async fn two_backfilling_indexes_share_the_backfill_grants() {
     let rows: i64 = 64;
     let db = Database::new(rows, Vec::new());
     let builder = Builder::two(
@@ -180,17 +181,35 @@ async fn two_backfilling_indexes_take_backfill_grants_in_turn() {
         .iter()
         .filter_map(|ids| ids.first().map(|id| id % 2))
         .collect();
-    // While both walk: up to the last grant of the walk that ends first.
+    // While both walk: from the first grant of the walk that starts last to
+    // the last grant of the walk that ends first.
+    let starts_last = [0, 1]
+        .into_iter()
+        .filter_map(|kind| order.iter().position(|of| *of == kind))
+        .max()
+        .unwrap_or(0);
     let ends_first = [0, 1]
         .into_iter()
         .filter_map(|kind| order.iter().rposition(|of| *of == kind))
         .min()
         .unwrap_or(0);
-    let both = order.get(..=ends_first).unwrap_or_default();
-    let repeats = both.windows(2).filter(|pair| pair[0] == pair[1]).count();
+    let both = order.get(starts_last..=ends_first).unwrap_or_default();
     assert!(
-        repeats <= 1,
-        "while both walk, grants alternate (one repeat at the start at most): {order:?}"
+        both.len() >= 4,
+        "the walks overlap for more than a round: {order:?}"
+    );
+    let longest = both
+        .chunk_by(|a, b| a == b)
+        .map(<[i64]>::len)
+        .max()
+        .unwrap_or(0);
+    assert!(
+        longest <= 3,
+        "while both walk, neither is passed more than three times in a row: {order:?}"
+    );
+    assert!(
+        both.windows(2).any(|pair| pair[0] == pair[1]),
+        "the walk with less left takes grants in a row: {order:?}"
     );
 }
 
