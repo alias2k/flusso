@@ -117,6 +117,7 @@ fn sink_config(base_url: &str) -> sink_opensearch::OpensearchConfig {
         refresh_interval: "10s".to_owned(),
         text_analysis: sink_opensearch::TextAnalysis::Builtin,
         auto_subfields: true,
+        backfill_tuning: true,
         index_settings: Default::default(),
     }
 }

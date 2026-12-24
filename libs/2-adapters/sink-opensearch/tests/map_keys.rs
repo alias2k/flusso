@@ -102,6 +102,7 @@ fn sink(base_url: &str) -> Buffered {
         refresh_interval: "1s".to_owned(),
         text_analysis: sink_opensearch::TextAnalysis::Builtin,
         auto_subfields: true,
+        backfill_tuning: true,
         index_settings: Default::default(),
     };
     Buffered::new(

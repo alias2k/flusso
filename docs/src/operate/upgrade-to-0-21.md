@@ -8,6 +8,8 @@
 - **flusso holds one more Postgres connection**, for a heartbeat: [One more Postgres connection](#one-more-postgres-connection).
 - **Behind PgBouncer**, `extra_float_digits` joins the settings a transaction-mode pool doesn't keep, and `ignore_startup_parameters` no longer needs it: [Behind PgBouncer](#behind-pgbouncer).
 
+- **An index being backfilled is tuned for loading** (`async` translog, a larger flush threshold, no replicas, until its seed), and a node restart during a backfill starts that index's backfill over: [Backfill tuning](#backfill-tuning).
+
 **Running flusso**
 
 - **A connection that dies without closing is noticed within 45 s** and replaced, where flusso used to stay `live` and index nothing; one dying alone mid-query fails within 30 s, where it read as a slow query for two hours: [Silent connections are noticed](#silent-connections-are-noticed).
@@ -44,6 +46,28 @@ user = "flusso"
 password = { env = "PGPASSWORD" }
 ```
 
+
+## Backfill tuning
+
+**What changed.** An OpenSearch sink now gives a generation that is still being backfilled `index.translog.durability = async`, an `index.translog.flush_threshold_size` of `1gb` and no replicas. Before the index is seeded it sets each back to its configured value and flushes. A shard that restarted meanwhile can have lost acknowledged writes, so flusso records each shard's primary term and never seeds a generation whose term moved: it builds the index again from the first row. The whole of it: [Backfill tuning](../reference/sink-opensearch.md#backfill-tuning).
+
+**Who is affected.** Every deployment with an OpenSearch sink that backfills; it is on by default. Mind these:
+
+- **A node restart during a backfill** (a rolling upgrade of the cluster) throws away that index's backfill so far, where 0.20 resumed from its checkpoint.
+- **With replicas configured**, a freshly seeded index is `yellow` until OpenSearch has copied them: the seed doesn't wait.
+- **The role needs `cluster:monitor/state` and `indices:admin/flush`** (the flush on flusso's indexes) for the tuning; 0.20 used neither. Without one of them nothing fails: flusso asks for both before it tunes an index, and backfills it with its configured settings, with a warning, when the cluster refuses. The same goes for a cluster that refuses the loading settings themselves: [what the tuning needs](../reference/sink-opensearch.md#what-the-tuning-needs-from-the-cluster).
+- **An index template that sets `index.translog.durability = async`** on flusso's indexes keeps them untuned, and as they are. Repeat the setting in `index_settings` to have them tuned.
+
+**What to do.** Nothing, to take it. To keep 0.20's behaviour, set `backfill_tuning = false` on the sink:
+
+```toml
+[sinks.primary]
+type = "opensearch"
+url = "https://search.internal:9200"
+backfill_tuning = false
+```
+
+**Before going back to 0.20**, let running backfills finish, or start 0.21 once with `backfill_tuning = false`: 0.20 doesn't know the loading settings and would seed a generation that still has them.
 
 ## One more Postgres connection
 

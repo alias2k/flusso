@@ -93,6 +93,7 @@ fn sink(url: &str) -> OpensearchSink {
         refresh_interval: "1s".to_owned(),
         text_analysis: TextAnalysis::Builtin,
         auto_subfields: true,
+        backfill_tuning: false,
         index_settings: Default::default(),
     };
     OpensearchSink::from_config(&SinkName::try_new("primary").unwrap(), &config).unwrap()
@@ -144,6 +145,7 @@ async fn the_narrower_second_attempt_of_a_seed_is_retire_blocked_too() {
             seeded: false,
             single_shard: true,
             uuid: Some("u2".to_owned()),
+            loading: None,
         },
     );
 

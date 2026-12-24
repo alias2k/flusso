@@ -160,6 +160,7 @@ fn sink(base: &str, trust: Trust<'_>) -> Buffered {
         refresh_interval: "1s".to_owned(),
         text_analysis: TextAnalysis::Builtin,
         auto_subfields: true,
+        backfill_tuning: true,
         index_settings: Default::default(),
     };
     Buffered::new(

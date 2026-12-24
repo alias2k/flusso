@@ -18,6 +18,7 @@ A [`Sink`] that writes documents to an OpenSearch cluster via the bulk API, with
 | `number_of_shards` | `1` | primary shards per created index |
 | `number_of_replicas` | `1` | replica shards per created index |
 | `refresh_interval` | `"10s"` | steady-state `refresh_interval` after backfill (`"-1"` disables) |
+| `backfill_tuning` | `true` | an unseeded generation loads with an async translog, a larger flush threshold and no replicas; the seed takes them back |
 | `text_analysis` | `builtin` | analyzer toolkit — `builtin` or `icu` (needs `analysis-icu` plugin) |
 | `auto_subfields` | `true` | auto-enrich `text`/`keyword` fields with analyzer + subfields |
 | `index_settings` | none | extra index settings for every created index (e.g. `"mapping.total_fields.limit" = 5000`) |

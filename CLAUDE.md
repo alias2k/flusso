@@ -2081,6 +2081,79 @@ is the one concrete piece.
   `a_generation_deleted_mid_run_is_staged_again_alone`,
   `a_second_reindex_while_rebuilding_stages_nothing`, `mark_seeded_sweeps_an_orphan_generation` e2e, the Postgres `continuity` e2e,
   and the two `restart_*` cases in `engine`'s `pipeline` e2e.
+- **An unseeded OpenSearch generation loads, and is seeded only if no primary restarted (issues
+  #662 to #664).** `sink-opensearch`'s `loading.rs`, behind `backfill_tuning` (default on) and
+  `OpensearchSink::with_backfill` (the CLI passes the sink's `backfill` and not `--skip-backfill`;
+  `loads()` is both). A generation is **created with its configured settings** (the create body is
+  unchanged), then `enter_loading`, in this order: read the primary terms (one `GET
+  _cluster/state/metadata,routing_table/<index>` with a `filter_path`, `cluster:monitor/state`: the
+  terms and whether each primary is started), read its durability, **flush it** (the seed's flush
+  needs `indices:admin/flush`, which no earlier version used: asked while the index is empty), write
+  the terms into the seed marker (`loading: {generation, primary_terms, lost, left}`, every key written since the partial `_update`
+  merges objects,
+  scoped by generation, trusted only while the marker's uuid is the live one), then one `PUT
+  _settings`: `index.translog.durability = async`, `index.translog.flush_threshold_size` of `1gb`
+  (the user's when larger), `index.number_of_replicas = 0` (left alone under
+  `index.auto_expand_replicas`). The baseline before the settings, so a crash leaves a baseline with
+  no loading settings, never the reverse. **Entering never fails for what the cluster refuses**
+  (`Unanswered::Refused`: a `4xx` other than `408`/`429`): a refused state read or flush, or refused
+  loading settings (`put_loading`: OpenSearch refuses a settings update whole; the baseline is
+  cleared), leaves the configured settings and a warning; a `5xx` or transport failure fails the
+  staging, which is retried. **The marker alone says a generation loads**, never its live settings:
+  one with no baseline is judged `Enter`/`Live` with no request, so an `async` durability from an
+  index template or an operator restarts no backfill, and `enter_loading` leaves such an index
+  untuned (unless `index_settings` names `async`). So every whole-marker write that puts the marker
+  back on a generation keeps its `loading` (`plan.rs`'s `detaching_from`, `put_back`, `restored`;
+  `rewritten`, for a generation created anew, drops it). **Never a generation readers rely on**:
+  `ensure_generation` enters an existing unseeded generation the hash alias serves only while it is
+  untouched (`untouched`: no `walked` checkpoint and a `_count` of 0 after the staging's refresh, as
+  a first generation whose creating staging failed before its baseline; a count that can't be read
+  is not empty), else logs at `info` and leaves it (a live-only index later run with backfill on, one
+  keeping a gap, each only once it holds documents: an empty one keeping a gap is tuned until the
+  reindex of its rebuild restores its settings); the first generation loads at its creation and resumes through its baseline. **A generation the marker leaves gets its configured
+  settings back first** (`restore_settings`, no flush: a replaced first generation that keeps serving
+  reads, `stage_reindex` over a marker with a baseline). **The seed** (`finish_loading`, only when
+  the target loads, before the refresh and any alias move) and a run that does not load share one
+  order (`leave_and_compare`): `PUT _settings` back to the configured values (the user's
+  `index_settings`, else `request`, `null`, `number_of_replicas`), `POST _flush` that must fail on
+  no shard, the terms read **after** it; then the seed writes `Baseline::Left` (`left: true`:
+  `judge_loading` answers `Live` for it, so a seed that then fails or parks on `RetireBlocked` never
+  tunes the complete generation again and its replicas are copied once; the seed's whole marker
+  write drops the field) and a take-back clears the baseline; a term that moved or a primary
+  not started is `SinkError::TargetChanged` at the seed (the #428 path: completion put back, lane
+  staged again), an unreadable one `SinkError::Read` (a refused read names the permission and the
+  option, a failed one says it is read again), never a seed. Replicas are not waited for.
+  **Staging** (`judge_loading` → `Judged`): a loading generation whose terms hold keeps loading
+  (checkpoint kept; where the durability is no longer `async`, a seed or take-back cut short after
+  its settings, it is flushed and its terms compared again before the loading settings go back,
+  since a refused `PUT` there drops the baseline; with `async` in `index_settings` the durability
+  never tells whether the loading settings are on, so every staging of such a loading generation
+  flushes, compares and sets them again); one whose terms moved is
+  **replaced, never refilled** (a lost delete would leave its document): deleted and created again
+  under its name, or, when the hash alias serves it, left serving while the marker moves to the next
+  number; both answer `created`, which cuts the backfill and its checkpoint. A run that does not load
+  takes the settings back in the seed's order; on lost writes it can't rebuild, so it marks the
+  marker `Baseline::Lost` and keeps the generation, which the next run that backfills, or a `reindex`
+  (`stage_reindex` moves such a marker), replaces; with the option off a refused terms read counts as
+  lost. A primary not started at entry leaves the configured settings. A closed and reopened index or
+  a restore moves the terms too: a rebuild nobody needed, accepted. Not covered: a lane detached
+  while its first generation loads keeps the loading settings on it until its rebuild's seed (no
+  threshold detaches yet). Guards: `loading::tests` (bodies, restore targets, order, each refusal,
+  `an_async_durability_flusso_did_not_set_is_never_taken_for_loading`,
+  `a_run_that_does_not_load_compares_the_terms_only_after_its_flush`,
+  `a_generation_resumed_after_a_cut_short_seed_is_flushed_and_compared_first`,
+  `a_generation_that_left_loading_is_never_tuned_again`,
+  `only_an_untouched_generation_reads_see_may_still_load`, over the detach stub),
+  `plan::tests`' `a_marker_put_back_on_a_loading_generation_keeps_its_baseline`, `seeding`'s
+  `a_generation_loads_until_its_seed_restores_and_flushes_it`, the loading variants of the two crash
+  matrices, `a_generation_whose_primary_was_allocated_again_while_loading_is_never_seeded`,
+  `a_restart_mid_backfill_replaces_a_generation_whose_primary_was_allocated_again`,
+  `a_run_that_does_not_load_gives_no_loading_settings_and_takes_them_back` (also: a generation reads
+  see is tuned while empty, never once it holds documents),
+  `a_generation_whose_seed_could_not_finish_is_not_tuned_again`, `a_first_generation_replaced_at_a_restart_serves_reads_with_its_configured_settings`,
+  `an_index_template_setting_async_durability_never_restarts_the_backfill`, and `lane_parking`'s
+  `a_primary_allocated_again_during_a_backfill_builds_the_index_again` (both engines). Manual:
+  `docs/src/reference/sink-opensearch.md` ("Backfill tuning").
 - **Reindex is an operation on one sink, no restart.** `DaemonControl::reindex(index,
   Option<SinkName>)` sends `SinkControl::Reindex` to the targeted engines; once its writes in flight
   returned (no new write starts meanwhile) each stages `reindex` + `ensure_index` and sends a fresh
@@ -4487,7 +4560,7 @@ Two CI guards in the `designer-frontend` job enforce this and will fail the buil
 | Dashboard page (header bar + instance menu, status page, health, problems; issue #581) | `apps/dashboard/frontend/` (`flusso-dashboard-frontend`, builds to the uncommitted `apps/dashboard/dist/`) — `src/monitor.ts` (one poll loop per instance: 2 s selected, 10 s others, paused while the tab is hidden; `useInstance`, and `useLevel`/`useLevels`, which re-render only when a level changes), `src/model/` (pure, under `npm test`: `status.ts` the `/status` types, `health.ts` red/amber/green, `window.ts` the 15-minute ring + series break at a restart + `rate`, `lsn.ts`, `problems.ts`, `matrix.ts` the sinks × indexes matrix + each row's ingest tags/waiting/backfill/failures, `rows.ts` row order, folding, click-to-sort, the row `signature` and `sameRowView`, the one test a row re-renders by, `menu.ts` the row menu's sections, `instances.ts` what the header and the instance menu say of each instance, `ticks.ts` the chart axes' ticks), `src/components/` (`TopBar` the header bar above the scrolling `main`, `InstanceMenu` its slide-in switcher, `InstancePage`, `PageGrid` + `grid.ts`: the one 12/2/1-column page grid and its spans, and the centred `PAGE_COLUMN` the header and the page share, `HeaderStrip` a subgrid of it, `ProblemList`, `SinkCards`, `Matrix`, `RowMenu`: one menu for a row's right-click and `⋯`, `LineChart`), `src/route.ts` (`#/<instance>`), `src/locales/`; `apps/dashboard/dashboard.example.toml` + `just dashboard` |
 | Shared web UI package (shadcn atoms, flusso palette + `@theme` tokens, theme switch, `cn`, `t()`) and the npm workspace | `packages/ui/` (`@flusso/ui`) — `src/components/` (atoms), `src/theme.css` (palette: scales, semantic tokens, `@theme` colours; `dark:` variant, app-wide basics), `src/theme.ts`, `src/cn.ts`, `src/i18n.tsx`, `scripts/check-i18n.mjs` (`checkI18n`, every app's translation check), `scripts/palette.mjs` (`@flusso/ui/palette`: reads and resolves a stylesheet's palette for the tests), `scripts/check-colours.mjs` (no colour by transparency), `components.json` (shadcn); root `package.json` (workspaces + the lint/format/build/`typecheck` scripts; `typecheck` runs each workspace against its own tsconfig), `package-lock.json`, `eslint.config.js`, `.prettierrc.json` |
 | `Sink` trait (`write`, safe for concurrent calls; seeding; `reindex`), `WriteReport`, `SinkOptions`, JSON render | `libs/1-ports/sink/src/` |
-| OpenSearch sink (bulk, mappings, seeding; alias-over-generations + reindex) | `libs/2-adapters/sink-opensearch/src/` — `lib.rs` (the `OpensearchSink` type + ctor), `sink_impl.rs` (the `Sink` impl), `transport.rs` (HTTP plumbing + index CRUD), `generations.rs` (aliases, meta doc, generation naming), `mapping.rs` (index body/analysis), `bulk.rs` (wire format + chunking) |
+| OpenSearch sink (bulk, mappings, seeding; alias-over-generations + reindex) | `libs/2-adapters/sink-opensearch/src/` — `lib.rs` (the `OpensearchSink` type + ctor), `sink_impl.rs` (the `Sink` impl), `loading.rs` (an unseeded generation's loading settings and the primary-term guard), `transport.rs` (HTTP plumbing + index CRUD), `generations.rs` (aliases, meta doc, generation naming), `mapping.rs` (index body/analysis), `bulk.rs` (wire format + chunking) |
 | Stream port (`Stream`, lanes, `LaneItem`/`Request`, `Producer`/`Consumer`/`AckHandle`) / in-process channel adapter (ticketed in-flight ledger) | `libs/1-ports/stream/src/` (`items.rs`, `queue.rs`), `libs/2-adapters/stream-channel/src/lib.rs` |
 | Editor schema + Reference table generation (`flusso schema config\|docs`, drift test) | `apps/cli/src/commands/schema_cmd.rs`; artifacts at `libs/1-config/config.schema.json`, `docs/src/reference/generated/` |
 | Whether the editor schemas agree with the loader (corpus, mutations, taplo, published copies) | `dev/schema-check/` (shared engine), `apps/cli/src/commands/schema_cmd/suite.rs`, `libs/1-config/tests/index_schema.rs`, `.github/scripts/check-taplo.sh`, `.github/scripts/check-published-schemas.py`; manual: `docs/src/contribute/testing.md` ("The editor schemas") |
