@@ -11,6 +11,12 @@
 //! shard, and the mark was made before the bulk was sent (a write that
 //! returned later may have written after that refresh).
 //!
+//! A seed refreshes its generation itself, so it drops that generation's
+//! earlier marks, and the hash alias's once the alias serves the generation:
+//! the first caught-up write after it would otherwise refresh again what the
+//! writes before the seed left. A seed that fails before its aliases moved
+//! keeps the alias's mark, whose write went into the generation still served.
+//!
 //! ```text
 //! mark users (seq 0)         an earlier unforced write returned
 //! caught-up write: point 1   bulk users ?refresh=true, single shard
@@ -62,6 +68,14 @@ impl Unrefreshed {
             .into_iter()
             .filter(|(index, seq)| !(*seq < sent_at && covered(index)))
             .collect()
+    }
+
+    /// Drop the marks of `indexes` made before `point`: a refresh of them sent
+    /// at `point` succeeded (a seed's). A mark made since stays, its write may
+    /// have landed after that refresh.
+    pub(crate) fn refreshed(&mut self, point: u64, indexes: &[&str]) {
+        self.entries
+            .retain(|index, seq| *seq >= point || !indexes.contains(&index.as_str()));
     }
 
     /// Put back marks a failed refresh left, keeping any newer mark.
@@ -136,6 +150,21 @@ mod tests {
         assert_eq!(names(&left), ["users"], "only users is refreshed");
         let later = unrefreshed.take_uncovered(sent_at, |_| true, |_| false);
         assert_eq!(names(&later), ["orders"], "orders is still marked");
+    }
+
+    #[test]
+    fn a_refresh_drops_only_the_earlier_marks_of_its_indexes() {
+        let mut unrefreshed = Unrefreshed::default();
+        unrefreshed.mark(["users_1".to_owned(), "orders_1".to_owned()]);
+        let point = unrefreshed.point();
+        unrefreshed.mark(["users".to_owned()]);
+        unrefreshed.refreshed(point, &["users_1", "users"]);
+        let left = unrefreshed.take_uncovered(unrefreshed.point(), |_| true, |_| false);
+        assert_eq!(
+            names(&left),
+            ["orders_1", "users"],
+            "another index's mark, and one made after the refresh was sent, stay"
+        );
     }
 
     #[test]

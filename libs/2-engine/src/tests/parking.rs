@@ -99,6 +99,8 @@ struct Gate {
     /// takes 5 s and fails while `refresh_fails` is set.
     within: std::sync::atomic::AtomicBool,
     refresh_fails: std::sync::atomic::AtomicBool,
+    /// Whether each write holding documents was caught up.
+    caught_up: Mutex<Vec<bool>>,
 }
 
 impl Gate {
@@ -167,7 +169,7 @@ impl Sink for Gate {
     async fn write_parts(
         &self,
         parts: &[&[Envelope]],
-        _: sink::CaughtUp<'_>,
+        caught_up: sink::CaughtUp<'_>,
     ) -> sink::Result<WriteReport> {
         if parts.iter().all(|part| part.is_empty()) {
             if self.refresh_fails.load(std::sync::atomic::Ordering::SeqCst) {
@@ -176,6 +178,10 @@ impl Sink for Gate {
             }
             return Ok(WriteReport::clean());
         }
+        self.caught_up
+            .lock()
+            .unwrap()
+            .push(caught_up.is_caught_up());
         if let Some(rereads) = self.rereads.get() {
             for envelope in parts.iter().flat_map(|part| part.iter()) {
                 let lane = LaneKey::new(envelope.index.clone(), sink_name("primary"));
@@ -1322,6 +1328,12 @@ async fn a_fixed_row_unparks_its_lane() {
             written(&rig, &orders()).len(),
             4,
             "{position:?}: the item, then one substitute per probe (1, 3 and 7 s)"
+        );
+        assert_eq!(
+            *rig.sink.caught_up.lock().unwrap(),
+            [position.is_some(); 4],
+            "{position:?}: alone on its lane, a live item and its substitutes are caught up, a \
+             backfill page and its substitutes never"
         );
         assert_eq!(
             rig.observer.probes(&lane(orders())),
