@@ -913,12 +913,15 @@ impl OpensearchSink {
         // aliases move only after the refresh, so they never point readers at
         // an unrefreshed generation.
         let convenience = self.convenience_alias(logical);
+        let refreshed_at = self.lock_unrefreshed().point();
         let ((), (), (serving, named, stale)) = tokio::try_join!(
             self.refresh_index(generation),
             self.restore_auto_refresh(generation),
             self.seed_lookup(hash_alias, &convenience, generation),
         )?;
         steps.mark("refresh+settings+lookup");
+        self.lock_unrefreshed()
+            .refreshed(refreshed_at, &[generation.as_str(), hash_alias.as_str()]);
 
         // One atomic call moves both aliases and drops the old generations:
         // readers see the old generation or the new one. Refused (the

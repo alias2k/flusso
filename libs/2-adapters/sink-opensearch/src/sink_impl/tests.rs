@@ -177,6 +177,97 @@ async fn the_narrower_second_attempt_of_a_seed_is_retire_blocked_too() {
     );
 }
 
+/// A backfill's writes force no refresh and leave their generation marked;
+/// the seed refreshes it. The first caught-up write after the seed, with
+/// documents or empty, sends no `_refresh` of its own for those marks.
+#[tokio::test]
+async fn a_seed_leaves_the_next_caught_up_write_nothing_to_refresh() {
+    let (url, seen) = stub(|line, _| match line {
+        "GET /users_00000001_1/_settings/index.uuid" => (
+            200,
+            json!({ "users_00000001_1": { "settings": { "index": { "uuid": "u1" } } } })
+                .to_string(),
+        ),
+        "GET /_alias/users_00000001,users" => (
+            200,
+            json!({ "users_00000001_1": { "aliases": { "users_00000001": {}, "users": {} } } })
+                .to_string(),
+        ),
+        "GET /_cat/indices/users_00000001_*?h=index&format=json" => {
+            (200, json!([{ "index": "users_00000001_1" }]).to_string())
+        }
+        "POST /flusso_meta/_mget" => (
+            200,
+            json!({ "docs": [
+                { "_id": "users_00000001", "found": false },
+                { "_id": "detach:users_00000001", "found": false },
+                { "_id": "stuck:users_00000001", "found": false },
+            ] })
+            .to_string(),
+        ),
+        line if line.starts_with("POST /_bulk") => (
+            200,
+            json!({ "errors": false, "took": 1, "items": [{ "index": { "status": 201 } }] })
+                .to_string(),
+        ),
+        _ => (200, "{}".to_owned()),
+    })
+    .await;
+    let users = IndexName::try_new("users").unwrap();
+    let upsert = |id: &str, position: Option<u64>| {
+        vec![kernel::Envelope::upsert(
+            users.clone(),
+            id,
+            kernel::GenericValue::Map(Default::default()),
+            position.map(kernel::Position::new),
+            chrono::Utc::now(),
+        )]
+    };
+    let refreshes = || -> Vec<String> {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line.contains("/_refresh"))
+            .cloned()
+            .collect()
+    };
+    for single_shard in [true, false] {
+        seen.lock().unwrap().clear();
+        let sink = sink(&url);
+        sink.set_target(
+            "users",
+            IndexTarget {
+                generation: "users_00000001_1".to_owned(),
+                hash_alias: "users_00000001".to_owned(),
+                seeded: false,
+                single_shard,
+                uuid: Some("u1".to_owned()),
+                loading: None,
+            },
+        );
+
+        sink.write(&upsert("1", None), false).await.unwrap();
+        sink.write(&upsert("2", None), false).await.unwrap();
+        assert_eq!(refreshes(), [] as [&str; 0], "a backfill forces no refresh");
+        sink.mark_seeded(&users).await.unwrap();
+        assert_eq!(
+            refreshes(),
+            ["POST /users_00000001_1/_refresh"],
+            "the seed refreshes the generation"
+        );
+
+        let empty = sink.write(&[], true).await.unwrap();
+        assert_eq!(empty.visibility, sink::Visibility::Immediate);
+        let live = sink.write(&upsert("3", Some(1)), true).await.unwrap();
+        assert_eq!(live.visibility, sink::Visibility::Immediate);
+        assert_eq!(
+            refreshes(),
+            ["POST /users_00000001_1/_refresh"],
+            "single shard {single_shard}: nothing the seed refreshed is refreshed again"
+        );
+    }
+}
+
 /// The review of round 11, S-4: a sink names its cluster by the
 /// `cluster_uuid` `GET /` answers, so two URLs reaching one cluster (two
 /// nodes, a hostname and its IP) name the same one; an answer without it,
