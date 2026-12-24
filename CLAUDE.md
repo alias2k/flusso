@@ -1638,23 +1638,39 @@ is the one concrete piece.
   in `grant` and for a substitute probe (`substituted`) alike, so a backfill page forces no refresh of a
   copy nothing vouches for before its seed, whose `mark_seeded` refreshes it. The rule is the
   engine's, since only the engine knows a part's kind; the sink's half is that the seed drops the
-  generation's and the hash alias's unrefreshed marks made before its refresh was sent
-  (`refresh.rs`'s `Unrefreshed::refreshed`), or the first caught-up write after it would refresh the
-  generation again. A live item on a backfilling lane is caught up as on any lane. A backfill part
-  landing last on its lane asks the fences for the lane's empty caught-up write when a live
-  position still waits for one (`wants_a_caught_up_write`) **or** a live write of the lane forced
-  no refresh and no caught-up write of the lane covered it since, its interval passed or not
-  (`Fences::owes_a_caught_up_write`, `LaneFences.unforced`): on a pure live lane the next caught-up
-  live write covers such a write, behind a backfill page nothing else would. So a pure backfill
+  unrefreshed marks made before its refresh was sent (`refresh.rs`'s `Unrefreshed::refreshed`; the
+  point is noted before the refresh goes out, so a write returning during it keeps its mark), or the
+  first caught-up write after it would refresh the generation again: the generation's once the
+  refresh returned, the hash alias's only once the alias step succeeded, since until then a mark
+  under the alias is an unforced live write into the generation it still serves, which a seed
+  failing before the alias moved never refreshed. A live item on a backfilling lane is caught up as
+  on any lane. **Whatever ends a backfill item as the last thing on its lane asks one question**,
+  `Fences::owed_behind_backfill` (`writes.rs`'s `owed_behind_backfill`): a live position still waits
+  for a caught-up write (`wants_a_caught_up_write`) **or** a live write of the lane forced no
+  refresh and no caught-up write of the lane covered it since, its interval passed or not
+  (`LaneFences.unforced`); on a pure live lane the next caught-up live write covers such a write,
+  behind a backfill item nothing else would. It is asked by a backfill part landing last on its
+  lane, by a stop's `skip_backfill` for each page it acknowledges unwritten, by a completion a stop
+  or a new target cut (it seeds nothing), and when a lane parks on a backfill page
+  (`refresh_behind_parked_backfill`: the page stays in the window, so no acknowledgement would ask;
+  the empty caught-up write goes out with nothing to acknowledge, unless a write of the lane is
+  still out, which is then covered only by the probe that lands). So a pure backfill
   sends no caught-up write at all, and a backfill into the copy reads see (a first backfill, one in place after `--skip-backfill`) shows its pages
   to a search at the seed or with a live change's refresh (guards: `tests::refresh`'s
-  `a_backfill_write_is_never_caught_up`, `a_live_write_on_a_backfilling_lane_is_still_caught_up`,
+  `a_backfill_write_is_never_caught_up`, `a_merged_backfill_write_is_never_caught_up`,
+  `a_live_write_on_a_backfilling_lane_is_still_caught_up`,
+  `a_stop_skipping_the_backfill_behind_a_live_write_still_refreshes_it`,
+  `a_lane_parking_on_a_backfill_page_still_refreshes_the_live_write_before_it`,
   `a_live_write_whose_interval_passed_behind_a_backfill_page_is_still_refreshed`,
   `a_backfill_part_landing_last_on_its_lane_keeps_the_lanes_caught_up_write`, `tests`'
   `a_snapshot_flush_releases_no_deferred_position_itself`, `tests::parking`'s
   `a_fixed_row_unparks_its_lane` (a backfill page's substitutes), the sink's
-  `a_seed_leaves_the_next_caught_up_write_nothing_to_refresh` and
-  `refresh::tests`' `a_refresh_drops_only_the_earlier_marks_of_its_indexes`, and `pipeline`'s
+  `a_seed_leaves_the_next_caught_up_write_nothing_to_refresh`,
+  `a_seed_in_place_drops_the_marks_made_through_the_alias`,
+  `a_seed_that_fails_before_its_aliases_moved_keeps_the_aliass_mark`,
+  `a_write_returning_during_the_seeds_refresh_keeps_its_mark` and
+  `refresh::tests`' `a_refresh_drops_only_the_earlier_marks_of_its_indexes`, the seeded schedule's
+  bound on empty caught-up writes out at once (one per lane), and `pipeline`'s
   `a_backfill_forces_no_refresh_before_its_seed`, which reads `refresh.external_total` of a
   backfilled index against an empty one's). Before the ack that
   leaves its lane quiet a position not yet searchable gets an **empty caught-up write**, since
