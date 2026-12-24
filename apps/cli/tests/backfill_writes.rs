@@ -149,3 +149,32 @@ fn the_variable_beats_the_file_and_the_flag_beats_the_variable() {
         text(&output)
     );
 }
+
+/// `writes` counts as set, which is what turns the automatic number off
+/// (`daemon::writes_set`), in each of its three forms: the refusal of a
+/// backfill number below it says whether `writes` was set or defaulted.
+#[test]
+fn writes_counts_as_set_from_the_file_the_variable_and_the_flag() {
+    const SET: &str = "is below the 4 writes at once live changes take ([concurrency] writes, \
+                       --writes or FLUSSO_WRITES)";
+    const DEFAULTED: &str = "is below the 4 writes at once live changes take (the default of \
+                             [concurrency] writes)";
+    let mut refused = RUN.to_vec();
+    refused.extend(["--backfill-writes", "2"]);
+
+    let unset = project("writes_unset", "");
+    let output = flusso(&unset, &refused, &[]);
+    assert!(text(&output).contains(DEFAULTED), "{}", text(&output));
+
+    let file = project("writes_file", "[concurrency]\nwrites = 4\n");
+    let output = flusso(&file, &refused, &[]);
+    assert!(text(&output).contains(SET), "file: {}", text(&output));
+
+    let output = flusso(&unset, &refused, &[("FLUSSO_WRITES", "4")]);
+    assert!(text(&output).contains(SET), "variable: {}", text(&output));
+
+    let mut flag = refused.clone();
+    flag.extend(["--writes", "4"]);
+    let output = flusso(&unset, &flag, &[]);
+    assert!(text(&output).contains(SET), "flag: {}", text(&output));
+}
