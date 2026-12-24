@@ -211,6 +211,17 @@ export function ConfigPanel({
           </Field>
         </div>
         <div className="w-28">
+          <Field label="concurrency.backfill_writes">
+            <Num
+              value={config.concurrency?.backfill_writes}
+              onChange={(v) => onChange({ ...config, concurrency: { ...config.concurrency, backfill_writes: v } })}
+              placeholder="auto"
+              min={config.concurrency?.writes ?? 4}
+              max={64}
+            />
+          </Field>
+        </div>
+        <div className="w-28">
           <Field label="concurrency.builds">
             <Num
               value={config.concurrency?.builds}

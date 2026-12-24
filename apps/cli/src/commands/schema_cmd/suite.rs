@@ -61,6 +61,12 @@ const GAPS: &[Gap] = &[
         reason: "`max_waiting` must be at least `max_waiting_per_index`: a rule between two keys.",
     },
     Gap {
+        pattern: "/definitions/Concurrency *writes*",
+        saying: "writes at once live changes take",
+        reason: "`backfill_writes` must be at least `writes`, set or defaulted: a rule between \
+                 two keys.",
+    },
+    Gap {
         pattern: "* set:*=whole",
         saying: "invalid type: floating point",
         reason: "`batch_size = 10.0`: to JSON Schema a number with a zero fraction is an \
@@ -199,6 +205,7 @@ fn accepts(text: &str) -> Result<(), String> {
     daemon::index_budget_share(&config).map_err(refused)?;
     daemon::max_waiting(&config).map_err(refused)?;
     daemon::max_pending_documents(&config).map_err(refused)?;
+    daemon::backfill_writes(&config).map_err(refused)?;
     loads(text)
 }
 

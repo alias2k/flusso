@@ -113,7 +113,7 @@
 //! observes; nothing here asks the sink to refresh because a reader waits.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use futures::StreamExt;
@@ -375,6 +375,15 @@ pub struct SinkEngine {
     advanced: AtomicU64,
     /// Lane items written at once.
     writes: usize,
+    /// Backfill writes at once, when set for the deployment: the sink is
+    /// then not asked.
+    backfill_writes_set: Option<usize>,
+    /// The sink's last suggestion for its backfill writes; 0 for none yet.
+    /// Kept when a later ask gets no answer.
+    backfill_writes_suggested: AtomicUsize,
+    /// The backfill writes last reported, as `limit` and source, so the log
+    /// says it once per change.
+    backfill_writes_logged: Mutex<Option<crate::BackfillWrites>>,
     /// The most documents one write holds when ready items are merged.
     write_documents: usize,
     /// The most documents of a write the run polls itself.
@@ -486,6 +495,9 @@ impl SinkEngine {
             skipped: Mutex::new(BTreeSet::new()),
             advanced: AtomicU64::new(0),
             writes: 1,
+            backfill_writes_set: None,
+            backfill_writes_suggested: AtomicUsize::new(0),
+            backfill_writes_logged: Mutex::new(None),
             write_documents: crate::BatchPolicy::default().max_changes,
             polled_here: writes::POLLED_HERE,
             merge_wait: crate::BatchPolicy::default().max_delay,
@@ -1726,6 +1738,68 @@ impl SinkEngine {
         self
     }
 
+    /// How many writes this engine runs at once while backfill items are
+    /// written, set for the deployment: `None`, the default, asks the sink
+    /// at each staging ([`Sink::backfill_writes`](sink::Sink::backfill_writes))
+    /// and follows its suggestion up to
+    /// [`MAX_SUGGESTED_BACKFILL_WRITES`](crate::MAX_SUGGESTED_BACKFILL_WRITES).
+    /// Never fewer than [`with_writes`](Self::with_writes), which live
+    /// writes keep: only backfill writes take the slots past it. The daemon
+    /// sets `[concurrency] backfill_writes`.
+    pub fn with_backfill_writes(mut self, writes: Option<usize>) -> Self {
+        self.backfill_writes_set = writes;
+        self
+    }
+
+    /// The backfill writes in force: what was set, else the sink's last
+    /// suggestion within its bounds, else the live writes. An ordered sink
+    /// writes one item at a time whatever is set.
+    pub fn backfill_writes(&self) -> crate::BackfillWrites {
+        if self.sink.ordered() {
+            return crate::BackfillWrites::in_force(1, None, None);
+        }
+        let suggested = self.backfill_writes_suggested.load(Ordering::Relaxed);
+        crate::BackfillWrites::in_force(
+            self.writes,
+            self.backfill_writes_set,
+            (suggested > 0).then_some(suggested),
+        )
+    }
+
+    /// Ask the sink how many backfill writes suit its destination, unless a
+    /// number is set or the sink takes no backfill, and report what is in
+    /// force. A sink with no answer this time keeps its last one.
+    async fn settle_backfill_writes(&self) {
+        if self.backfill_writes_set.is_none()
+            && self.options.backfill
+            && !self.sink.ordered()
+            && let Some(suggested) = self.sink.backfill_writes().await
+        {
+            self.backfill_writes_suggested
+                .store(suggested.get(), Ordering::Relaxed);
+        }
+        let writes = self.backfill_writes();
+        let changed = {
+            let mut logged = self
+                .backfill_writes_logged
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let changed = *logged != Some(writes);
+            *logged = Some(writes);
+            changed
+        };
+        if changed {
+            tracing::info!(
+                sink = %self.name,
+                backfill_writes = writes.limit,
+                writes = self.writes,
+                source = writes.source.as_str(),
+                "backfill writes at once for this sink (live writes keep `writes`)",
+            );
+        }
+        self.observer.on_backfill_writes(&self.name, writes);
+    }
+
     /// The most documents one write holds: items ready at once (across lanes,
     /// and several of one lane) are merged into one write up to it, never
     /// splitting an item, and below the sink's own
@@ -1842,6 +1916,9 @@ impl SinkEngine {
         // A staging reads each index's records in its step, which counts that
         // lane's read (O29, B1''').
         let read_at = self.rereads.read_begins();
+        if !self.stop.is_requested() {
+            self.settle_backfill_writes().await;
+        }
         let staged = self.stage_inner(continuity).await;
         // Another process's change found in a step stops the deployment,
         // whatever the staging did with the step's failure.

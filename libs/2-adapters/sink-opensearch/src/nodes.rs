@@ -1,0 +1,188 @@
+//! How many backfill writes at once suit the cluster: twice the processors
+//! of its smallest data node.
+//!
+//! A backfill against a 4-processor node ran fastest at 8 concurrent bulks
+//! and no faster at 16 (issue #654), so the sink suggests two a processor.
+//! Every bulk may land on one node (an index with one primary shard), so
+//! with several data nodes the smallest one decides. The sink engine holds
+//! the suggestion within its own bounds; here it is only read.
+//!
+//! One request, [`NODES`]: `allocated_processors` of every data node, which
+//! needs `cluster:monitor/nodes/info`. A cluster that refuses it, fails, or
+//! names no data node gives no suggestion; it never fails a staging.
+
+use std::num::NonZeroUsize;
+use std::sync::atomic::Ordering;
+
+use serde_json::Value;
+
+use crate::OpensearchSink;
+use crate::loading::Unanswered;
+
+/// The request: each data node's `os.allocated_processors`, nothing else.
+pub(crate) const NODES: &str = "_nodes/data:true/os?filter_path=nodes.*.os.allocated_processors";
+
+/// Backfill writes suggested per processor of the smallest data node.
+const WRITES_PER_PROCESSOR: NonZeroUsize = NonZeroUsize::MIN.saturating_add(1);
+
+/// The least `allocated_processors` over the nodes of a nodes-info answer;
+/// `None` when it names no node with one.
+pub(crate) fn least_processors(answer: &Value) -> Option<NonZeroUsize> {
+    answer
+        .get("nodes")?
+        .as_object()?
+        .values()
+        .filter_map(|node| node.pointer("/os/allocated_processors")?.as_u64())
+        .filter_map(|processors| NonZeroUsize::new(usize::try_from(processors).ok()?))
+        .min()
+}
+
+/// The backfill writes suggested for a smallest data node of `processors`.
+pub(crate) fn suggested(processors: NonZeroUsize) -> NonZeroUsize {
+    processors.saturating_mul(WRITES_PER_PROCESSOR)
+}
+
+impl OpensearchSink {
+    /// The processors of the cluster's smallest data node; `None` when no
+    /// data node names any.
+    async fn data_node_processors(&self) -> Result<Option<NonZeroUsize>, Unanswered> {
+        let url = format!("{}/{NODES}", self.base_url);
+        let text = self
+            .ask(self.client.get(&url), "reading the cluster's nodes failed")
+            .await?;
+        let answer: Value = serde_json::from_str(&text).map_err(|error| {
+            Unanswered::Failed(format!(
+                "the cluster's nodes can't be read: {error}: {text}"
+            ))
+        })?;
+        Ok(least_processors(&answer))
+    }
+
+    /// Twice the processors of the smallest data node, or `None` with the
+    /// reason logged: once per process at `warn` for a refusal or a cluster
+    /// naming no data node, at `debug` after it.
+    pub(crate) async fn suggested_backfill_writes(&self) -> Option<NonZeroUsize> {
+        let why = match self.data_node_processors().await {
+            Ok(Some(processors)) => {
+                let writes = suggested(processors);
+                tracing::debug!(%processors, %writes, "the cluster's smallest data node suggests its backfill writes");
+                return Some(writes);
+            }
+            Ok(None) => "the cluster names no data node with its processors".to_owned(),
+            Err(Unanswered::Refused(why)) => format!(
+                "{why}. The read needs cluster:monitor/nodes/info: grant it, or set [concurrency] \
+                 backfill_writes"
+            ),
+            Err(Unanswered::Failed(why)) => format!("{why}. It is read again at the next staging"),
+        };
+        if self.nodes_unread.swap(true, Ordering::Relaxed) {
+            tracing::debug!("the cluster's processors could not be read: {why}");
+        } else {
+            tracing::warn!(
+                "the cluster's processors could not be read, so backfill pages are written \
+                 `writes` at once, as live changes are: {why}"
+            );
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroUsize;
+
+    use serde_json::json;
+    use sink::Sink;
+
+    use super::{least_processors, suggested};
+    use crate::detachment::tests::Stub;
+
+    const REQUEST: &str = "GET /_nodes/data:true/os?filter_path=nodes.*.os.allocated_processors";
+
+    fn node(processors: u64) -> serde_json::Value {
+        json!({ "os": { "allocated_processors": processors } })
+    }
+
+    fn writes(n: usize) -> Option<NonZeroUsize> {
+        NonZeroUsize::new(n)
+    }
+
+    #[test]
+    fn the_smallest_data_node_decides() {
+        let answer = json!({ "nodes": { "a": node(8), "b": node(4), "c": node(16) } });
+        assert_eq!(least_processors(&answer), writes(4));
+        assert_eq!(
+            least_processors(&json!({ "nodes": { "a": node(2) } })),
+            writes(2)
+        );
+    }
+
+    #[test]
+    fn an_answer_naming_no_processors_gives_none() {
+        for answer in [
+            json!({}),
+            json!({ "nodes": {} }),
+            json!({ "nodes": { "a": { "os": {} } } }),
+            json!({ "nodes": { "a": node(0) } }),
+            json!({ "nodes": { "a": { "os": { "allocated_processors": "four" } } } }),
+        ] {
+            assert_eq!(least_processors(&answer), None, "{answer}");
+        }
+    }
+
+    #[test]
+    fn two_writes_a_processor_are_suggested() {
+        assert_eq!(Some(suggested(NonZeroUsize::MIN)), writes(2));
+        assert_eq!(writes(4).map(suggested), writes(8));
+        assert_eq!(
+            suggested(NonZeroUsize::MAX),
+            NonZeroUsize::MAX,
+            "never overflows"
+        );
+    }
+
+    /// One request, for the data nodes' processors alone; twice the smallest
+    /// node's is the suggestion.
+    #[tokio::test]
+    async fn the_sink_asks_the_data_nodes_processors_in_one_request() {
+        let stub = Stub::start(|_, _| {
+            (
+                200,
+                json!({ "nodes": { "a": node(4), "b": node(6) } }).to_string(),
+            )
+        })
+        .await;
+        assert_eq!(stub.sink().backfill_writes().await, writes(8));
+        assert_eq!(stub.lines(), [REQUEST]);
+    }
+
+    /// A cluster that refuses the read, fails, answers nothing readable or
+    /// names no data node gives no suggestion, and no error.
+    #[tokio::test]
+    async fn a_cluster_that_cannot_be_asked_gives_no_suggestion() {
+        for (status, body) in [
+            (
+                403,
+                json!({ "error": "no permissions for [cluster:monitor/nodes/info]" }).to_string(),
+            ),
+            (401, "Unauthorized".to_owned()),
+            (503, "unavailable".to_owned()),
+            (200, "not json".to_owned()),
+            (200, "{}".to_owned()),
+        ] {
+            let answer = body.clone();
+            let stub = Stub::start(move |_, _| (status, answer.clone())).await;
+            let sink = stub.sink();
+            assert_eq!(sink.backfill_writes().await, None, "HTTP {status}: {body}");
+            assert_eq!(sink.backfill_writes().await, None, "asked again");
+            assert_eq!(stub.lines(), [REQUEST, REQUEST]);
+        }
+    }
+
+    /// A cluster nobody listens on gives no suggestion either.
+    #[tokio::test]
+    async fn a_cluster_that_is_down_gives_no_suggestion() {
+        let sink = Stub::sink_at("http://127.0.0.1:9");
+        assert_eq!(sink.backfill_writes().await, None);
+    }
+}

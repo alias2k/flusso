@@ -339,7 +339,7 @@ impl OpensearchSink {
     }
 
     /// Send `request` and read its answer's text.
-    async fn ask(
+    pub(crate) async fn ask(
         &self,
         request: reqwest::RequestBuilder,
         context: &str,

@@ -1679,6 +1679,53 @@ async fn two_urls_of_one_cluster_answer_one_cluster_uuid() {
     assert_eq!(sink(&by_name).cluster_uuid().await.unwrap(), by_ip);
 }
 
+/// Issue #665 on a real cluster: the sink suggests twice the processors
+/// OpenSearch allocated to its data node, read in one request the proxy
+/// sees, and a cluster that refuses that request gives no suggestion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Docker (starts an OpenSearch container)"]
+async fn the_cluster_suggests_backfill_writes_from_its_data_nodes_processors() {
+    let (_container, base) = start_opensearch().await;
+    let nodes: Value = reqwest::Client::new()
+        .get(format!("{base}/_nodes/os"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let processors = nodes["nodes"]
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|node| {
+            assert!(
+                node["roles"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&Value::from("data")),
+                "the test cluster's one node holds data: {node}"
+            );
+            node["os"]["allocated_processors"].as_u64().unwrap()
+        })
+        .min()
+        .unwrap();
+    assert!(processors >= 1);
+
+    let proxy = FaultProxy::start(&base).await;
+    let suggested = sink(&proxy.url).backfill_writes().await;
+    assert_eq!(
+        suggested.map(std::num::NonZeroUsize::get),
+        Some(2 * processors as usize)
+    );
+    let seen: Vec<String> = proxy.take().iter().map(Seen::line).collect();
+    assert_eq!(seen.len(), 1, "one request: {seen:?}");
+    assert!(seen[0].starts_with("GET /_nodes/data:true/os"), "{seen:?}");
+
+    proxy.refuse(|seen, _| seen.path.contains("_nodes"));
+    assert_eq!(sink(&proxy.url).backfill_writes().await, None);
+}
+
 /// Each of `ids` in the meta index: its sequence number and source.
 async fn meta_documents(
     client: &reqwest::Client,

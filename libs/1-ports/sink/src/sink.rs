@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use futures::stream::{BoxStream, StreamExt};
 use kernel::{Envelope, IndexMapping, IndexName, RowKey};
+use std::num::NonZeroUsize;
 
 use crate::Result;
 
@@ -716,6 +717,16 @@ pub trait Sink: std::fmt::Debug + Send + Sync {
     /// into a full request and a small one. `None`: no limit of the sink's
     /// own.
     fn write_limit(&self) -> Option<usize> {
+        None
+    }
+
+    /// How many backfill writes at once suit the destination, if the sink
+    /// can tell (the OpenSearch sink: twice the processors of its smallest
+    /// data node). `None`: no opinion, which is also the answer when the
+    /// destination can't be asked; it never fails. The sink engine asks at
+    /// each staging and runs backfill writes up to it, never fewer than its
+    /// live writes; live writes keep their own setting.
+    async fn backfill_writes(&self) -> Option<NonZeroUsize> {
         None
     }
 

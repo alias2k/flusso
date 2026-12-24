@@ -20,10 +20,11 @@ pub use observer::StatusObserver;
 pub use stall::{BACKLOG_SPAN, LaneStall, SAMPLE_EVERY, STALL_WARN, StallEvent, Stalls};
 pub use status::LaneGap;
 pub use status::{
-    BackfillSnapshot, BackfillState, DetachedLane, Exemption, IndexErrors, IndexFailure, IndexHold,
-    IndexIngestSnapshot, IndexRestarts, IndexState, IngestSnapshot, IngestState, LaneHealthState,
-    LaneHealthView, LaneSnapshot, LastScriptFailure, Phase, PinnedBy, ScriptFailures, SinkPhase,
-    SinkSnapshot, SlowQueryState, StatementsState, Status, StatusSnapshot,
+    BackfillSnapshot, BackfillState, BackfillWritesSnapshot, DetachedLane, Exemption, IndexErrors,
+    IndexFailure, IndexHold, IndexIngestSnapshot, IndexRestarts, IndexState, IngestSnapshot,
+    IngestState, LaneHealthState, LaneHealthView, LaneSnapshot, LastScriptFailure, Phase, PinnedBy,
+    ScriptFailures, SinkPhase, SinkSnapshot, SlowQueryState, StatementsState, Status,
+    StatusSnapshot,
 };
 pub use supervise::{ControlError, DaemonControl};
 
@@ -305,6 +306,51 @@ pub fn writes(config: &Config) -> usize {
         .map_or(DEFAULT_WRITES, NonZeroUsize::get)
 }
 
+/// The most backfill writes a sink may be set to run at once: the cap on
+/// `[concurrency] writes`, which it is never below.
+pub const MAX_BACKFILL_WRITES: usize = config::MAX_WRITES;
+
+/// Writes each sink runs at once while it writes backfill, when set:
+/// `[concurrency] backfill_writes` (flag > env > file). `None`, the default,
+/// leaves it to each sink (its suggestion for its destination, from
+/// [`writes`] up to [`engine::MAX_SUGGESTED_BACKFILL_WRITES`]). Refused at 0,
+/// below [`writes`] and past [`MAX_BACKFILL_WRITES`], naming where it came
+/// from and how to change it. The one judge `run`, `check`, `build` and
+/// [`Daemon::start`] share.
+pub fn backfill_writes(config: &Config) -> anyhow::Result<Option<usize>> {
+    const KEY: &str = "backfill_writes";
+    let Some(value) = config.concurrency.backfill_writes else {
+        return Ok(None);
+    };
+    let live = writes(config);
+    let set = count(value.count);
+    let why = if set == 0 {
+        "would write no backfill page".to_owned()
+    } else if set < live {
+        format!(
+            "is below the {live} writes at once live changes take ({}): backfill pages take \
+             the same slots, never fewer",
+            match config.concurrency.writes {
+                Some(_) => "[concurrency] writes, --writes or FLUSSO_WRITES",
+                None => "the default of [concurrency] writes",
+            }
+        )
+    } else if set > MAX_BACKFILL_WRITES {
+        format!("is past the cap of {MAX_BACKFILL_WRITES} writes per sink")
+    } else {
+        return Ok(Some(set));
+    };
+    anyhow::bail!(
+        "[concurrency] {KEY} = {} ({}) {why}. It is how many bulk writes each sink runs at \
+         once while it writes backfill pages. Set {live} to {MAX_BACKFILL_WRITES} with {}, or \
+         leave it unset and each sink sizes it for its destination; a flag wins over its \
+         variable, a variable over the file",
+        value.count,
+        waiting_origin(value, KEY),
+        waiting_ways(KEY),
+    )
+}
+
 /// Document builds the ingest engine runs at once when `[concurrency] builds`
 /// is unset. End to end on `reference` (ADR 0012 stage 4) a backfill ran about
 /// 15% faster at 2 and 4 than at 1, then the sink's writes bound it; the
@@ -390,6 +436,7 @@ impl Daemon {
         let index_share = index_budget_share(&config)?;
         let max_waiting = max_waiting(&config)?;
         let max_pending_documents = max_pending_documents(&config)?;
+        let backfill_writes = backfill_writes(&config)?;
         tracing::info!(
             source = %config.source.kind,
             stream = %config.stream.kind,
@@ -521,6 +568,7 @@ impl Daemon {
                 )
                 .with_options(parts.options)
                 .with_writes(writes(&config))
+                .with_backfill_writes(backfill_writes)
                 .with_write_documents(batch_policy(&config).max_changes)
                 .with_merge_wait(batch_policy(&config).max_delay)
                 .with_backoff(backoff)

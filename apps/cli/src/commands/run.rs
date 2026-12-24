@@ -165,6 +165,16 @@ pub(crate) struct RunArgs {
     #[arg(long, env = "FLUSSO_WRITES", value_parser = config::parse_writes)]
     writes: Option<std::num::NonZeroUsize>,
 
+    /// Bulk writes each sink runs at once while it writes backfill pages.
+    /// Overrides `[concurrency].backfill_writes` from config. Unset, each
+    /// sink sizes it for its destination: the OpenSearch sink takes twice
+    /// the processors of its smallest data node, at least `--writes` and at
+    /// most 16. Live changes never take more than `--writes` of them. At
+    /// least `--writes`, at most 64. Never written into the lock.
+    /// [env: FLUSSO_BACKFILL_WRITES]
+    #[arg(long, value_parser = config::parse_backfill_writes)]
+    backfill_writes: Option<u64>,
+
     /// Document builds the ingest engine runs at once. Overrides
     /// `[concurrency].builds` from config; defaults to 4. A document is never
     /// built twice at once, each lane gets batches in the order they started,
@@ -305,6 +315,9 @@ pub(crate) async fn execute(args: RunArgs) -> anyhow::Result<()> {
         |name| std::env::var(name).ok(),
     )?;
     lay_max_pending_documents(&mut config, args.max_pending_documents, |name| {
+        std::env::var(name).ok()
+    })?;
+    lay_backfill_writes(&mut config, args.backfill_writes, |name| {
         std::env::var(name).ok()
     })?;
 
@@ -742,6 +755,32 @@ fn lay_max_pending_documents(
         });
     }
     daemon::max_pending_documents(config)?;
+    Ok(())
+}
+
+/// Lay `--backfill-writes`, else `FLUSSO_BACKFILL_WRITES`, over
+/// `[concurrency]`, keeping where it was set, then check it with the
+/// daemon's judge, so a value below `writes` fails before anything connects.
+/// Called once `--writes` is laid: the judge compares the two.
+fn lay_backfill_writes(
+    config: &mut config::Config,
+    flag: Option<u64>,
+    env: impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<()> {
+    const NAME: &str = "FLUSSO_BACKFILL_WRITES";
+    if let Some(count) = flag {
+        config.concurrency.backfill_writes = Some(config::CountValue {
+            count,
+            origin: config::Origin::Flag,
+        });
+    } else if let Some(text) = env(NAME).filter(|text| !text.is_empty()) {
+        config.concurrency.backfill_writes = Some(config::CountValue {
+            count: config::parse_backfill_writes(&text)
+                .map_err(|why| anyhow::anyhow!("{NAME}: {why}"))?,
+            origin: config::Origin::Env,
+        });
+    }
+    daemon::backfill_writes(config)?;
     Ok(())
 }
 

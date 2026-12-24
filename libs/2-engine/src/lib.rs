@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 #![cfg_attr(test, allow(unused_crate_dependencies))]
 
+mod backfill_writes;
 mod budget;
 mod error;
 mod index_states;
@@ -16,6 +17,7 @@ mod stop;
 #[cfg(test)]
 mod tests;
 
+pub use backfill_writes::{BackfillWrites, BackfillWritesSource, MAX_SUGGESTED_BACKFILL_WRITES};
 pub use budget::{
     Admission, Budget, Charge, FLOOR, Held, Refusal, Reservation, document_bytes, value_bytes,
 };

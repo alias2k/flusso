@@ -206,6 +206,11 @@ impl Sink for OpensearchSink {
         Some(self.batch_size)
     }
 
+    /// Twice the processors of the cluster's smallest data node (`nodes`).
+    async fn backfill_writes(&self) -> Option<std::num::NonZeroUsize> {
+        self.suggested_backfill_writes().await
+    }
+
     async fn is_seeded(&self, index: &IndexName) -> Result<bool> {
         let Some(target) = self.target(index.as_ref()) else {
             return Ok(false);
