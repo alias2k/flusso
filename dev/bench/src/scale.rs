@@ -52,6 +52,14 @@ pub(crate) struct Scale {
 }
 
 impl Scale {
+    /// This scale with its root tables `factor` times as large.
+    pub(crate) fn times(mut self, factor: i64) -> Self {
+        self.users *= factor;
+        self.products *= factor;
+        self.orders *= factor;
+        self
+    }
+
     pub(crate) fn for_scenario(scenario: ScenarioName, name: ScaleName) -> Self {
         match (scenario, name) {
             (ScenarioName::Reference | ScenarioName::SyncStandby, ScaleName::Default) => Self {

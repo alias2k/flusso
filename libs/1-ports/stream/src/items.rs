@@ -113,6 +113,28 @@ pub struct Batch {
     /// carries none and can't be built again.
     #[serde(skip)]
     pub ids: Option<Arc<Vec<kernel::DocumentId>>>,
+    /// When the producer published the item (profile, #654). Never
+    /// serialized, and equal to any other.
+    #[serde(skip)]
+    pub published: Published,
+}
+
+/// The moment an item was published, for the backfill profile (#654). Equal
+/// to any other, so it never changes a batch's equality.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Published(pub Option<std::time::Instant>);
+
+impl Published {
+    /// Stamped now.
+    pub fn now() -> Self {
+        Self(Some(std::time::Instant::now()))
+    }
+}
+
+impl PartialEq for Published {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// A fresh build of a parked lane's item, sent back to that lane's sink

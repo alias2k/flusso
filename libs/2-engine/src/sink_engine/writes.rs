@@ -639,6 +639,25 @@ struct Refreshing {
     again: bool,
 }
 
+/// Times what the run does with a returned backfill write, acknowledgement
+/// included, when dropped (profile, #654).
+struct AfterReturn(String, std::time::Instant);
+
+impl Drop for AfterReturn {
+    fn drop(&mut self) {
+        kernel::profile::add("sink.write.after_return", &self.0, self.1.elapsed());
+    }
+}
+
+/// Times an acknowledgement when dropped (profile, #654).
+struct AckTimer(std::time::Instant);
+
+impl Drop for AckTimer {
+    fn drop(&mut self) {
+        kernel::profile::add("sink.acknowledge", "", self.0.elapsed());
+    }
+}
+
 /// The most documents of a write the run polls itself, as it polls a seed:
 /// past it the write runs on a task of its own. A task costs a hop to another
 /// thread and back for each write, more than rendering and reading the answer
@@ -1844,6 +1863,7 @@ impl<'a> Run<'a> {
             && let Some(run) = self.lanes.get_mut(lane)
         {
             run.walked.boundary(seq);
+            kernel::profile::mark("snapshot_complete.received", run.key.index.as_ref());
         }
         if let Queue::Batch { batch, .. } = &item
             && batch.position.is_none()
@@ -1987,6 +2007,7 @@ impl<'a> Run<'a> {
                 }
                 continue;
             }
+            let picking = std::time::Instant::now();
             let holds = self.merge_holds(Instant::now());
             self.hold_until = holds.soonest();
             if holds.all {
@@ -1996,6 +2017,7 @@ impl<'a> Run<'a> {
                 items: mut picked,
                 small,
             } = self.pick(holds, open);
+            kernel::profile::add("sink.pick", "", picking.elapsed());
             if picked.is_empty() {
                 return Ok(());
             }
@@ -2675,6 +2697,17 @@ impl<'a> Run<'a> {
     ) -> Option<Landed> {
         let flight = self.next_flight;
         self.next_flight += 1;
+        let parts_profile: Vec<_> = parts
+            .iter()
+            .map(|part| {
+                (
+                    part.lane,
+                    part.batch.published,
+                    part.ready_at,
+                    part.batch.envelopes.len() as u64,
+                )
+            })
+            .collect();
         let lanes: Vec<LaneKey> = caught_up
             .iter()
             .filter_map(|lane| self.lanes.get(*lane))
@@ -2695,6 +2728,24 @@ impl<'a> Run<'a> {
                 small: role.small,
             },
         ));
+        if role.work == Work::Backfill {
+            for (lane, published, ready_at, documents) in parts_profile {
+                let Some(run) = self.lanes.get(lane) else {
+                    continue;
+                };
+                let label = run.key.index.as_ref();
+                if let Some(published) = published.0 {
+                    kernel::profile::add_units(
+                        "lane.publish_to_write",
+                        label,
+                        published.elapsed(),
+                        documents,
+                    );
+                }
+                kernel::profile::add("lane.in_window", label, ready_at.elapsed());
+                kernel::profile::mark("write.sent", label);
+            }
+        }
         let sink = self.engine.sink.clone();
         let documents: usize = envelopes.iter().map(|part| part.len()).sum();
         let span = tracing::debug_span!(
@@ -2767,8 +2818,11 @@ impl<'a> Run<'a> {
             },
         ));
         let seed = async move {
+            kernel::profile::mark("seed.started", marking.as_ref());
             let started = Instant::now();
             let result = erasing.mark_seeded(&marking).await;
+            kernel::profile::add("sink.seed", marking.as_ref(), started.elapsed());
+            kernel::profile::mark("seed.returned", marking.as_ref());
             Landed {
                 flight,
                 outcome: Outcome::Seed(result),
@@ -2831,8 +2885,11 @@ impl<'a> Run<'a> {
         let marking = index.clone();
         self.owed_flying.push((flight, lane, index, ticket));
         let seed = async move {
+            kernel::profile::mark("seed.started", marking.as_ref());
             let started = Instant::now();
             let result = erasing.mark_seeded(&marking).await;
+            kernel::profile::add("sink.seed", marking.as_ref(), started.elapsed());
+            kernel::profile::mark("seed.returned", marking.as_ref());
             Landed {
                 flight,
                 outcome: Outcome::OwedSeed(result),
@@ -3096,6 +3153,32 @@ impl<'a> Run<'a> {
         };
         let (_, mut flight) = self.flying.swap_remove(index);
         let mut substitute = flight.substitute.take();
+        let _after = (flight.work == Work::Backfill).then(|| {
+            let label = flight
+                .parts
+                .first()
+                .and_then(|part| self.lanes.get(part.lane))
+                .map_or_else(String::new, |run| run.key.index.to_string());
+            let documents: u64 = flight
+                .parts
+                .iter()
+                .map(|part| part.batch.envelopes.len() as u64)
+                .sum();
+            kernel::profile::add_units("sink.write", &label, landed.took, documents);
+            kernel::profile::add(
+                "sink.write.landing_wait",
+                &label,
+                flight.started.elapsed().saturating_sub(landed.took),
+            );
+            kernel::profile::add_sum(
+                "sink.write.parts",
+                &label,
+                Duration::ZERO,
+                flight.parts.len() as u64,
+            );
+            kernel::profile::mark("write.landed", &label);
+            AfterReturn(label, std::time::Instant::now())
+        });
         self.engine.observer.on_stage(
             StageTiming::new(Stage::Write, landed.took)
                 .work(flight.work)
@@ -5080,9 +5163,12 @@ impl<'a> Run<'a> {
         self.next_flight += 1;
         self.recording.push((flight, lane));
         let sink = &self.engine.sink;
+        kernel::profile::mark("walk_record.started", index.as_ref());
         let record = async move {
             let started = Instant::now();
             let result = sink.record_walked(&index, mark.as_str()).await;
+            kernel::profile::add("sink.record_walked", index.as_ref(), started.elapsed());
+            kernel::profile::mark("walk_record.returned", index.as_ref());
             Landed {
                 flight,
                 outcome: Outcome::Record(result),
@@ -5197,6 +5283,7 @@ impl<'a> Run<'a> {
             drop(documents);
             return self.acknowledged(handle, lane, Some(seq), false).await;
         }
+        let _acknowledging = AckTimer(std::time::Instant::now());
         if let Some(key) = self.owed_refresh(lane, wants) {
             let waiting = Refreshing {
                 handle: Some(handle),

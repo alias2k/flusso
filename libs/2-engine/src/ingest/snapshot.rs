@@ -239,6 +239,9 @@ impl IngestEngine {
             })
         });
         try_join_all(markers).await?;
+        for index in &snapshot.indexes {
+            kernel::profile::mark("snapshot_complete.published", index.as_ref());
+        }
         for (_, handle) in snapshot.handles.drain(..) {
             handle.ack().await?;
         }
@@ -641,8 +644,22 @@ impl Walk {
                 let estimated = self.apart && self.after.is_none();
                 let read: BoxFuture<'static, source::Result<Fetched>> = match &self.through {
                     None => Box::pin(async move {
+                        let asked = std::time::Instant::now();
                         let read = Arc::clone(&key_reads).acquire_owned().await;
-                        let through = documents.last_key(&index).await?;
+                        let granted = std::time::Instant::now();
+                        kernel::profile::add(
+                            "ingest.keys.permit_wait",
+                            index.as_ref(),
+                            granted - asked,
+                        );
+                        let through = documents.last_key(&index).await;
+                        kernel::profile::add(
+                            "ingest.keys.last_key",
+                            index.as_ref(),
+                            granted.elapsed(),
+                        );
+                        kernel::profile::mark("keys.last_key_read", index.as_ref());
+                        let through = through?;
                         drop(read);
                         if !estimated || through.is_none() {
                             return Ok(Fetched::Through(through, None));
@@ -662,11 +679,25 @@ impl Walk {
                             KeyScope::Documents
                         };
                         Box::pin(async move {
+                            let asked = std::time::Instant::now();
                             let _read = key_reads.acquire_owned().await;
-                            documents
+                            let granted = std::time::Instant::now();
+                            kernel::profile::add(
+                                "ingest.keys.permit_wait",
+                                index.as_ref(),
+                                granted - asked,
+                            );
+                            let page = documents
                                 .keys(&index, after.as_ref(), &through, KEY_PAGE, scope)
-                                .await
-                                .map(Fetched::Page)
+                                .await;
+                            kernel::profile::add_units(
+                                "ingest.keys.page",
+                                index.as_ref(),
+                                granted.elapsed(),
+                                page.as_ref().map_or(0, |page| page.keys.len() as u64),
+                            );
+                            kernel::profile::mark("keys.page_read", index.as_ref());
+                            page.map(Fetched::Page)
                         })
                     }
                 };

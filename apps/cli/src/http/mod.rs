@@ -318,6 +318,7 @@ pub(crate) fn public_router(state: PublicState) -> Router {
         .route("/readyz", get(readyz))
         .route("/status", get(status))
         .route("/metrics", get(metrics))
+        .route("/profile", get(profile))
         .route("/wait", get(wait))
         .route("/indexes/{name}/status", get(index_status))
         .with_state(state)
@@ -348,6 +349,14 @@ pub(crate) fn private_router(state: PrivateState, basic_auth: Arc<BasicAuth>) ->
 
 async fn healthz() -> impl IntoResponse {
     StatusCode::OK
+}
+
+/// The backfill profile's steps and events so far (issue #654).
+async fn profile() -> impl IntoResponse {
+    (
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        kernel::profile::json(),
+    )
 }
 
 /// Ready when every engine is: the ingest engine follows the source and every

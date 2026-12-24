@@ -7,6 +7,7 @@ pub mod document_id;
 pub mod envelope;
 pub mod options;
 pub mod port_entry;
+pub mod profile;
 pub mod row_key;
 pub mod traits;
 

@@ -490,10 +490,12 @@ impl Connection {
         if let Some(statement) = self.statements.get(sql, types) {
             return Ok(statement);
         }
+        let preparing = std::time::Instant::now();
         let prepared = match self.client() {
             Ok(client) => client.prepare_typed(sql, types).await,
             Err(error) => return Err(error),
         };
+        kernel::profile::add("pg.prepare_statement", "", preparing.elapsed());
         let statement = match prepared {
             Ok(statement) => statement,
             Err(error) => {

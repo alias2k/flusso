@@ -48,6 +48,13 @@
 //! flusso and Postgres through Toxiproxy (see `delay.rs`); the harness's own
 //! sessions stay direct.
 //!
+//! Four options serve backfill experiments (issues #652, #654):
+//! `--backfill-only` stops after phase 2, `--rows-factor <N>` multiplies the
+//! preset's root tables, `--sink-set <KEY=TOML>` (repeatable) adds an option
+//! to the scenario's `[sinks.primary]` table, and `--profile` reads what
+//! surrounds the backfill into `summary.json` (`profile.rs`). The child inherits the environment, so
+//! `FLUSSO_WRITES`, `FLUSSO_BUILDS` and `FLUSSO_BATCH_MAX_CHANGES` reach it.
+//!
 //! Needs Docker (or the two env URLs) and the `flusso` binary: `--flusso-bin`
 //! or `FLUSSO_BIN`, else a release build of `flusso-cli` is made first.
 
@@ -56,6 +63,7 @@ mod delay;
 mod flusso;
 mod opensearch;
 mod probe;
+mod profile;
 mod report;
 mod scale;
 mod scenario;
@@ -153,6 +161,41 @@ struct Args {
     /// harness's own sessions stay direct. Linux only (host networking).
     #[arg(long, env = "BENCH_PG_DELAY_MS", value_name = "MS")]
     pg_delay_ms: Option<u64>,
+    /// Stop once the backfill is seeded: no latency or drain phase.
+    #[arg(long)]
+    backfill_only: bool,
+    /// Multiply the preset's root tables (users, products, orders) by this.
+    #[arg(long, default_value_t = 1, value_name = "N")]
+    rows_factor: i64,
+    /// Add `KEY = TOML` to the scenario's `[sinks.primary]` table, e.g.
+    /// `batch_size=2048` or `index_settings={ translog = { durability = "async" } }`.
+    #[arg(long, value_name = "KEY=TOML")]
+    sink_set: Vec<String>,
+    /// Read what surrounds the backfill into `summary.json` (issue #654):
+    /// flusso's step recorder, `pg_stat_statements`, OpenSearch's statistics
+    /// and every process's CPU time.
+    #[arg(long)]
+    profile: bool,
+    /// Create the scenario's tables in `BENCH_PG_URL`, seed them, `VACUUM
+    /// ANALYZE`, `CHECKPOINT`, and stop: the rig (`rig/rig.sh`) seeds once.
+    #[arg(long)]
+    seed_only: bool,
+    /// Run against a database `--seed-only` already seeded at the same
+    /// `--rows-factor`.
+    #[arg(long)]
+    no_seed: bool,
+    /// The run's wall-clock cap, in place of the preset's.
+    #[arg(long, value_name = "SECS")]
+    wall_cap_secs: Option<u64>,
+}
+
+/// What an experiment changes about a run of the four phases.
+#[derive(Debug, Clone, Default)]
+struct Experiment {
+    backfill_only: bool,
+    sink_set: Vec<String>,
+    profile: bool,
+    no_seed: bool,
 }
 
 #[tokio::main]
@@ -166,14 +209,28 @@ async fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
     let args = Args::parse();
-    let scale = Scale::for_scenario(args.scenario, args.scale);
+    let mut scale = Scale::for_scenario(args.scenario, args.scale).times(args.rows_factor.max(1));
+    if let Some(cap) = args.wall_cap_secs {
+        scale.wall_cap_secs = cap;
+    }
+    let experiment = Experiment {
+        backfill_only: args.backfill_only,
+        sink_set: args.sink_set.clone(),
+        profile: args.profile,
+        no_seed: args.no_seed,
+    };
     let scenario = Arc::new(Scenario::new(args.scenario));
+    if args.seed_only {
+        return seed_only(&scenario, &scale).await;
+    }
     let out = args.out.join(format!(
         "{}-{}",
         args.scenario.as_str(),
         args.scale.as_str()
     ));
     let bin = match args.flusso_bin {
+        // flusso runs as a container: there is no binary to find or build.
+        None if flusso::in_container() => PathBuf::from("docker"),
         // The child runs in its own folder, so a relative path would miss.
         Some(bin) => bin
             .canonicalize()
@@ -223,6 +280,7 @@ async fn main() -> Result<()> {
         &bin,
         args.seed,
         args.pg_delay_ms,
+        &experiment,
         &mut phase,
     )
     .await
@@ -256,6 +314,36 @@ async fn main() -> Result<()> {
             Err(error)
         }
     }
+}
+
+/// Seed `BENCH_PG_URL` and leave it as a settled server would be: statistics
+/// gathered, hint bits set, nothing left for the next checkpoint.
+async fn seed_only(scenario: &Scenario, scale: &Scale) -> Result<()> {
+    let url = std::env::var("BENCH_PG_URL").context("--seed-only needs BENCH_PG_URL")?;
+    let admin = test_postgres::sql::connect(&url)
+        .await
+        .context("connecting to Postgres")?;
+    let started = Instant::now();
+    admin
+        .batch_execute(scenario.schema_sql())
+        .await
+        .context("creating the scenario's tables")?;
+    admin
+        .batch_execute(&scenario.seed_sql(scale))
+        .await
+        .context("seeding the scenario")?;
+    tracing::info!(
+        documents = scenario.root_documents(scale),
+        seconds = %format!("{:.1}", started.elapsed().as_secs_f64()),
+        "seeded"
+    );
+    admin.batch_execute("VACUUM ANALYZE").await?;
+    admin.batch_execute("CHECKPOINT").await?;
+    tracing::info!(
+        seconds = %format!("{:.1}", started.elapsed().as_secs_f64()),
+        "vacuumed, analysed and checkpointed"
+    );
+    Ok(())
 }
 
 /// `cargo build --release -p flusso-cli`, and return the binary path.
@@ -294,6 +382,7 @@ async fn run(
     bin: &Path,
     seed: u64,
     pg_delay_ms: Option<u64>,
+    experiment: &Experiment,
     phase: &mut String,
 ) -> Result<Report> {
     let run_started = Instant::now();
@@ -312,14 +401,16 @@ async fn run(
             .context("connecting to Postgres")?,
     );
     let seed_started = Instant::now();
-    admin
-        .batch_execute(scenario.schema_sql())
-        .await
-        .context("creating the scenario's tables")?;
-    admin
-        .batch_execute(&scenario.seed_sql(scale))
-        .await
-        .context("seeding the scenario")?;
+    if !experiment.no_seed {
+        admin
+            .batch_execute(scenario.schema_sql())
+            .await
+            .context("creating the scenario's tables")?;
+        admin
+            .batch_execute(&scenario.seed_sql(scale))
+            .await
+            .context("seeding the scenario")?;
+    }
     let seed_seconds = seed_started.elapsed().as_secs_f64();
     let documents = scenario.root_documents(scale);
     tracing::info!(documents, seconds = %format!("{seed_seconds:.1}"), "seeded");
@@ -335,18 +426,46 @@ async fn run(
     let opensearch = || Snapshot::read(&os_client, &services.os_url, &indexes);
     let os_empty = opensearch().await?;
     let workdir = tempfile::tempdir()?;
+    let config = if experiment.sink_set.is_empty() {
+        scenario.config_path()
+    } else {
+        let path = workdir.path().join("flusso.toml");
+        std::fs::write(&path, scenario.config_with(&experiment.sink_set)?)?;
+        path
+    };
+    let profiling = if experiment.profile {
+        Some(profile::before(admin.as_ref(), &services).await)
+    } else {
+        None
+    };
     let spawned = Instant::now();
     let mut child = flusso::Flusso::spawn(
         bin,
-        &scenario.config_path(),
+        &config,
         workdir.path(),
         &services.flusso_pg_url,
-        &services.os_url,
+        &services.flusso_os_url,
         scale.rss_cap_mib,
         &[],
     )
     .await?;
-    let backfill = child.wait_seeded(spawned, remaining("backfill")?).await?;
+    let backfill = match child.wait_seeded(spawned, remaining("backfill")?).await {
+        Ok(backfill) => backfill,
+        Err(error) => return Err(error.context(child.log_tail())),
+    };
+    let profiled = match profiling {
+        Some(before) => {
+            profile::after(
+                before,
+                &child,
+                admin.as_ref(),
+                &services,
+                backfill.as_secs_f64(),
+            )
+            .await
+        }
+        None => serde_json::Value::Null,
+    };
     let backfill_docs_per_s = documents as f64 / backfill.as_secs_f64();
     let seeded = Scrape::parse(&child.metrics().await?);
     let mut attributions = vec![
@@ -363,6 +482,35 @@ async fn run(
         docs_per_s = %format!("{backfill_docs_per_s:.0}"),
         "backfilled"
     );
+
+    if experiment.backfill_only {
+        let resources = child.stop().await?;
+        let mut report = Report {
+            scenario: scenario.name.as_str().to_owned(),
+            scale: serde_json::to_value(scale)?,
+            images: services.images(),
+            pg_round_trip: services.pg_delay.clone(),
+            phases: serde_json::json!({
+                "seed_seconds": seed_seconds,
+                "backfill_seconds": backfill.as_secs_f64(),
+                "backfill_documents": documents,
+                "total_seconds": run_started.elapsed().as_secs_f64(),
+                "attribution": attributions,
+                "profile": profiled,
+            }),
+            smaller: Vec::new(),
+            bigger: Vec::new(),
+            attribution: attributions
+                .iter()
+                .map(Attribution::markdown)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        };
+        report.smaller("peak_rss_mib", "MiB", resources.peak_rss_mib);
+        report.smaller("cpu_seconds", "s", resources.cpu_seconds);
+        report.bigger("backfill_docs_per_s", "docs/s", backfill_docs_per_s);
+        return Ok(report);
+    }
 
     // ── 3. latency ───────────────────────────────────────────────────────────
     *phase = "latency".to_owned();

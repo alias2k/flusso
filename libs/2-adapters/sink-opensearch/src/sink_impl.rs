@@ -82,6 +82,12 @@ impl Sink for OpensearchSink {
         parts: &[&[Envelope]],
         caught_up: CaughtUp<'_>,
     ) -> Result<WriteReport> {
+        let profile = std::time::Instant::now();
+        let label: String = parts
+            .iter()
+            .find_map(|part| part.first())
+            .map_or_else(String::new, |envelope| envelope.index.to_string());
+        let label = label.as_str();
         let sent_at = self.lock_unrefreshed().point();
         let mut actions = Vec::with_capacity(parts.iter().map(|part| part.len()).sum());
         let mut logical: HashMap<String, IndexName> = HashMap::new();
@@ -93,6 +99,15 @@ impl Sink for OpensearchSink {
             actions.push(action);
         }
 
+        let rendered = std::time::Instant::now();
+        if !actions.is_empty() {
+            kernel::profile::add_units(
+                "sink.write.render_documents",
+                label,
+                rendered - profile,
+                actions.len() as u64,
+            );
+        }
         let mut rejected: Vec<RejectedDocument> = Vec::new();
         actions.retain(|action| match refused_id(action) {
             None => true,
@@ -133,6 +148,12 @@ impl Sink for OpensearchSink {
         let sizes: Vec<usize> = fragments.iter().map(String::len).collect();
         let total_bytes: usize = sizes.iter().sum();
         let plan = plan_chunks(&sizes, self.batch_size, self.max_bytes);
+        kernel::profile::add_units(
+            "sink.write.action_lines",
+            label,
+            rendered.elapsed(),
+            total_bytes as u64,
+        );
         debug!(
             documents = actions.len(),
             requests = plan.len(),
@@ -147,13 +168,27 @@ impl Sink for OpensearchSink {
             let end = start + count;
             let chunk_fragments = fragments.get(start..end).unwrap_or_default();
             let chunk_actions = actions.get(start..end).unwrap_or_default();
+            let joining = std::time::Instant::now();
             let mut body = String::with_capacity(chunk_fragments.iter().map(String::len).sum());
             for fragment in chunk_fragments {
                 body.push_str(fragment);
             }
+            kernel::profile::add_units(
+                "sink.write.join_body",
+                label,
+                joining.elapsed(),
+                body.len() as u64,
+            );
+            let sending = std::time::Instant::now();
             let chunk = self
-                .send_bulk_chunk(&body, chunk_actions, caught_up.is_caught_up())
+                .send_bulk_chunk_as(&body, chunk_actions, caught_up.is_caught_up(), label)
                 .await?;
+            kernel::profile::add_units(
+                "sink.write.request",
+                label,
+                sending.elapsed(),
+                chunk_actions.len() as u64,
+            );
             rejected.extend(chunk.rejected);
             for (refused, into) in [(chunk.blocked, &mut blocked), (chunk.missing, &mut missing)] {
                 for (physical, reason) in refused {
@@ -179,7 +214,15 @@ impl Sink for OpensearchSink {
             }
         }
 
+        let settling = std::time::Instant::now();
         let (visibility, refreshes) = self.settle_visibility(caught_up, &actions, sent_at).await;
+        kernel::profile::add("sink.write.settle_visibility", label, settling.elapsed());
+        kernel::profile::add_units(
+            "sink.write.adapter_total",
+            label,
+            profile.elapsed(),
+            actions.len() as u64,
+        );
         let refreshing_bulks = if caught_up.is_caught_up() {
             plan.len() as u64
         } else {
@@ -468,6 +511,14 @@ impl OpensearchSink {
         };
         Ok(action)
     }
+}
+
+/// Run `step` and record how long it took under `label` (profile, #654).
+async fn timed<T>(step: &'static str, label: &str, run: impl Future<Output = T>) -> T {
+    let started = std::time::Instant::now();
+    let output = run.await;
+    kernel::profile::add(step, label, started.elapsed());
+    output
 }
 
 /// How long each step of a `mark_seeded` took, for its debug line.
@@ -879,11 +930,13 @@ impl OpensearchSink {
             ..
         } = &target;
         let active = parse_generation(hash_alias, generation).unwrap_or(1);
+        let profile = std::time::Instant::now();
 
         // A generation deleted since staging, or recreated under its name by
         // a write under auto-create, holds only part of the rows: never seed
         // it. The engine stages the index again, which replaces it.
         let live = self.index_uuid(generation).await?;
+        kernel::profile::add("sink.seed.uuid_check", logical, profile.elapsed());
         if live.is_none() || (uuid.is_some() && live != *uuid) {
             return Err(SinkError::TargetChanged(format!(
                 "{generation} is not the generation staged for {logical} (deleted, or recreated \
@@ -913,12 +966,27 @@ impl OpensearchSink {
         // aliases move only after the refresh, so they never point readers at
         // an unrefreshed generation.
         let convenience = self.convenience_alias(logical);
+        let together = std::time::Instant::now();
         let refreshed_at = self.lock_unrefreshed().point();
         let ((), (), (serving, named, stale)) = tokio::try_join!(
-            self.refresh_index(generation),
-            self.restore_auto_refresh(generation),
-            self.seed_lookup(hash_alias, &convenience, generation),
+            timed("sink.seed.refresh", logical, self.refresh_index(generation)),
+            timed(
+                "sink.seed.restore_refresh_interval",
+                logical,
+                self.restore_auto_refresh(generation)
+            ),
+            timed(
+                "sink.seed.alias_lookups",
+                logical,
+                self.seed_lookup(hash_alias, &convenience, generation)
+            ),
         )?;
+        kernel::profile::add(
+            "sink.seed.refresh_settings_lookups_together",
+            logical,
+            together.elapsed(),
+        );
+        let moving = std::time::Instant::now();
         steps.mark("refresh+settings+lookup");
         self.lock_unrefreshed()
             .refreshed(refreshed_at, &[generation.as_str()]);
@@ -975,14 +1043,18 @@ impl OpensearchSink {
             self.ensure_alias(&convenience, generation).await;
         }
         steps.mark("aliases");
+        kernel::profile::add("sink.seed.alias_move", logical, moving.elapsed());
         // The hash alias serves the refreshed generation from here on. Until
         // it does, a mark under its name is an unforced write into the
         // generation it still serves, which this seed did not refresh.
         self.lock_unrefreshed()
             .refreshed(refreshed_at, &[hash_alias.as_str()]);
 
+        let marking = std::time::Instant::now();
         self.write_seeded_marker(hash_alias, active, live.as_deref(), in_place, stamp)
             .await?;
+        kernel::profile::add("sink.seed.marker", logical, marking.elapsed());
+        let forgetting = std::time::Instant::now();
         steps.mark("marker");
         // A rebuild after a detach is finished with the seed (r4): its record
         // goes, after the marker. One left by a failure here is found
@@ -990,6 +1062,12 @@ impl OpensearchSink {
         if let Err(error) = self.forget_finished_rebuild(hash_alias, stamp).await {
             warn!(index = logical, %error, "could not delete the finished rebuild's detach record; the next staging does");
         }
+        kernel::profile::add(
+            "sink.seed.forget_rebuild_record",
+            logical,
+            forgetting.elapsed(),
+        );
+        kernel::profile::add("sink.seed.adapter_total", logical, profile.elapsed());
         debug!(index = logical, %generation, steps = %steps, "marked seeded");
         self.set_target(
             logical,

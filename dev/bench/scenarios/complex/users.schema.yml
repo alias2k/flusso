@@ -47,7 +47,7 @@ fields:
     order_by:
       - { column: placed_at, direction: desc }
     fields:
-      - integer: id
+      - long: id
         required: true
       - keyword: status
         required: true

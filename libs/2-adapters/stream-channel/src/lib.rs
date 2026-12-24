@@ -377,7 +377,9 @@ impl<T: Clone + Send + 'static> Channel<T> {
         // them takes milliseconds: it is done once the ledger is unlocked, so
         // nothing else that reads the ledger waits for it.
         drop(ledger);
+        let freeing = std::time::Instant::now();
         drop(entry);
+        kernel::profile::add("lane.free_acknowledged", "", freeing.elapsed());
     }
 }
 

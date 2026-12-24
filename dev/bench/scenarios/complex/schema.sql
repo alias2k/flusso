@@ -18,17 +18,21 @@ CREATE TABLE profiles (
     headline text
 );
 
+-- `bigint`: an order id is user * 1000 + n, past `int` from 2,147,484 users
+-- on (the #654 rig seeds 3,000,000).
 CREATE TABLE orders (
-    id        int PRIMARY KEY,
+    id        bigint PRIMARY KEY,
     user_id   int            NOT NULL,
     total     numeric(10, 2) NOT NULL,
     status    text           NOT NULL,
     placed_at timestamptz    NOT NULL
 );
 
+-- `bigint`: an item id is order * 100 + k, past `int` from 21,475 users on
+-- (the #654 experiment seeds 110,000).
 CREATE TABLE order_items (
-    id       int PRIMARY KEY,
-    order_id int            NOT NULL,
+    id       bigint PRIMARY KEY,
+    order_id bigint         NOT NULL,
     sku      text           NOT NULL,
     qty      int            NOT NULL,
     price    numeric(10, 2) NOT NULL

@@ -106,7 +106,15 @@ impl DocumentBuilder for ScriptedBuilder {
 
     async fn build_many(&self, ids: &[DocumentId]) -> Result<Vec<Document>> {
         let documents = self.inner.build_many(ids).await?;
-        Ok(documents.into_iter().map(|d| self.finish(d)).collect())
+        let scripting = std::time::Instant::now();
+        let finished = documents.into_iter().map(|d| self.finish(d)).collect();
+        kernel::profile::add_units(
+            "ingest.build.scripts",
+            ids.first().map_or("", |id| id.index.as_ref()),
+            scripting.elapsed(),
+            ids.len() as u64,
+        );
+        Ok(finished)
     }
 
     fn backfill_indexes(&self) -> Vec<IndexName> {

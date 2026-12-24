@@ -39,6 +39,23 @@ pub(crate) struct Flusso {
     pub(crate) log_path: PathBuf,
 }
 
+/// The image flusso runs from as a container (`BENCH_FLUSSO_IMAGE`), when
+/// the rig asks for one instead of a child process.
+fn image() -> Option<String> {
+    std::env::var("BENCH_FLUSSO_IMAGE")
+        .ok()
+        .filter(|image| !image.is_empty())
+}
+
+/// Whether flusso runs as a container.
+pub(crate) fn in_container() -> bool {
+    image().is_some()
+}
+
+fn container_name() -> String {
+    std::env::var("BENCH_FLUSSO_CONTAINER").unwrap_or_else(|_| "flusso-rig-flusso".to_owned())
+}
+
 fn free_port() -> Result<SocketAddr> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     Ok(listener.local_addr()?)
@@ -58,6 +75,9 @@ impl Flusso {
         rss_cap_mib: u64,
         extra: &[&str],
     ) -> Result<Self> {
+        if let Some(image) = image() {
+            return Self::spawn_container(&image, config, workdir, pg_url, os_url, extra).await;
+        }
         let public = free_port()?;
         let private = free_port()?;
         let log_path = workdir.join("flusso.log");
@@ -108,6 +128,126 @@ impl Flusso {
         })
     }
 
+    /// flusso as a container of `image` (the rig): `docker run` in the
+    /// foreground is the child, so its end is the container's and its output
+    /// the log. The scenario's folder tree is mounted read-only, the public
+    /// surface published on a free loopback port, and the pid is flusso's own
+    /// on the host, so `ps` and `/proc` read the process as they do a child's.
+    async fn spawn_container(
+        image: &str,
+        config: &Path,
+        workdir: &Path,
+        pg_url: &str,
+        os_url: &str,
+        extra: &[&str],
+    ) -> Result<Self> {
+        const TREE: &str = "/flusso-dev";
+        let tree = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .canonicalize()
+            .context("finding the dev folder")?;
+        let config = config.canonicalize()?;
+        let in_container = match config.strip_prefix(&tree) {
+            Ok(relative) => Path::new(TREE).join(relative),
+            // A config the harness wrote (`--sink-set`): its schema paths are
+            // the host's, so a copy naming the mounted tree goes beside the lock.
+            Err(_) => {
+                let text = std::fs::read_to_string(&config)?;
+                let mounted = text
+                    .replace(&tree.display().to_string(), TREE)
+                    .replace(&workdir.canonicalize()?.display().to_string(), "/work")
+                    .replace(&workdir.display().to_string(), "/work");
+                std::fs::write(workdir.join("flusso.container.toml"), mounted)?;
+                PathBuf::from("/work/flusso.container.toml")
+            }
+        };
+        let name = container_name();
+        let public = free_port()?;
+        // Kept beside the run's results when the rig names a place.
+        let log_path = std::env::var_os("BENCH_FLUSSO_LOG")
+            .map_or_else(|| workdir.join("flusso.log"), PathBuf::from);
+        let log = std::fs::File::create(&log_path)?;
+        let docker_args = std::env::var("BENCH_FLUSSO_DOCKER_ARGS").unwrap_or_default();
+        let child = Command::new("docker")
+            .args(["run", "--rm", "--name", &name])
+            .args(docker_args.split_whitespace())
+            .arg("-p")
+            .arg(format!("127.0.0.1:{}:9464", public.port()))
+            .arg("-v")
+            .arg(format!("{}:{TREE}:ro", tree.display()))
+            .arg("-v")
+            .arg(format!("{}:/work", workdir.display()))
+            .arg("-e")
+            .arg(format!("SOURCE_POSTGRES_CONNECTION_URL={pg_url}"))
+            .arg("-e")
+            .arg(format!("PRIMARY_OPENSEARCH_URL={os_url}"))
+            .arg("-e")
+            .arg(format!(
+                "RUST_LOG={}",
+                std::env::var("FLUSSO_LOG").unwrap_or_else(|_| "info".into())
+            ))
+            .arg(image)
+            .arg("run")
+            .arg("--config")
+            .arg(in_container)
+            .args(["--lock", "/work/flusso.lock"])
+            .args(["--public-address", "0.0.0.0:9464"])
+            .args(["--private-address", "127.0.0.1:9465"])
+            .args(extra)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(log))
+            .kill_on_drop(true)
+            .spawn()
+            .context("spawning docker run")?;
+        let mut flusso = Self {
+            child,
+            pid: 0,
+            public,
+            client: reqwest::Client::new(),
+            resources: Arc::new(Mutex::new(Resources::default())),
+            rss_breached: Arc::new(AtomicBool::new(false)),
+            sampler: tokio::spawn(async {}),
+            log_path,
+        };
+        let waiting = Instant::now();
+        flusso.pid = loop {
+            flusso
+                .check_alive()
+                .map_err(|error| error.context(flusso.log_tail()))?;
+            let inspected = Command::new("docker")
+                .args(["inspect", "-f", "{{.State.Pid}}", &name])
+                .stderr(Stdio::null())
+                .output()
+                .await?;
+            match String::from_utf8_lossy(&inspected.stdout).trim().parse() {
+                Ok(pid) if pid > 0 => break pid,
+                _ if waiting.elapsed() > Duration::from_secs(60) => {
+                    bail!("the container {name} did not start within a minute")
+                }
+                _ => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        };
+        flusso.sampler = tokio::spawn(sample_forever(
+            flusso.pid,
+            Arc::clone(&flusso.resources),
+            Arc::clone(&flusso.rss_breached),
+            // The container's own memory limit is the cap.
+            f64::INFINITY,
+        ));
+        tracing::info!(pid = flusso.pid, container = %name, %public, log = %flusso.log_path.display(), "flusso started in a container");
+        Ok(flusso)
+    }
+
+    /// The last lines of the child's log, for a failure's message.
+    pub(crate) fn log_tail(&self) -> String {
+        let text = std::fs::read_to_string(&self.log_path).unwrap_or_default();
+        let lines: Vec<&str> = text.lines().collect();
+        let tail = lines.len().saturating_sub(30);
+        let kept = lines.get(tail..).unwrap_or_default().join("\n");
+        format!("flusso's log ended with:\n{kept}")
+    }
+
     pub(crate) fn resources(&self) -> Resources {
         *self
             .resources
@@ -135,6 +275,27 @@ impl Flusso {
     pub(crate) async fn status(&self) -> Result<serde_json::Value> {
         let url = format!("http://{}/status", self.public);
         Ok(self.client.get(url).send().await?.json().await?)
+    }
+
+    /// The child's pid.
+    pub(crate) fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// The child's own step recorder (`GET /profile`, issue #654); `null`
+    /// from a binary without one.
+    pub(crate) async fn profile(&self) -> serde_json::Value {
+        let url = format!("http://{}/profile", self.public);
+        let read = async {
+            self.client
+                .get(url)
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<serde_json::Value>()
+                .await
+        };
+        read.await.unwrap_or(serde_json::Value::Null)
     }
 
     pub(crate) async fn metrics(&self) -> Result<String> {

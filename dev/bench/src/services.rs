@@ -7,6 +7,11 @@
 //! With a delay (`--pg-delay-ms`, `delay.rs`) flusso reaches Postgres through
 //! Toxiproxy: [`Services::flusso_pg_url`] is the proxied URL, while
 //! [`Services::pg_url`] stays direct for the harness's own sessions.
+//!
+//! The rig (`rig/rig.sh`) runs flusso as a container on the servers' own
+//! network: `BENCH_FLUSSO_PG_URL` / `BENCH_FLUSSO_OS_URL` are the URLs flusso
+//! is given there, and `BENCH_PG_CONTAINER` / `BENCH_OS_CONTAINER` the
+//! external servers' container ids, for their CPU time.
 
 use std::time::Duration;
 
@@ -29,11 +34,17 @@ pub(crate) struct Services {
     /// `pg_url`.
     pub(crate) flusso_pg_url: String,
     pub(crate) os_url: String,
+    /// OpenSearch as flusso reaches it: `BENCH_FLUSSO_OS_URL` when flusso
+    /// runs in a container on the servers' network, else `os_url`.
+    pub(crate) flusso_os_url: String,
     /// What actually served the run: the image, or `external` for an env URL.
     pub(crate) pg_image: String,
     pub(crate) os_image: String,
     /// The round trip added between flusso and Postgres, and what it measured.
     pub(crate) pg_delay: Option<crate::delay::RoundTrip>,
+    /// The containers' ids, for their CPU time (profile, #654).
+    pub(crate) pg_container: Option<String>,
+    pub(crate) os_container: Option<String>,
     _delay: Option<crate::delay::Delay>,
     _pg: Option<test_postgres::Container>,
     _os: Option<ContainerAsync<GenericImage>>,
@@ -56,6 +67,13 @@ pub(crate) async fn start(pg_delay_ms: Option<u64>) -> Result<Services> {
                     "max_wal_senders=10",
                     "-c",
                     "max_replication_slots=10",
+                    // The backfill profile (#654) reads the statements' times.
+                    "-c",
+                    "shared_preload_libraries=pg_stat_statements",
+                    "-c",
+                    "pg_stat_statements.track_planning=on",
+                    "-c",
+                    "pg_stat_statements.max=10000",
                 ])
                 .start()
                 .await
@@ -101,10 +119,20 @@ pub(crate) async fn start(pg_delay_ms: Option<u64>) -> Result<Services> {
         None => None,
     };
     Ok(Services {
-        flusso_pg_url: delay
-            .as_ref()
-            .map_or_else(|| pg_url.clone(), |delay| delay.url.clone()),
+        flusso_pg_url: delay.as_ref().map_or_else(
+            || std::env::var("BENCH_FLUSSO_PG_URL").unwrap_or_else(|_| pg_url.clone()),
+            |delay| delay.url.clone(),
+        ),
+        flusso_os_url: std::env::var("BENCH_FLUSSO_OS_URL").unwrap_or_else(|_| os_url.clone()),
         pg_delay: delay.as_ref().map(|delay| delay.round_trip.clone()),
+        pg_container: pg
+            .as_ref()
+            .map(|container| container.id().to_owned())
+            .or_else(|| std::env::var("BENCH_PG_CONTAINER").ok()),
+        os_container: os
+            .as_ref()
+            .map(|container| container.id().to_owned())
+            .or_else(|| std::env::var("BENCH_OS_CONTAINER").ok()),
         _delay: delay,
         pg_url,
         os_url,

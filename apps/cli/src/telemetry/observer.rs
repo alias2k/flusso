@@ -287,6 +287,8 @@ impl Observer for OtelObserver {
             labels.push(self.sink_label(sink));
         }
         self.startup_duration.record(elapsed.as_secs_f64(), &labels);
+        kernel::profile::add("startup.step", step.as_str(), elapsed);
+        kernel::profile::mark("startup.step_end", step.as_str());
     }
 
     fn on_batch_built(&self, stats: BuildStats) {
@@ -303,6 +305,7 @@ impl Observer for OtelObserver {
     }
 
     fn on_index_seeded(&self, sink: &SinkName, index: &IndexName) {
+        kernel::profile::mark("index.seeded", index.as_ref());
         self.indexes_seeded.add(
             1,
             &[

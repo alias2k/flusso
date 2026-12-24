@@ -1,0 +1,241 @@
+name: experiment-backfill-654
+
+# Throwaway (issue #654): where a backfill's time goes, step by step. Runs
+# only on the experiment's own pull request and is never merged.
+#
+# `profile`: one job per scenario. It builds this branch's instrumented
+# flusso and `origin/main`'s, then runs a backfill with each, three rounds
+# interleaved on the one runner (.github/scripts/experiment-backfill-654.py).
+# `profile.md` goes to the job summary, every run's data to an artifact.
+#
+# `perf`: best effort, apart, so it distorts no timing: one backfill of
+# `reference` under `perf record`, reduced to the top functions.
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  profile:
+    name: backfill (${{ matrix.scenario }}, against ${{ matrix.base.name }})
+    if: github.head_ref == 'exp/backfill-profile-654'
+    runs-on: ubuntu-latest
+    # A cancelled job runs no Summary or Upload: the driver's deadline ends
+    # the measuring well before this.
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        # `reference` at factor 8 is 248,000 documents, `complex` at 55 is
+        # 110,000: about 35 s each on #652's runners.
+        scenario: [reference, complex]
+        base:
+          # `main` before the backfill work of #654 (the merge of #649).
+          - name: before-654
+            ref: 162d049e5
+          # `main` before #675 and #677: the scenario history fell after them.
+          - name: before-675
+            ref: 29d33974d
+        include:
+          - scenario: reference
+            factor: 8
+          - scenario: complex
+            factor: 55
+    concurrency:
+      group: experiment-backfill-654-${{ matrix.scenario }}-${{ matrix.base.name }}
+      cancel-in-progress: true
+    env:
+      # bench.yml's value: rust-cache keys on CARGO_* variables, and this job
+      # restores the `bench` cache that the `scenarios` job saves from main.
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      # No run starts after 100 minutes, leaving time for the summary.
+      - name: Note the deadline
+        run: |
+          echo "DEADLINE=$(( $(date +%s) + 100 * 60 ))" >>"$GITHUB_ENV"
+          echo "OUT=$RUNNER_TEMP/backfill-654" >>"$GITHUB_ENV"
+          echo "BASE=$RUNNER_TEMP/backfill-654-base" >>"$GITHUB_ENV"
+          echo "BASE_TARGET=$RUNNER_TEMP/backfill-654-base-target" >>"$GITHUB_ENV"
+
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: bench
+          save-if: "false"
+
+      # Its own target dir: one shared with this branch's build would hand
+      # either side the other's binary. Started from a copy of the restored
+      # cache so the dependencies are not built twice.
+      - name: Build the base's flusso (${{ matrix.base.ref }})
+        timeout-minutes: 45
+        run: |
+          git worktree add --detach "$BASE" "${{ matrix.base.ref }}"
+          git -C "$BASE" log -1 --format='baseline: %H %s'
+          if [ -d "$CARGO_TARGET_DIR" ]; then cp -a "$CARGO_TARGET_DIR" "$BASE_TARGET" || true; fi
+          cd "$BASE"
+          CARGO_TARGET_DIR="$BASE_TARGET" cargo build --release --locked -p flusso-cli
+          mkdir -p "$OUT/bin"
+          cp "$BASE_TARGET/release/flusso" "$OUT/bin/flusso-baseline"
+          CARGO_TARGET_DIR="$BASE_TARGET" cargo clean
+
+      - name: Build this branch's flusso and flusso-bench (release)
+        timeout-minutes: 45
+        run: |
+          cargo build --release --locked -p flusso-cli -p flusso-bench
+          cp "$CARGO_TARGET_DIR/release/flusso" "$OUT/bin/flusso-instrumented"
+          if cmp -s "$OUT/bin/flusso-instrumented" "$OUT/bin/flusso-baseline"; then
+            echo "::error::both binaries are the same file"
+            exit 1
+          fi
+
+      - name: Pull images
+        timeout-minutes: 15
+        run: docker pull -q opensearchproject/opensearch:2
+
+      - name: Measure
+        timeout-minutes: 110
+        run: |
+          python3 .github/scripts/experiment-backfill-654.py run \
+            --scenario "${{ matrix.scenario }}" --factor "${{ matrix.factor }}" \
+            --rounds 3 --deadline "$DEADLINE" \
+            --bench "$CARGO_TARGET_DIR/release/flusso-bench" \
+            --instrumented "$OUT/bin/flusso-instrumented" --baseline "$OUT/bin/flusso-baseline" \
+            --out "$OUT/data"
+
+      - name: Summary
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p "$OUT/data"
+          python3 .github/scripts/experiment-backfill-654.py table "$OUT/data" >"$OUT/data/profile.md"
+          cat "$OUT/data/profile.md" >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: backfill-654-${{ matrix.scenario }}-${{ matrix.base.name }}
+          path: ${{ runner.temp }}/backfill-654/data/**
+          if-no-files-found: ignore
+          overwrite: true
+
+      # Last, so the summary and the artifact are there to say why.
+      - name: Fail when a binary measured no backfill
+        if: ${{ !cancelled() }}
+        run: python3 .github/scripts/experiment-backfill-654.py check "$OUT/data"
+
+  perf:
+    name: backfill CPU profile (reference, best effort)
+    if: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    concurrency:
+      group: experiment-backfill-654-perf
+      cancel-in-progress: true
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      # Line tables for symbol names and frame pointers for `perf -g`; the
+      # release profile strips symbols otherwise.
+      CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+      CARGO_PROFILE_RELEASE_STRIP: "false"
+      RUSTFLAGS: -C force-frame-pointers=yes
+    steps:
+      - name: Note the paths
+        run: echo "OUT=$RUNNER_TEMP/backfill-654-perf" >>"$GITHUB_ENV"
+
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build flusso and flusso-bench (release, line tables, frame pointers)
+        timeout-minutes: 60
+        run: cargo build --release --locked -p flusso-cli -p flusso-bench
+
+      - name: Install perf
+        id: perf
+        continue-on-error: true
+        timeout-minutes: 10
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq linux-tools-common linux-tools-generic "linux-tools-$(uname -r)" || true
+          PERF=""
+          for candidate in $(ls /usr/lib/linux-tools/*/perf /usr/lib/linux-tools-*/perf 2>/dev/null | sort -r) "$(command -v perf || true)"; do
+            if [ -n "$candidate" ] && "$candidate" --version >/dev/null 2>&1; then PERF="$candidate"; break; fi
+          done
+          [ -n "$PERF" ] || { echo "no working perf for kernel $(uname -r)"; exit 1; }
+          echo "PERF=$PERF" >>"$GITHUB_ENV"
+          "$PERF" --version
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+
+      - name: Pull images
+        timeout-minutes: 15
+        run: docker pull -q opensearchproject/opensearch:2
+
+      # flusso-bench spawns the wrapper as if it were flusso: perf runs flusso
+      # as its workload and, on the harness's SIGTERM, stops it and writes its
+      # data.
+      - name: Profile one backfill
+        if: steps.perf.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 30
+        run: |
+          mkdir -p "$OUT"
+          {
+            echo '#!/bin/sh'
+            echo "exec \"$PERF\" record -F 499 -g -e cpu-clock -o \"$OUT/perf.data\" -- \"$CARGO_TARGET_DIR/release/flusso\" \"\$@\""
+          } >"$OUT/flusso-under-perf"
+          chmod +x "$OUT/flusso-under-perf"
+          cat "$OUT/flusso-under-perf"
+          "$CARGO_TARGET_DIR/release/flusso-bench" --scenario reference --scale ci --backfill-only \
+            --rows-factor 8 --flusso-bin "$OUT/flusso-under-perf" --out "$OUT/run" 2>&1 | tee "$OUT/bench.log" | tail -n 40
+          ls -l "$OUT/perf.data"
+
+      - name: Reduce the profile
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p "$OUT"
+          {
+            echo "## Backfill CPU profile: \`reference\` (#654)"
+            echo
+            if [ -s "$OUT/perf.data" ]; then
+              echo "One backfill of \`reference\` (248,000 documents) under \`perf record -F 499 -g -e cpu-clock\`, a release build with line tables and frame pointers. Its timings are not comparable with the profile jobs'. Kernel $(uname -r), $(nproc) cores."
+              echo
+              "$PERF" report -i "$OUT/perf.data" --no-children --sort symbol -g none --stdio -t ';' --percent-limit 0.2 >"$OUT/self.txt" 2>/dev/null || true
+              "$PERF" report -i "$OUT/perf.data" --children --sort symbol -g none --stdio -t ';' --percent-limit 0.5 >"$OUT/children.txt" 2>/dev/null || true
+              python3 .github/scripts/experiment-backfill-654.py perf "$OUT"
+              echo "### By thread and by shared object (self time)"
+              echo
+              echo '```'
+              "$PERF" report -i "$OUT/perf.data" --no-children --sort comm,dso -g none --stdio --percent-limit 0.5 2>/dev/null | grep -v '^$' | head -n 40 | cut -c1-200 || true
+              echo '```'
+            else
+              echo "perf was not usable on this runner (kernel $(uname -r)): the install step ended as \`${{ steps.perf.outcome }}\` and no \`perf.data\` was written. See the job's log."
+            fi
+          } >"$OUT/perf.md"
+          cat "$OUT/perf.md" >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: backfill-654-perf
+          path: |
+            ${{ runner.temp }}/backfill-654-perf/perf.md
+            ${{ runner.temp }}/backfill-654-perf/self.txt
+            ${{ runner.temp }}/backfill-654-perf/children.txt
+            ${{ runner.temp }}/backfill-654-perf/bench.log
+            ${{ runner.temp }}/backfill-654-perf/run/**
+          if-no-files-found: ignore
+          overwrite: true
