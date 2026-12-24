@@ -921,7 +921,7 @@ impl OpensearchSink {
         )?;
         steps.mark("refresh+settings+lookup");
         self.lock_unrefreshed()
-            .refreshed(refreshed_at, &[generation.as_str(), hash_alias.as_str()]);
+            .refreshed(refreshed_at, &[generation.as_str()]);
 
         // One atomic call moves both aliases and drops the old generations:
         // readers see the old generation or the new one. Refused (the
@@ -975,6 +975,11 @@ impl OpensearchSink {
             self.ensure_alias(&convenience, generation).await;
         }
         steps.mark("aliases");
+        // The hash alias serves the refreshed generation from here on. Until
+        // it does, a mark under its name is an unforced write into the
+        // generation it still serves, which this seed did not refresh.
+        self.lock_unrefreshed()
+            .refreshed(refreshed_at, &[hash_alias.as_str()]);
 
         self.write_seeded_marker(hash_alias, active, live.as_deref(), in_place, stamp)
             .await?;

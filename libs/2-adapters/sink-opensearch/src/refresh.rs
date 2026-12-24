@@ -11,9 +11,11 @@
 //! shard, and the mark was made before the bulk was sent (a write that
 //! returned later may have written after that refresh).
 //!
-//! A seed refreshes its generation itself, so it drops that index's earlier
-//! marks: the first caught-up write after it would otherwise refresh again
-//! what the writes before the seed left.
+//! A seed refreshes its generation itself, so it drops that generation's
+//! earlier marks, and the hash alias's once the alias serves the generation:
+//! the first caught-up write after it would otherwise refresh again what the
+//! writes before the seed left. A seed that fails before its aliases moved
+//! keeps the alias's mark, whose write went into the generation still served.
 //!
 //! ```text
 //! mark users (seq 0)         an earlier unforced write returned
