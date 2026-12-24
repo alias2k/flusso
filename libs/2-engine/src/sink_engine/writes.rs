@@ -10,7 +10,7 @@
 //! written, so each sink holds at most `writes + LOOKAHEAD × lanes` delivered
 //! (its backfill writes in place of `writes` where it runs more of those, below)
 //! items beside its lanes' own capacity, plus one per lane waiting for its
-//! lane's caught-up write, and with live traffic alone about `writes`. While there is room, the run waits on the `recv` of every lane
+//! lane's caught-up write, and with live traffic alone about `writes` (one more on a one-lane sink that runs more backfill writes). While there is room, the run waits on the `recv` of every lane
 //! that wants more; between waits it takes what is already queued only when
 //! a lane's `is_empty` says something is, and the `recv` futures are made only
 //! when that wait is polled.
@@ -123,10 +123,17 @@
 //! `writes` live writes out, only backfill is a candidate and the contested
 //! count does not move. A lane holds at most all slots but one beside other
 //! lanes. With the two numbers equal (no number set and no suggestion, or an
-//! ordered sink) none of this is looked at, and the window takes an item
-//! for a backfill slot only while no live item of its lane waits, so live
-//! traffic alone holds no more delivered items than before. Admission, the
-//! merge wait, small lanes, barriers and parking are the same at any count.
+//! ordered sink) none of this is looked at. With more backfill slots, a
+//! free slot only backfill may take is worth one item of a lane, taken to
+//! learn its kind while no live item of the lane waits: under live traffic
+//! alone a one-lane sink so holds `writes + 1` delivered items where it
+//! held `writes` (with several lanes, a lane with nothing waiting took one
+//! already). A lane whose live item waits is read on for such a slot only
+//! while a backfill write of it is out and no backfill item of it waits:
+//! its next page is likely behind that item, and a waiting page is what
+//! ends the item's merge wait, as when `writes` slots served both kinds.
+//! Admission, the merge wait, small lanes, barriers and parking are the
+//! same at any count.
 //!
 //! An item behind a `SnapshotComplete` of its lane is not
 //! admissible; a lane behind a failed run's barrier, a parked lane's probe,
@@ -1542,13 +1549,32 @@ impl<'a> Run<'a> {
         if self.lanes.len() > 1 && run.waiting() == 0 {
             return true;
         }
-        // A slot only backfill may take is worth an item only while no live
-        // item of the lane waits: the next one may be backfill.
         let writing = self.writing();
-        run.waiting() < LOOKAHEAD
-            && (writing < self.slots()
-                || (run.live_waiting == 0
-                    && (run.backfill_waiting > 0 || writing < self.backfill_slots())))
+        if run.waiting() >= LOOKAHEAD {
+            return false;
+        }
+        if writing < self.slots() {
+            return true;
+        }
+        // A slot only backfill may take is worth one item to learn its kind.
+        let backfill_slot = writing < self.backfill_slots();
+        if run.live_waiting == 0 {
+            return run.backfill_waiting > 0 || backfill_slot;
+        }
+        // A live item waits and no backfill item does. While the lane's
+        // backfill is being written its next page is likely behind that
+        // item: read on for the slot, or the live item sits out a merge
+        // wait that a waiting page ends (with `writes` slots alone the page
+        // was read, the slot being free for either kind).
+        backfill_slot && run.backfill_waiting == 0 && self.lane_backfill_writing(lane)
+    }
+
+    /// Whether a backfill write of `lane` is in flight.
+    fn lane_backfill_writing(&self, lane: usize) -> bool {
+        self.flying
+            .iter()
+            .filter(|(_, flight)| flight.work == Work::Backfill)
+            .any(|(_, flight)| flight.lanes().any(|at| at == lane))
     }
 
     /// Whether a write, the seed, a checkpoint or a staging of `lane` is in

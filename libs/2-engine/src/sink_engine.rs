@@ -1740,7 +1740,7 @@ impl SinkEngine {
 
     /// How many writes this engine runs at once while backfill items are
     /// written, set for the deployment: `None`, the default, asks the sink
-    /// at each staging ([`Sink::backfill_writes`](sink::Sink::backfill_writes))
+    /// at each staging ([`Sink::backfill_writes`])
     /// and follows its suggestion up to
     /// [`MAX_SUGGESTED_BACKFILL_WRITES`](crate::MAX_SUGGESTED_BACKFILL_WRITES).
     /// Never fewer than [`with_writes`](Self::with_writes), which live
@@ -1753,10 +1753,10 @@ impl SinkEngine {
 
     /// The backfill writes in force: what was set, else the sink's last
     /// suggestion within its bounds, else the live writes. An ordered sink
-    /// writes one item at a time whatever is set.
+    /// writes one item at a time whatever is set, and says so as its source.
     pub fn backfill_writes(&self) -> crate::BackfillWrites {
         if self.sink.ordered() {
-            return crate::BackfillWrites::in_force(1, None, None);
+            return crate::BackfillWrites::ordered();
         }
         let suggested = self.backfill_writes_suggested.load(Ordering::Relaxed);
         crate::BackfillWrites::in_force(
@@ -1788,7 +1788,13 @@ impl SinkEngine {
             *logged = Some(writes);
             changed
         };
-        if changed {
+        if changed && self.sink.ordered() {
+            tracing::info!(
+                sink = %self.name,
+                "this sink takes its items in order: one write at a time, whatever `writes` \
+                 and the backfill writes are set to",
+            );
+        } else if changed {
             tracing::info!(
                 sink = %self.name,
                 backfill_writes = writes.limit,

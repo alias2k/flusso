@@ -3,7 +3,8 @@
 //! Live writes keep `writes`. Backfill writes may run up to a second, larger
 //! number: the one set for the deployment, else what the sink suggests for
 //! its destination, held within [`writes`, [`MAX_SUGGESTED_BACKFILL_WRITES`]],
-//! else `writes` itself. Never below `writes`, so nothing gets slower.
+//! else `writes` itself. Never below `writes`, so nothing gets slower. An
+//! ordered sink writes one item at a time, whatever either number says.
 //!
 //! ```
 //! use engine::{BackfillWrites, BackfillWritesSource};
@@ -47,6 +48,9 @@ pub enum BackfillWritesSource {
     Suggested,
     /// Nothing set and no suggestion: the live writes.
     Writes,
+    /// The sink takes its items in order, one write at a time, whatever is
+    /// set or suggested.
+    Ordered,
 }
 
 impl BackfillWritesSource {
@@ -56,11 +60,20 @@ impl BackfillWritesSource {
             Self::Set => "set",
             Self::Suggested => "suggested",
             Self::Writes => "writes",
+            Self::Ordered => "ordered",
         }
     }
 }
 
 impl BackfillWrites {
+    /// An ordered sink's: one write at a time, live or backfill.
+    pub fn ordered() -> Self {
+        Self {
+            limit: 1,
+            source: BackfillWritesSource::Ordered,
+        }
+    }
+
     /// The backfill writes in force beside `writes` live writes: `set` when
     /// given, else `suggested` held within
     /// [`writes`, [`MAX_SUGGESTED_BACKFILL_WRITES`]], else `writes`.
@@ -105,6 +118,16 @@ mod tests {
         assert_eq!(
             (writes.limit, writes.source),
             (4, BackfillWritesSource::Writes)
+        );
+    }
+
+    #[test]
+    fn an_ordered_sink_is_one_write_and_says_so() {
+        let writes = BackfillWrites::ordered();
+        assert_eq!(
+            (writes.limit, writes.source.as_str()),
+            (1, "ordered"),
+            "never reported as `writes`, which may be set to more"
         );
     }
 
