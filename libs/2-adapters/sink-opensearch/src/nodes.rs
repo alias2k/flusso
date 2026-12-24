@@ -8,11 +8,14 @@
 //! the suggestion within its own bounds; here it is only read.
 //!
 //! One request, [`NODES`]: `allocated_processors` of every data node, which
-//! needs `cluster:monitor/nodes/info`. A cluster that refuses it, fails, or
-//! names no data node gives no suggestion; it never fails a staging.
+//! needs `cluster:monitor/nodes/info`. A cluster that refuses it, fails,
+//! takes longer than [`NODES_WITHIN`] or names no data node gives no
+//! suggestion; it never fails a staging, and holds one up by that bound at
+//! most.
 
 use std::num::NonZeroUsize;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -42,13 +45,22 @@ pub(crate) fn suggested(processors: NonZeroUsize) -> NonZeroUsize {
     processors.saturating_mul(WRITES_PER_PROCESSOR)
 }
 
+/// The longest the nodes read may take. Its answer is advice and a staging
+/// waits for it, so it gets far less than a write's timeout.
+const NODES_WITHIN: Duration = Duration::from_secs(2);
+
 impl OpensearchSink {
     /// The processors of the cluster's smallest data node; `None` when no
-    /// data node names any.
+    /// data node names any. Bounded by [`NODES_WITHIN`], or by the client's
+    /// own timeout when that is shorter.
     async fn data_node_processors(&self) -> Result<Option<NonZeroUsize>, Unanswered> {
         let url = format!("{}/{NODES}", self.base_url);
+        let request = self
+            .client
+            .get(&url)
+            .timeout(NODES_WITHIN.min(self.timeout));
         let text = self
-            .ask(self.client.get(&url), "reading the cluster's nodes failed")
+            .ask(request, "reading the cluster's nodes failed")
             .await?;
         let answer: Value = serde_json::from_str(&text).map_err(|error| {
             Unanswered::Failed(format!(
@@ -59,29 +71,36 @@ impl OpensearchSink {
     }
 
     /// Twice the processors of the smallest data node, or `None` with the
-    /// reason logged: once per process at `warn` for a refusal or a cluster
-    /// naming no data node, at `debug` after it.
+    /// reason logged: a refusal at `warn` once per process, naming the
+    /// permission, and at `debug` after it; a read that failed, timed out or
+    /// named no data node at `debug`, since the next staging reads again.
     pub(crate) async fn suggested_backfill_writes(&self) -> Option<NonZeroUsize> {
-        let why = match self.data_node_processors().await {
+        match self.data_node_processors().await {
             Ok(Some(processors)) => {
                 let writes = suggested(processors);
                 tracing::debug!(%processors, %writes, "the cluster's smallest data node suggests its backfill writes");
                 return Some(writes);
             }
-            Ok(None) => "the cluster names no data node with its processors".to_owned(),
-            Err(Unanswered::Refused(why)) => format!(
-                "{why}. The read needs cluster:monitor/nodes/info: grant it, or set [concurrency] \
-                 backfill_writes"
+            Ok(None) => tracing::debug!(
+                "the cluster names no data node with its processors: no backfill writes are \
+                 suggested at this staging"
             ),
-            Err(Unanswered::Failed(why)) => format!("{why}. It is read again at the next staging"),
-        };
-        if self.nodes_unread.swap(true, Ordering::Relaxed) {
-            tracing::debug!("the cluster's processors could not be read: {why}");
-        } else {
-            tracing::warn!(
-                "the cluster's processors could not be read, so backfill pages are written \
-                 `writes` at once, as live changes are: {why}"
-            );
+            Err(Unanswered::Failed(why)) => tracing::debug!(
+                "the cluster's processors could not be read, so no backfill writes are \
+                 suggested at this staging: {why}"
+            ),
+            Err(Unanswered::Refused(why)) => {
+                if self.nodes_refused.swap(true, Ordering::Relaxed) {
+                    tracing::debug!("the cluster refused the read of its processors again: {why}");
+                } else {
+                    tracing::warn!(
+                        "the cluster refused the read of its processors, so this sink suggests \
+                         no backfill writes for it: {why}. The read needs \
+                         cluster:monitor/nodes/info: grant it, or set [concurrency] \
+                         backfill_writes"
+                    );
+                }
+            }
         }
         None
     }
@@ -90,6 +109,8 @@ impl OpensearchSink {
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroUsize;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU16, Ordering};
 
     use serde_json::json;
     use sink::Sink;
@@ -177,6 +198,46 @@ mod tests {
             assert_eq!(sink.backfill_writes().await, None, "asked again");
             assert_eq!(stub.lines(), [REQUEST, REQUEST]);
         }
+    }
+
+    /// Only a refusal spends the one warning: a failed read before it, or a
+    /// cluster naming no data node, leaves it for the refusal that names the
+    /// permission.
+    #[tokio::test]
+    async fn only_a_refusal_spends_the_one_warning() {
+        let status = Arc::new(AtomicU16::new(503));
+        let answers = Arc::clone(&status);
+        let stub = Stub::start(move |_, _| (answers.load(Ordering::SeqCst), "{}".to_owned())).await;
+        let sink = stub.sink();
+        let warned = || sink.nodes_refused.load(Ordering::SeqCst);
+        for unanswered in [503, 200] {
+            status.store(unanswered, Ordering::SeqCst);
+            assert_eq!(sink.backfill_writes().await, None);
+            assert!(!warned(), "HTTP {unanswered} is no refusal");
+        }
+        status.store(403, Ordering::SeqCst);
+        assert_eq!(sink.backfill_writes().await, None);
+        assert!(warned(), "the refusal is the one warned about");
+    }
+
+    /// A cluster that accepts the request and never answers gives no
+    /// suggestion within two seconds, well inside the client's own timeout
+    /// (five here), so a staging is held up by no more.
+    #[tokio::test(start_paused = true)]
+    async fn a_cluster_that_never_answers_gives_no_suggestion_within_its_own_bound() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let silent = tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                held.push(listener.accept().await.unwrap());
+            }
+        });
+        let sink = Stub::sink_at(&url);
+        let asked = tokio::time::Instant::now();
+        assert_eq!(sink.backfill_writes().await, None);
+        assert_eq!(asked.elapsed(), super::NODES_WITHIN);
+        silent.abort();
     }
 
     /// A cluster nobody listens on gives no suggestion either.
