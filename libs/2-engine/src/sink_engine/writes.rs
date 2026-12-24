@@ -713,8 +713,8 @@ pub(super) struct Run<'a> {
     /// The same count for backfill grants, so neither kind takes the other's
     /// large turns.
     preferred_backfill: u64,
-    /// Backfill grants a lane ending in sight took, or could take, from the
-    /// lane whose turn it was; every fourth goes by the turn.
+    /// Backfill starts of a large lane that a lane ending in sight and the
+    /// lane whose turn it was both wanted; every fourth goes by the turn.
     ending: u64,
     /// The lane whose turn is next among large lanes with a candidate.
     turn: usize,
@@ -2317,6 +2317,9 @@ impl<'a> Run<'a> {
         };
         // Whether the large lane picked is the one whose turn it was.
         let mut by_turn = true;
+        // Whether a lane ending in sight and the lane in turn both wanted
+        // the start.
+        let mut contested = false;
         let first = if ordered {
             // The live front with the lowest position; a backfill front in
             // lane order.
@@ -2374,8 +2377,8 @@ impl<'a> Run<'a> {
                 .flatten();
             let large = match (ending, in_turn) {
                 (Some(ending), Some(in_turn)) if ending != in_turn => {
-                    self.ending += 1;
-                    if self.ending.is_multiple_of(TURN_EVERY) {
+                    contested = true;
+                    if (self.ending + 1).is_multiple_of(TURN_EVERY) {
                         Some(in_turn)
                     } else {
                         by_turn = false;
@@ -2408,6 +2411,9 @@ impl<'a> Run<'a> {
             return Pick::default();
         };
         let small = is_small(first_lane);
+        if !small && contested {
+            self.ending += 1;
+        }
         if !small && by_turn {
             self.turn = (first_lane + 1) % lanes.max(1);
         }
