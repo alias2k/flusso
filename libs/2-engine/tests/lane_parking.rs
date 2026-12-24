@@ -24,6 +24,11 @@
 //!   (`POST /<index>/_close`) parks its lane as blocked until it is opened or
 //!   reindexed, and doesn't fail the sink's staging (stage 9, slice 3).
 //!
+//! - [`a_primary_allocated_again_during_a_backfill_builds_the_index_again`]:
+//!   a generation loading with `backfill_tuning` whose primary is allocated
+//!   again mid-backfill is refused at its seed, staged again as a new, empty
+//!   generation and backfilled from the first key, with no restart.
+//!
 //! Requires Docker. Ignored by default; run with:
 //!
 //! ```text
@@ -820,6 +825,115 @@ async fn a_generation_deleted_mid_run_is_staged_again_alone() {
 
 /// A table per index (`id text`, `name text`), a publication and a slot, then
 /// both engines over a real OpenSearch sink, the sink engine staged first.
+/// `backfill_tuning`'s guard, through both engines. A reindex builds a second
+/// generation with `async` durability; its backfill is held (the table is
+/// locked) while the generation's primary is allocated again, as a node
+/// restart does. The backfill then lands, but the seed is refused: the lane
+/// is staged again, the generation replaced by an empty one, and the index
+/// backfilled from the first key. Reads stay on the first generation until
+/// that seed, and the sibling stays current.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires docker"]
+async fn a_primary_allocated_again_during_a_backfill_builds_the_index_again() {
+    let pg = start_postgres("shaky").await;
+    let os = start_opensearch("shaky").await;
+    let live = deploy(
+        &pg,
+        &os,
+        &["shaky", "steady"],
+        FailurePolicies::new(FailurePolicy::Stop),
+    )
+    .await;
+    exec(
+        &pg.pool,
+        "INSERT INTO shaky (id, name) VALUES ('1', 'one'), ('2', 'two')",
+    )
+    .await;
+    live.seeded(2).await;
+    assert!(
+        live.sees("shaky", "2", "two", Duration::from_secs(30))
+            .await
+    );
+    let first = live.generation("shaky").await;
+    let second = format!("{}_2", first.strip_suffix("_1").unwrap());
+    let setting = |generation: String, pointer: &'static str| {
+        let (http, os) = (live.http.clone(), live.os.clone());
+        async move {
+            let body: serde_json::Value = http
+                .get(format!("{os}/{generation}/_settings"))
+                .send()
+                .await
+                .ok()?
+                .json()
+                .await
+                .ok()?;
+            body.get(&generation)?
+                .pointer(pointer)?
+                .as_str()
+                .map(str::to_owned)
+        }
+    };
+
+    let held = pg.pool.begin().await.unwrap();
+    sql::raw_sql("LOCK TABLE shaky IN ACCESS EXCLUSIVE MODE")
+        .execute(&held)
+        .await
+        .unwrap();
+    live.control
+        .send(SinkControl::Reindex {
+            indexes: vec![IndexName::try_new("shaky").unwrap()],
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while setting(second.clone(), "/settings/index/translog/durability")
+        .await
+        .as_deref()
+        != Some("async")
+    {
+        live.still_running();
+        assert!(Instant::now() < deadline, "{second} never began loading");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let loading = setting(second.clone(), "/settings/index/uuid").await;
+    live.index_action(&second, "_close").await;
+    live.index_action(&second, "_open").await;
+    held.commit().await.unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while live.generation("shaky").await != second {
+        live.still_running();
+        assert!(Instant::now() < deadline, "the rebuild was never seeded");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let seeded = setting(second.clone(), "/settings/index/uuid").await;
+    assert!(
+        seeded.is_some() && seeded != loading,
+        "{loading:?} was seeded"
+    );
+    assert_eq!(
+        setting(second.clone(), "/settings/index/translog/durability")
+            .await
+            .as_deref(),
+        Some("request")
+    );
+    for (id, name) in [("1", "one"), ("2", "two")] {
+        assert!(live.sees("shaky", id, name, Duration::from_secs(30)).await);
+    }
+    exec(
+        &pg.pool,
+        "INSERT INTO steady (id, name) VALUES ('1', 'one')",
+    )
+    .await;
+    assert!(
+        live.sees("steady", "1", "one", Duration::from_secs(30))
+            .await
+    );
+    assert!(live.health("shaky").is_open());
+    live.still_running();
+    live.task.abort();
+}
+
 async fn deploy(pg: &Pg, os: &Os, indexes: &[&str], policies: FailurePolicies) -> Deployment {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -984,6 +1098,7 @@ fn opensearch_sink(url: &str) -> OpensearchSink {
         refresh_interval: "1s".to_owned(),
         text_analysis: sink_opensearch::TextAnalysis::Builtin,
         auto_subfields: true,
+        backfill_tuning: true,
         index_settings: Default::default(),
     };
     OpensearchSink::from_config(&SinkName::try_new(SINK).unwrap(), &config).unwrap()

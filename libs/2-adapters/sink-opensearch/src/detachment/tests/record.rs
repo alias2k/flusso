@@ -209,6 +209,10 @@ impl Store {
                     (404, "{}".to_owned())
                 }
             }
+            ("GET", path) if path.ends_with("/_settings/index.translog.durability") => {
+                let index = path.trim_start_matches('/').split('/').next().unwrap();
+                (200, json!({ index: { "settings": {} } }).to_string())
+            }
             ("DELETE", path) => {
                 let index = path.trim_start_matches('/');
                 if self.generations.remove(index) {

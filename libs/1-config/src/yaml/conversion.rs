@@ -91,12 +91,7 @@ fn convert_scalar(ty: FlussoType, body: entities::ScalarBody) -> Result<Field, C
     };
     let tag = scalar_tag(&ty);
     let subfields = match body.subfields {
-        Some(_)
-            if !matches!(
-                ty,
-                FlussoType::Text | FlussoType::Keyword | FlussoType::Uuid
-            ) =>
-        {
+        Some(_) if !ty.takes_subfields() => {
             return Err(ConversionError::SubfieldsNotAllowed {
                 tag,
                 field: body.field.to_string(),
@@ -172,12 +167,7 @@ fn convert_script<const N: usize>(
         return Err(ConversionError::EmptyScript { field });
     }
     let subfields = match parts.subfields {
-        Some(_)
-            if !matches!(
-                parts.ty,
-                FlussoType::Text | FlussoType::Keyword | FlussoType::Uuid
-            ) =>
-        {
+        Some(_) if !parts.ty.takes_subfields() => {
             return Err(ConversionError::SubfieldsNotAllowed { tag, field });
         }
         subfields => subfields.unwrap_or(true),

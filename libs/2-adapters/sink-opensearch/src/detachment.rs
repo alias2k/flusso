@@ -657,7 +657,7 @@ pub(crate) mod plan;
 mod record;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// The gaps a seed marker keeps: `gaps`, or a single `gap` as an earlier
 /// step 4 wrote it, read as a list of one. A gap that can't be read is

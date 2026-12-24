@@ -764,6 +764,7 @@ fn every_adapter_option_is_a_property_of_its_schema() {
                 refresh_interval,
                 text_analysis,
                 auto_subfields,
+                backfill_tuning,
                 index_settings,
             })
             .to_vec(),

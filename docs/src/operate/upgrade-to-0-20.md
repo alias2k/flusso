@@ -14,6 +14,7 @@
 - **A `json` value holding the key `$serde_json::private::RawValue` is indexed as written**; some used to crash flusso or stall their index: [A JSON key that crashed flusso](#a-json-key-that-crashed-flusso).
 - **JSON flusso can't read no longer stalls an index set to `skip`**; its document is left out instead: [JSON flusso can't read is decided by on_error](#json-flusso-cant-read-is-decided-by-on_error).
 - **Three kinds of row that stalled their index no longer do**, an integer overflow in an aggregate among them: [Values that stalled an index](#values-that-stalled-an-index).
+- **The `flusso` binary is built for speed and allocates with mimalloc**, so it is larger and its memory use isn't 0.19's: [A binary built for speed](#a-binary-built-for-speed).
 
 **Code that embeds the crates**
 
@@ -136,6 +137,26 @@ The [values that still stall](../reference/index-and-on-error.md#values-postgres
 - **A sum too big for its `value_type`** can now reach OpenSearch, which refuses the document: an item-level rejection `on_error` decides. Declare a wider type.
 - **An aggregate expression over integers** costs Postgres somewhat more. Where nothing overflowed, its value is the same, and a `1.0 * …` written against overflow can go, unless the expression divides: without it, integer division truncates.
 - **A number with an exponent** (`1e2`), on a level of more than 50 fields, can be spelled differently in `_source` the next time its document is built. Such levels used to rewrite it without one (`100`).
+
+## A binary built for speed
+
+**What changed.** The released binaries and images were compiled for size. They're now compiled for speed (`opt-level = 3`), and the `flusso` binary allocates with [mimalloc](https://github.com/microsoft/mimalloc) instead of the system allocator. No flag, key or output changes.
+
+| | Earlier releases | 0.20 |
+| --- | --- | --- |
+| `flusso` on Linux x86-64 | about 18 MB | about 25 MB |
+| Allocator of `flusso` | the system's | mimalloc |
+| Allocator of `flusso-design` | the system's | the system's |
+
+**Who is affected.**
+
+- A deployment with a memory limit sized closely from an earlier release: another allocator keeps freed memory differently, so resident memory at the same `max_built_mib` can differ.
+- Whoever builds `flusso-cli` from source for a target with no C compiler. The supported targets already needed one.
+
+**What to do.**
+
+- Watch resident memory after the upgrade before tightening a limit; [the memory budget](../reference/config-toml.md#concurrency) itself counts as before.
+- To build with the system allocator: `cargo install flusso-cli --no-default-features`. `mimalloc` is the crate's one feature, on by default.
 
 ## Unreadable responses are Error::Decode
 

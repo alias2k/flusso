@@ -77,7 +77,7 @@ root `table`, a `primary_key`, and `fields`.
 ```sh
 flusso check --config flusso.toml            # validates; errors last, one summary line
 flusso check --config flusso.toml --offline  # format and rules only, skip the DB
-flusso show mapping --config flusso.toml     # prints the typed mapping (no DB)
+flusso show mapping --config flusso.toml     # typed mapping + indexed-field counts (no DB)
 ```
 
 Against a live DB this also checks the real catalog and prints the publication coverage and

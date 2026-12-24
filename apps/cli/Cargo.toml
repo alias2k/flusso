@@ -17,7 +17,14 @@ path = "src/main.rs"
 [lints]
 workspace = true
 
+[features]
+default = ["mimalloc"]
+# mimalloc as the binary's allocator, in place of the system's. It compiles C,
+# so a target with no C compiler builds with `--no-default-features`.
+mimalloc = ["dep:mimalloc"]
+
 [dependencies]
+mimalloc = { workspace = true, optional = true }
 adapters.workspace = true
 stop-signals.workspace = true
 config.workspace = true
