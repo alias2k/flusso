@@ -76,7 +76,7 @@ cargo +nightly fuzz run pgoutput_decode    # fuzz the WAL decoder (from libs/2-a
   `complex` (the worst-case document) and `sync-standby` (`reference` with its writers behind an
   emulated 2 ms synchronous standby, `dev/bench/src/standby.rs`; by hand only, not in `bench.yml`)
   at a `ci` or `default` scale (or `--startup <copies>`, `just bench-startup`: time to `live` with each
-  index declared `copies` times, `--skip-backfill`, fresh then restart, `startup.rs`; by hand only), and report the headline
+  index declared `copies` times, `--skip-backfill`, fresh then restart, `startup.rs`; by hand only) (or `--backfill-sizes <indexes>`, `just bench-backfill-sizes`: its own store of one table per index, the first of `--largest` rows, the rest a tenth, a hundredth, a thousandth and none in turn; per round each index's seconds to `seeded`, their mean and the last, `sizes.json`; `--unanalysed` leaves the tables without statistics; `sizes.rs`, issue #666; by hand only, no history series), and report the headline
   metrics: visible latency p50/p99 (commit → searchable, via the `updated_at`/`updatedAt` stamp on
   the dev root tables), drain throughput of a burst, backfill throughput, peak RSS + CPU (sampled
   with `ps`), plus flush p50/p99 from `/metrics` for attribution and, per phase, a table of each
@@ -1323,6 +1323,77 @@ is the one concrete piece.
   `a_builder_that_folded_during_the_yield_is_handed_no_slice`, `live::tests`'
   `the_newest_root_change_handed_over_is_kept_until_passed`.
 
+- **Of several indexes backfilling, the one with the least left goes first (issue #666).** Checked
+  first (`ingest::tests::sizes`, both engines over mocks on paused time, 21 indexes: one of 65,536
+  rows, six of 6,400, six of 640, four of 50, four empty; 4 builds, 4 writes; in units of one build):
+  no index waited behind the large walk. Each builder re-joined the gate's backfill line at the back
+  after a grant, so walking indexes took grants in turn and an index of `k` batches was seeded after
+  `k` rounds of every other walk (tiny 5.2, small 11.2 to 12.2, mid 49.2 to 50.2, large 107.2, mean
+  23.7); behind a slow sink the large lanes' `turn` did the same to writes. Two rules, with two or
+  more builders. **G4″ (the gate, `ingest/gate.rs`)**: a backfill waiter carries a rank
+  (`Waiter::set_rank`, `Gate::join_ranked`; `Builds::rank_backfill`, set in `commit.rs`'s `grant`
+  from `Snapshot::left`): the documents its walk has left, exact once the walk read its last page
+  (the keys in hand), else the source's estimate less the keys read, else as many again as read (at
+  least `KEY_PAGE`); a walk resumed after a recorded point is never given the estimate, which counts
+  the whole index (unknown length is self-correcting; guard
+  `a_resumed_walk_is_not_ranked_by_its_whole_tables_estimate`: seeded after 4.1 builds' time, 22.1
+  when ranked by the table); a walk of several indexes is `UNRANKED`. A backfill permit is offered to the
+  eligible waiter of the least rank ahead of older ones (equal ranks keep line order), every fourth
+  such grant (`OLDEST_BACKFILL_EVERY`, `State.passed_backfill`, counted only while an older waiter
+  is passed) to the oldest, so no walk is starved while smaller ones keep arriving. **Budget
+  standing stays in line order**, as under G4′: a ranked waiter is behind (G6) by its place and
+  passes no older waiter holding a limit refusal (`claims`), so under a budget that binds the order
+  falls back to turns (measured: a 2 MiB budget moved only the tiny indexes). G4 (live or backfill)
+  is decided first. **The estimate** is `DocumentBuilder::estimated_keys(index)` (default `None`; a
+  decorator forwards it), asked once per walk after `last_key`, as a key read of its own (K1: the
+  permit is let go between the two, so it is held for one read at a time), only when walks read
+  apart (several builders) and the walk starts at the first key, a failure logged at `debug` and
+  read as `None`, never the walk's (`an_estimate_that_cannot_be_read_fails_no_walk`; when it is
+  asked: `an_estimate_is_asked_once_per_walk_and_never_of_one_index_alone`; the decorator's forward:
+  `script`'s `a_backfill_walks_the_inner_builders_keys`). Postgres
+  (`document/keys.rs`'s `estimated_rows`): `pg_class.reltuples` of the root, for a
+  partitioned root the sum over its leaves at every level (`pg_partition_tree`; the parent's own
+  count is never read: it holds no rows), one attended catalog read on the builder's pool, never a
+  scan; `None` for a root that isn't walked (no single-column primary key: a keyless table, a view,
+  refused by `walked_key` before any query), a partitioned root with no partition, and a
+  table or leaf never analysed (`reltuples` below 0, the meaning from Postgres 14, the oldest tested
+  major); too high under a filter or
+  `soft_delete`, too low for a parent of inheritance children (counted alone, walked with them),
+  which only orders less exactly.
+  **The sink engine (`writes.rs`'s `pick`)**: among large lanes' backfill, a lane with a
+  `SnapshotComplete` that will seed in the window (`ending_in_sight`, one pass over the window per
+  backfill pick; `SinkEngine::seeds`: no stop cut it and it `answers` the outstanding request, logging
+  nothing, so a completion cut by a new target, #428, puts no lane ahead), the one with the fewest
+  documents to write before that seed (its writes out and its items before the completion, not what
+  it read behind it), goes before the lane whose turn it is; every fourth start of a large lane both
+  wanted goes by turn (`TURN_EVERY`, `Run.ending`, counted only on such starts), and `turn` moves
+  only on a pick by turn, which gives the `16·G` bound stated under #548. Live items, small
+  lanes (#548), the lane cap, admission and barriers are unchanged; order per lane and per document
+  is untouched (only which index's batch starts next moves). After, same test: with estimates tiny
+  2.2 to 3.2, small 4.2 to 8.2, mid 20.2 to 49.2, large 107.2, mean 17.8; without, mid 44.2 to 50.2,
+  mean 21.0; sink-bound (a write twice a build) mean 49.7 to 37.5, the large 254.2 to 256.2. Guards:
+  `gate::tests`' `the_backfill_waiter_with_the_least_left_goes_ahead_of_older_ones`,
+  `a_backfill_waiter_whose_rank_changes_keeps_its_place`,
+  `every_fourth_backfill_grant_past_an_older_waiter_goes_to_the_oldest`,
+  `a_backfill_waiter_with_less_left_takes_no_room_an_older_refused_waiter_waits_for`,
+  `a_ranked_backfill_waiter_takes_no_turn_from_live`; `ingest::tests::sizes`'
+  `of_many_indexes_backfilling_together_the_ones_with_the_least_left_are_seeded_first`,
+  `without_an_estimate_an_index_goes_first_once_its_walk_read_its_last_page`,
+  `behind_a_slow_sink_the_lane_closest_to_its_seed_is_written_first`,
+  `a_budget_of_a_few_batches_keeps_the_turns_and_starves_no_index`,
+  `an_index_stuck_on_a_parked_lane_holds_back_no_other_indexs_seed`; `tests::small`'s
+  `a_backfill_lane_whose_end_is_in_sight_goes_before_the_lane_whose_turn_it_is`,
+  `of_lanes_ending_in_sight_the_one_with_the_least_left_goes_first`,
+  `live_items_keep_their_turns_beside_a_backfill_ending_in_sight`,
+  `what_a_lane_read_behind_its_completion_does_not_count_as_left`,
+  `a_completion_that_seeds_nothing_puts_its_lane_ahead_of_no_turn`,
+  `beside_a_lane_ending_in_sight_every_large_lane_starts_within_four_starts_a_lane`; `ingest::tests::walks`'
+  `two_backfilling_indexes_share_the_backfill_grants`; `keyset`'s
+  `a_walks_size_is_estimated_from_the_statistics_or_not_at_all` (plain, partitioned on one and two
+  levels, never analysed, a count set below zero, a view, a keyless root, a root in another schema
+  than its namesake on the search path; Postgres 14, 16, 18). Measured on the real binary by
+  `just bench-backfill-sizes` (below).
+
 - **One lane per `(index, sink)` (ADR 0012 stage 7).** `stream::LaneKey { index, sink }`; the daemon
   builds every enabled index × every sink (`Backends::stream(config, &[LaneKey])`), `Stream::lanes(sink)`
   is a sink engine's set. Publish (`ingest/commit.rs`) groups a built batch by index (`group_by_index`, one
@@ -1406,9 +1477,10 @@ is the one concrete piece.
   superseded build shrinks a waiting item). Of the starts a small and a large lane both wanted
   (`preferred_live`, `preferred_backfill`: one count per run for each kind, since one shared count
   let the backfill grants take every large turn), three go to a small lane and every fourth (`LARGE_EVERY`) to the
-  large lane in turn (`turn` moves only on a large pick), so each of `G` large lanes with an
-  admissible item starts within `4·G` such starts, and a lone small item meeting the fourth waits for
-  that large write. Among small lanes `pick` takes the oldest front item that has waited the merge
+  large lane in turn (`turn` moves only on a large pick by turn), so each of `G` large lanes with an
+  admissible item starts within `4·G` such starts (backfill while some large lane ends in sight,
+  #666: within `4·G` starts of large lanes, so `16·G` such starts), and a lone small item meeting the
+  fourth waits for that large write. Among small lanes `pick` takes the oldest front item that has waited the merge
   wait since the sink engine took it into its window (`Queued.ready_at`, not since it was published; no fresher front then starts a small write ahead of it), else the front of the lane with the
   fewest documents unwritten. A write holds one class only: small lanes merge with small lanes, oldest item first,
   large with large as before, so a small lane's write never returns with another index's bulk, and a
@@ -1915,7 +1987,7 @@ is the one concrete piece.
   `a_failed_walk_ends_the_run_and_every_other_key_read`, `an_aborted_run_leaves_no_key_read_running`
   (each counts the runtime's alive tasks), `one_index_spawns_no_task_for_its_key_reads`,
   `a_key_read_panicking_on_its_own_task_panics_the_run`; `ingest::tests::walks`'
-  `two_backfilling_indexes_take_backfill_grants_in_turn`, `a_walk_blocked_on_a_full_lane_holds_no_other_walks_key_reads`
+  `two_backfilling_indexes_share_the_backfill_grants`, `a_walk_blocked_on_a_full_lane_holds_no_other_walks_key_reads`
   (the engine-level K1 case: a builder blocked in a publish mid-read). Guards:
   `gate::tests` (each mutation of the rules in the stage note's table, under the gate's bounds in
   `docs/adr/0012-stage-notes/stage-8a.md`, fails at least one test, but one shown equivalent), `snapshot::tests`'
@@ -4681,7 +4753,7 @@ Two CI guards in the `designer-frontend` job enforce this and will fail the buil
 | Runnable example (stack, seed, consumer) | `dev/` (`flusso.toml`, `postgres/init/`, `search-api/`) |
 | The query manual's Rust examples (compiled) + the guard that pages include them | `dev/query-manual/` (`flusso.toml` + schemas: the manual's example store; `tests/manual/<page>.rs`; `tests/manual/pages.rs`) |
 | The Postgres image tests and benches start (default tag, `FLUSSO_TEST_PG_TAG`, `Pinned` exceptions, `Container`, `standby`, `route`: a route that goes silent, `sql`: the setup client) + its guard | `dev/test-postgres/` (`flusso-test-postgres`, `publish = false`, path-only dev-dependency), `.github/scripts/check-postgres-image.py` + `test_check_postgres_image.py`, `docs/src/contribute/testing.md` ("Which Postgres") |
-| Benchmarks: scenario harness, in-process + Docker benches, CI gate + history | `dev/bench/` (`flusso-bench`: `src/main.rs` phases, `scenario.rs` mixes, `scale.rs` presets, `startup.rs` time to `live`, `flusso.rs` child process, `scenarios/`), `libs/2-engine/benches/{engine,pipeline}.rs`, `libs/2-adapters/source-postgres/benches/{pgoutput,resolve,postgres,cases,review}.rs` + `tests/record_pgoutput.rs`, `libs/2-adapters/sink-opensearch/benches/{render,opensearch}.rs`, `.github/workflows/{bench,review-ab}.yml`, `.github/scripts/bench-*.{py,sh}`, `.github/scripts/review-ab*.{sh,py}` (`just review-ab`, `review-digest`, `review-plans`; the two review modes' harness is `benches/review.rs`, over `cases.rs`'s roots), `.github/workflows/review-latency.yml` + `.github/scripts/review-latency*.{sh,py}` (the round trip A/B; `dev/bench/src/delay.rs` the proxy), `docs/src/contribute/benchmarks.md`, ADR 0006 |
+| Benchmarks: scenario harness, in-process + Docker benches, CI gate + history | `dev/bench/` (`flusso-bench`: `src/main.rs` phases, `scenario.rs` mixes, `scale.rs` presets, `startup.rs` time to `live`, `sizes.rs` when each index of a many-index backfill is seeded, `flusso.rs` child process, `scenarios/`), `libs/2-engine/benches/{engine,pipeline}.rs`, `libs/2-adapters/source-postgres/benches/{pgoutput,resolve,postgres,cases,review}.rs` + `tests/record_pgoutput.rs`, `libs/2-adapters/sink-opensearch/benches/{render,opensearch}.rs`, `.github/workflows/{bench,review-ab}.yml`, `.github/scripts/bench-*.{py,sh}`, `.github/scripts/review-ab*.{sh,py}` (`just review-ab`, `review-digest`, `review-plans`; the two review modes' harness is `benches/review.rs`, over `cases.rs`'s roots), `.github/workflows/review-latency.yml` + `.github/scripts/review-latency*.{sh,py}` (the round trip A/B; `dev/bench/src/delay.rs` the proxy), `docs/src/contribute/benchmarks.md`, ADR 0006 |
 | Releasing: groups, version rules, the "Release a line" and "Cut a release line" buttons, publish on a group tag, the bump PR, nightly/candidates, "latest" | `release-groups.toml`, `.github/scripts/release_groups.py` (+ `release_history.py`, `check-release-trains.py`, `release-bump.py`, `workflow_text.py`, PyYAML, for the guard tests), `.github/workflows/{release-line,cut-line,publish-groups,publish,release-pr,prerelease,docker,docker-image,release}.yml`, `docs/src/contribute/releasing.md`, `RELEASING.md` (one-time setup) |
 | Registry image / containerized demo | `Dockerfile` (`runtime` target, the last stage = config-less registry image; `demo` target = + baked dev lock; `dashboard` target = the dashboard image, distroless, page built in a Node stage; `design` target = the designer image, distroless), `.github/workflows/docker.yml` + `docker-image.yml` (the three images on `flusso-cli-v*`; `prerelease.yml` for nightly/rc), `docker-compose.yml`'s `dashboard` service (profile `dashboard`, `dev/dashboard/dashboard.toml`), `docker-compose.demo.yml` (override adding the `flusso` service, built from the `demo` target), `.dockerignore`; user-facing shipping recipes in `docs/src/deploy/docker.md` |
 | Kubernetes deploy (Helm charts) | `deploy/helm/flusso/` — `Chart.yaml`, `values.yaml`, `templates/`, `README.md`; the dashboard's `deploy/helm/flusso-dashboard/` (same layout, plus `ingress.yaml`); both linted by `.github/scripts/check-alerts.sh` |

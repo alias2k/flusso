@@ -41,10 +41,25 @@
 //! index never starves another, and every fourth write start a small and a
 //! large lane both wanted goes to the large lane whose turn it is: with `G`
 //! large lanes holding an admissible item, each starts a write within `4·G`
-//! such starts. The count is the run's, not a lane's, one for live grants
+//! such starts (backfill beside a lane ending in sight: `16·G`, below). The count is the run's, not a lane's, one for live grants
 //! and one for backfill grants (a shared one let the backfill grants take
 //! every large turn), so a lone small item that meets the fourth such start
 //! waits for that large write.
+//! **A backfill that ends in sight goes first** (issue #666): among the
+//! other lanes' backfill items, a lane with a `SnapshotComplete` that will
+//! seed its index in the window (a backfill lane is read up to [`LOOKAHEAD`]
+//! items ahead; a completion a stop or a new target cut seeds nothing and
+//! doesn't count) has its writes out and the items before that completion
+//! left to write, and the lane with the fewest such documents goes ahead of
+//! the lane whose turn it is, so of several indexes backfilling together the
+//! one closest to its seed is written and seeded first. Every fourth start
+//! of a large lane that such a lane and the lane whose turn it was both
+//! wanted goes to the lane in turn ([`TURN_EVERY`]), and the turn moves only
+//! when a start went by it. So for backfill, while some large lane ends in
+//! sight, each of `G` large lanes with an admissible item starts within
+//! `4·G` starts of large lanes, which is within `16·G` of the starts a small
+//! and a large lane both wanted; live items, and backfill with no lane
+//! ending in sight, keep `4·G`.
 //! Within a lane, its earliest admissible item. A `SnapshotComplete` is a barrier on its lane: once
 //! everything before it on the lane is written, it seeds its index
 //! ([`mark_seeded`](sink::Sink::mark_seeded)) as a flight holding one write
@@ -226,6 +241,11 @@ const SMALL_LANE: usize = 16;
 /// Of the write starts a small and a large lane both wanted, how many until
 /// one goes to a large lane.
 const LARGE_EVERY: u64 = 4;
+
+/// Of the backfill write starts a lane whose backfill ends in sight could
+/// take from the lane whose turn it is, how many until one goes by the turn
+/// (#666).
+const TURN_EVERY: u64 = 4;
 
 /// When the merge wait of each class of lane ends, if it is held, and of
 /// each lane held for a write of its own.
@@ -698,6 +718,9 @@ pub(super) struct Run<'a> {
     /// The same count for backfill grants, so neither kind takes the other's
     /// large turns.
     preferred_backfill: u64,
+    /// Backfill starts of a large lane that a lane ending in sight and the
+    /// lane whose turn it was both wanted; every fourth goes by the turn.
+    ending: u64,
     /// The lane whose turn is next among large lanes with a candidate.
     turn: usize,
     failure: Option<EngineError>,
@@ -821,6 +844,7 @@ impl<'a> Run<'a> {
             contested: 0,
             preferred_live: 0,
             preferred_backfill: 0,
+            ending: 0,
             turn: 0,
             failure: None,
             failed_lanes: Vec::new(),
@@ -2058,6 +2082,39 @@ impl<'a> Run<'a> {
         unwritten
     }
 
+    /// Per lane, the documents it has left to write before its seed, for a
+    /// lane whose backfill ends in sight: a `SnapshotComplete` that will
+    /// seed its index is in the window. What is left is the lane's writes
+    /// out and its items before that completion; what the lane read behind
+    /// it is not. One pass over the window.
+    fn ending_in_sight(&self) -> Vec<Option<usize>> {
+        let mut before = vec![0usize; self.lanes.len()];
+        for part in self.flying.iter().flat_map(|(_, flight)| &flight.parts) {
+            if let Some(documents) = before.get_mut(part.lane) {
+                *documents += part.batch.envelopes.len();
+            }
+        }
+        let mut ends = vec![None; self.lanes.len()];
+        for queued in &self.window {
+            let (Some(end), Some(documents)) =
+                (ends.get_mut(queued.lane), before.get_mut(queued.lane))
+            else {
+                continue;
+            };
+            if end.is_some() {
+                continue;
+            }
+            match &queued.item {
+                Queue::Batch { batch, .. } => *documents += batch.envelopes.len(),
+                Queue::Complete { index, ticket } if self.engine.seeds(index, *ticket) => {
+                    *end = Some(*documents);
+                }
+                Queue::Complete { .. } => {}
+            }
+        }
+        ends
+    }
+
     /// The most documents a small lane has unwritten: [`SMALL_LANE`], and
     /// half a write, so two small items always fit in one.
     fn small_most(&self) -> usize {
@@ -2291,6 +2348,16 @@ impl<'a> Run<'a> {
                 .copied()
                 .filter(|_| free(lane))
         };
+        let ends = if of_backfill && !ordered {
+            self.ending_in_sight()
+        } else {
+            Vec::new()
+        };
+        // Whether the large lane picked is the one whose turn it was.
+        let mut by_turn = true;
+        // Whether a lane ending in sight and the lane in turn both wanted
+        // the start.
+        let mut contested = false;
         let first = if ordered {
             // The live front with the lowest position; a backfill front in
             // lane order.
@@ -2331,10 +2398,30 @@ impl<'a> Run<'a> {
                 })
             });
             let turn = self.turn;
-            let large = (0..lanes)
+            let in_turn = (0..lanes)
                 .map(|offset| (turn + offset) % lanes)
                 .filter(|lane| !is_small(*lane))
                 .find_map(front);
+            // The backfill lane closest to its seed.
+            let ending = ends
+                .iter()
+                .enumerate()
+                .filter(|(lane, _)| !is_small(*lane))
+                .filter_map(|(lane, left)| Some(((*left)?, front(lane)?)))
+                .min()
+                .map(|(_, at)| at);
+            let large = match (ending, in_turn) {
+                (Some(ending), Some(in_turn)) if ending != in_turn => {
+                    contested = true;
+                    if (self.ending + 1).is_multiple_of(TURN_EVERY) {
+                        Some(in_turn)
+                    } else {
+                        by_turn = false;
+                        Some(ending)
+                    }
+                }
+                (_, in_turn) => in_turn,
+            };
             match (small, large) {
                 (Some(small), Some(large)) => {
                     let preferred = if of_backfill {
@@ -2359,7 +2446,10 @@ impl<'a> Run<'a> {
             return Pick::default();
         };
         let small = is_small(first_lane);
-        if !small {
+        if !small && contested {
+            self.ending += 1;
+        }
+        if !small && by_turn {
             self.turn = (first_lane + 1) % lanes.max(1);
         }
         if ordered || self.in_lane_order(first_lane) {
@@ -5303,6 +5393,13 @@ impl SinkEngine {
             self.progress.searchable(lane, *key);
             self.observer.on_position_searchable(lane, *position);
         }
+    }
+
+    /// Whether a `SnapshotComplete` of `index` naming `ticket` would seed it
+    /// were it run now: no stop cut its backfill short and it answers the
+    /// request outstanding. Logs nothing: asked at every backfill pick.
+    fn seeds(&self, index: &IndexName, ticket: Ticket) -> bool {
+        !self.lock_skipped().contains(index) && self.answers(index, Some(ticket))
     }
 
     /// Whether a stop cut `index`'s backfill short: its `SnapshotComplete`

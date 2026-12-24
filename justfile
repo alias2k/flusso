@@ -280,6 +280,11 @@ bench-budget:
 bench-startup scenario="reference" copies="8" runs="3":
     cargo run -p flusso-bench -- --scenario {{scenario}} --startup {{copies}} --runs {{runs}} --out target/bench
 
+# A backfill of many indexes of very different sizes on the real binary: when
+# each index is seeded. Writes target/bench/backfill-sizes/sizes.json.
+bench-backfill-sizes indexes="21" largest="200000" runs="3":
+    cargo run -p flusso-bench -- --backfill-sizes {{indexes}} --largest {{largest}} --runs {{runs}} --out target/bench
+
 # ── load & observability ───────────────────────────────────────────────────────
 
 # Soak: production-like load for N users (default 20000) that you watch live;

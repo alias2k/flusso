@@ -171,6 +171,40 @@ impl Flusso {
         }
     }
 
+    /// Wait until the deployment is `live` with every index seeded, as
+    /// [`Self::wait_seeded`] does. Returns, per index, the time from
+    /// `started` to the first poll that read it `seeded`.
+    pub(crate) async fn wait_each_seeded(
+        &mut self,
+        started: Instant,
+        cap: Duration,
+    ) -> Result<std::collections::BTreeMap<String, Duration>> {
+        let mut seeded = std::collections::BTreeMap::new();
+        loop {
+            self.check_alive()?;
+            if let Ok(status) = self.status().await {
+                let live = status.get("phase").and_then(|p| p.as_str()) == Some("live");
+                let indexes = status.get("indexes").and_then(|i| i.as_object());
+                let elapsed = started.elapsed();
+                for (index, state) in indexes.into_iter().flatten() {
+                    if state.as_str() == Some("seeded") {
+                        seeded.entry(index.clone()).or_insert(elapsed);
+                    }
+                }
+                let every = indexes.is_some_and(|indexes| {
+                    !indexes.is_empty() && indexes.values().all(|s| s.as_str() == Some("seeded"))
+                });
+                if live && every {
+                    return Ok(seeded);
+                }
+            }
+            if started.elapsed() > cap {
+                bail!("the backfill did not finish within {cap:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     /// Wait until `/status` reports `live`, seeded or not. Returns the time
     /// from `started` to that moment.
     pub(crate) async fn wait_live(&mut self, started: Instant, cap: Duration) -> Result<Duration> {

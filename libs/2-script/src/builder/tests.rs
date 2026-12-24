@@ -40,6 +40,10 @@ impl DocumentBuilder for Fixed {
         Ok(Some(id(3).key))
     }
 
+    async fn estimated_keys(&self, _: &IndexName) -> Result<Option<u64>> {
+        Ok(Some(3))
+    }
+
     async fn keys(
         &self,
         _: &IndexName,
@@ -119,6 +123,7 @@ async fn a_backfill_walks_the_inner_builders_keys() {
     assert_eq!(builder.backfill_indexes(), [index.clone()]);
     let through = builder.last_key(&index).await.unwrap().unwrap();
     assert_eq!(through, id(3).key);
+    assert_eq!(builder.estimated_keys(&index).await.unwrap(), Some(3));
     let scope = source::document::KeyScope::Documents;
     let first = builder
         .keys(&index, None, &through, 2, scope)

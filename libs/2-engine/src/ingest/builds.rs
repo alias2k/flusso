@@ -320,6 +320,9 @@ pub(super) struct Builds {
     /// The gate's generation when it last asked: a change past it is its
     /// turn to ask again.
     asked_at: u64,
+    /// What its backfill waiter is ranked by (G4″): the documents its walk
+    /// has left, as far as known.
+    backfill_rank: u64,
 }
 
 impl Drop for Builds {
@@ -399,6 +402,7 @@ impl Builds {
             several: false,
             waiters: Vec::new(),
             asked_at: 0,
+            backfill_rank: super::gate::UNRANKED,
             rebuilds: VecDeque::new(),
         }
     }
@@ -456,6 +460,12 @@ impl Builds {
     /// Whether other builders ask the gate beside it.
     pub(super) fn several(&self) -> bool {
         self.several
+    }
+
+    /// The walk has about `left` documents left to build: what its backfill
+    /// batches are ranked by in the gate's line (G4″), from the next ask on.
+    pub(super) fn rank_backfill(&mut self, left: u64) {
+        self.backfill_rank = left;
     }
 
     /// Whether it waits in a line of the gate.
@@ -645,10 +655,17 @@ impl Builds {
                 (Some(parts), Some(at)) => {
                     if let Some((_, waiter)) = self.waiters.get_mut(at) {
                         waiter.set_parts(parts);
+                        if work == Work::Backfill {
+                            waiter.set_rank(self.backfill_rank);
+                        }
                     }
                 }
                 (Some(parts), None) => {
-                    let waiter = self.gate.join(work, parts);
+                    let rank = match work {
+                        Work::Live => super::gate::UNRANKED,
+                        Work::Backfill => self.backfill_rank,
+                    };
+                    let waiter = self.gate.join_ranked(work, parts, rank);
                     self.waiters.push((work, waiter));
                 }
                 (None, Some(at)) => {

@@ -559,6 +559,128 @@ fn index_name(name: &str) -> IndexName {
     IndexName::try_new(name).unwrap()
 }
 
+/// A walk's size is estimated from the planner's statistics, with no scan:
+/// the rows of an analysed table, summed over a partitioned table's leaves
+/// at every level, and nothing for a table never analysed (a count below
+/// zero), for a partitioned one with such a leaf or with no partition, and
+/// for a root that isn't walked (no primary key: a keyless table, a view).
+/// A root is read in its own schema.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn a_walks_size_is_estimated_from_the_statistics_or_not_at_all() {
+    let container = test_postgres::image().start().await.unwrap();
+    let url = url(&container).await;
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
+    execute(
+        &pool,
+        "CREATE TABLE analysed (id int8 PRIMARY KEY, name text) WITH (autovacuum_enabled = off); \
+         INSERT INTO analysed SELECT g, g::text FROM generate_series(1, 3000) g; \
+         ANALYZE analysed; \
+         CREATE TABLE fresh (id int8 PRIMARY KEY, name text) WITH (autovacuum_enabled = off); \
+         INSERT INTO fresh SELECT g, g::text FROM generate_series(1, 3000) g; \
+         CREATE TABLE split (id int8 PRIMARY KEY, name text) PARTITION BY HASH (id); \
+         CREATE TABLE split_0 PARTITION OF split FOR VALUES WITH (MODULUS 2, REMAINDER 0) \
+             WITH (autovacuum_enabled = off); \
+         CREATE TABLE split_1 PARTITION OF split FOR VALUES WITH (MODULUS 2, REMAINDER 1) \
+             WITH (autovacuum_enabled = off); \
+         INSERT INTO split SELECT g, g::text FROM generate_series(1, 2000) g; \
+         ANALYZE split_0; \
+         CREATE TABLE keyless (id int8, name text); \
+         INSERT INTO keyless SELECT g, g::text FROM generate_series(1, 10) g; \
+         ANALYZE keyless; \
+         CREATE VIEW seen AS SELECT id, name FROM analysed; \
+         CREATE TABLE whole (id int8 PRIMARY KEY, name text) PARTITION BY HASH (id); \
+         CREATE TABLE whole_0 PARTITION OF whole FOR VALUES WITH (MODULUS 2, REMAINDER 0) \
+             WITH (autovacuum_enabled = off); \
+         CREATE TABLE whole_1 PARTITION OF whole FOR VALUES WITH (MODULUS 2, REMAINDER 1) \
+             WITH (autovacuum_enabled = off); \
+         INSERT INTO whole SELECT g, g::text FROM generate_series(1, 1000) g; \
+         CREATE TABLE nested (id int8 PRIMARY KEY, name text) PARTITION BY RANGE (id); \
+         CREATE TABLE nested_low PARTITION OF nested FOR VALUES FROM (1) TO (501) \
+             PARTITION BY HASH (id); \
+         CREATE TABLE nested_low_0 PARTITION OF nested_low \
+             FOR VALUES WITH (MODULUS 2, REMAINDER 0) WITH (autovacuum_enabled = off); \
+         CREATE TABLE nested_low_1 PARTITION OF nested_low \
+             FOR VALUES WITH (MODULUS 2, REMAINDER 1) WITH (autovacuum_enabled = off); \
+         CREATE TABLE nested_high PARTITION OF nested FOR VALUES FROM (501) TO (2001) \
+             WITH (autovacuum_enabled = off); \
+         INSERT INTO nested SELECT g, g::text FROM generate_series(1, 1500) g; \
+         CREATE TABLE bare (id int8 PRIMARY KEY, name text) PARTITION BY HASH (id); \
+         CREATE SCHEMA other; \
+         CREATE TABLE other.apart (id int8 PRIMARY KEY, name text) \
+             WITH (autovacuum_enabled = off); \
+         INSERT INTO other.apart SELECT g, g::text FROM generate_series(1, 500) g; \
+         CREATE TABLE public.apart (id int8 PRIMARY KEY, name text) \
+             WITH (autovacuum_enabled = off); \
+         INSERT INTO public.apart SELECT g, g::text FROM generate_series(1, 7) g; \
+         ANALYZE other.apart; ANALYZE public.apart",
+    )
+    .await
+    .unwrap();
+    let tables = [
+        "analysed", "fresh", "split", "keyless", "seen", "whole", "nested", "bare",
+    ];
+    let mut indexes: Vec<(IndexName, IndexSchema)> = tables
+        .iter()
+        .map(|table| (index_name(table), schema(table)))
+        .collect();
+    indexes.push((
+        index_name("apart"),
+        IndexSchema {
+            db_schema: DatabaseSchema::try_new("other").unwrap(),
+            ..schema("apart")
+        },
+    ));
+    let builder = PgDocumentBuilder::connect(
+        &url,
+        Arc::new(SourceSpec::new(indexes.into_iter().collect())),
+    )
+    .await
+    .unwrap();
+    let estimated = async |table: &str| builder.estimated_keys(&index_name(table)).await.unwrap();
+
+    assert_eq!(
+        estimated("apart").await,
+        Some(500),
+        "the root in its own schema, not its namesake on the search path"
+    );
+
+    assert_eq!(estimated("analysed").await, Some(3000));
+    assert_eq!(estimated("fresh").await, None, "never analysed");
+    assert_eq!(estimated("split").await, None, "one leaf never analysed");
+    assert_eq!(estimated("keyless").await, None, "not walked");
+    assert_eq!(
+        estimated("seen").await,
+        None,
+        "a view has no primary key, so it isn't walked"
+    );
+
+    execute(&pool, "ANALYZE split_1").await.unwrap();
+    assert_eq!(estimated("split").await, Some(2000));
+
+    // A partitioned root holds no rows itself: its own count is never the
+    // estimate, the sum over its leaves is, through every level.
+    assert_eq!(estimated("whole").await, None, "no leaf analysed");
+    assert_eq!(estimated("nested").await, None, "no leaf analysed");
+    assert_eq!(estimated("bare").await, None, "no partition at all");
+    execute(&pool, "ANALYZE whole; ANALYZE nested")
+        .await
+        .unwrap();
+    assert_eq!(estimated("whole").await, Some(1000));
+    assert_eq!(estimated("nested").await, Some(1500));
+
+    // A count below zero is "never analysed", wherever it stands.
+    execute(
+        &pool,
+        "UPDATE pg_class SET reltuples = -1 WHERE relname IN ('analysed', 'nested_low_1')",
+    )
+    .await
+    .unwrap();
+    assert_eq!(estimated("analysed").await, None);
+    assert_eq!(estimated("nested").await, None);
+    assert_eq!(estimated("whole").await, Some(1000));
+}
+
 /// The walk ends at the greatest key it found when it started: a writer
 /// adding a page of greater keys after every page read, and the bound's own row deleted mid-walk, both end it where it
 /// began, with every row that was there and is still there.

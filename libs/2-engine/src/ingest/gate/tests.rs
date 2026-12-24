@@ -1111,3 +1111,146 @@ fn a_root_waiter_takes_no_turn_from_backfill() {
         [Work::Live, Work::Live, Work::Live, Work::Backfill]
     );
 }
+
+/// G4″ (issue #666): the backfill waiter with the fewest documents left is
+/// offered the permit ahead of older backfill waiters; of equal ranks, and
+/// beside a waiter with none, the older stands.
+#[test]
+fn the_backfill_waiter_with_the_least_left_goes_ahead_of_older_ones() {
+    let gate = Gate::new(1, unlimited());
+    let held = take(&gate, Work::Backfill).unwrap();
+    let mut large = gate.join_ranked(Work::Backfill, Vec::new(), 60_000);
+    let mut unranked = gate.join(Work::Backfill, Vec::new());
+    let mut small = gate.join_ranked(Work::Backfill, Vec::new(), 600);
+    let mut alike = gate.join_ranked(Work::Backfill, Vec::new(), 600);
+    drop(held);
+    assert!(matches!(large.try_grant(), Asked::NotNow(_)));
+    assert!(matches!(alike.try_grant(), Asked::NotNow(_)));
+    let Asked::Granted(permit, _) = small.try_grant() else {
+        panic!("the waiter with the least left is offered the permit");
+    };
+    drop(permit);
+    assert!(matches!(large.try_grant(), Asked::NotNow(_)));
+    let Asked::Granted(permit, _) = alike.try_grant() else {
+        panic!("then the next least");
+    };
+    drop(permit);
+    assert!(
+        matches!(unranked.try_grant(), Asked::NotNow(_)),
+        "a waiter with no rank passes no one"
+    );
+    assert!(matches!(large.try_grant(), Asked::Granted(..)));
+}
+
+/// G4″: a waiter's rank follows its walk while it keeps its place.
+#[test]
+fn a_backfill_waiter_whose_rank_changes_keeps_its_place() {
+    let gate = Gate::new(1, unlimited());
+    let mut older = gate.join_ranked(Work::Backfill, Vec::new(), 500);
+    let mut younger = gate.join_ranked(Work::Backfill, Vec::new(), 100);
+    younger.set_rank(500);
+    assert!(
+        matches!(younger.try_grant(), Asked::NotNow(_)),
+        "no fewer left than the older waiter: in line order"
+    );
+    younger.set_rank(499);
+    assert!(matches!(older.try_grant(), Asked::NotNow(_)));
+    assert!(matches!(younger.try_grant(), Asked::Granted(..)));
+}
+
+/// G4″: every fourth grant made while a waiter with less left stands behind
+/// an older one goes to the oldest, so however many small walks arrive, a
+/// large one keeps a share; a waiter with no one ahead moves no count.
+#[test]
+fn every_fourth_backfill_grant_past_an_older_waiter_goes_to_the_oldest() {
+    let gate = Gate::new(1, unlimited());
+    let small = |gate: &Arc<Gate>| gate.join_ranked(Work::Backfill, Vec::new(), 10);
+    for _ in 0..5 {
+        assert!(
+            matches!(small(&gate).try_grant(), Asked::Granted(..)),
+            "alone in the line"
+        );
+    }
+    let mut large = gate.join_ranked(Work::Backfill, Vec::new(), 1_000_000);
+    for _ in 0..3 {
+        let mut passing = small(&gate);
+        assert!(matches!(large.try_grant(), Asked::NotNow(_)));
+        assert!(matches!(passing.try_grant(), Asked::Granted(..)));
+    }
+    let mut fourth = small(&gate);
+    assert!(
+        matches!(fourth.try_grant(), Asked::NotNow(_)),
+        "the fourth is the oldest waiter's"
+    );
+    let Asked::Granted(permit, _) = large.try_grant() else {
+        panic!("the oldest waiter is offered the fourth permit");
+    };
+    drop(permit);
+    assert!(matches!(fourth.try_grant(), Asked::Granted(..)));
+}
+
+/// G4″ beside G6: a waiter with less left never takes room an older waiter
+/// the limit refused is waiting for. After a release too small for the
+/// older one, it is offered nothing until the older one was asked again,
+/// and then only what G6 leaves a waiter behind.
+#[test]
+fn a_backfill_waiter_with_less_left_takes_no_room_an_older_refused_waiter_waits_for() {
+    let budget = Arc::new(Budget::new(128 * KIB));
+    let users = budget
+        .reserve(Work::Backfill, &[(index("users"), 36 * KIB)])
+        .unwrap();
+    let orders = budget
+        .reserve(Work::Backfill, &[(index("orders"), 8 * KIB)])
+        .unwrap();
+    let other = budget
+        .reserve(Work::Backfill, &[(index("items"), 4 * KIB)])
+        .unwrap();
+    let gate = Gate::new(2, Arc::clone(&budget));
+    let mut older = gate.join_ranked(Work::Backfill, vec![(index("users"), 24 * KIB)], 60_000);
+    assert!(
+        matches!(older.try_grant(), Asked::Refused(_)),
+        "backfill holds 48 of its 64 KiB"
+    );
+    let mut small = gate.join_ranked(Work::Backfill, vec![(index("orders"), 8 * KIB)], 10);
+    assert!(
+        matches!(small.try_grant(), Asked::Refused(_)),
+        "behind users: no room by the limit"
+    );
+
+    drop(other);
+    assert!(
+        matches!(small.try_grant(), Asked::NotNow(_)),
+        "4 KiB came back, short of users' 24: orders is not offered them first"
+    );
+    assert!(matches!(older.try_grant(), Asked::Refused(_)));
+    assert!(
+        matches!(small.try_grant(), Asked::Refused(_)),
+        "users was asked again and still waits: orders reserves behind it"
+    );
+    drop((users, orders));
+}
+
+/// G4″ beside G4: the kinds are decided first, so three of four contested
+/// grants are still live's, whatever the backfill line's ranks.
+#[test]
+fn a_ranked_backfill_waiter_takes_no_turn_from_live() {
+    let gate = Gate::new(1, unlimited());
+    let mut large = gate.join_ranked(Work::Backfill, Vec::new(), 1_000_000);
+    let mut small = gate.join_ranked(Work::Backfill, Vec::new(), 10);
+    let mut granted = Vec::new();
+    for _ in 0..4 {
+        let mut live = gate.join(Work::Live, Vec::new());
+        match live.try_grant() {
+            Asked::Granted(..) => granted.push(Work::Live),
+            _ => {
+                assert!(matches!(large.try_grant(), Asked::NotNow(_)));
+                assert!(matches!(small.try_grant(), Asked::Granted(..)));
+                granted.push(Work::Backfill);
+            }
+        }
+    }
+    assert_eq!(
+        granted,
+        [Work::Live, Work::Live, Work::Live, Work::Backfill]
+    );
+}

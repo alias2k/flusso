@@ -34,6 +34,9 @@
 //! `--startup <COPIES>` measures start-up instead (see `startup.rs`): time to
 //! `live` with each index declared `COPIES` times and the backfill skipped.
 //!
+//! `--backfill-sizes <INDEXES>` measures a backfill of many indexes of very
+//! different sizes instead (see `sizes.rs`): when each index is seeded.
+//!
 //! `--pg-delay-ms <MS>` (`BENCH_PG_DELAY_MS`) puts that round trip between
 //! flusso and Postgres through Toxiproxy (see `delay.rs`); the harness's own
 //! sessions stay direct.
@@ -49,6 +52,7 @@ mod report;
 mod scale;
 mod scenario;
 mod services;
+mod sizes;
 mod standby;
 mod startup;
 mod writer;
@@ -91,9 +95,21 @@ struct Args {
     /// many times, the backfill skipped, time to `live` fresh and on restart.
     #[arg(long, value_name = "COPIES")]
     startup: Option<usize>,
-    /// How many fresh + restart rounds `--startup` times.
+    /// How many fresh + restart rounds `--startup` times, or how many
+    /// backfills `--backfill-sizes` does.
     #[arg(long, default_value_t = 3)]
     runs: usize,
+    /// Measure a backfill of this many indexes of very different sizes
+    /// instead of the four phases: when each index is seeded. Its store is
+    /// its own, whatever `--scenario` says.
+    #[arg(long, value_name = "INDEXES")]
+    backfill_sizes: Option<usize>,
+    /// The rows of the largest table `--backfill-sizes` fills.
+    #[arg(long, default_value_t = 200_000, value_name = "ROWS")]
+    largest: u64,
+    /// Leave the tables `--backfill-sizes` fills without statistics.
+    #[arg(long)]
+    unanalysed: bool,
     /// Fail the run when flusso's peak RSS passes this many MiB: a check that
     /// the memory budget (`FLUSSO_MAX_BUILT_MIB`) still binds.
     #[arg(long, value_name = "MIB")]
@@ -133,6 +149,19 @@ async fn main() -> Result<()> {
     if let Some(copies) = args.startup {
         let out = args.out.join(format!("{}-startup", args.scenario.as_str()));
         return startup::run(&scenario, copies, args.runs, &bin, &out, args.pg_delay_ms).await;
+    }
+
+    if let Some(indexes) = args.backfill_sizes {
+        return sizes::run(
+            indexes,
+            args.largest,
+            !args.unanalysed,
+            args.runs,
+            &bin,
+            &args.out.join("backfill-sizes"),
+            args.pg_delay_ms,
+        )
+        .await;
     }
 
     let mut phase = "setup".to_owned();
