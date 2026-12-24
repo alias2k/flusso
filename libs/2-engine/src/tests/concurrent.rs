@@ -384,6 +384,8 @@ struct Shape {
     two: bool,
     apart: bool,
     backfill: Option<usize>,
+    /// Whether the sink is ever backfilled (`backfill = false` when not).
+    takes_backfill: bool,
 }
 
 impl Rig {
@@ -453,6 +455,7 @@ impl Rig {
                 two,
                 apart: false,
                 backfill,
+                takes_backfill: true,
             },
         )
     }
@@ -492,6 +495,7 @@ impl Rig {
                 two,
                 apart,
                 backfill: None,
+                takes_backfill: true,
             },
         )
     }
@@ -502,6 +506,7 @@ impl Rig {
             two,
             apart,
             backfill,
+            takes_backfill,
         } = shape;
         let name = sink_name("primary");
         let indexes: Vec<IndexName> = if two {
@@ -541,6 +546,9 @@ impl Rig {
         )
         .with_writes(writes)
         .with_backfill_writes(backfill)
+        .with_options(sink::SinkOptions {
+            backfill: takes_backfill,
+        })
         .with_write_documents(write_documents)
         .with_failure_policies(policies)
         .with_stop(stop.clone())
@@ -590,6 +598,31 @@ impl Rig {
         rig.probe.log.lock().unwrap().clear();
         rig.observer.forget();
         rig
+    }
+
+    /// Over two indexes: land one write on each lane before the test's own
+    /// items, as [`warm`](Self::warm) does for one, at position 1.
+    async fn warm_two(self) -> Self {
+        let mut rig = self.start();
+        rig.live(1, &["warm", "orders-warm"]).await;
+        until("the warm-up writes", || {
+            super::covered(&rig.progress) == Some(Position::new(1))
+        })
+        .await;
+        rig.probe.log.lock().unwrap().clear();
+        rig.observer.forget();
+        rig
+    }
+
+    /// Whether an item of `index`'s lane waits there, not taken by the
+    /// engine.
+    fn queued(&self, index: &IndexName) -> bool {
+        !self
+            .stream
+            .lane(&LaneKey::new(index.clone(), self.name.clone()))
+            .unwrap()
+            .consumer
+            .is_empty()
     }
 
     /// The outcome of the running engine, once it ends.
@@ -850,6 +883,7 @@ async fn one_schedule(
                 two,
                 apart,
                 backfill,
+                takes_backfill: true,
             },
         )
     } else if apart {
@@ -1935,10 +1969,23 @@ async fn an_ordered_sink_takes_no_backfill_writes() {
         .await
         .unwrap();
     assert_eq!(rig.probe.asked.load(Ordering::SeqCst), 0);
-    assert_eq!(rig.sink_engine.backfill_writes().limit, 1);
+    assert_eq!(
+        rig.observer.backfill_writes(),
+        [(1, crate::BackfillWritesSource::Ordered)]
+    );
 
     let probe = Probe::new().ordered().holding(&["b0"]);
-    let mut rig = Rig::backfilling(probe, 4, Some(8), false).start();
+    let rig = Rig::backfilling(probe, 4, Some(8), false);
+    rig.sink_engine
+        .stage(source::cdc::Continuity::Resumed)
+        .await
+        .unwrap();
+    assert_eq!(
+        rig.observer.backfill_writes(),
+        [(1, crate::BackfillWritesSource::Ordered)],
+        "a set number is not what an ordered sink runs, so it is not what is reported"
+    );
+    let mut rig = rig.start();
     rig.backfill(&["b0"]).await;
     rig.backfill(&["b1"]).await;
     settle().await;
@@ -2053,6 +2100,201 @@ async fn one_lane_backfilling_leaves_a_slot_for_its_sibling() {
     rig.live(2, &["d"]).await;
     settle().await;
     assert_eq!(rig.probe.starts()[3..], ["d"], "the sibling takes the last");
+    for id in held {
+        rig.probe.release(id);
+    }
+    until("the lanes to drain", || rig.stream.is_idle()).await;
+}
+
+/// With slots past `writes`, one lane takes only its share of the live
+/// writes (all but one of `writes`), so a sibling's live item has a live
+/// write to start in: the lane's own cap is over every slot by then, and
+/// would let it take them all.
+#[tokio::test(start_paused = true)]
+async fn a_lane_takes_only_its_share_of_the_live_writes_beside_backfill_slots() {
+    let held = ["a", "b", "c", "d"];
+    let mut rig = Rig::backfilling(Probe::new().holding(&held), 3, Some(6), true)
+        .warm_two()
+        .await;
+    for (position, id) in [(2, "a"), (3, "b"), (4, "c")] {
+        rig.live(position, &[id]).await;
+    }
+    settle().await;
+    assert_eq!(
+        rig.probe.starts(),
+        ["a", "b"],
+        "two of the three live writes are one lane's share"
+    );
+    rig.live(5, &["d"]).await;
+    settle().await;
+    assert_eq!(
+        rig.probe.starts()[2..],
+        ["d"],
+        "the sibling's live item starts at once"
+    );
+    for id in held {
+        rig.probe.release(id);
+    }
+    until("the lanes to drain", || rig.stream.is_idle()).await;
+    assert_eq!(rig.probe.most_live_at_once(), 3);
+}
+
+/// With `writes` live writes out and slots free past them, a backfill page
+/// starts at once and a further live item does not, on a lane that still
+/// has its share of the live writes to give; it takes the next live write
+/// to return.
+#[tokio::test(start_paused = true)]
+async fn a_live_item_waits_for_a_live_write_while_backfill_slots_are_free() {
+    let held = ["a", "b", "d", "e", "orders-page"];
+    let mut rig = Rig::backfilling(Probe::new().holding(&held), 3, Some(6), true)
+        .warm_two()
+        .await;
+    for (position, id) in [(2, "a"), (3, "b"), (4, "d")] {
+        rig.live(position, &[id]).await;
+        settle().await;
+    }
+    assert_eq!(rig.probe.starts(), ["a", "b", "d"]);
+
+    rig.backfill(&["orders-page"]).await;
+    settle().await;
+    assert_eq!(
+        rig.probe.starts()[3..],
+        ["orders-page"],
+        "a slot past `writes` is a backfill page's"
+    );
+    rig.live(5, &["e"]).await;
+    settle().await;
+    assert_eq!(
+        rig.probe.starts().len(),
+        4,
+        "three live writes are out: `e` waits, though its lane has one out of two and two \
+         slots are free"
+    );
+    rig.probe.release("a");
+    settle().await;
+    assert_eq!(rig.probe.starts()[4..], ["e"]);
+    for id in held {
+        rig.probe.release(id);
+    }
+    until("the lanes to drain", || rig.stream.is_idle()).await;
+    assert_eq!(rig.probe.most_live_at_once(), 3);
+}
+
+/// A sink that takes no backfill is not asked how many backfill writes suit
+/// its destination, and neither is any sink by a staging under a requested
+/// stop, which reports nothing either.
+#[tokio::test(start_paused = true)]
+async fn a_sink_that_takes_no_backfill_and_a_staging_under_a_stop_ask_nothing() {
+    let shape = |takes_backfill| Shape {
+        write_documents: 1,
+        two: false,
+        apart: false,
+        backfill: None,
+        takes_backfill,
+    };
+    let live_only = Rig::assembled(
+        Probe::new().suggesting(8),
+        2,
+        FailurePolicies::default(),
+        shape(false),
+    );
+    live_only
+        .sink_engine
+        .stage(source::cdc::Continuity::Resumed)
+        .await
+        .unwrap();
+    assert_eq!(live_only.probe.asked.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        live_only.observer.backfill_writes(),
+        [(2, crate::BackfillWritesSource::Writes)]
+    );
+
+    let stopping = Rig::assembled(
+        Probe::new().suggesting(8),
+        2,
+        FailurePolicies::default(),
+        shape(true),
+    );
+    stopping.stop.request();
+    stopping
+        .sink_engine
+        .stage(source::cdc::Continuity::Resumed)
+        .await
+        .unwrap();
+    assert_eq!(stopping.probe.asked.load(Ordering::SeqCst), 0);
+    assert_eq!(stopping.observer.backfill_writes(), []);
+}
+
+/// Under live traffic alone, a one-lane sink with slots past `writes` takes
+/// one item more than it writes, to learn its kind, and no further one
+/// while that live item waits; with the two numbers equal it takes none.
+#[tokio::test(start_paused = true)]
+async fn live_traffic_alone_holds_one_item_more_where_backfill_has_its_own_slots() {
+    let held = ["l1", "l2", "l3", "l4"];
+    for (backfill, beyond) in [(Some(4), true), (None, false)] {
+        let mut rig = Rig::backfilling(Probe::new().holding(&held), 2, backfill, false)
+            .warm()
+            .await;
+        // One at a time: a lane with a slot free is read ahead of its grants.
+        for position in 1..=3 {
+            rig.live(position, &[&format!("l{position}")]).await;
+            settle().await;
+        }
+        assert_eq!(rig.probe.starts(), ["l1", "l2"]);
+        assert_eq!(
+            rig.queued(&users()),
+            !beyond,
+            "backfill writes {backfill:?}: the third item is taken only for a backfill slot"
+        );
+        rig.live(4, &["l4"]).await;
+        settle().await;
+        assert!(
+            rig.queued(&users()),
+            "backfill writes {backfill:?}: with a live item waiting, the lane is read no further"
+        );
+        for id in held {
+            rig.probe.release(id);
+        }
+        until("the lane to drain", || rig.stream.is_idle()).await;
+    }
+}
+
+/// A live item of a lane whose backfill is being written starts at once
+/// when the lane's next page is behind it: the lane is read on for the free
+/// backfill slot, and a waiting page ends the live item's merge wait. The
+/// clock never moves here, so a live item held for the writes out would not
+/// start.
+#[tokio::test(start_paused = true)]
+async fn a_live_item_behind_which_a_backfill_page_waits_sits_out_no_merge_wait() {
+    let held = ["b0", "b1", "b2", "l1"];
+    let mut rig = Rig::assembled(
+        Probe::new().holding(&held),
+        2,
+        FailurePolicies::default(),
+        Shape {
+            write_documents: crate::BatchPolicy::default().max_changes,
+            two: true,
+            apart: false,
+            backfill: Some(4),
+            takes_backfill: true,
+        },
+    )
+    .warm_two()
+    .await;
+    for page in ["b0", "b1"] {
+        rig.backfill(&[page]).await;
+        settle().await;
+    }
+    assert_eq!(rig.probe.starts(), ["b0", "b1"]);
+
+    rig.live(2, &["l1"]).await;
+    rig.backfill(&["b2"]).await;
+    settle().await;
+    assert_eq!(
+        rig.probe.starts()[2..],
+        ["l1"],
+        "the live item starts with no wait; its lane then holds all slots but one"
+    );
     for id in held {
         rig.probe.release(id);
     }
