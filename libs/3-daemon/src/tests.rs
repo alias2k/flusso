@@ -1534,6 +1534,7 @@ fn batch_policy_lays_the_config_over_the_engine_defaults() {
     assert_eq!(batch_policy(&config).max_delay, Duration::from_millis(10));
 }
 
+mod backfill_writes;
 mod backoff;
 mod budget;
 mod committed;

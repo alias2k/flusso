@@ -244,6 +244,17 @@ struct Rig {
 
 impl Rig {
     fn new(gate: Gate, indexes: &[&str], writes: usize) -> Self {
+        Self::with_backfill_writes(gate, indexes, writes, None)
+    }
+
+    /// As [`new`](Self::new), with `backfill` writes at once set for
+    /// backfill.
+    fn with_backfill_writes(
+        gate: Gate,
+        indexes: &[&str],
+        writes: usize,
+        backfill: Option<usize>,
+    ) -> Self {
         let name = sink_name("primary");
         let names: Vec<IndexName> = indexes.iter().map(|i| index(i)).collect();
         let stream = Arc::new(ChannelStream::over(1024, names.clone(), [name.clone()]));
@@ -277,6 +288,7 @@ impl Rig {
                 Arc::clone(&progress),
             )
             .with_writes(writes)
+            .with_backfill_writes(backfill)
             .with_stop(stop.clone()),
         );
         let (control, _) = tokio::sync::mpsc::channel(4);
@@ -811,4 +823,64 @@ async fn a_restarted_run_parks_on_a_refused_seed_again() {
     until("a parked blocked", || rig.health("a").kind() == "blocked").await;
     settle().await;
     assert!(!rig.finished(), "a refused seed fails no run");
+}
+
+/// With more backfill writes than live ones, a seed runs in a slot past
+/// `writes`, and seeds count toward the backfill number with the writes: a
+/// second seed waits while that many are out, and starts when one returns.
+#[tokio::test(start_paused = true)]
+async fn a_seed_runs_in_a_slot_past_writes_and_counts_toward_the_backfill_writes() {
+    let mut rig = Rig::with_backfill_writes(Gate::default(), &["a", "b", "c"], 2, Some(4));
+    rig.start();
+    // A fresh engine writes each lane's first item alone: open the lanes.
+    for lane in ["a", "b", "c"] {
+        rig.backfill(lane, "warm").await;
+        until("the warm-up write", || {
+            rig.gate.logged(&format!("end write {lane}"))
+        })
+        .await;
+    }
+    rig.gate.log.lock().unwrap().clear();
+    rig.gate
+        .held
+        .lock()
+        .unwrap()
+        .extend(["write b", "seed a", "seed c"].map(str::to_owned));
+    let started = |rig: &Rig, what: &str| {
+        let line = format!("start {what}");
+        rig.gate.log().iter().filter(|l| **l == line).count()
+    };
+
+    for page in ["b1", "b2"] {
+        rig.backfill("b", page).await;
+        settle().await;
+    }
+    assert_eq!(started(&rig, "write b"), 2, "`writes` writes are out");
+    rig.complete("a").await;
+    settle().await;
+    assert_eq!(
+        started(&rig, "seed a"),
+        1,
+        "a seed runs in a slot past `writes`"
+    );
+
+    rig.backfill("b", "b3").await;
+    settle().await;
+    assert_eq!(started(&rig, "write b"), 3);
+    rig.complete("c").await;
+    settle().await;
+    assert_eq!(
+        started(&rig, "seed c"),
+        0,
+        "three writes and a seed are the four backfill writes: the next seed waits"
+    );
+
+    rig.gate.release("seed a");
+    until("c's seed", || started(&rig, "seed c") == 1).await;
+    for what in ["write b", "seed c"] {
+        rig.gate.release(what);
+    }
+    until("the lanes to drain", || rig.stream.is_idle()).await;
+    assert_eq!(rig.gate.most.load(Ordering::SeqCst), 4);
+    assert_eq!((rig.gate.seeded("a"), rig.gate.seeded("c")), (1, 1));
 }

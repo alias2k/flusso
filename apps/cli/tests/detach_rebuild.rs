@@ -40,7 +40,12 @@ async fn a_detached_index_is_rebuilt_to_its_seed_and_reads_then_see_every_change
     let project = Project::new("rebuild", &pg_url, &proxy.url, "");
 
     let mut flusso = Flusso::start(&project, &[]).await;
-    flusso.until_seeded().await;
+    let status = flusso.until_seeded().await;
+    assert_eq!(
+        status["sinks"]["primary"]["backfill_writes"]["source"], "suggested",
+        "with neither `writes` nor `backfill_writes` set, the cluster's suggestion is taken: {}",
+        status["sinks"]["primary"]["backfill_writes"]
+    );
     let alias = live::hash_alias(&os_url).await;
     assert_eq!(
         live::generations(&os_url, &alias).await,
@@ -169,7 +174,7 @@ async fn a_rebuild_killed_mid_walk_resumes_from_its_checkpoint_at_the_next_start
     live::insert(&pool, 1..=20_000, "before").await;
     let project = Project::new("resume", &pg_url, &proxy.url, "");
 
-    let mut flusso = Flusso::start(&project, &[]).await;
+    let mut flusso = Flusso::start(&project, live::PACED).await;
     flusso.until_seeded().await;
     let alias = live::hash_alias(&os_url).await;
     live::detach_while_running(&mut flusso, &proxy, &os_url, &pool, 50_000).await;

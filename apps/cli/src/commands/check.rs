@@ -139,6 +139,7 @@ pub(crate) async fn execute(args: CheckArgs) -> anyhow::Result<()> {
     daemon::max_waiting(&config).with_context(|| format!("validating {}", path.display()))?;
     daemon::max_pending_documents(&config)
         .with_context(|| format!("validating {}", path.display()))?;
+    daemon::backfill_writes(&config).with_context(|| format!("validating {}", path.display()))?;
     crate::backends::compile_scripts(&config)
         .with_context(|| format!("compiling the scripts of {}", path.display()))?;
     let lock = match &compiled {

@@ -8,8 +8,9 @@
 //! live item behind it, never more than `LOOKAHEAD` waiting per lane. A
 //! delivered item leaves the lane's bound and is acknowledged only once
 //! written, so each sink holds at most `writes + LOOKAHEAD × lanes` delivered
+//! (its backfill writes in place of `writes` where it runs more of those, below)
 //! items beside its lanes' own capacity, plus one per lane waiting for its
-//! lane's caught-up write, and with live traffic alone about `writes`. While there is room, the run waits on the `recv` of every lane
+//! lane's caught-up write, and with live traffic alone about `writes` (one more on a one-lane sink that runs more backfill writes). While there is room, the run waits on the `recv` of every lane
 //! that wants more; between waits it takes what is already queued only when
 //! a lane's `is_empty` says something is, and the `recv` futures are made only
 //! when that wait is polled.
@@ -107,6 +108,32 @@
 //! from when the sink engine took it. Backfill is never held (with a backfill
 //! item waiting nothing is), nor is anything on an ordered sink, one lane, or
 //! without merging. The slot cap and a quiet lane's one item still apply.
+//!
+//! **Backfill writes.** A run has `writes` slots for any write and may have
+//! more for backfill: the engine's
+//! [`backfill_writes`](SinkEngine::backfill_writes) (set for the deployment,
+//! else the sink's suggestion for its destination, read when the run's
+//! staging ran), never fewer than `writes`. Writes and seeds in flight never
+//! pass that number, and the live writes among them never pass `writes`: a
+//! live item starts only while fewer than `writes` live writes are out, on
+//! its lane fewer than the lane's share of `writes`, so the slots past
+//! `writes` are only ever backfill's (its writes and its seeds). A freed
+//! slot still goes to a live item first, by the same every-fourth rule, so
+//! a live item waits for one write to return, as with `writes` slots; with
+//! `writes` live writes out, only backfill is a candidate and the contested
+//! count does not move. A lane holds at most all slots but one beside other
+//! lanes. With the two numbers equal (no number set and no suggestion, or an
+//! ordered sink) none of this is looked at. With more backfill slots, a
+//! free slot only backfill may take is worth one item of a lane, taken to
+//! learn its kind while no live item of the lane waits: under live traffic
+//! alone a one-lane sink so holds `writes + 1` delivered items where it
+//! held `writes` (with several lanes, a lane with nothing waiting took one
+//! already). A lane whose live item waits is read on for such a slot only
+//! while a backfill write of it is out and no backfill item of it waits:
+//! its next page is likely behind that item, and a waiting page is what
+//! ends the item's merge wait, as when `writes` slots served both kinds.
+//! Admission, the merge wait, small lanes, barriers and parking are the
+//! same at any count.
 //!
 //! An item behind a `SnapshotComplete` of its lane is not
 //! admissible; a lane behind a failed run's barrier, a parked lane's probe,
@@ -246,6 +273,17 @@ const LARGE_EVERY: u64 = 4;
 /// take from the lane whose turn it is, how many until one goes by the turn
 /// (#666).
 const TURN_EVERY: u64 = 4;
+
+/// What a free slot may be given to at a grant.
+#[derive(Clone, Copy)]
+struct Open {
+    /// Fewer live writes are out than the sink writes at once: a live write
+    /// may start.
+    live: bool,
+    /// The sink runs more backfill writes than live ones, so live writes
+    /// are counted apart, per lane too.
+    extra: bool,
+}
 
 /// When the merge wait of each class of lane ends, if it is held, and of
 /// each lane held for a write of its own.
@@ -724,6 +762,9 @@ pub(super) struct Run<'a> {
     attached: Vec<(usize, u64, Box<dyn AckHandle>)>,
     /// The stop's one probe of every parked lane was scheduled.
     stop_probed: bool,
+    /// The slots in all, as settled when the run began: past the engine's
+    /// `writes`, the rest are backfill's.
+    backfill_slots: usize,
     /// While live items wait for the writes out to merge: when the wait ends.
     hold_until: Option<Instant>,
     next_flight: u64,
@@ -857,6 +898,7 @@ impl<'a> Run<'a> {
             owed_flying: Vec::new(),
             recording: Vec::new(),
             refreshing: Vec::new(),
+            backfill_slots: engine.backfill_writes().limit,
             hold_until: None,
             next_flight: 0,
             next_seq: 0,
@@ -1455,12 +1497,37 @@ impl<'a> Run<'a> {
         self.engine.sink.ordered()
     }
 
+    /// The slots any write may hold, and the most live writes at once.
     fn slots(&self) -> usize {
         if self.ordered() {
             1
         } else {
             self.engine.writes
         }
+    }
+
+    /// The slots in all. Live writes never hold more than
+    /// [`slots`](Self::slots) of them, so the ones past it are backfill's
+    /// (its writes and its seeds).
+    fn backfill_slots(&self) -> usize {
+        self.backfill_slots.max(self.slots())
+    }
+
+    /// The live writes in flight.
+    fn live_writing(&self) -> usize {
+        self.flying
+            .iter()
+            .filter(|(_, flight)| flight.work == Work::Live)
+            .count()
+    }
+
+    /// The live writes of `lane` in flight.
+    fn lane_live_writes(&self, lane: usize) -> usize {
+        self.flying
+            .iter()
+            .filter(|(_, flight)| flight.work == Work::Live)
+            .filter(|(_, flight)| flight.lanes().any(|at| at == lane))
+            .count()
     }
 
     /// Whether any lane wants another item.
@@ -1501,9 +1568,32 @@ impl<'a> Run<'a> {
         if self.lanes.len() > 1 && run.waiting() == 0 {
             return true;
         }
-        run.waiting() < LOOKAHEAD
-            && (self.writing() < self.slots()
-                || (run.live_waiting == 0 && run.backfill_waiting > 0))
+        let writing = self.writing();
+        if run.waiting() >= LOOKAHEAD {
+            return false;
+        }
+        if writing < self.slots() {
+            return true;
+        }
+        // A slot only backfill may take is worth one item to learn its kind.
+        let backfill_slot = writing < self.backfill_slots();
+        if run.live_waiting == 0 {
+            return run.backfill_waiting > 0 || backfill_slot;
+        }
+        // A live item waits and no backfill item does. While the lane's
+        // backfill is being written its next page is likely behind that
+        // item: read on for the slot, or the live item sits out a merge
+        // wait that a waiting page ends (with `writes` slots alone the page
+        // was read, the slot being free for either kind).
+        backfill_slot && run.backfill_waiting == 0 && self.lane_backfill_writing(lane)
+    }
+
+    /// Whether a backfill write of `lane` is in flight.
+    fn lane_backfill_writing(&self, lane: usize) -> bool {
+        self.flying
+            .iter()
+            .filter(|(_, flight)| flight.work == Work::Backfill)
+            .any(|(_, flight)| flight.lanes().any(|at| at == lane))
     }
 
     /// Whether a write, the seed, a checkpoint or a staging of `lane` is in
@@ -1592,7 +1682,16 @@ impl<'a> Run<'a> {
     /// slots, all but one, so an index whose writes never return can't take
     /// every slot from its siblings. One slot, or one lane, can't be shared.
     fn lane_cap(&self) -> usize {
-        let slots = self.slots();
+        self.cap_of(self.backfill_slots())
+    }
+
+    /// The most live writes one lane may have out: its share of the slots a
+    /// live write may hold.
+    fn lane_live_cap(&self) -> usize {
+        self.cap_of(self.slots())
+    }
+
+    fn cap_of(&self, slots: usize) -> usize {
         if self.lanes.len() > 1 && slots > 1 {
             slots - 1
         } else {
@@ -1852,12 +1951,18 @@ impl<'a> Run<'a> {
     /// on its lane.
     async fn grant(&mut self) -> Result<()> {
         let slots = self.slots();
+        let all = self.backfill_slots();
         // A write handled at its first poll may have failed the run: from
         // then on nothing new starts.
         while self.failure.is_none() {
-            if self.writing() >= slots {
+            let writing = self.writing();
+            if writing >= all {
                 return Ok(());
             }
+            let open = Open {
+                live: all == slots || self.live_writing() < slots,
+                extra: all > slots,
+            };
             if let Some(at) = self.runnable_complete() {
                 if let Some(Queued {
                     item: Queue::Complete { index, ticket },
@@ -1900,7 +2005,7 @@ impl<'a> Run<'a> {
             let Pick {
                 items: mut picked,
                 small,
-            } = self.pick(holds);
+            } = self.pick(holds, open);
             kernel::profile::add("sink.pick", "", picking.elapsed());
             if picked.is_empty() {
                 return Ok(());
@@ -2188,7 +2293,7 @@ impl<'a> Run<'a> {
     /// lanes, the others in turn and only with each other. Merging takes what
     /// is ready and not held by `holds`. An ordered sink, and a lane behind a
     /// failed run's barrier, write one item alone.
-    fn pick(&mut self, holds: Holds) -> Pick {
+    fn pick(&mut self, holds: Holds, open: Open) -> Pick {
         // One lane, nothing in flight, one kind waiting: no contest, no turn
         // to take, so the front is the pick. Unless another item could join it
         // in the write, nothing needs hashing, as with one item per write.
@@ -2234,6 +2339,18 @@ impl<'a> Run<'a> {
                     || (reads_pending && self.unread(lane))
             })
             .collect();
+        // With slots only backfill takes, live writes keep their own count:
+        // over the sink, and per lane.
+        let live_closed: Vec<bool> = if !open.live {
+            vec![true; lanes]
+        } else if open.extra {
+            let cap = self.lane_live_cap();
+            (0..lanes)
+                .map(|lane| self.lane_live_writes(lane) >= cap)
+                .collect()
+        } else {
+            Vec::new()
+        };
         // Each lane's batches before the one looked at, and its parts being
         // written: what an item must share no document with.
         let mut earlier: Vec<Vec<usize>> = vec![Vec::new(); lanes];
@@ -2315,7 +2432,7 @@ impl<'a> Run<'a> {
                 }
                 admissible
             };
-            if admissible {
+            if admissible && !(live_item && live_closed.get(lane).copied().unwrap_or(false)) {
                 let list = if live_item {
                     live.get_mut(lane)
                 } else {

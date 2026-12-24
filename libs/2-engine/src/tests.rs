@@ -1642,6 +1642,8 @@ struct PositionObserver {
     events: Mutex<Vec<String>>,
     /// The searchable positions with their lane's index.
     searchable: Mutex<Vec<(IndexName, u64)>>,
+    /// The backfill writes each staging reported.
+    backfill_writes: Mutex<Vec<(usize, crate::BackfillWritesSource)>>,
 }
 
 impl PositionObserver {
@@ -1651,6 +1653,10 @@ impl PositionObserver {
     fn forget(&self) {
         self.events.lock().unwrap().clear();
         self.searchable.lock().unwrap().clear();
+    }
+
+    fn backfill_writes(&self) -> Vec<(usize, crate::BackfillWritesSource)> {
+        self.backfill_writes.lock().unwrap().clone()
     }
 
     /// The positions reported searchable on `index`'s lane.
@@ -1666,6 +1672,13 @@ impl PositionObserver {
 }
 
 impl Observer for PositionObserver {
+    fn on_backfill_writes(&self, _: &SinkName, writes: crate::BackfillWrites) {
+        self.backfill_writes
+            .lock()
+            .unwrap()
+            .push((writes.limit, writes.source));
+    }
+
     fn on_position_applied(&self, lane: &stream::LaneKey, position: Position) {
         self.events
             .lock()

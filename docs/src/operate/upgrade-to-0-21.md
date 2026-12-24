@@ -21,6 +21,7 @@
 - **Postgres sees other statement names and a few statements per new connection**: [What Postgres sees](#what-postgres-sees).
 - **A backfill into a new index writes no delete for a row its filters leave out**, and an unseeded index starts from an empty copy after a lost slot: [Backfills skip rows that are no documents](#backfills-skip-rows-that-are-no-documents).
 - **Of several indexes backfilling, the smallest are built and seeded first**: [Small indexes are seeded first](#small-indexes-are-seeded-first).
+- **A backfill sends more bulk requests at once**, as many as the OpenSearch cluster's processors suggest, up to 16: [Backfill writes follow the cluster](#backfill-writes-follow-the-cluster).
 - **Every bulk request asks OpenSearch for errors only**, and a delete of a missing document is no longer a rejection: [Bulk answers are read by position](#bulk-answers-are-read-by-position).
 
 **Code that embeds the crates**
@@ -28,6 +29,7 @@
 - **`WalChangeCapture` takes the document builder's connection health**, so one heartbeat watches both: [Sharing the connection health](#sharing-the-connection-health).
 - **A binary that embeds the source adds the driver's log filter**: [Keeping row values out of the log](#keeping-row-values-out-of-the-log).
 - **`DocumentBuilder::keys`, `Request::Backfill` and `Records` changed shape**: [Key pages and backfill requests](#key-pages-and-backfill-requests).
+- **`Sink::backfill_writes` and `Observer::on_backfill_writes` are new**, both with defaults: [Backfill writes follow the cluster](#backfill-writes-follow-the-cluster).
 
 ## The URL is the whole connection
 
@@ -249,6 +251,23 @@ Server notices log under `source_postgres::NOTICE_TARGET`.
 **Who is affected.** A deployment that backfills or reindexes several indexes of different sizes together. One index, and live indexing, are unchanged.
 
 **What to do.** Nothing. The whole backfill takes as long as before; the small indexes are searchable earlier in it. On Postgres the order uses each table's row count from the planner's statistics: one more catalog read per index at the start of its backfill, and `ANALYZE` after a bulk load makes the order exact from the first batch.
+
+## Backfill writes follow the cluster
+
+**What changed.** Up to 0.20 a sink ran `[concurrency] writes` bulk requests at once (4 by default) whatever it wrote. Now backfill pages have their own number. With neither `writes` nor `backfill_writes` set, an OpenSearch sink reads its data nodes' processors and runs twice those of the smallest node, at least 4 and at most 16; live changes still never take more than `writes`. A deployment that sets `writes` keeps that number for backfill pages too. On a rig with OpenSearch on 4 processors a backfill of 7.75M documents ran at 59,371 documents a second with 4 writes and about 81,000 with 8. The whole of it: [Backfill writes](../reference/config-toml.md#backfill-writes).
+
+**Who is affected.** Only a deployment that sets **neither** `writes` nor `backfill_writes` (no `[concurrency]` key of either name, no `--writes` or `--backfill-writes`, no `FLUSSO_WRITES` or `FLUSSO_BACKFILL_WRITES`), with an OpenSearch sink on a cluster whose smallest data node has more than 2 processors: its backfills and reindexes send up to 16 bulk requests at once, where they sent 4. A cluster of 1 or 2 processors keeps 4. Live indexing is unchanged. Such a deployment's sink sends one more request per staging, `GET /_nodes/data:true/os`, which needs `cluster:monitor/nodes/info`. A deployment that sets `writes`, to any value, is not affected: its backfill pages are written `writes` at once as on 0.20 and the request is not sent.
+
+**What to do.**
+
+- **Nothing**, when the cluster has room: backfills get faster.
+- **To keep 0.20's behaviour**, set `writes` (`[concurrency] writes = 4`, `--writes 4` or `FLUSSO_WRITES=4`), or set `backfill_writes` to the same value. Do it when a backfill makes the cluster answer `429` (the sink then restarts with `… still refused as busy`), or when it shares the cluster with search traffic that a faster backfill slows.
+- **A role without `cluster:monitor/nodes/info`** keeps `writes` for backfill, with one warning naming the permission. Grant it, or set `backfill_writes`. A service that doesn't expose the request gets one warning saying so, with the status.
+- **A deployment that sets `writes` and wants more backfill writes** sets `backfill_writes` too.
+- **A cluster slow to answer** holds a start up by at most 2 seconds for this read, and keeps `writes` for backfill until a later staging reads it.
+- **Code that implements `Sink`** may answer `backfill_writes()` with what suits its destination; the default has no opinion. `SinkEngine::with_backfill_writes(Some(n))` sets the number and skips the question; `with_writes_set(true)` says `writes` was chosen, which skips it too and keeps `writes` for backfill.
+
+`/status` shows what each sink runs: `sinks.<name>.backfill_writes` (a stdout sink reads `ordered`: it writes one item at a time, as before).
 
 ## Key pages and backfill requests
 

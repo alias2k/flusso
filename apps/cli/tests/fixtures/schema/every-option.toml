@@ -7,6 +7,7 @@ type = "postgres"
 connection_url = { env = "DATABASE_URL" }
 
 [concurrency]
+backfill_writes = 8
 index_budget_share = 0.5
 max_waiting_per_index = 20000
 max_waiting = 100000

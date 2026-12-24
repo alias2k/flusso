@@ -297,6 +297,8 @@ pub struct SinkStatus {
     last_flush_micros: AtomicU64,
     /// Backfill checkpoints recorded this run, per index.
     checkpoints: Mutex<BTreeMap<IndexName, u64>>,
+    /// The backfill writes the sink's engine last settled on, once it staged.
+    backfill_writes: Mutex<Option<engine::BackfillWrites>>,
 }
 
 impl SinkStatus {
@@ -315,6 +317,7 @@ impl SinkStatus {
             documents_quarantined: AtomicU64::new(0),
             last_flush_micros: AtomicU64::new(0),
             checkpoints: Mutex::new(BTreeMap::new()),
+            backfill_writes: Mutex::new(None),
         }
     }
 
@@ -322,6 +325,10 @@ impl SinkStatus {
         let checkpoints = lock(&self.checkpoints).clone();
         SinkSnapshot {
             backfill: self.backfill,
+            backfill_writes: lock(&self.backfill_writes).map(|writes| BackfillWritesSnapshot {
+                limit: writes.limit,
+                source: writes.source.as_str(),
+            }),
             applied_position: positions.applied,
             searchable_position: positions.searchable,
             lanes: positions
@@ -984,6 +991,13 @@ impl Status {
             *phase = self.following(sink, status);
         }
         self.recompute_phase();
+    }
+
+    /// `sink`'s engine settled its backfill writes at a staging.
+    pub(crate) fn set_backfill_writes(&self, sink: &SinkName, writes: engine::BackfillWrites) {
+        if let Some(status) = self.sink(sink) {
+            *lock(&status.backfill_writes) = Some(writes);
+        }
     }
 
     /// One index of `sink` was staged on its own and reads what was `found`.
@@ -1686,6 +1700,20 @@ pub struct LastScriptFailure {
     pub at: String,
 }
 
+/// A sink's backfill writes in `/status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BackfillWritesSnapshot {
+    /// Writes at once at most while backfill pages are written; live changes
+    /// never take more than `[concurrency] writes` of them.
+    pub limit: usize,
+    /// `set` (`[concurrency] backfill_writes`), `suggested` (by the sink,
+    /// for its destination), `writes` (nothing set, no suggestion: the
+    /// live writes), `writes_set` (`[concurrency] writes` was set and this
+    /// was not: the same number, the sink not asked) or `ordered` (the sink
+    /// writes one item at a time).
+    pub source: &'static str,
+}
+
 /// One sink's slice of the `/status` document.
 #[derive(Debug, Clone, Serialize)]
 pub struct SinkSnapshot {
@@ -1694,6 +1722,10 @@ pub struct SinkSnapshot {
     /// Whether the sink is ever backfilled: `false` for a `backfill = false`
     /// sink, which takes live changes only.
     pub backfill: bool,
+    /// How many writes the sink runs at once while it writes backfill, and
+    /// where the number came from. Absent until the sink's first staging.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backfill_writes: Option<BackfillWritesSnapshot>,
     pub indexes: BTreeMap<String, IndexState>,
     /// Live changes this sink has landed: each read counts once every lane
     /// of the sink has landed it, or had nothing for it, with every change

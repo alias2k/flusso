@@ -12,6 +12,7 @@ mod loading;
 mod mapping;
 #[doc(hidden)]
 pub mod meta;
+mod nodes;
 mod refresh;
 mod settings;
 mod sink_impl;
@@ -131,6 +132,9 @@ pub struct OpensearchSink {
     /// from [`ensure_index`](OpensearchSink::ensure_index) and updated by
     /// [`mark_seeded`](OpensearchSink::mark_seeded). Shared across clones.
     pub(crate) targets: Arc<SyncMutex<HashMap<String, IndexTarget>>>,
+    /// The cluster refused the read of its processors and the log said so:
+    /// said once, at `warn`. Shared across clones.
+    pub(crate) nodes_refused: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Where one logical index lives, and so where its bulk writes are addressed.
@@ -273,6 +277,7 @@ impl OpensearchSink {
             unrefreshed: Arc::new(SyncMutex::new(refresh::Unrefreshed::default())),
             refreshing: Arc::new(tokio::sync::Mutex::new(())),
             targets: Arc::new(SyncMutex::new(HashMap::new())),
+            nodes_refused: Arc::default(),
         })
     }
 

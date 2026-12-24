@@ -1,6 +1,6 @@
 use super::{
-    ConfigPlan, bind_then_compare_clusters, lay_backoff, lay_index_budget_share,
-    lay_max_pending_documents, lay_max_waiting, plan_config,
+    ConfigPlan, bind_then_compare_clusters, lay_backfill_writes, lay_backoff,
+    lay_index_budget_share, lay_max_pending_documents, lay_max_waiting, plan_config,
 };
 use std::path::{Path, PathBuf};
 
@@ -523,4 +523,105 @@ async fn a_taken_port_fails_before_any_cluster_is_asked() {
     );
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert_eq!(asked.load(Ordering::SeqCst), 0, "a cluster was asked");
+}
+
+fn backfill_writes_laid(
+    table: &str,
+    flag: Option<u64>,
+    env: &[(&str, &str)],
+) -> anyhow::Result<Option<(u64, config::Origin)>> {
+    let mut config = with_concurrency(table);
+    lay_backfill_writes(&mut config, flag, vars(env))?;
+    Ok(config
+        .concurrency
+        .backfill_writes
+        .map(|value| (value.count, value.origin)))
+}
+
+/// `backfill_writes` (#665): the flag over the variable over the file; unset,
+/// nothing is set and each sink sizes it.
+#[test]
+fn backfill_writes_takes_the_flag_over_the_variable_over_the_file() {
+    use config::Origin::{Env, File, Flag};
+    let file = "backfill_writes = 6";
+    let env = [("FLUSSO_BACKFILL_WRITES", "8")];
+    assert_eq!(
+        backfill_writes_laid(file, None, &[]).unwrap(),
+        Some((6, File))
+    );
+    assert_eq!(
+        backfill_writes_laid(file, None, &env).unwrap(),
+        Some((8, Env))
+    );
+    assert_eq!(
+        backfill_writes_laid(file, Some(12), &env).unwrap(),
+        Some((12, Flag))
+    );
+    assert_eq!(backfill_writes_laid("", None, &[]).unwrap(), None);
+    assert_eq!(
+        daemon::backfill_writes(&with_concurrency("")).unwrap(),
+        None,
+        "unset is automatic"
+    );
+    assert_eq!(
+        daemon::backfill_writes(&with_concurrency("writes = 2\nbackfill_writes = 2")).unwrap(),
+        Some(2),
+        "as many as the live writes is the least"
+    );
+    assert_eq!(
+        daemon::backfill_writes(&with_concurrency("backfill_writes = 64")).unwrap(),
+        Some(64)
+    );
+}
+
+/// 0, a value below `writes` (set or defaulted) and one past the cap are
+/// refused, naming where the value came from; a word is no number.
+#[test]
+fn backfill_writes_outside_its_range_is_refused_naming_where_it_came_from() {
+    for (table, flag, env, said) in [
+        (
+            "backfill_writes = 0",
+            None,
+            &[][..],
+            "backfill_writes = 0 (set in flusso.toml's [concurrency] backfill_writes) would \
+             write no backfill page",
+        ),
+        (
+            "",
+            Some(3),
+            &[][..],
+            "backfill_writes = 3 (set by --backfill-writes) is below the 4 writes at once live \
+             changes take (the default of [concurrency] writes)",
+        ),
+        (
+            "writes = 8",
+            None,
+            &[("FLUSSO_BACKFILL_WRITES", "6")][..],
+            "backfill_writes = 6 (set by FLUSSO_BACKFILL_WRITES) is below the 8 writes at once \
+             live changes take ([concurrency] writes, --writes or FLUSSO_WRITES)",
+        ),
+        (
+            "",
+            Some(65),
+            &[][..],
+            "backfill_writes = 65 (set by --backfill-writes) is past the cap of 64",
+        ),
+    ] {
+        let refused = backfill_writes_laid(table, flag, env).unwrap_err();
+        assert!(refused.to_string().contains(said), "{refused}");
+        assert!(
+            refused
+                .to_string()
+                .contains("--backfill-writes or FLUSSO_BACKFILL_WRITES"),
+            "{refused}"
+        );
+    }
+    let refused =
+        backfill_writes_laid("", None, &[("FLUSSO_BACKFILL_WRITES", "many")]).unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("FLUSSO_BACKFILL_WRITES: `many` is not a whole number"),
+        "{refused}"
+    );
 }
