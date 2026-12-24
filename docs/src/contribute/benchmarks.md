@@ -121,6 +121,31 @@ How to read it:
 
 Rows appear per `sink` and per `index` where the engine reports them, so a change that splits work per index shows up without touching the harness.
 
+### What a phase cost OpenSearch
+
+The **refreshes** table counts the refresh requests flusso sent (`flusso.sink.refreshes`). It can't see the refreshes OpenSearch schedules by itself, nor the merges either kind causes. So each phase's attribution ends with OpenSearch's own counters: the harness reads `GET /<index>/_stats/refresh,merge,indexing,segments` for each of the scenario's indexes at the phase's boundaries and reports what moved in between (also `phases.attribution[].opensearch` in `summary.json`). It isn't a data point either.
+
+```text
+| opensearch | index | external refreshes | refreshes | refresh s | merges | merged docs | merge s | indexed docs | indexing s | segments |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| | orders | 12 | 14 | 0.310 | 1 | 40 | 0.052 | 20 | 0.480 | 7 (+3) |
+```
+
+| Column | OpenSearch counter | Reads as |
+| --- | --- | --- |
+| `external refreshes` | `refresh.external_total` | Refreshes that made documents searchable: the ones flusso forced and the ones OpenSearch scheduled, together. Compare it with flusso's own count to split them. |
+| `refreshes`, `refresh s` | `refresh.total`, `refresh.total_time_in_millis` | Every refresh, internal ones included, and their time. |
+| `merges`, `merged docs`, `merge s` | `merges.total`, `merges.total_docs`, `merges.total_time_in_millis` | Merges completed in the phase. `merged docs` counts Lucene documents, so each `nested` element is one. |
+| `indexed docs`, `indexing s` | `indexing.index_total`, `indexing.index_time_in_millis` | Documents written (one per flusso document) and the time indexing them. |
+| `segments` | `segments.count` | Segments at the end of the phase, and the change over it in brackets. |
+
+How to read it:
+
+- **Counts are summed over every shard copy** (`_all.total`), per index, with an `all` row when there are several.
+- **A counter moves when its work completes.** A merge still running at a boundary is counted in the next phase; the table says how many were.
+- **The trickle phase is not a clean reading of the live path's cost.** Its latency probe searches the indexes some 200 times a second. For refresh and merge counts on a sparse stream, run [`just bench-trickle`](#running-locally), which sends no search.
+- **A stats request is no search**: it refreshes nothing and wakes no idle shard.
+
 Every point carries the container image tags and the scale parameters in its `extra` field. A component bench point carries the Postgres image (`extra.images.postgres`, printed by `cargo run -q -p flusso-test-postgres`), so a tag change restarts its window too. The stamp lands on every component point, the OpenSearch-only `opensearch` series included, so their windows restart with the rest.
 
 ## Scenarios and scales
@@ -150,6 +175,7 @@ just review-plans                  # same query plans as the base? (see below)
 just bench-scenario reference ci   # a scenario; also `complex`, `sync-standby`, and `default` scale
 just bench-startup reference 8     # time to `live` with each index declared 8 times (see below)
 just bench-backfill-sizes 21       # when each of 21 indexes of very different sizes is seeded (see below)
+just bench-trickle reference ci    # what a sparse live stream costs OpenSearch in refreshes and merges (see below)
 just load                          # the soak tool: watch it, it produces no comparable number
 ```
 
@@ -158,6 +184,28 @@ just load                          # the soak tool: watch it, it produces no com
 `bench-startup` measures start-up instead of the four phases (`flusso-bench --startup <copies>`): each of the scenario's indexes declared `copies` times under its own name, `--skip-backfill`, timed from spawning the binary to `/status` `live`. Each of `--runs` rounds (3) starts fresh (no index, slot or publication) and then restarts. It writes `target/bench/<scenario>-startup/startup.json`, every start with the load average beside it, and the min/median/max per kind. Each start also keeps the steps flusso timed itself, read from [`flusso.startup.duration`](../reference/metrics.md#start-up): `source`, `stage` per sink (the whole of that sink's concurrent staging), `prepare`, `open_live`, and `live`. The outside figure is a little larger than `live`: it also covers the process starting before `flusso run` takes its first clock reading. It's a by-hand check for a change to staging; `bench.yml` doesn't run it. To compare two builds, pass each as `FLUSSO_BIN` against one `BENCH_PG_URL`/`BENCH_OS_URL` pair, alternating, so the load the machine is under falls on both alike.
 
 `bench-backfill-sizes` measures a backfill of many indexes of very different sizes (`flusso-bench --backfill-sizes <indexes>`, issue #666). Its store is its own: one table and one index per position, the first with `--largest` rows (200,000), the rest a tenth, a hundredth, a thousandth of it and none, in turn. Each of `--runs` rounds (3) starts flusso with no index, slot or publication and polls `/status` every 10 ms until every index reads `seeded`. It writes `target/bench/backfill-sizes/sizes.json`: per round, each index with its rows and its seconds from spawn to `seeded`, the mean over the indexes, the last index's time and the load average. The tables are analysed, so every walk has a row estimate; `--unanalysed` leaves them without statistics, the state right after a bulk load. The mean is the figure the order of the backfill moves; the last index's time is the whole backfill and should not. A by-hand check: `bench.yml` doesn't run it and it adds no history series. Compare two builds as for `bench-startup`.
+
+`bench-trickle` measures what a sparse live stream costs OpenSearch in refreshes and merges (`flusso-bench --trickle`, issue #668). It replaces the latency and drain phases: after the backfill it runs one **shape** after another, each a schedule of single-row commits. A commit moves one root row's `updated_at`, a column only that root's own index reads, so one commit is one document in one index.
+
+| Shape | Commits |
+| --- | --- |
+| a gap per `--trickle-gaps-ms` value (200, 2,000 and 20,000 ms: below, around and above the sink's 10 s [`refresh_interval`](../reference/sink-opensearch.md#refresh)) | `--trickle-changes` rounds (20), each one commit to every index's root table, a gap apart |
+| clumps | 4 commits within 100 ms to the first index's root table, every 3 s, for about `--trickle-changes` commits |
+
+It writes `target/bench/<scenario>-<scale>-trickle/trickle.json` and `trickle.md`: per shape the four headline numbers, then each shape's attribution with [OpenSearch's counters](#what-a-phase-cost-opensearch).
+
+| Number | Meaning |
+| --- | --- |
+| external refreshes / change | OpenSearch's `refresh.external_total` per commit: forced and scheduled together. |
+| flusso refreshes / change | `flusso.sink.refreshes` per commit: the forced ones alone. |
+| merged docs / indexed doc | `merges.total_docs` over `indexing.index_total`: how many times over the written documents were merged. |
+| (refresh + merge) / indexing time | Refresh plus merge time over indexing time. |
+
+It also gives indexed documents per change, which is 1 unless a change reaches several documents.
+
+> **No search is sent.** The latency probe would keep every shard awake, so this mode never runs it. A shape waits on flusso's own `/status` until every change it committed was captured and no sink has a change in flight, and the report says so in its `probe` field.
+
+Before each reading the mode **settles**: the shape drained, then `--trickle-settle-ms` (12,000) so the refresh OpenSearch schedules for the last change is counted with the shape that wrote it, then no merge running (waited for at most two minutes). Raise the settle with the sink's `refresh_interval`. A merge the first shape's new segment triggers folds the backfill's segments in, so the first shape can show a large `merged docs`; put a gap you don't read first, or read the per-shape tables. The run takes about 9 minutes at the defaults (the 20 s gap is most of it). A by-hand check: `bench.yml` doesn't run it and it adds no history series. `sync-standby` is refused.
 
 To compare a branch by hand: run `just bench main` on `main`, `just bench pr` on the branch, then `just bench-compare main pr`. Criterion keeps both under `target/criterion`.
 

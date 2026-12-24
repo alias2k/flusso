@@ -25,7 +25,10 @@
 //! Each of phases 2–4 also gets an **attribution table** (`attribution.rs`):
 //! the share of its wall time each pipeline stage took, per sink, read from
 //! flusso's `flusso.stage.duration` histogram, logged and written to
-//! `attribution.md` and `summary.json` (not a data point).
+//! `attribution.md` and `summary.json` (not a data point). Beside it sits what
+//! the phase cost OpenSearch by its own counters (`opensearch.rs`): refreshes,
+//! merges, documents indexed and segments, read from `_stats` at the same
+//! boundaries.
 //!
 //! ```text
 //! flusso-bench --scenario reference --scale ci --out target/bench/reference-ci
@@ -37,6 +40,10 @@
 //! `--backfill-sizes <INDEXES>` measures a backfill of many indexes of very
 //! different sizes instead (see `sizes.rs`): when each index is seeded.
 //!
+//! `--trickle` measures what a sparse live stream costs OpenSearch in
+//! refreshes and merges instead (see `trickle.rs`): single-row commits at
+//! fixed gaps after the backfill, with no search sent.
+//!
 //! `--pg-delay-ms <MS>` (`BENCH_PG_DELAY_MS`) puts that round trip between
 //! flusso and Postgres through Toxiproxy (see `delay.rs`); the harness's own
 //! sessions stay direct.
@@ -47,6 +54,7 @@
 mod attribution;
 mod delay;
 mod flusso;
+mod opensearch;
 mod probe;
 mod report;
 mod scale;
@@ -55,6 +63,7 @@ mod services;
 mod sizes;
 mod standby;
 mod startup;
+mod trickle;
 mod writer;
 
 use std::path::{Path, PathBuf};
@@ -65,6 +74,7 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 
 use crate::attribution::{Attribution, Scrape};
+use crate::opensearch::Snapshot;
 use crate::report::{Failure, Report};
 use crate::scale::{Scale, ScaleName};
 use crate::scenario::{Scenario, ScenarioName};
@@ -110,6 +120,29 @@ struct Args {
     /// Leave the tables `--backfill-sizes` fills without statistics.
     #[arg(long)]
     unanalysed: bool,
+    /// Measure what a sparse live stream costs OpenSearch in refreshes and
+    /// merges instead of the latency and drain phases: after the backfill,
+    /// single-row commits at each `--trickle-gaps-ms` gap, then in clumps,
+    /// with no search sent to the indexes.
+    #[arg(long)]
+    trickle: bool,
+    /// The gaps `--trickle` commits at, in milliseconds: by default below,
+    /// around and above the sink's 10 s `refresh_interval`.
+    #[arg(
+        long,
+        value_delimiter = ',',
+        default_value = "200,2000,20000",
+        value_name = "MS"
+    )]
+    trickle_gaps_ms: Vec<u64>,
+    /// Commits to each index's root table per `--trickle` gap.
+    #[arg(long, default_value_t = 20, value_name = "CHANGES")]
+    trickle_changes: u64,
+    /// How long `--trickle` waits after a shape's last change landed before
+    /// it reads the counters: past the sink's `refresh_interval`, so the
+    /// refresh OpenSearch schedules for that change is counted with it.
+    #[arg(long, default_value_t = 12_000, value_name = "MS")]
+    trickle_settle_ms: u64,
     /// Fail the run when flusso's peak RSS passes this many MiB: a check that
     /// the memory budget (`FLUSSO_MAX_BUILT_MIB`) still binds.
     #[arg(long, value_name = "MIB")]
@@ -162,6 +195,24 @@ async fn main() -> Result<()> {
             args.pg_delay_ms,
         )
         .await;
+    }
+
+    if args.trickle {
+        let out = args.out.join(format!(
+            "{}-{}-trickle",
+            args.scenario.as_str(),
+            args.scale.as_str()
+        ));
+        let options = trickle::Options {
+            gaps: args
+                .trickle_gaps_ms
+                .iter()
+                .map(|gap| Duration::from_millis(*gap))
+                .collect(),
+            changes: args.trickle_changes,
+            settle: Duration::from_millis(args.trickle_settle_ms),
+        };
+        return trickle::run(&scenario, &scale, &bin, &out, args.pg_delay_ms, options).await;
     }
 
     let mut phase = "setup".to_owned();
@@ -274,6 +325,14 @@ async fn run(
 
     // ── 2. backfill ──────────────────────────────────────────────────────────
     *phase = "backfill".to_owned();
+    let os_client = reqwest::Client::new();
+    let indexes: Vec<&str> = scenario
+        .roots(scale)
+        .iter()
+        .map(|root| root.index)
+        .collect();
+    let opensearch = || Snapshot::read(&os_client, &services.os_url, &indexes);
+    let os_empty = opensearch().await?;
     let workdir = tempfile::tempdir()?;
     let spawned = Instant::now();
     let mut child = flusso::Flusso::spawn(
@@ -289,12 +348,15 @@ async fn run(
     let backfill = child.wait_seeded(spawned, remaining("backfill")?).await?;
     let backfill_docs_per_s = documents as f64 / backfill.as_secs_f64();
     let seeded = Scrape::parse(&child.metrics().await?);
-    let mut attributions = vec![Attribution::between(
-        "backfill",
-        &Scrape::default(),
-        &seeded,
-        backfill.as_secs_f64(),
-    )];
+    let mut attributions = vec![
+        Attribution::between(
+            "backfill",
+            &Scrape::default(),
+            &seeded,
+            backfill.as_secs_f64(),
+        )
+        .with_opensearch(opensearch().await?.since(&os_empty)),
+    ];
     tracing::info!(
         seconds = %format!("{:.1}", backfill.as_secs_f64()),
         docs_per_s = %format!("{backfill_docs_per_s:.0}"),
@@ -315,6 +377,7 @@ async fn run(
     let ids = Arc::new(scenario.id_counters(scale));
     let probe_cap = Duration::from_secs(60).min(remaining("latency")?);
     let trickle_before = Scrape::parse(&child.metrics().await?);
+    let os_trickle_before = opensearch().await?;
     let trickle_started = Instant::now();
     let latencies = writer::probed_trickle(
         &writers,
@@ -326,12 +389,16 @@ async fn run(
         probe_cap,
     )
     .await?;
-    attributions.push(Attribution::between(
-        "trickle",
-        &trickle_before,
-        &Scrape::parse(&child.metrics().await?),
-        trickle_started.elapsed().as_secs_f64(),
-    ));
+    let trickle_seconds = trickle_started.elapsed().as_secs_f64();
+    attributions.push(
+        Attribution::between(
+            "trickle",
+            &trickle_before,
+            &Scrape::parse(&child.metrics().await?),
+            trickle_seconds,
+        )
+        .with_opensearch(opensearch().await?.since(&os_trickle_before)),
+    );
     let p50 = latencies
         .percentile(0.5)
         .context("no latency samples")?
@@ -360,6 +427,7 @@ async fn run(
     let flushes_before =
         report::histogram_count(&burst_before, "flusso_flush_duration_seconds", "primary");
     let burst_before = Scrape::parse(&burst_before);
+    let os_burst_before = opensearch().await?;
     let burst = writer::burst(
         &writers,
         Arc::clone(scenario),
@@ -388,12 +456,15 @@ async fn run(
 
     // ── attribution + resources ──────────────────────────────────────────────
     let metrics = child.metrics().await?;
-    attributions.push(Attribution::between(
-        "burst",
-        &burst_before,
-        &Scrape::parse(&metrics),
-        drain_seconds,
-    ));
+    attributions.push(
+        Attribution::between(
+            "burst",
+            &burst_before,
+            &Scrape::parse(&metrics),
+            drain_seconds,
+        )
+        .with_opensearch(opensearch().await?.since(&os_burst_before)),
+    );
     let burst_flushes =
         report::histogram_count(&metrics, "flusso_flush_duration_seconds", "primary")
             .zip(flushes_before)
