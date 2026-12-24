@@ -19,6 +19,9 @@
 # publication, deletes its indexes and waits for both servers to settle.
 # Results go under target/rig/<scenario>-<time>/, `profile.md` first.
 # `PERF=1 rig.sh run …` adds one run under `sudo -n perf record`.
+# `RIG_BENCH_ARGS` adds harness flags to every run (`--sink-set batch_size=2000`),
+# `RIG_FLUSSO_DOCKER_ARGS` container flags to flusso's (`-e FLUSSO_WRITES=2`),
+# `RIG_LABEL` a suffix to the results folder.
 #
 # Only containers, volumes and the network named flusso-rig-* are ever
 # touched. Scenarios: reference, complex.
@@ -217,10 +220,10 @@ one_run() {
     BENCH_OS_CONTAINER=$(docker inspect -f '{{.Id}}' "$OS") \
     BENCH_FLUSSO_IMAGE=$image BENCH_FLUSSO_CONTAINER=$FLUSSO \
     BENCH_FLUSSO_LOG=$dir/flusso.log \
-    BENCH_FLUSSO_DOCKER_ARGS="--network $NET --cpuset-cpus $FLUSSO_CPUS --memory 4g --memory-swap 4g --user $(id -u):$(id -g)" \
+    BENCH_FLUSSO_DOCKER_ARGS="--network $NET --cpuset-cpus $FLUSSO_CPUS --memory 4g --memory-swap 4g --user $(id -u):$(id -g) ${RIG_FLUSSO_DOCKER_ARGS:-}" \
     pinned "$BENCH" --scenario "$scenario" --scale ci --rows-factor "$factor" \
     --backfill-only --profile --no-seed --wall-cap-secs "${WALL_CAP_SECS:-3600}" \
-    --out "$dir/instrumented" >"$dir/bench.log" 2>&1 || status=$?
+    ${RIG_BENCH_ARGS:-} --out "$dir/instrumented" >"$dir/bench.log" 2>&1 || status=$?
   kill "$sampler" 2>/dev/null || true
   wait "$sampler" 2>/dev/null || true
   docker rm -f "$FLUSSO" >/dev/null 2>&1 || true
@@ -279,10 +282,11 @@ run() {
   need_up
   read -r _ seeded_scenario factor _ <<<"$(seeded) - -"
   [ "$seeded_scenario" = "$scenario" ] || die "the database holds '$(seeded)', not $scenario: run '$0 seed $scenario <rows-factor>' first"
-  out=$TARGET/rig/$scenario-$(date +%Y%m%d-%H%M%S)
+  out=$TARGET/rig/$scenario-$(date +%Y%m%d-%H%M%S)${RIG_LABEL:+-$RIG_LABEL}
   mkdir -p "$out"
   echo "$scenario" >"$out/scenario.txt"
   machine_facts >"$out/machine.md"
+  printf 'bench args: %s\nflusso docker args: %s\nopensearch cpus: %s\n' "${RIG_BENCH_ARGS:-}" "${RIG_FLUSSO_DOCKER_ARGS:-}" "$(docker inspect -f '{{.HostConfig.CpusetCpus}}' "$OS")" >"$out/variant.txt"
   for round in $(seq 1 "$rounds"); do
     say "round $round of $rounds: resetting"
     reset
