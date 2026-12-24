@@ -398,6 +398,52 @@ async fn backfill_indexes_active_rows_and_skips_soft_deleted() {
     live.shutdown();
 }
 
+/// A backfill forces no refresh of its own (issue #668): its pages are never
+/// written as caught up, so the generation is refreshed by its seed and by
+/// nothing before it. OpenSearch counts every refresh a client asked for in
+/// `refresh.external_total`, and an unseeded generation has no periodic
+/// refresh, so a backfill of many pages ends at the count of a backfill of no
+/// row: what a staging and a seed ask.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires docker"]
+async fn a_backfill_forces_no_refresh_before_its_seed() {
+    let pg = start_postgres().await;
+    let os = start_opensearch().await;
+
+    for name in ["paged", "vacant"] {
+        create_table(
+            &pg.pool,
+            &format!("CREATE TABLE {name} (id int PRIMARY KEY, name text)"),
+        )
+        .await;
+    }
+    exec(
+        &pg.pool,
+        "INSERT INTO paged (id, name) SELECT n, 'row ' || n FROM generate_series(1, 8000) AS n",
+    )
+    .await;
+
+    let spec = SourceSpec::new(BTreeMap::from([
+        (index_name("paged"), simple_schema("paged", None)),
+        (index_name("vacant"), simple_schema("vacant", None)),
+    ]));
+    let live = start_pipeline(&pg, &os, spec, &["paged", "vacant"]).await;
+    live.await_seeded(2).await;
+
+    let (paged_rows, paged) = live.written_and_forced_refreshes("paged").await;
+    let (vacant_rows, vacant) = live.written_and_forced_refreshes("vacant").await;
+    assert_eq!((paged_rows, vacant_rows), (8000, 0));
+    assert_eq!(
+        paged, vacant,
+        "a backfill of 8,000 rows asked for {paged} refreshes, one of no row for {vacant}"
+    );
+
+    live.assert_eventually("paged", "8000", Some("row 8000"))
+        .await
+        .unwrap_or_else(|got| panic!("[paged] the last row should be indexed, saw {got}"));
+    live.shutdown();
+}
+
 // ─────────────────── tests 4 + 5: the seed marker can lie ────────────────────
 
 /// Seed a `things` index from `rows` (SQL `VALUES` tuples) and stop the engine
@@ -2843,6 +2889,31 @@ impl Pipeline {
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("<missing>")
                 .to_owned(),
+        )
+    }
+
+    /// The documents written into the generation `alias` serves, and the
+    /// refreshes clients asked of it (`refresh.external_total`).
+    async fn written_and_forced_refreshes(&self, alias: &str) -> (u64, u64) {
+        let stats: serde_json::Value = self
+            .http
+            .get(format!("{}/{alias}/_stats/refresh,indexing", self.os_url))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let primaries = &stats["_all"]["primaries"];
+        let count = |pointer: &str| {
+            primaries
+                .pointer(pointer)
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or_else(|| panic!("no {pointer} in {stats}"))
+        };
+        (
+            count("/indexing/index_total"),
+            count("/refresh/external_total"),
         )
     }
 

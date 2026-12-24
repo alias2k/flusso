@@ -831,6 +831,7 @@ NOT_READS = {
     ("libs/2-adapters/sink-opensearch/src/detachment/tests/record.rs", "docs"): "a key of an OpenSearch response",
     ("libs/2-adapters/sink-opensearch/src/detachment/tests/batch.rs", "docs"): "a key of an OpenSearch response",
     ("libs/2-adapters/sink-opensearch/tests/document_ids.rs", "docs"): "a key of an OpenSearch response",
+    ("libs/2-adapters/sink-opensearch/src/sink_impl/tests.rs", "docs"): "a key of an OpenSearch response",
     ("libs/2-adapters/source-postgres/src/cdc/capture.rs", "plugin"): "a column of pg_replication_slots",
     ("sdk/query-derive/tests/boundary.rs", "dev"): "a cargo profile name",
     ("sdk/query/src/path.rs", "packages"): "a nested field's name in a document path",

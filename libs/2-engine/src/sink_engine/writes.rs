@@ -146,8 +146,14 @@
 //! their lanes' fences and are acknowledged in lane order. A write that fails
 //! fails every part, blamed on all their lanes.
 //!
-//! **Caught up.** A write is granted as caught up when some lane of it has
-//! nothing else queued or waiting in the window. Its refresh can't cover a write in
+//! **Caught up.** A live write is granted as caught up when some lane of it
+//! has nothing else queued or waiting in the window. A backfill write never is
+//! (issue #668): nothing vouches for an unseeded copy before its seed, which
+//! refreshes it, so a page forces no refresh; whatever ends a backfill item
+//! as the last thing on its lane (its write landing, a stop skipping it, a
+//! completion that seeds nothing, a refusal parking the lane on it) sends
+//! the lane's empty caught-up write when a live write before it was left
+//! without one. A caught-up write's refresh can't cover a write in
 //! flight beside it that returns later, so before the acknowledgement that
 //! leaves the engine idle, a position not yet searchable gets an empty
 //! caught-up write. The item waiting for it is written but not acknowledged:
@@ -1940,7 +1946,10 @@ impl<'a> Run<'a> {
                 run.walked.hold(seq);
             }
             let oldest = self.is_oldest(lane, seq);
-            self.acknowledge(handle, lane, seq, batch.build, oldest, None)
+            // The item was what kept a live write before it from being
+            // caught up, and it forces no refresh now either.
+            let wants = self.owed_behind_backfill(lane);
+            self.acknowledge(handle, lane, seq, batch.build, oldest, wants)
                 .await?;
         }
         Ok(())
@@ -1980,7 +1989,9 @@ impl<'a> Run<'a> {
                         run.walked.ended(seq, Instant::now());
                     }
                     if self.engine.cut_short(&index) || self.engine.superseded(&index, ticket) {
-                        self.acknowledge(handle, lane, seq, None, true, None)
+                        // No seed refreshes what the lane wrote.
+                        let wants = self.owed_behind_backfill(lane);
+                        self.acknowledge(handle, lane, seq, None, true, wants)
                             .await?;
                         continue;
                     }
@@ -2057,11 +2068,14 @@ impl<'a> Run<'a> {
                     tracing::info!(lane = %run.key, probe = run.health.probes, "probing the parked lane again: its front item, alone");
                 }
             }
-            // Caught up for each lane of the write with nothing else queued or
-            // waiting: as with one item per write, that lane's position need
+            // Caught up for each lane of a live write with nothing else queued
+            // or waiting: as with one item per write, that lane's position need
             // not wait out a refresh. Only those lanes' indexes are refreshed.
+            // A backfill part never is: nothing vouches for its documents
+            // before the seed, which refreshes them itself.
             let mut caught_up: Vec<usize> = parts
                 .iter()
+                .filter(|part| part.position.is_some())
                 .map(|part| part.lane)
                 .filter(|lane| {
                     !self.window.iter().any(|queued| queued.lane == *lane)
@@ -3211,9 +3225,13 @@ impl<'a> Run<'a> {
         self.engine
             .quarantine(&report, |index| !held.contains_key(index));
         let mut parked: Vec<usize> = Vec::new();
+        let mut held_backfill: Vec<usize> = Vec::new();
         for mut part in failed {
             if !parked.contains(&part.lane) {
                 parked.push(part.lane);
+            }
+            if part.position.is_none() && !held_backfill.contains(&part.lane) {
+                held_backfill.push(part.lane);
             }
             // The item a lane parks on, for a reindex to hold even when it is
             // not in the window then (X12).
@@ -3332,12 +3350,13 @@ impl<'a> Run<'a> {
             let lane = part.lane;
             let oldest = self.is_oldest(lane, part.seq);
             // `wanting` names only lanes this write gave a keyed item: a
-            // backfill part landing last on its lane asks the fences, since an
-            // earlier live write of the lane may still want a caught-up write.
+            // backfill part landing last on its lane asks the fences, since it
+            // forced no refresh and no live write follows to cover an earlier
+            // one of the lane.
             let wants = if !last {
                 Some(false)
             } else if part.key.is_none() {
-                None
+                self.owed_behind_backfill(part.lane)
             } else {
                 Some(
                     self.lanes
@@ -3370,7 +3389,42 @@ impl<'a> Run<'a> {
                 Box::pin(self.landed(landed)).await?;
             }
         }
+        for lane in held_backfill {
+            self.refresh_behind_parked_backfill(lane).await?;
+        }
         Ok(())
+    }
+
+    /// `lane` parked on a backfill item the sink held back: the item stays
+    /// in the window, so the lane isn't quiet and no acknowledgement asks for
+    /// its caught-up write, and nothing more of the lane is written until a
+    /// probe lands. A live write before the item that is owed one gets it
+    /// now, with nothing to acknowledge. One with a write of the lane still
+    /// out is left: that write's own landing can't ask either while the lane
+    /// is parked, and the probe that lands does.
+    async fn refresh_behind_parked_backfill(&mut self, lane: usize) -> Result<()> {
+        let Some(run) = self.lanes.get(lane) else {
+            return Ok(());
+        };
+        let parked = matches!(run.health.health, LaneHealth::Parked { .. });
+        if !parked
+            || self.failure.is_some()
+            || self.lane_in_flight(lane)
+            || self.owed_behind_backfill(lane) != Some(true)
+        {
+            return Ok(());
+        }
+        let waiting = Refreshing {
+            handle: None,
+            lane,
+            seq: None,
+            build: None,
+            documents: None,
+            oldest: false,
+            covers_below: 0,
+            again: false,
+        };
+        self.start_refresh(vec![(waiting, run.key.clone())]).await
     }
 
     /// A reindex staged `staged` (stage 9, 15.1): each of their lanes not
@@ -3738,7 +3792,8 @@ impl<'a> Run<'a> {
             ready_at,
         };
         let work = work_of(part.position);
-        let quiet = !self.window.iter().any(|queued| queued.lane == lane)
+        let quiet = part.position.is_some()
+            && !self.window.iter().any(|queued| queued.lane == lane)
             && self
                 .lanes
                 .get(lane)
@@ -5253,6 +5308,17 @@ impl<'a> Run<'a> {
             }
         }
         self.acknowledged(handle, lane, Some(seq), oldest).await
+    }
+
+    /// What a backfill item of `lane` that is done with passes as `wants`:
+    /// the fences' `owed_behind_backfill`.
+    fn owed_behind_backfill(&self, lane: usize) -> Option<bool> {
+        let run = self.lanes.get(lane)?;
+        Some(
+            self.engine
+                .lock_fences()
+                .owed_behind_backfill(&run.key, Instant::now()),
+        )
     }
 
     /// The lane's key, if it is quiet (nothing of it waiting, in flight or on

@@ -65,6 +65,11 @@ struct Probe {
     /// The live writes running, and the most that ran at once.
     live_now: AtomicUsize,
     live_most: AtomicUsize,
+    /// The empty caught-up writes out, counted from the call, before the
+    /// refresh lock; the most out at once; and how many were sent.
+    refreshes_now: AtomicUsize,
+    refreshes_most: AtomicUsize,
+    refreshes_total: AtomicUsize,
     /// What the sink suggests for its backfill writes, and how often it was
     /// asked.
     suggests: Mutex<Option<usize>>,
@@ -99,6 +104,9 @@ impl Probe {
             most: AtomicUsize::new(0),
             live_now: AtomicUsize::new(0),
             live_most: AtomicUsize::new(0),
+            refreshes_now: AtomicUsize::new(0),
+            refreshes_most: AtomicUsize::new(0),
+            refreshes_total: AtomicUsize::new(0),
             suggests: Mutex::default(),
             asked: AtomicUsize::new(0),
             silent: AtomicBool::new(false),
@@ -208,6 +216,10 @@ impl Probe {
         self.most.load(Ordering::SeqCst)
     }
 
+    fn most_refreshes_at_once(&self) -> usize {
+        self.refreshes_most.load(Ordering::SeqCst)
+    }
+
     async fn wait_while_held(&self, ids: &[String]) {
         loop {
             let released = self.released.notified();
@@ -220,6 +232,15 @@ impl Probe {
             }
             released.await;
         }
+    }
+}
+
+/// One empty caught-up write out, until it returns or its run drops it.
+struct RefreshOut<'a>(&'a AtomicUsize);
+
+impl Drop for RefreshOut<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -236,8 +257,19 @@ impl Sink for Probe {
                 }
             }
         }
-        let now = self.now.fetch_add(1, Ordering::SeqCst) + 1;
-        self.most.fetch_max(now, Ordering::SeqCst);
+        // A quiet lane's empty caught-up write holds a write slot only on an
+        // ordered sink; it is counted on its own everywhere.
+        let slot = !envelopes.is_empty() || self.ordered;
+        let _refresh_out = envelopes.is_empty().then(|| {
+            self.refreshes_total.fetch_add(1, Ordering::SeqCst);
+            let out = self.refreshes_now.fetch_add(1, Ordering::SeqCst) + 1;
+            self.refreshes_most.fetch_max(out, Ordering::SeqCst);
+            RefreshOut(&self.refreshes_now)
+        });
+        if slot {
+            let now = self.now.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most.fetch_max(now, Ordering::SeqCst);
+        }
         let live = envelopes.first().is_some_and(|e| e.position.is_some());
         if live {
             let live_now = self.live_now.fetch_add(1, Ordering::SeqCst) + 1;
@@ -298,7 +330,9 @@ impl Sink for Probe {
                 writing.remove(id);
             }
         }
-        self.now.fetch_sub(1, Ordering::SeqCst);
+        if slot {
+            self.now.fetch_sub(1, Ordering::SeqCst);
+        }
         if live {
             self.live_now.fetch_sub(1, Ordering::SeqCst);
         }
@@ -970,6 +1004,15 @@ async fn one_schedule(
     assert!(
         probe.most_live_at_once() <= writes,
         "seed {seed}, writes {writes}, backfill writes {backfill:?}: live writes keep `writes`"
+    );
+    let lanes = if two { 2 } else { 1 };
+    assert!(
+        probe.most_refreshes_at_once() <= lanes,
+        "seed {seed}, writes {writes}, merge {merge}, two indexes {two}, locked {locked}, apart {apart}: \
+         {} empty caught-up writes were out at once over {lanes} lanes, of {} sent; a lane has one \
+         out at a time",
+        probe.most_refreshes_at_once(),
+        probe.refreshes_total.load(Ordering::SeqCst),
     );
     tokio::time::sleep(Duration::from_millis(100)).await;
     for (index, last) in &rig.last_live {

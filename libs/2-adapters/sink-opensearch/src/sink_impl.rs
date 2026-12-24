@@ -967,6 +967,7 @@ impl OpensearchSink {
         // an unrefreshed generation.
         let convenience = self.convenience_alias(logical);
         let together = std::time::Instant::now();
+        let refreshed_at = self.lock_unrefreshed().point();
         let ((), (), (serving, named, stale)) = tokio::try_join!(
             timed("sink.seed.refresh", logical, self.refresh_index(generation)),
             timed(
@@ -987,6 +988,8 @@ impl OpensearchSink {
         );
         let moving = std::time::Instant::now();
         steps.mark("refresh+settings+lookup");
+        self.lock_unrefreshed()
+            .refreshed(refreshed_at, &[generation.as_str()]);
 
         // One atomic call moves both aliases and drops the old generations:
         // readers see the old generation or the new one. Refused (the
@@ -1041,6 +1044,11 @@ impl OpensearchSink {
         }
         steps.mark("aliases");
         kernel::profile::add("sink.seed.alias_move", logical, moving.elapsed());
+        // The hash alias serves the refreshed generation from here on. Until
+        // it does, a mark under its name is an unforced write into the
+        // generation it still serves, which this seed did not refresh.
+        self.lock_unrefreshed()
+            .refreshed(refreshed_at, &[hash_alias.as_str()]);
 
         let marking = std::time::Instant::now();
         self.write_seeded_marker(hash_alias, active, live.as_deref(), in_place, stamp)

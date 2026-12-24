@@ -55,6 +55,29 @@ pub(crate) struct Probe {
     pub(crate) stamp: String,
 }
 
+/// The root table of one index, as the trickle mode writes to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Root {
+    pub(crate) index: &'static str,
+    pub(crate) table: &'static str,
+    /// Rows `1..=rows` exist and are documents of the index.
+    pub(crate) rows: i64,
+}
+
+impl Root {
+    /// The `nth` single-row change to this root: it moves `updated_at`, a
+    /// column only the root's own index reads, so one commit is one document
+    /// in one index. Successive changes go to successive rows.
+    pub(crate) fn change(&self, nth: u64) -> String {
+        let rows = u64::try_from(self.rows).unwrap_or(1).max(1);
+        format!(
+            "UPDATE {} SET updated_at = clock_timestamp() WHERE id = {}",
+            self.table,
+            nth % rows + 1
+        )
+    }
+}
+
 /// One change to commit.
 #[derive(Debug)]
 pub(crate) struct Change {
@@ -182,6 +205,31 @@ impl Scenario {
             next_order: AtomicI64::new(scale.orders + 1),
             next_item: AtomicI64::new(scale.orders * scale.items_per_order + 1),
             next_review: AtomicI64::new(scale.products * scale.reviews_per_product + 1),
+        }
+    }
+
+    /// The root table of each index, in the order the config declares them.
+    pub(crate) fn roots(&self, scale: &Scale) -> Vec<Root> {
+        let users = |rows| Root {
+            index: "users",
+            table: "users",
+            rows,
+        };
+        match self.name {
+            ScenarioName::Reference | ScenarioName::SyncStandby => vec![
+                users(stable_users(scale)),
+                Root {
+                    index: "products",
+                    table: "products",
+                    rows: scale.products,
+                },
+                Root {
+                    index: "orders",
+                    table: "orders",
+                    rows: scale.orders,
+                },
+            ],
+            ScenarioName::Complex => vec![users(scale.users)],
         }
     }
 
@@ -378,7 +426,7 @@ fn complex_change(rng: &mut StdRng, scale: &Scale) -> Change {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod tests {
+mod sink_option_tests {
     use super::*;
 
     #[test]
@@ -402,5 +450,48 @@ mod tests {
                 assert!(Path::new(schema).is_file(), "{schema}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scale::ScaleName;
+
+    #[test]
+    fn a_root_change_is_one_row_and_successive_ones_take_successive_rows() {
+        let root = Root {
+            index: "orders",
+            table: "orders",
+            rows: 3,
+        };
+        let ids: Vec<String> = (0..4).map(|nth| root.change(nth)).collect();
+        assert_eq!(
+            ids,
+            [
+                "UPDATE orders SET updated_at = clock_timestamp() WHERE id = 1",
+                "UPDATE orders SET updated_at = clock_timestamp() WHERE id = 2",
+                "UPDATE orders SET updated_at = clock_timestamp() WHERE id = 3",
+                "UPDATE orders SET updated_at = clock_timestamp() WHERE id = 1",
+            ]
+        );
+    }
+
+    #[test]
+    fn every_index_of_a_scenario_has_its_root() {
+        let roots = |name| {
+            let scale = Scale::for_scenario(name, ScaleName::Ci);
+            Scenario::new(name)
+                .roots(&scale)
+                .iter()
+                .map(|root| (root.index, root.rows))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            roots(ScenarioName::Reference),
+            [("users", 4_750), ("products", 1_000), ("orders", 25_000)],
+            "users outside the slice whose soft-delete flag churns"
+        );
+        assert_eq!(roots(ScenarioName::Complex), [("users", 2_000)]);
     }
 }

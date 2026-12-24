@@ -246,6 +246,10 @@ pub(crate) struct Attribution {
     pub(crate) budget_refused: BTreeMap<String, f64>,
     /// How those waits ended: by work and event, how many, how long in all.
     pub(crate) budget_waits: Vec<BudgetWait>,
+    /// What the phase cost OpenSearch by its own counters, when they were
+    /// read around it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) opensearch: Option<crate::opensearch::Phase>,
 }
 
 impl Attribution {
@@ -397,7 +401,19 @@ impl Attribution {
             startup,
             budget_refused,
             budget_waits,
+            opensearch: None,
         }
+    }
+
+    /// The same phase with what OpenSearch's own counters moved by over it.
+    pub(crate) fn with_opensearch(mut self, phase: crate::opensearch::Phase) -> Self {
+        self.opensearch = Some(phase);
+        self
+    }
+
+    /// Refresh requests flusso sent in the phase, over every sink.
+    pub(crate) fn refreshes_sent(&self) -> f64 {
+        self.refreshes.values().sum()
     }
 
     /// The attribution as Markdown, ready to paste into a pull request.
@@ -456,7 +472,10 @@ impl Attribution {
             }
         }
         if !self.refreshes.is_empty() {
-            let _ = writeln!(out, "\n| refreshes | sink | count |\n| --- | --- | ---: |");
+            let _ = writeln!(
+                out,
+                "\n| refresh requests | sink | count |\n| --- | --- | ---: |"
+            );
             for (sink, sent) in &self.refreshes {
                 let _ = writeln!(out, "| | {sink} | {sent:.0} |");
             }
@@ -482,6 +501,9 @@ impl Attribution {
             for (step, seconds) in &self.startup {
                 let _ = writeln!(out, "| {step} | {seconds:.3} |");
             }
+        }
+        if let Some(opensearch) = &self.opensearch {
+            let _ = write!(out, "\n{}", opensearch.markdown());
         }
         out
     }
@@ -574,6 +596,73 @@ flusso_memory_wait_seconds_count{wake=\"tick\",work=\"live\"} 2
             BTreeMap::from([("primary".to_owned(), 7.0)])
         );
         assert!(attribution.markdown().contains("| | primary | 7 |"));
+    }
+
+    #[test]
+    fn opensearchs_counters_end_the_phase_after_every_table_of_flussos() {
+        use crate::opensearch::{Counters, Snapshot};
+
+        let read = |external_refreshes, indexed_documents| {
+            Snapshot(BTreeMap::from([(
+                "users".to_owned(),
+                Counters {
+                    external_refreshes,
+                    refreshes: external_refreshes,
+                    indexed_documents,
+                    ..Counters::default()
+                },
+            )]))
+        };
+        let scrapes =
+            || Attribution::between("burst", &Scrape::parse(BEFORE), &Scrape::parse(AFTER), 4.0);
+        let plain = scrapes();
+        assert!(
+            !serde_json::to_string(&plain)
+                .unwrap()
+                .contains("opensearch"),
+            "a phase read without OpenSearch's counters serializes as it always did"
+        );
+        assert!(!plain.markdown().contains("| opensearch |"));
+
+        let attribution = scrapes().with_opensearch(read(19, 60).since(&read(10, 40)));
+        assert_eq!(attribution.refreshes_sent(), 7.0);
+        let markdown = attribution.markdown();
+        let counted = markdown
+            .find("| | users | 9 | 9 | 0.000 | 0 | 0 | 0.000 | 20 | 0.000 | 0 (+0) |")
+            .unwrap_or_else(|| panic!("{markdown}"));
+        assert!(
+            markdown.find("| | primary | 7 |").unwrap() < counted,
+            "{markdown}"
+        );
+
+        let every_table = format!("{AFTER}flusso_memory_refused_total{{work=\"live\"}} 2\n");
+        let first_phase = Attribution::between(
+            "backfill",
+            &Scrape::default(),
+            &Scrape::parse(&every_table),
+            4.0,
+        )
+        .with_opensearch(read(19, 60).since(&read(10, 40)))
+        .markdown();
+        let counted = first_phase.find("| opensearch | index |").unwrap();
+        assert!(first_phase.ends_with("| 0 (+0) |\n"), "{first_phase}");
+        for earlier in [
+            "| refresh requests | sink | count |",
+            "| budget | work | ended by | waits | seconds |",
+            "| start-up step | seconds |",
+        ] {
+            let at = first_phase
+                .find(earlier)
+                .unwrap_or_else(|| panic!("no `{earlier}` in\n{first_phase}"));
+            assert!(
+                at < counted,
+                "`{earlier}` comes before OpenSearch's counters:\n{first_phase}"
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(&attribution).unwrap()["opensearch"]["total"]["external_refreshes"],
+            serde_json::json!(9)
+        );
     }
 
     #[test]

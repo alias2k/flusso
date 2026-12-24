@@ -626,7 +626,9 @@ pub trait Sink: std::fmt::Debug + Send + Sync {
     /// once; no two of them hold the same document.
     ///
     /// `caught_up` tells the sink the engine has nothing else queued behind
-    /// this write. A sink whose destination has a cost to making writes
+    /// this write of live changes; a write of backfill pages is never caught
+    /// up, since the seed ([`mark_seeded`](Self::mark_seeded)) makes what a
+    /// backfill wrote searchable. A sink whose destination has a cost to making writes
     /// *searchable* (distinct from durable) pays it only then: a caught-up
     /// write makes searchable everything written by every write that
     /// **returned before this call**, as well as its own documents, and
@@ -799,6 +801,8 @@ pub trait Sink: std::fmt::Debug + Send + Sync {
     ///
     /// Called once the index's backfill is written, possibly while other
     /// indexes are written or seeded (see the trait's doc on concurrency).
+    /// It makes what the backfill wrote searchable before readers are moved
+    /// to it: no write of backfill pages is caught up.
     /// A failure is retried by calling it again, so it must be idempotent.
     ///
     /// A target that is no longer the one [`ensure_index`](Self::ensure_index)

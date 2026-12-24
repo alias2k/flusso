@@ -76,12 +76,12 @@ cargo +nightly fuzz run pgoutput_decode    # fuzz the WAL decoder (from libs/2-a
   `complex` (the worst-case document) and `sync-standby` (`reference` with its writers behind an
   emulated 2 ms synchronous standby, `dev/bench/src/standby.rs`; by hand only, not in `bench.yml`)
   at a `ci` or `default` scale (or `--startup <copies>`, `just bench-startup`: time to `live` with each
-  index declared `copies` times, `--skip-backfill`, fresh then restart, `startup.rs`; by hand only) (or `--backfill-sizes <indexes>`, `just bench-backfill-sizes`: its own store of one table per index, the first of `--largest` rows, the rest a tenth, a hundredth, a thousandth and none in turn; per round each index's seconds to `seeded`, their mean and the last, `sizes.json`; `--unanalysed` leaves the tables without statistics; `sizes.rs`, issue #666; by hand only, no history series), and report the headline
+  index declared `copies` times, `--skip-backfill`, fresh then restart, `startup.rs`; by hand only) (or `--backfill-sizes <indexes>`, `just bench-backfill-sizes`: its own store of one table per index, the first of `--largest` rows, the rest a tenth, a hundredth, a thousandth and none in turn; per round each index's seconds to `seeded`, their mean and the last, `sizes.json`; `--unanalysed` leaves the tables without statistics; `sizes.rs`, issue #666; by hand only, no history series) (or `--trickle`, `just bench-trickle`: after the backfill, single-row commits to each index's root table (`Root::change`: `updated_at` alone, one document in one index) at each `--trickle-gaps-ms` gap (200, 2,000, 20,000 ms around the sink's 10 s `refresh_interval`), `--trickle-changes` rounds each, then clumps of 4 within 100 ms every 3 s, after a warm-up of 3 commits per root meant to take the merge of the backfill's segments that the first new segments start (reported as `warm_up`, never a shape; a later shape on a small index can still fold backfill segments in); **no search is sent**, the probe never runs: a shape waits on `/status` (`wait_drained`), settles (the seeded indexes' longest `index.refresh_interval` plus 2 s, or `--trickle-settle-ms`; then no merge running) and reads `/metrics` and OpenSearch's counters; per shape, OpenSearch's external shard refreshes and flusso's refresh requests per change (**two units**: one per shard copy refreshed against one per request, so each index's own count is given beside its shard copies and the changes to it), merged per indexed document, refresh + merge over indexing time, `trickle.{json,md}`; `trickle.rs`, issue #668; by hand only, no history series), and report the headline
   metrics: visible latency p50/p99 (commit → searchable, via the `updated_at`/`updatedAt` stamp on
   the dev root tables), drain throughput of a burst, backfill throughput, peak RSS + CPU (sampled
   with `ps`), plus flush p50/p99 from `/metrics` for attribution and, per phase, a table of each
   stage's busy seconds per wall second, by task (`attribution.md`, from `flusso.stage.duration`;
-  issue #399). The latency probe polls every 5 ms and reports the midpoint between the last miss and
+  issue #399), ending, after every table of flusso's, with what the phase cost OpenSearch by its own counters (`opensearch.rs`, issue #668: `GET /<index>/_stats/refresh,merge,indexing,segments` per scenario index at each phase boundary, `_all.total`, deltas of `refresh.external_total`/`total` (one per shard copy refreshed, not flusso's refresh requests), merges, documents indexed, their times and `segments.count`; read through the alias, so a running total that went down flags its row `made_anew`, not a phase cost; `phases.attribution[].opensearch` in `summary.json`, a new key beside the existing ones, never a point). The latency probe polls every 5 ms and reports the midpoint between the last miss and
   the hit; latency points carry `extra.images.probe` so that change restarts their window, and drain points
   `extra.images.drain` (`flusso.rs`'s `DRAINED`: what `wait_drained`'s `changes_in_flight` 0 means, which
   moved in ADR 0012 stage 8a slice 3). (2) **Docker-backed component
@@ -1459,7 +1459,7 @@ is the one concrete piece.
   write; the engine calls `Sink::write_parts(&[&[Envelope]], caught_up)` (default: `write` per part,
   `caught_up` on the last, reports folded; OpenSearch overrides it with one `_bulk`). Each part is
   decided alone: a `stop` rejection keeps that part unacknowledged and blames its lane only, the others
-  land and are acknowledged; an `Err` blames every part's lane. Caught up when some lane of the write
+  land and are acknowledged; an `Err` blames every part's lane. A live write is caught up when some lane of it
   has nothing else waiting. A barrier lane and an ordered sink write one item alone. Guards:
   `tests::merge`, and `tests::concurrent`'s seeded schedule run with merging off and on (its other
   tests keep one item per write: `Rig::new` sets `with_write_documents(1)`).
@@ -1631,9 +1631,48 @@ is the one concrete piece.
   sink engine keeps the live items it received per lane in item-key order, each with its position
   (`sink_engine/fences.rs`, kept across restarts of its run), reports each item landed and how far it
   is searchable to `Progress` by key **before the ack**, and `Observer::on_position_applied` /
-  `on_position_searchable` with the item's position, in key order (the daemon's `FenceObserver` only wakes waiters on them), with a timer arm for searchable. A **caught-up** write (nothing else
+  `on_position_searchable` with the item's position, in key order (the daemon's `FenceObserver` only wakes waiters on them), with a timer arm for searchable. A **caught-up** write (a live one, nothing else
   queued or waiting) makes every write that returned before its grant searchable (the
-  `Sink::write` contract; each returned write gets a sequence number), and before the ack that
+  `Sink::write` contract; each returned write gets a sequence number). **A backfill write is never
+  caught up (issue #668)**: `writes.rs` counts a lane as caught up only for a part with a position,
+  in `grant` and for a substitute probe (`substituted`) alike, so a backfill page forces no refresh of a
+  copy nothing vouches for before its seed, whose `mark_seeded` refreshes it. The rule is the
+  engine's, since only the engine knows a part's kind; the sink's half is that the seed drops the
+  unrefreshed marks made before its refresh was sent (`refresh.rs`'s `Unrefreshed::refreshed`; the
+  point is noted before the refresh goes out, so a write returning during it keeps its mark), or the
+  first caught-up write after it would refresh the generation again: the generation's once the
+  refresh returned, the hash alias's only once the alias step succeeded, since until then a mark
+  under the alias is an unforced live write into the generation it still serves, which a seed
+  failing before the alias moved never refreshed. A live item on a backfilling lane is caught up as
+  on any lane. **Whatever ends a backfill item as the last thing on its lane asks one question**,
+  `Fences::owed_behind_backfill` (`writes.rs`'s `owed_behind_backfill`): a live position still waits
+  for a caught-up write (`wants_a_caught_up_write`) **or** a live write of the lane forced no
+  refresh and no caught-up write of the lane covered it since, its interval passed or not
+  (`LaneFences.unforced`); on a pure live lane the next caught-up live write covers such a write,
+  behind a backfill item nothing else would. It is asked by a backfill part landing last on its
+  lane, by a stop's `skip_backfill` for each page it acknowledges unwritten, by a completion a stop
+  or a new target cut (it seeds nothing), and when a lane parks on a backfill page
+  (`refresh_behind_parked_backfill`: the page stays in the window, so no acknowledgement would ask;
+  the empty caught-up write goes out with nothing to acknowledge, unless a write of the lane is
+  still out, which is then covered only by the probe that lands). So a pure backfill
+  sends no caught-up write at all, and a backfill into the copy reads see (a first backfill, one in place after `--skip-backfill`) shows its pages
+  to a search at the seed or with a live change's refresh (guards: `tests::refresh`'s
+  `a_backfill_write_is_never_caught_up`, `a_merged_backfill_write_is_never_caught_up`,
+  `a_live_write_on_a_backfilling_lane_is_still_caught_up`,
+  `a_stop_skipping_the_backfill_behind_a_live_write_still_refreshes_it`,
+  `a_lane_parking_on_a_backfill_page_still_refreshes_the_live_write_before_it`,
+  `a_live_write_whose_interval_passed_behind_a_backfill_page_is_still_refreshed`,
+  `a_backfill_part_landing_last_on_its_lane_keeps_the_lanes_caught_up_write`, `tests`'
+  `a_snapshot_flush_releases_no_deferred_position_itself`, `tests::parking`'s
+  `a_fixed_row_unparks_its_lane` (a backfill page's substitutes), the sink's
+  `a_seed_leaves_the_next_caught_up_write_nothing_to_refresh`,
+  `a_seed_in_place_drops_the_marks_made_through_the_alias`,
+  `a_seed_that_fails_before_its_aliases_moved_keeps_the_aliass_mark`,
+  `a_write_returning_during_the_seeds_refresh_keeps_its_mark` and
+  `refresh::tests`' `a_refresh_drops_only_the_earlier_marks_of_its_indexes`, the seeded schedule's
+  bound on empty caught-up writes out at once (one per lane), and `pipeline`'s
+  `a_backfill_forces_no_refresh_before_its_seed`, which reads `refresh.external_total` of a
+  backfilled index against an empty one's). Before the ack that
   leaves its lane quiet a position not yet searchable gets an **empty caught-up write**, since
   the last writes of a burst can return after the caught-up one. It is a flight, never awaited in
   the run loop (which alone drives the other writes, one of which may hold the sink's one refresh);
@@ -2448,7 +2487,7 @@ is the one concrete piece.
   admissible backfill item; a `SnapshotComplete` starts once nothing before it on its lane is waiting or
   in flight, and nothing behind it on its lane starts until its seed returned; a reindex waits for the
   writes and seeds in flight.
-  A write is **caught up** when the window and the lane have nothing else. A **failure** (a write
+  A live write is **caught up** when the window and the lane have nothing else; a backfill write never is (#668, the fence bullet). A **failure** (a write
   `Err`; a `stop` rejection parks its lane instead, see the stage 9 bullet) starts nothing new: the writes in flight are awaited and acked when they
   succeeded, then the run ends with the first error and the lane redelivers only what is unacked;
   the engine remembers the failed run (`failed_run`, also set on a fresh engine, so every process
@@ -4822,7 +4861,7 @@ Two CI guards in the `designer-frontend` job enforce this and will fail the buil
 | Runnable example (stack, seed, consumer) | `dev/` (`flusso.toml`, `postgres/init/`, `search-api/`) |
 | The query manual's Rust examples (compiled) + the guard that pages include them | `dev/query-manual/` (`flusso.toml` + schemas: the manual's example store; `tests/manual/<page>.rs`; `tests/manual/pages.rs`) |
 | The Postgres image tests and benches start (default tag, `FLUSSO_TEST_PG_TAG`, `Pinned` exceptions, `Container`, `standby`, `route`: a route that goes silent, `sql`: the setup client) + its guard | `dev/test-postgres/` (`flusso-test-postgres`, `publish = false`, path-only dev-dependency), `.github/scripts/check-postgres-image.py` + `test_check_postgres_image.py`, `docs/src/contribute/testing.md` ("Which Postgres") |
-| Benchmarks: scenario harness, in-process + Docker benches, CI gate + history | `dev/bench/` (`flusso-bench`: `src/main.rs` phases, `scenario.rs` mixes, `scale.rs` presets, `startup.rs` time to `live`, `sizes.rs` when each index of a many-index backfill is seeded, `flusso.rs` child process, `scenarios/`), `libs/2-engine/benches/{engine,pipeline}.rs`, `libs/2-adapters/source-postgres/benches/{pgoutput,resolve,postgres,cases,review}.rs` + `tests/record_pgoutput.rs`, `libs/2-adapters/sink-opensearch/benches/{render,opensearch}.rs`, `.github/workflows/{bench,review-ab}.yml`, `.github/scripts/bench-*.{py,sh}`, `.github/scripts/review-ab*.{sh,py}` (`just review-ab`, `review-digest`, `review-plans`; the two review modes' harness is `benches/review.rs`, over `cases.rs`'s roots), `.github/workflows/review-latency.yml` + `.github/scripts/review-latency*.{sh,py}` (the round trip A/B; `dev/bench/src/delay.rs` the proxy), `docs/src/contribute/benchmarks.md`, ADR 0006 |
+| Benchmarks: scenario harness, in-process + Docker benches, CI gate + history | `dev/bench/` (`flusso-bench`: `src/main.rs` phases, `scenario.rs` mixes, `scale.rs` presets, `startup.rs` time to `live`, `sizes.rs` when each index of a many-index backfill is seeded, `opensearch.rs` OpenSearch's own counters per phase, `trickle.rs` what a sparse live stream costs OpenSearch, `flusso.rs` child process, `scenarios/`), `libs/2-engine/benches/{engine,pipeline}.rs`, `libs/2-adapters/source-postgres/benches/{pgoutput,resolve,postgres,cases,review}.rs` + `tests/record_pgoutput.rs`, `libs/2-adapters/sink-opensearch/benches/{render,opensearch}.rs`, `.github/workflows/{bench,review-ab}.yml`, `.github/scripts/bench-*.{py,sh}`, `.github/scripts/review-ab*.{sh,py}` (`just review-ab`, `review-digest`, `review-plans`; the two review modes' harness is `benches/review.rs`, over `cases.rs`'s roots), `.github/workflows/review-latency.yml` + `.github/scripts/review-latency*.{sh,py}` (the round trip A/B; `dev/bench/src/delay.rs` the proxy), `docs/src/contribute/benchmarks.md`, ADR 0006 |
 | Releasing: groups, version rules, the "Release a line" and "Cut a release line" buttons, publish on a group tag, the bump PR, nightly/candidates, "latest" | `release-groups.toml`, `.github/scripts/release_groups.py` (+ `release_history.py`, `check-release-trains.py`, `release-bump.py`, `workflow_text.py`, PyYAML, for the guard tests), `.github/workflows/{release-line,cut-line,publish-groups,publish,release-pr,prerelease,docker,docker-image,release}.yml`, `docs/src/contribute/releasing.md`, `RELEASING.md` (one-time setup) |
 | Registry image / containerized demo | `Dockerfile` (`runtime` target, the last stage = config-less registry image; `demo` target = + baked dev lock; `dashboard` target = the dashboard image, distroless, page built in a Node stage; `design` target = the designer image, distroless), `.github/workflows/docker.yml` + `docker-image.yml` (the three images on `flusso-cli-v*`; `prerelease.yml` for nightly/rc), `docker-compose.yml`'s `dashboard` service (profile `dashboard`, `dev/dashboard/dashboard.toml`), `docker-compose.demo.yml` (override adding the `flusso` service, built from the `demo` target), `.dockerignore`; user-facing shipping recipes in `docs/src/deploy/docker.md` |
 | Kubernetes deploy (Helm charts) | `deploy/helm/flusso/` — `Chart.yaml`, `values.yaml`, `templates/`, `README.md`; the dashboard's `deploy/helm/flusso-dashboard/` (same layout, plus `ingress.yaml`); both linted by `.github/scripts/check-alerts.sh` |
