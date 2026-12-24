@@ -22,9 +22,9 @@
 //! the returned-writes counter is shared by every lane.
 //!
 //! Only a live write is ever caught up. Each lane keeps the sequence number
-//! of its latest write that forced no refresh, so a backfill part landing
-//! last on the lane can tell that a live write before it was never covered,
-//! even once that write's interval has passed.
+//! of its latest write that forced no refresh, so whatever ends a backfill
+//! item as the last thing on the lane can tell that a live write before it
+//! was never covered, even once that write's interval has passed.
 //!
 //! The state outlives a restart of the engine's run: a released item comes
 //! back under the same key and takes its old place.
@@ -287,16 +287,24 @@ impl Fences {
 
     /// Whether a live write of `lane` forced no refresh and no caught-up
     /// write of the lane that returned covered it since, whether or not its
-    /// interval has passed. A backfill write is never caught up, so one
-    /// landing last on its lane asks this: on a pure live lane the next
-    /// caught-up live write covers such a write, behind a backfill page
-    /// nothing else would.
-    pub(super) fn owes_a_caught_up_write(&self, lane: &LaneKey) -> bool {
+    /// interval has passed.
+    fn owes_a_caught_up_write(&self, lane: &LaneKey) -> bool {
         let covered = self.covered_below.get(lane).copied().unwrap_or(0);
         self.lanes
             .get(lane)
             .and_then(|fences| fences.unforced)
             .is_some_and(|seq| seq >= covered)
+    }
+
+    /// Whether `lane` is owed a caught-up write once a backfill item is the
+    /// last thing done on it: a written position still waits for one, or a
+    /// live write forced no refresh and none covered it since. A backfill
+    /// item is never caught up, so whatever ends it (its write, a stop that
+    /// skips it, a refusal that parks its lane) asks this: on a pure live
+    /// lane the next caught-up live write covers such a write, behind a
+    /// backfill item nothing else would.
+    pub(super) fn owed_behind_backfill(&self, lane: &LaneKey, now: Instant) -> bool {
+        self.wants_a_caught_up_write(lane, now) || self.owes_a_caught_up_write(lane)
     }
 }
 

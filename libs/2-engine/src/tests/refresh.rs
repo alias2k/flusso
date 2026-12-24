@@ -24,7 +24,9 @@ use tokio::sync::mpsc;
 
 use super::{mapping, sink_name, users};
 use crate::sink_engine::Blame;
-use crate::{FailurePolicies, FailurePolicy, Observer, Progress, Result, SinkControl, SinkEngine};
+use crate::{
+    FailurePolicies, FailurePolicy, Observer, Progress, Result, SinkControl, SinkEngine, Stop,
+};
 
 fn orders() -> IndexName {
     IndexName::try_new("orders").unwrap()
@@ -236,6 +238,7 @@ struct Rig {
     stream: Arc<ChannelStream>,
     producers: Vec<(IndexName, Box<dyn Producer<LaneItem>>)>,
     searchable: Arc<Searchable>,
+    stop: Stop,
     running: Option<tokio::task::JoinHandle<Result<()>>>,
     _control: mpsc::Sender<SinkControl>,
 }
@@ -276,6 +279,7 @@ impl Rig {
             .collect();
         let sink = Arc::new(sink);
         let searchable = Arc::new(Searchable::default());
+        let stop = Stop::new();
         let engine = Arc::new(
             SinkEngine::new(
                 name.clone(),
@@ -293,6 +297,7 @@ impl Rig {
             .with_writes(writes)
             .with_write_documents(write_documents)
             .with_failure_policies(policies)
+            .with_stop(stop.clone())
             .with_observer(Arc::clone(&searchable) as Arc<dyn Observer>),
         );
         engine.set_blame(Blame::Nobody);
@@ -303,6 +308,7 @@ impl Rig {
             stream,
             producers,
             searchable,
+            stop,
             running: None,
             _control: control,
         }
@@ -535,6 +541,56 @@ async fn a_backfill_write_is_never_caught_up() {
     }
 }
 
+/// The same with merging on: pages of both lanes are ready together and go
+/// out in one write, which is caught up for neither lane, though it leaves
+/// both with nothing else waiting.
+#[tokio::test(start_paused = true)]
+async fn a_merged_backfill_write_is_never_caught_up() {
+    for writes in [1, 4] {
+        let mut rig = Rig::new(Refresher::locked(10, 50), &[users(), orders()], writes, 256);
+        for page in 0..6 {
+            rig.publish(&users(), &format!("u{page}"), None).await;
+            rig.publish(&orders(), &format!("o{page}"), None).await;
+        }
+        rig.start();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(rig.stream.is_idle(), "writes {writes}");
+        let written = rig.sink.writes.lock().unwrap().clone();
+        let mut documents: Vec<String> = written.iter().flatten().cloned().collect();
+        documents.sort();
+        let mut published: Vec<String> = (0..6)
+            .flat_map(|page| [format!("orders/o{page}"), format!("users/u{page}")])
+            .collect();
+        published.sort();
+        assert_eq!(
+            documents, published,
+            "writes {writes}: every page is written once"
+        );
+        assert!(
+            written.iter().any(|write| {
+                write.iter().any(|id| id.starts_with("users/"))
+                    && write.iter().any(|id| id.starts_with("orders/"))
+            }),
+            "writes {writes}: some write held pages of both lanes: {written:?}"
+        );
+        assert_eq!(
+            rig.sink.caught_up_writes.load(Ordering::SeqCst),
+            0,
+            "writes {writes}: no merged write of backfill pages is caught up"
+        );
+        rig.complete(&users()).await;
+        rig.complete(&orders()).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(rig.stream.is_idle(), "writes {writes}");
+        assert_eq!(rig.sink.seeded.lock().unwrap().len(), 2, "writes {writes}");
+        assert_eq!(
+            rig.sink.refreshes.load(Ordering::SeqCst),
+            0,
+            "writes {writes}: no empty caught-up write is sent for a page or a seed"
+        );
+    }
+}
+
 /// A live item alone on a lane that is backfilling is caught up as on any
 /// lane: only the kind of the item decides, not the lane's state.
 #[tokio::test(start_paused = true)]
@@ -588,6 +644,94 @@ async fn a_live_write_whose_interval_passed_behind_a_backfill_page_is_still_refr
         rig.sink.refreshes.load(Ordering::SeqCst),
         1,
         "a later page owes nothing more"
+    );
+}
+
+/// A stop skips the backfill page waiting behind a live write that forced
+/// no refresh (the page was queued behind it) and whose interval has passed:
+/// the page is acknowledged unwritten, and the lane, quiet from then on,
+/// still gets the caught-up write that live write is owed. `orders`' slow
+/// write holds the one slot meanwhile, so nothing of `users` is in flight
+/// when its page is skipped. With the walk's completion queued behind the
+/// page, the completion is what leaves the lane quiet, and it seeds nothing.
+#[tokio::test(start_paused = true)]
+async fn a_stop_skipping_the_backfill_behind_a_live_write_still_refreshes_it() {
+    for complete in [false, true] {
+        let mut sink = Refresher::locked(10, 50);
+        sink.unforced_within_ms = 5;
+        let mut rig = Rig::new(sink, &[users(), orders()], 1, 1);
+        rig.publish(&users(), "slow-a", Some(1)).await;
+        rig.publish(&users(), "k", None).await;
+        if complete {
+            rig.complete(&users()).await;
+        }
+        rig.start();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        rig.publish(&orders(), "slow-o", Some(1)).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            *rig.sink.writes.lock().unwrap(),
+            [
+                vec!["users/slow-a".to_owned()],
+                vec!["orders/slow-o".to_owned()]
+            ],
+            "completion {complete}: the live write landed, the page waits for the slot"
+        );
+        assert_eq!(rig.sink.refreshes.load(Ordering::SeqCst), 0);
+
+        rig.stop.request();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(rig.stream.is_idle(), "completion {complete}");
+        assert_eq!(
+            rig.sink.writes.lock().unwrap().len(),
+            2,
+            "completion {complete}: the page is skipped"
+        );
+        assert!(
+            rig.sink.seeded.lock().unwrap().is_empty(),
+            "completion {complete}"
+        );
+        assert_eq!(
+            rig.sink.refreshes.load(Ordering::SeqCst),
+            1,
+            "completion {complete}: the live write behind the skipped page got its caught-up write"
+        );
+    }
+}
+
+/// A lane parks on a backfill page the sink refuses, behind a live write
+/// that forced no refresh. The page stays in the window, so the lane is not
+/// quiet and writes nothing more until a probe lands: the live write gets
+/// its caught-up write when the lane parks, not when it opens again.
+#[tokio::test(start_paused = true)]
+async fn a_lane_parking_on_a_backfill_page_still_refreshes_the_live_write_before_it() {
+    let sink = Refresher::locked(10, 50);
+    sink.rejects_once.lock().unwrap().insert("k".to_owned());
+    let mut rig = Rig::with_policies(
+        sink,
+        &[users()],
+        1,
+        1,
+        FailurePolicies::new(FailurePolicy::Stop),
+    );
+    rig.publish(&users(), "a", Some(1)).await;
+    rig.publish(&users(), "k", None).await;
+    rig.start();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!rig.stream.is_idle(), "the lane is parked on its page");
+    assert_eq!(rig.sink.writes.lock().unwrap().len(), 2);
+    assert!(
+        rig.searchable.reached(&users(), 1),
+        "the live write is searchable while the lane is parked"
+    );
+    assert_eq!(rig.sink.refreshes.load(Ordering::SeqCst), 1);
+
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(rig.stream.is_idle(), "the probe landed");
+    assert_eq!(
+        rig.sink.refreshes.load(Ordering::SeqCst),
+        1,
+        "the page landing owes the lane nothing more"
     );
 }
 
