@@ -146,11 +146,18 @@ impl Flusso {
             .join("..")
             .canonicalize()
             .context("finding the dev folder")?;
-        let relative = config
-            .canonicalize()?
-            .strip_prefix(&tree)
-            .map(Path::to_path_buf)
-            .with_context(|| format!("{} is outside {}", config.display(), tree.display()))?;
+        let config = config.canonicalize()?;
+        let in_container = match config.strip_prefix(&tree) {
+            Ok(relative) => Path::new(TREE).join(relative),
+            // A config the harness wrote (`--sink-set`): its schema paths are
+            // the host's, so a copy naming the mounted tree goes beside the lock.
+            Err(_) => {
+                let text = std::fs::read_to_string(&config)?;
+                let mounted = text.replace(&tree.display().to_string(), TREE);
+                std::fs::write(workdir.join("flusso.container.toml"), mounted)?;
+                PathBuf::from("/work/flusso.container.toml")
+            }
+        };
         let name = container_name();
         let public = free_port()?;
         // Kept beside the run's results when the rig names a place.
@@ -179,7 +186,7 @@ impl Flusso {
             .arg(image)
             .arg("run")
             .arg("--config")
-            .arg(Path::new(TREE).join(relative))
+            .arg(in_container)
             .args(["--lock", "/work/flusso.lock"])
             .args(["--public-address", "0.0.0.0:9464"])
             .args(["--private-address", "127.0.0.1:9465"])
