@@ -51,7 +51,7 @@ use std::sync::atomic::Ordering;
 
 use futures::future::{BoxFuture, try_join_all};
 use kernel::{IndexName, SinkName};
-use source::document::{DocumentBuilder, DocumentId};
+use source::document::{DocumentBuilder, DocumentId, KeyPage, KeyScope};
 use source::{RowKey, SourceError};
 use stream::{AckHandle, Consumer, LaneItem, LaneKey, Request, Ticket};
 use tokio::sync::Semaphore;
@@ -61,6 +61,10 @@ use crate::error::Result;
 
 use super::live::PendingBatch;
 use super::{IngestEngine, Lanes};
+
+/// After how many pages in a row that brought no key a walk builds the
+/// batch it has, to carry its mark on.
+const EMPTY_PAGES_A_BATCH: usize = 16;
 
 /// How many root keys a backfill reads per page. The keys are built in
 /// batches of [`BatchPolicy::max_changes`](crate::BatchPolicy::max_changes).
@@ -84,6 +88,10 @@ impl IngestEngine {
         let mut requested: BTreeMap<SinkName, BTreeMap<IndexName, Ticket>> = BTreeMap::new();
         let mut points: BTreeMap<IndexName, Vec<(SinkName, Option<stream::WalkMark>)>> =
             BTreeMap::new();
+        // An index whose every asking lane started from an empty target is
+        // walked by its documents' keys alone; one lane that didn't needs
+        // every key, for the deletes.
+        let mut every: HashSet<IndexName> = HashSet::new();
         let mut handles = Vec::with_capacity(deliveries.len());
         for delivery in deliveries {
             let (request, handle) = delivery.into_parts();
@@ -94,6 +102,7 @@ impl IngestEngine {
                 sink,
                 after,
                 ticket,
+                from_empty,
             } = request.clone()
             else {
                 // Acknowledged with the snapshot's requests: dropped, it would
@@ -112,6 +121,9 @@ impl IngestEngine {
                     .entry(index.clone())
                     .or_default();
                 *answered = (*answered).max(ticket);
+                if !from_empty {
+                    every.insert(index.clone());
+                }
                 points.entry(index).or_default().push((sink, after));
             } else {
                 tracing::warn!(index = %index, %sink, "backfill requested for an index the source does not build; ignoring");
@@ -141,7 +153,8 @@ impl IngestEngine {
             indexes.iter().cloned(),
             Arc::clone(&self.key_reads),
         )
-        .planned(plans);
+        .planned(plans)
+        .reading_every_key_of(every);
         // What `/status` shows of each index's walk (slice 7), until the
         // snapshot is dropped: completed, stopped or failed.
         let walking = (!indexes.is_empty()).then(|| {
@@ -164,6 +177,7 @@ impl IngestEngine {
             page_wait: Duration::ZERO,
             done: false,
             reached: Reached::default(),
+            read: BTreeMap::new(),
         };
         if indexes.is_empty() {
             self.finish_snapshot(&mut snapshot, lanes).await?;
@@ -241,6 +255,11 @@ pub(super) struct Snapshot {
     /// the lane, so a builder that restarts resumes each lane's request
     /// after it (slice 8, review of #456).
     pub(super) reached: Reached,
+    /// How far each index's walk has read with every key up to there
+    /// buffered: the batch in hand may mark its lanes through it, past its
+    /// own last key, so a stretch of rows that are no document is not read
+    /// again by a walk that resumes.
+    pub(super) read: BTreeMap<IndexName, RowKey>,
 }
 
 /// The last walk mark a snapshot published to each lane, shared with its
@@ -269,6 +288,7 @@ impl Snapshot {
                     sink,
                     after,
                     ticket,
+                    from_empty,
                 } = request
                 else {
                     return stream::Delivery::new(request, handle);
@@ -283,6 +303,7 @@ impl Snapshot {
                         sink,
                         after,
                         ticket,
+                        from_empty,
                     },
                     handle,
                 )
@@ -316,14 +337,21 @@ impl Snapshot {
 
     /// Buffer the keys in hand as their index's documents, until the batch is
     /// full. A key with a null part addresses no document.
+    ///
+    /// A page that brought no key while its walk goes on (a stretch of rows
+    /// that are no document) fills a share of the batch, so after
+    /// [`EMPTY_PAGES_A_BATCH`] of them a batch is built, of few documents or
+    /// none, which carries the walk's mark past the stretch.
     pub(super) fn take_keys(&mut self) {
         let Some(index) = self.walk.indexes.front() else {
             return;
         };
+        let mut taken = false;
         while !self.batch.is_full() {
             let Some(key) = self.walk.keys.pop_front() else {
                 break;
             };
+            taken = true;
             if key.has_null() {
                 self.batch.count += 1;
                 continue;
@@ -333,6 +361,15 @@ impl Snapshot {
                 key,
             }]);
         }
+        if !taken && self.walk.keys.is_empty() && !self.walk.last && self.walk.read.is_some() {
+            self.batch.count += self.batch.capacity.div_ceil(EMPTY_PAGES_A_BATCH);
+        }
+        // Every key read is buffered: the batch is the walk through where
+        // it read. With keys still in hand it is only through its own last.
+        match (&self.walk.read, self.walk.keys.is_empty()) {
+            (Some(read), true) => self.read.insert(index.clone(), read.clone()),
+            _ => self.read.remove(index),
+        };
     }
 }
 
@@ -349,6 +386,13 @@ pub(super) struct Walk {
     pub(super) through: Option<RowKey>,
     /// The last key read of the index being walked: the next page follows it.
     pub(super) after: Option<RowKey>,
+    /// How far the pages of the index being walked have read
+    /// ([`KeyPage::read_through`]), past the last key they brought where the
+    /// rows after it are no document.
+    pub(super) read: Option<RowKey>,
+    /// The indexes walked by every root key ([`KeyScope::Every`]); the
+    /// others by their documents' keys.
+    every: HashSet<IndexName>,
     /// Keys read and not yet buffered.
     pub(super) keys: VecDeque<RowKey>,
     /// Whether the keys in hand are the index's last.
@@ -426,7 +470,7 @@ impl Read {
 pub(super) enum Fetched {
     /// The index's greatest key when its walk starts; `None` for none.
     Through(Option<RowKey>),
-    Page(Vec<RowKey>),
+    Page(KeyPage),
 }
 
 /// What the walk has for the loop.
@@ -448,6 +492,8 @@ impl Walk {
             indexes: indexes.into_iter().collect(),
             through: None,
             after: None,
+            read: None,
+            every: HashSet::new(),
             keys: VecDeque::new(),
             last: false,
             fetch: None,
@@ -467,6 +513,13 @@ impl Walk {
         self
     }
 
+    /// The same walk, reading every root key of `indexes` and only the
+    /// documents' keys of the others.
+    pub(super) fn reading_every_key_of(mut self, indexes: HashSet<IndexName>) -> Self {
+        self.every = indexes;
+        self
+    }
+
     /// The same walk, with each index's start and lanes' points.
     pub(super) fn planned(mut self, plans: HashMap<IndexName, WalkPlan>) -> Self {
         self.plans = plans;
@@ -482,7 +535,9 @@ impl Walk {
     }
 
     /// The next step: keys in hand at once, else the next read: the front
-    /// index's bound when its walk starts, then its pages up to that bound.
+    /// index's bound when its walk starts, then one page up to that bound.
+    /// A page answers `Keys` even when it brought none: the walk read on,
+    /// and the loop that steps it gets its turn between two pages.
     pub(super) async fn step(&mut self) -> source::Result<Step> {
         loop {
             if !self.keys.is_empty() {
@@ -508,6 +563,7 @@ impl Walk {
                 }
                 self.through = None;
                 self.after = None;
+                self.read = None;
                 self.last = false;
                 self.started = false;
             }
@@ -536,10 +592,15 @@ impl Walk {
                     Some(through) => {
                         let after = self.after.clone();
                         let through = segment_end.clone().unwrap_or_else(|| through.clone());
+                        let scope = if self.every.contains(&index) {
+                            KeyScope::Every
+                        } else {
+                            KeyScope::Documents
+                        };
                         Box::pin(async move {
                             let _read = key_reads.acquire_owned().await;
                             documents
-                                .keys(&index, after.as_ref(), &through, KEY_PAGE)
+                                .keys(&index, after.as_ref(), &through, KEY_PAGE, scope)
                                 .await
                                 .map(Fetched::Page)
                         })
@@ -556,14 +617,15 @@ impl Walk {
             match fetched? {
                 Fetched::Through(None) => self.last = true,
                 Fetched::Through(Some(through)) => self.through = Some(through),
-                Fetched::Page(keys) => {
-                    let short = keys.len() < KEY_PAGE;
-                    self.after = keys.last().cloned().or(self.after.take());
-                    self.keys.extend(keys);
-                    // A short page ends the segment: the lanes whose point
+                Fetched::Page(page) => {
+                    let ended = page.ended;
+                    self.after = page.read_through.or(self.after.take());
+                    self.read.clone_from(&self.after);
+                    self.keys.extend(page.keys);
+                    // An ended page ends the segment: the lanes whose point
                     // it reached join, and the next segment follows the
                     // point itself (every key up to it is read).
-                    let joined = short
+                    let joined = ended
                         .then(|| {
                             let index = self.indexes.front()?;
                             self.plans.get_mut(index)?.joins.pop_front()
@@ -574,8 +636,9 @@ impl Walk {
                             self.joining.extend(sinks);
                             self.after = Some(point);
                         }
-                        None => self.last = short,
+                        None => self.last = ended,
                     }
+                    return Ok(Step::Keys);
                 }
             }
         }
@@ -763,13 +826,18 @@ mod tests {
             after: Option<&RowKey>,
             _: &RowKey,
             limit: usize,
-        ) -> source::Result<Vec<RowKey>> {
-            let start = after.map_or(0, |after| match after.0.first() {
-                Some((_, GenericValue::BigInt(id))) => *id + 1,
-                _ => 0,
-            });
-            let end = (start + limit as i64).min(3 * KEY_PAGE as i64 + 1);
-            self.read((start..end).map(key).collect()).await
+            _scope: source::document::KeyScope,
+        ) -> source::Result<source::document::KeyPage> {
+            let keys: source::Result<Vec<RowKey>> = async {
+                let start = after.map_or(0, |after| match after.0.first() {
+                    Some((_, GenericValue::BigInt(id))) => *id + 1,
+                    _ => 0,
+                });
+                let end = (start + limit as i64).min(3 * KEY_PAGE as i64 + 1);
+                self.read((start..end).map(key).collect()).await
+            }
+            .await;
+            Ok(source::document::KeyPage::of(keys?, limit))
         }
     }
 
@@ -911,9 +979,11 @@ mod tests {
             _: &IndexName,
             _: Option<&RowKey>,
             _: &RowKey,
-            _: usize,
-        ) -> source::Result<Vec<RowKey>> {
-            std::future::pending().await
+            limit: usize,
+            _scope: source::document::KeyScope,
+        ) -> source::Result<source::document::KeyPage> {
+            let keys: source::Result<Vec<RowKey>> = async { std::future::pending().await }.await;
+            Ok(source::document::KeyPage::of(keys?, limit))
         }
     }
 
@@ -1011,9 +1081,10 @@ mod tests {
             after: Option<&RowKey>,
             through: &RowKey,
             limit: usize,
-        ) -> source::Result<Vec<RowKey>> {
+            scope: source::document::KeyScope,
+        ) -> source::Result<source::document::KeyPage> {
             self.pages.fetch_add(1, Ordering::SeqCst);
-            self.inner.keys(index, after, through, limit).await
+            self.inner.keys(index, after, through, limit, scope).await
         }
     }
 

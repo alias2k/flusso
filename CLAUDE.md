@@ -1770,23 +1770,53 @@ is the one concrete piece.
   each page, warned once per index (guards: `keyset`'s
   `a_key_whose_operators_are_off_the_search_path_is_paged_once` and
   `…_is_walked_through_its_index`, by `pg_stat_user_tables`).
-  **A page holds only the keys whose rows are documents (issue #667).** An index with root filters or
-  a `soft_delete` reads one more select-list column, `kept`: the document query's own soft-delete
-  predicate and root filters (the `Builder`'s, raw ones included, the table aliased `root` as there),
-  `IS TRUE`; its parameters come first, then the cursor and the bound; an index with neither reads
-  the statement above, byte for byte. A key not kept is dropped by the source, so nothing is built
-  and no delete written for it. **Never in the `WHERE`**: Postgres plans a filter it thinks selective
-  as a scan of the whole table and a sort, per page (seen on 16). `key_page` reads windows until it
-  has `limit` kept keys or the walk ends (`keys.rs`'s `Window`); a window that kept nothing doubles
-  the next, up to `WIDEST_WINDOW` (64 pages), kept keys past `limit` are read again by the next page;
-  the loop runs inside one `keys` call, so under one key-read permit (K1). It is sound only because a
-  backfill's target holds nothing the stream won't correct: `Sink::start_empty` below (#120's
-  bullet), and that bullet's one open case. Live changes still write a delete per change to a row an
-  index leaves out (`resolve_change` names every index rooted at the table; `wal`'s
-  `a_change_to_a_row_a_root_filter_leaves_out_is_a_delete_in_that_index` pins it and the backfill's
-  half). Guards: `keyset`'s `a_walk_reads_only_the_keys_whose_rows_are_documents` (nine filter
-  shapes, plain and partitioned, pages of 1 to 1,024, against a `build` of every row),
-  `query::tests`' `a_key_page_reports_the_rows_the_document_query_keeps`.
+  `ORDER BY` names the key column through its relation (`query::walk_order_column`: a bare name is
+  an output column first, and the page selects `key`, `within`, `kept`; guard `keyset`'s
+  `a_key_column_named_as_a_page_names_its_output_is_walked_whole`).
+  **A walk leaves rows out only into a target created for it (issue #667).** `DocumentBuilder::keys`
+  takes a `source::document::KeyScope` and answers a `KeyPage { keys, read_through, ended }`.
+  `Documents` on an index with root filters or a `soft_delete` reads one more select-list column,
+  `kept`: the document query's own soft-delete predicate and root filters (the `Builder`'s, raw ones
+  included, the table aliased `root` as there), `IS TRUE`; its parameters come first, then the cursor
+  and the bound. A key not kept is dropped by the source, so nothing is built and no delete written
+  for it. `Every`, and an index with neither, read the unfiltered statement. **Never in the
+  `WHERE`**: Postgres plans a filter it thinks selective as a scan of the whole table and a sort, per
+  page (seen on 16). **Who may ask for `Documents`**: a delete for a row that is no document is what
+  corrects a target that already holds documents, so the sink engine sets
+  `Request::Backfill.from_empty` only when the staging that asks created the target
+  (`Ensured.created`, `Staged::Unseeded.created`) and the walk starts at its first key
+  (`SinkEngine::request_backfill`), and the walk reads `Documents` for an index only when every lane
+  asking says so (`Walk::reading_every_key_of`). So a walk resumed after a process restart, a
+  `backfill = false` sink turned on, an index enabled again, a start after `--skip-backfill`, a
+  restored generation, a walk begun by an older binary, a rebuild's attach and a sink that never
+  says `created` (stdout) all read every key, as `main`. `from_empty` is the sink engine's own word
+  about its target, valid for an in-process stream only. **A page is bounded work** (`keys.rs`'s
+  `key_page`): windows (one statement each) until it has `limit` kept keys, the walk ends or
+  `limit × WIDEST_WINDOW` (64) rows were read, then it answers with what it has, even nothing;
+  `window_for` sizes each window from the rows seen (doubling while nothing was kept, else what the
+  rate says the missing keys take; power-of-two pages, seven statement texts), and the next page
+  starts at the window the last one would have needed (`walk_windows`, per index). Kept keys past
+  `limit` are read again by the next page. The engine's walk follows `read_through`, ends on
+  `ended` (never on a short page), gives the key-read permit back between pages, and **moves the
+  walk mark over a stretch that kept nothing**: `Snapshot.read` holds an index's read position while
+  it has no key buffered, `walk_marks` prefers it, an empty page counts `1/EMPTY_PAGES_A_BATCH` (16)
+  of a batch, and `publish_backfill` publishes an item with no envelope carrying the mark, which the
+  sink engine lands and records like any other. Live changes still write a delete per change to a row
+  an index leaves out (`resolve_change` names every index rooted at the table; `wal`'s
+  `a_change_to_a_row_a_root_filter_leaves_out_is_a_delete_in_that_index`). Guards: `keyset`'s
+  `a_walk_reads_only_the_keys_whose_rows_are_documents` (nine filter shapes, plain and partitioned,
+  pages of 1 to 1,024, against a `build` of every row, and every key under `Every`),
+  `a_page_of_a_sparse_walk_answers_after_a_bounded_read` (`pg_stat_statements`), `keys::tests`'
+  `a_window_follows_the_rate_of_rows_kept`, `query::tests`'
+  `a_key_page_reports_the_rows_the_document_query_keeps` and
+  `a_key_page_of_every_key_reports_no_row_as_left_out`, `tests::snapshot`'s
+  `a_walk_reads_on_past_pages_that_bring_few_keys_or_none`,
+  `a_stretch_that_keeps_no_row_still_moves_the_walk_mark`,
+  `a_walk_reads_every_key_unless_every_lane_started_from_an_empty_target`, `tests::resume`'s
+  `a_batch_with_no_document_still_moves_the_record`, `tests::staging`'s
+  `only_a_target_the_asking_staging_created_is_asked_as_empty` and
+  `a_backfill_in_place_after_a_start_that_asked_none_is_not_asked_as_empty`, `wal`'s
+  `a_backfill_into_a_target_that_may_hold_documents_deletes_what_its_filter_leaves_out`.
   **An interrupted backfill resumes (ADR 0012 stage 8b, `docs/adr/0012-stage-notes/stage-8b-resume.md`).**
   Each snapshot item carries `Batch.walked` (a `stream::WalkMark`, the source's opaque text of the
   batch's greatest key of that index: `DocumentBuilder::walk_mark`, set in `commit.rs`'s
@@ -2057,18 +2087,17 @@ is the one concrete piece.
   stream). The daemon enforces it by finishing every sink's first `stage` before
   spawning the ingest engine. Only *seeded* indexes are rebuilt (#121). **An unseeded
   index starts empty under `Fresh` (issue #667):** before the rebuilds, `empty_unseeded` runs
-  `Step::Empty` (`Sink::start_empty`, `Records::start_empty_as` stamped; default: nothing to do) for
+  `Step::Empty` (`Sink::start_empty`, `Records::start_empty_as` stamped, no default on `Records`; `Sink::start_empty`'s default: nothing to do) for
   each unseeded index whose target this staging didn't create (`Staged::Unseeded.created`), then
-  ensures it again; a backfill writes only rows that are documents, so a document the target kept of
-  a row deleted, filtered out or soft-deleted while the slot was gone would stay (on `main` the
-  hard-deleted ones did). OpenSearch (`stage_empty`): an unseeded marker whose generation may hold a
+  ensures it again; a backfill builds only rows that exist, so a document the target kept of a row
+  deleted while the slot was gone would stay (as on `main`), and the target created here is what
+  lets the walk leave rows out (`from_empty`, above). OpenSearch (`stage_empty`): an unseeded marker whose generation may hold a
   document (refresh, `_count`; missing: no; uncountable: yes) is rewritten to the next generation
   (`rewrite_marker`, gaps kept), reads stay where they were, the seed sweeps the old one; the lane
   is announced rebuilding and marked as writing unseen. Not on a `backfill = false` sink, and not
-  under `--skip-backfill`, where staging warns only: **the open case** is that start followed by one
-  without the flag, which is `Resumed` and backfills the unseeded generation in place, keeping
-  documents of rows that left during the lost stretch until a reindex (the manual's dropped-slot page
-  says so). Guards: `tests::staging`'s `a_fresh_source_starts_an_unseeded_index_from_an_empty_target`,
+  under `--skip-backfill`, where staging warns only: the next start, `Resumed`, backfills the
+  unseeded generation in place and reads every key, so only documents of rows hard-deleted during the
+  lost stretch stay until a reindex, as on `main` (the manual's dropped-slot page says so). Guards: `tests::staging`'s `a_fresh_source_starts_an_unseeded_index_from_an_empty_target`,
   the sink's `reindex` e2e `an_unseeded_generation_holding_documents_is_left_for_an_empty_one`,
   `pipeline`'s `restart_backfills_an_unseeded_index_from_empty_when_the_slot_was_dropped` (fails with
   `empty_unseeded` off). Both trait methods are required. The sink-side half: the OpenSearch

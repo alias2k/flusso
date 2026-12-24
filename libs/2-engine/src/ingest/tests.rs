@@ -696,26 +696,31 @@ impl DocumentBuilder for Builder {
         after: Option<&RowKey>,
         through: &RowKey,
         limit: usize,
-    ) -> source::Result<Vec<RowKey>> {
-        if let Some(delay) = self.behaviour.keys_delay {
-            tokio::time::sleep(delay).await;
+        _scope: source::document::KeyScope,
+    ) -> source::Result<source::document::KeyPage> {
+        let keys: source::Result<Vec<RowKey>> = async {
+            if let Some(delay) = self.behaviour.keys_delay {
+                tokio::time::sleep(delay).await;
+            }
+            if self
+                .behaviour
+                .keys_fail_once
+                .lock()
+                .unwrap()
+                .remove(index.as_ref())
+            {
+                return Err(SourceError::Query(format!("reading {index}'s keys failed")));
+            }
+            let start = after.map_or(0, |after| id_of(after) + 1);
+            let end = self.db.rows.min(id_of(through) + 1);
+            Ok((start..end)
+                .filter(|id| self.index_of(*id) == *index)
+                .take(limit)
+                .map(key)
+                .collect())
         }
-        if self
-            .behaviour
-            .keys_fail_once
-            .lock()
-            .unwrap()
-            .remove(index.as_ref())
-        {
-            return Err(SourceError::Query(format!("reading {index}'s keys failed")));
-        }
-        let start = after.map_or(0, |after| id_of(after) + 1);
-        let end = self.db.rows.min(id_of(through) + 1);
-        Ok((start..end)
-            .filter(|id| self.index_of(*id) == *index)
-            .take(limit)
-            .map(key)
-            .collect())
+        .await;
+        Ok(source::document::KeyPage::of(keys?, limit))
     }
 
     async fn index_mappings(&self) -> source::Result<Vec<IndexMapping>> {
@@ -2623,9 +2628,11 @@ impl DocumentBuilder for TwoIndexes {
         _: &IndexName,
         _: Option<&RowKey>,
         _: &RowKey,
-        _: usize,
-    ) -> source::Result<Vec<RowKey>> {
-        Ok(Vec::new())
+        limit: usize,
+        _scope: source::document::KeyScope,
+    ) -> source::Result<source::document::KeyPage> {
+        let keys: source::Result<Vec<RowKey>> = async { Ok(Vec::new()) }.await;
+        Ok(source::document::KeyPage::of(keys?, limit))
     }
 }
 
@@ -2884,9 +2891,11 @@ impl DocumentBuilder for AlikeKeys {
         _: &IndexName,
         _: Option<&RowKey>,
         _: &RowKey,
-        _: usize,
-    ) -> source::Result<Vec<RowKey>> {
-        Ok(Vec::new())
+        limit: usize,
+        _scope: source::document::KeyScope,
+    ) -> source::Result<source::document::KeyPage> {
+        let keys: source::Result<Vec<RowKey>> = async { Ok(Vec::new()) }.await;
+        Ok(source::document::KeyPage::of(keys?, limit))
     }
 }
 

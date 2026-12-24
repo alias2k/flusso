@@ -27,6 +27,7 @@ fn backfill(ticket: u64) -> Request {
         sink: sink_name(),
         after: None,
         ticket: Ticket::new(ticket),
+        from_empty: false,
     }
 }
 
@@ -402,6 +403,7 @@ fn backfill_of(sink: SinkName) -> Request {
         sink,
         after: None,
         ticket: Ticket::new(1),
+        from_empty: false,
     }
 }
 

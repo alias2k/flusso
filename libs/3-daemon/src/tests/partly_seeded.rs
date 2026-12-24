@@ -53,8 +53,9 @@ impl DocumentBuilder for TwoIndexes {
         after: Option<&RowKey>,
         through: &RowKey,
         limit: usize,
-    ) -> source::Result<Vec<RowKey>> {
-        self.inner.keys(index, after, through, limit).await
+        scope: source::document::KeyScope,
+    ) -> source::Result<source::document::KeyPage> {
+        self.inner.keys(index, after, through, limit, scope).await
     }
     async fn index_mappings(&self) -> source::Result<Vec<IndexMapping>> {
         Ok([users(), orders()]

@@ -2470,6 +2470,7 @@ fn key_page_of(
         after,
         &GenericValue::BigInt(99),
         1024,
+        KeyScope::Documents,
     )
     .unwrap();
     assert_eq!(page.filtered, page.sql.as_str().contains("AS \"kept\""));
@@ -2546,7 +2547,7 @@ fn a_key_page_reports_the_rows_the_document_query_keeps() {
     assert!(
         first.ends_with(
             "AS \"kept\" FROM \"app\".\"users\" AS \"root\" \
-             ORDER BY \"id\" USING OPERATOR(pg_catalog.<) LIMIT 1024"
+             ORDER BY \"root\".\"id\" USING OPERATOR(pg_catalog.<) LIMIT 1024"
         ),
         "{first}"
     );
@@ -2563,7 +2564,7 @@ fn a_key_page_reports_the_rows_the_document_query_keeps() {
     assert!(
         later.ends_with(
             "AS \"root\" WHERE \"id\" OPERATOR(pg_catalog.>) $2::int8::pg_catalog.int8 \
-             ORDER BY \"id\" USING OPERATOR(pg_catalog.<) LIMIT 1024"
+             ORDER BY \"root\".\"id\" USING OPERATOR(pg_catalog.<) LIMIT 1024"
         ),
         "{later}"
     );
@@ -2611,13 +2612,68 @@ fn a_key_page_reports_by_whichever_of_soft_delete_and_root_filters_there_is() {
     assert!(page.contains("(\"id\" <= $1::int8"), "{page}");
 }
 
+/// A walk of every key reads the statement an index with no filter reads,
+/// whatever the index filters: no row is left out, so each builds its delete.
+#[test]
+fn a_key_page_of_every_key_reports_no_row_as_left_out() {
+    let (schema, col_types) = filtered_walk_schema();
+    let column = ColumnName::try_new("id").unwrap();
+    let ops = WalkOperators::qualified("pg_catalog");
+    let page = key_page_query(
+        &schema,
+        int8_walk(&column, &ops),
+        &col_types,
+        None,
+        &GenericValue::BigInt(99),
+        1024,
+        KeyScope::Every,
+    )
+    .unwrap();
+    assert!(!page.filtered);
+    assert!(page.filters.is_empty());
+    assert_eq!(page.sql.as_str(), key_page(None, &ops));
+}
+
+/// `ORDER BY` takes a bare name for an output column first, and a page
+/// selects `key`, `within` and `kept`: a root keyed by a column of one of
+/// those names is still ordered by the column, named through its relation.
+#[test]
+fn a_key_column_named_as_an_output_column_is_ordered_by_the_column() {
+    let ops = WalkOperators::qualified("pg_catalog");
+    for name in ["kept", "key", "within"] {
+        let column = ColumnName::try_new(name).unwrap();
+        let (mut schema, col_types) = filtered_walk_schema();
+        schema.primary_key = Some(column.clone());
+        let (filtered, _) = key_page_of(&schema, &col_types, int8_walk(&column, &ops), None);
+        assert!(
+            filtered.contains(&format!(" ORDER BY \"root\".\"{name}\" USING ")),
+            "{filtered}"
+        );
+        let mut plain = walk_schema();
+        plain.primary_key = Some(column.clone());
+        let (unfiltered, _) = key_page_of(&plain, &HashMap::new(), int8_walk(&column, &ops), None);
+        assert!(
+            unfiltered.contains(&format!(" ORDER BY \"app\".\"users\".\"{name}\" USING ")),
+            "{unfiltered}"
+        );
+        let last = last_key_query(&plain, int8_walk(&column, &ops));
+        assert!(
+            last.as_str()
+                .contains(&format!(" ORDER BY \"app\".\"users\".\"{name}\" USING ")),
+            "{}",
+            last.as_str()
+        );
+    }
+}
+
 #[test]
 fn the_first_key_page_reads_from_the_start_in_key_order() {
     assert_eq!(
         key_page(None, &WalkOperators::qualified("pg_catalog")),
         "SELECT format('%s', \"id\") AS \"key\", \"id\"::pg_catalog.int8 AS \"key:typed\", \
          (\"id\" OPERATOR(pg_catalog.<=) $1::int8::pg_catalog.int8) AS \"within\" \
-         FROM \"app\".\"users\" ORDER BY \"id\" USING OPERATOR(pg_catalog.<) LIMIT 1024"
+         FROM \"app\".\"users\" ORDER BY \"app\".\"users\".\"id\" USING OPERATOR(pg_catalog.<) \
+         LIMIT 1024"
     );
 }
 
@@ -2644,7 +2700,10 @@ fn a_walk_whose_operators_the_role_may_not_name_uses_the_bare_ones() {
     let page = key_page(Some(&GenericValue::BigInt(7)), &WalkOperators::bare());
     assert!(page.contains("WHERE \"id\" > $1"), "{page}");
     assert!(page.contains("(\"id\" <= $2"), "{page}");
-    assert!(page.contains("ORDER BY \"id\" USING < LIMIT"), "{page}");
+    assert!(
+        page.contains("ORDER BY \"app\".\"users\".\"id\" USING < LIMIT"),
+        "{page}"
+    );
 }
 
 #[test]
@@ -2660,7 +2719,8 @@ fn the_last_key_is_the_first_in_the_walks_reverse_order() {
     assert_eq!(
         last_key_query(&walk_schema(), key).as_str(),
         "SELECT format('%s', \"id\") AS \"key\", \"id\"::\"ext\".\"citext\" AS \"key:typed\" \
-         FROM \"app\".\"users\" ORDER BY \"id\" USING OPERATOR(\"ext\".>) LIMIT 1"
+         FROM \"app\".\"users\" ORDER BY \"app\".\"users\".\"id\" USING OPERATOR(\"ext\".>) \
+         LIMIT 1"
     );
 }
 

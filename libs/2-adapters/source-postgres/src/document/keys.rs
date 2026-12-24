@@ -7,7 +7,8 @@
 //!
 //! ```text
 //! SELECT <key text> AS "key", "id"::<key type> AS "key:typed"
-//! FROM "public"."users" ORDER BY "id" USING OPERATOR(pg_catalog.>) LIMIT 1
+//! FROM "public"."users"
+//! ORDER BY "public"."users"."id" USING OPERATOR(pg_catalog.>) LIMIT 1
 //! ```
 //!
 //! Then one statement per page:
@@ -17,38 +18,52 @@
 //!        ("id" OPERATOR(pg_catalog.<=) $2::<bound>::<key type>) AS "within"
 //! FROM "public"."users"
 //! WHERE "id" OPERATOR(pg_catalog.>) $1::<bound>::<key type>   -- every page but the first
-//! ORDER BY "id" USING OPERATOR(pg_catalog.<)
+//! ORDER BY "public"."users"."id" USING OPERATOR(pg_catalog.<)
 //! LIMIT 1024
 //! ```
 //!
-//! An index with root filters or a soft delete reads one more column, and
-//! names its table `"root"` as the document query does:
+//! A walk of the documents' keys ([`KeyScope::Documents`]) of an index with
+//! root filters or a soft delete reads one more column, and names its table
+//! `"root"` as the document query does:
 //!
 //! ```text
 //! SELECT …, (<within>) AS "within",
 //!        ((NOT (<soft delete>) AND <root filters>) IS TRUE) AS "kept"
-//! FROM "public"."users" AS "root" WHERE … ORDER BY … LIMIT 1024
+//! FROM "public"."users" AS "root" WHERE … ORDER BY "root"."id" … LIMIT 1024
 //! ```
 //!
-//! - **A page is the keys whose rows are documents** (issue #667). `kept` is
-//!   the document query's own soft-delete predicate and root filters, raw
-//!   ones included, so a row it leaves out is a row a build would answer
-//!   with no document. Such a key is not handed to the walk: nothing is
-//!   built for it and no delete is written. That is safe because a backfill
-//!   writes into a target that holds nothing the stream won't correct: see
-//!   `Sink::start_empty`.
+//! - **A page of the documents' keys holds the keys whose rows are
+//!   documents** (issue #667). `kept` is the document query's own
+//!   soft-delete predicate and root filters, raw ones included, so a row it
+//!   leaves out is a row a build would answer with no document. Such a key
+//!   is not handed to the walk: nothing is built for it and no delete is
+//!   written. The engine asks for it only where that is safe: into a target
+//!   created empty for the walk (`Request::Backfill.from_empty`). Any other
+//!   walk asks for [`KeyScope::Every`] and reads the first statement above,
+//!   whatever the index filters: each row left out builds its delete.
 //! - **The condition is in the select list, not the `WHERE`.** In the `WHERE`
 //!   a filter Postgres thinks selective is planned as a scan of the whole
 //!   table and a sort, on every page. Here the statement is the unfiltered
 //!   page's, an index-order scan, and the rows left out are dropped as they
 //!   are read.
-//! - **A page is read in windows.** One statement reads `limit` keys; while
-//!   the page holds fewer than `limit` kept keys and the walk hasn't ended,
-//!   the next window follows the last key read. A window that kept nothing
-//!   doubles the next one, up to [`WIDEST_WINDOW`] pages, so a filter that
-//!   keeps almost nothing costs few statements. Kept keys past `limit` are
-//!   left for the next page, which reads them again. An index with no
-//!   filter reads one window per page, the statement above.
+//! - **A page reads a bounded number of rows, in windows.** One statement
+//!   is a window. While the page holds fewer than `limit` kept keys, the
+//!   walk hasn't ended and fewer than [`WIDEST_WINDOW`] pages of rows were
+//!   read, the next window follows the last key read. Then the page answers
+//!   with the keys it has, however few, and where it read to
+//!   ([`KeyPage::read_through`]): the engine gives the key-read permit back,
+//!   lets the walk's mark move on, and asks again. Kept keys past `limit`
+//!   are left for the next page, which reads them again.
+//! - **A window is sized by the rows seen.** Twice the one before while
+//!   nothing was kept, else what the rate so far says the missing keys take,
+//!   in whole power-of-two pages (seven statement texts). A page's first
+//!   window is what the page before it would have needed, remembered per
+//!   index: one statement a page through a stretch that keeps few rows or
+//!   none, and a single page again where rows are kept.
+//! - **The key column is named through its relation in `ORDER BY`.** A bare
+//!   name there is an output column first, and the statements select `key`,
+//!   `within` and `kept`: a root keyed by a column of one of those names
+//!   would be ordered by that output and its walk would skip rows.
 //! - **No snapshot across pages.** The slot exists before any backfill
 //!   (#120), so a row that gets a key behind the walk is in the WAL and built
 //!   live. A page holds no lock and no `xmin` past its own statement.
@@ -99,8 +114,10 @@
 //! ```
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 
 use kernel::{ColumnName, GenericValue, IndexName, IndexSchema};
+use source::document::{KeyPage, KeyScope};
 use source::{Result, RowKey, SourceError};
 
 use crate::source_health::Purpose;
@@ -109,17 +126,47 @@ use crate::sql::{self, SqlError, Type};
 use super::query::{WalkKey, WalkOperators};
 use super::{PgDocumentBuilder, changed_result_type, query, refused_for_privilege, value};
 
-/// The most pages' worth of root keys one window of a filtered walk reads.
+/// The most pages' worth of root keys one page of a filtered walk reads, in
+/// one window or several, before it answers with the keys it has.
 const WIDEST_WINDOW: usize = 64;
 
 /// What one statement of a key walk read.
 struct Window {
     /// The keys whose rows are documents, in key order.
     kept: Vec<GenericValue>,
-    /// The last key read, to read the next window after; `None` when the
-    /// walk ends here (the root has no key after this window, or the window
-    /// passed the walk's bound).
+    /// The last key read at or before the walk's bound, kept or not.
     last: Option<GenericValue>,
+    /// How many keys it read at or before the bound.
+    read: usize,
+    /// The walk ends here: the root has no key after this window, or the
+    /// window passed the walk's bound.
+    ended: bool,
+    /// The statement said which rows are documents.
+    filtered: bool,
+}
+
+/// `rows` rounded up to a whole number of pages of `limit` that is a power
+/// of two, so a walk's windows are a handful of statement texts.
+fn in_pages(rows: usize, limit: usize) -> usize {
+    limit.saturating_mul(rows.div_ceil(limit.max(1)).max(1).next_power_of_two())
+}
+
+/// The longest window of whole power-of-two pages within `left` rows; one
+/// page at least.
+fn fitting(left: usize, limit: usize) -> usize {
+    let pages = (left / limit.max(1)).max(1);
+    limit.saturating_mul(1 << pages.ilog2())
+}
+
+/// How many rows to read for `needed` more kept keys, after `read` rows
+/// gave `kept` of them: at the rate seen so far, or twice the window that
+/// came `before` while nothing was kept.
+fn window_for(needed: usize, kept: usize, read: usize, before: usize) -> usize {
+    if kept == 0 {
+        before.saturating_mul(2)
+    } else {
+        needed.saturating_mul(read).div_ceil(kept)
+    }
 }
 
 impl PgDocumentBuilder {
@@ -167,63 +214,111 @@ impl PgDocumentBuilder {
         }
     }
 
-    /// Up to `limit` of the keys of `index`'s documents after `after`, at
-    /// most `through`, in key order; fewer only at the walk's end.
+    /// One page of `index`'s walk after `after`, at most `through`: up to
+    /// `limit` keys in key order, how far it read and whether the walk
+    /// ended.
     ///
-    /// Read in windows of the root's keys, each row saying whether it is a
-    /// document: one window where the index keeps every row. Where it
-    /// doesn't, windows are read until `limit` kept keys are found, each
-    /// after the last key the one before it read, and a window that kept
-    /// nothing is followed by one twice as long, up to [`WIDEST_WINDOW`]
-    /// pages, so a long stretch of rows left out costs few statements.
+    /// One window where no row is left out ([`KeyScope::Every`], or an index
+    /// that keeps every row). Else windows are read, each after the last key
+    /// the one before it read, until the page is full, the walk ends, or
+    /// [`WIDEST_WINDOW`] pages of rows were read: the page then answers with
+    /// the keys it has, so one call's work is bounded however few rows are
+    /// documents.
     pub(super) async fn key_page(
         &self,
         index: &IndexName,
         after: Option<&RowKey>,
         through: &RowKey,
         limit: usize,
-    ) -> Result<Vec<RowKey>> {
+        scope: KeyScope,
+    ) -> Result<KeyPage> {
         let schema = self.schema_of(index)?;
         let Some(key) = self.walked_key(index, schema).await? else {
-            return Ok(Vec::new());
+            return Ok(KeyPage::ended());
         };
         let through = walked_value(through, &key)?;
         let mut cursor = match after {
             None => None,
             Some(after) => Some(walked_value(after, &key)?.clone()),
         };
-        let mut page = Vec::new();
-        let mut rows = limit;
+        let row_key = |value: GenericValue| RowKey(vec![(key.clone(), value)]);
+        let budget = limit.saturating_mul(WIDEST_WINDOW);
+        let mut rows = match scope {
+            KeyScope::Every => limit,
+            KeyScope::Documents => self
+                .walk_window(index)
+                .map_or(limit, |rows| in_pages(rows, limit).min(budget)),
+        };
+        let mut keys = Vec::new();
+        let mut read = 0_usize;
         loop {
             let window = self
-                .window(index, schema, &key, cursor.as_ref(), through, rows)
+                .window(index, schema, &key, cursor.as_ref(), through, rows, scope)
                 .await?;
-            let kept_none = window.kept.is_empty();
-            page.extend(
-                window
-                    .kept
-                    .into_iter()
-                    .map(|value| RowKey(vec![(key.clone(), value)])),
-            );
-            if page.len() >= limit {
+            read = read.saturating_add(window.read);
+            keys.extend(window.kept.into_iter().map(row_key));
+            if let Some(last) = window.last {
+                cursor = Some(last);
+            }
+            if !window.filtered {
+                return Ok(KeyPage {
+                    keys,
+                    read_through: cursor.map(row_key),
+                    ended: window.ended,
+                });
+            }
+            let kept = keys.len();
+            if kept > limit || window.ended || kept == limit || read >= budget {
+                // Where the next page starts: what a full page took here.
+                let next = (!window.ended)
+                    .then(|| in_pages(window_for(limit, kept, read, budget), limit).min(budget));
+                self.remember_walk_window(index, next);
+            }
+            if kept > limit {
                 // Keys read past the page are read again by the next one.
-                page.truncate(limit);
-                return Ok(page);
+                keys.truncate(limit);
+                return Ok(KeyPage {
+                    read_through: keys.last().cloned(),
+                    ended: false,
+                    keys,
+                });
             }
-            let Some(last) = window.last else {
-                return Ok(page);
-            };
-            cursor = Some(last);
-            if kept_none {
-                rows = rows
-                    .saturating_mul(2)
-                    .min(limit.saturating_mul(WIDEST_WINDOW));
+            if window.ended || kept == limit || read >= budget {
+                return Ok(KeyPage {
+                    keys,
+                    read_through: cursor.map(row_key),
+                    ended: window.ended,
+                });
             }
+            let wanted = window_for(limit - kept, kept, read, rows);
+            rows = in_pages(wanted, limit).min(fitting(budget - read, limit));
         }
+    }
+
+    /// The window `index`'s last filtered page asked its next one to start
+    /// with.
+    fn walk_window(&self, index: &IndexName) -> Option<usize> {
+        self.walk_windows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(index)
+            .copied()
+    }
+
+    fn remember_walk_window(&self, index: &IndexName, rows: Option<usize>) {
+        let mut windows = self
+            .walk_windows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match rows {
+            Some(rows) => windows.insert(index.clone(), rows),
+            None => windows.remove(index),
+        };
     }
 
     /// One window, read again once with the column types read afresh when
     /// one changed under it.
+    #[allow(clippy::too_many_arguments)]
     async fn window(
         &self,
         index: &IndexName,
@@ -232,15 +327,16 @@ impl PgDocumentBuilder {
         after: Option<&GenericValue>,
         through: &GenericValue,
         rows: usize,
+        scope: KeyScope,
     ) -> Result<Window> {
         match self
-            .read_window(index, schema, key, after, through, rows)
+            .read_window(index, schema, key, after, through, rows, scope)
             .await?
         {
             Err(error) if changed_result_type(&error) => {
                 tracing::debug!(%index, "reading a key page again with the column types read afresh");
                 self.forget_walk(schema);
-                self.read_window(index, schema, key, after, through, rows)
+                self.read_window(index, schema, key, after, through, rows, scope)
                     .await?
                     .map_err(|error| self.failed_walk(index, schema, error))
             }
@@ -251,6 +347,7 @@ impl PgDocumentBuilder {
 
     /// One window: an outer error is the builder's own, an inner one the
     /// statement's, which the caller may retry.
+    #[allow(clippy::too_many_arguments)]
     async fn read_window(
         &self,
         index: &IndexName,
@@ -259,6 +356,7 @@ impl PgDocumentBuilder {
         after: Option<&GenericValue>,
         through: &GenericValue,
         rows: usize,
+        scope: KeyScope,
     ) -> Result<std::result::Result<Window, SqlError>> {
         let meta = self
             .column_meta(&schema.db_schema, &schema.table, key)
@@ -270,8 +368,12 @@ impl PgDocumentBuilder {
             base_name: &meta.base_name,
             operators: &operators,
         };
-        let col_types = self.filter_column_types(schema).await?;
-        let statement = query::key_page_query(schema, walk, &col_types, after, through, rows)?;
+        let col_types = match scope {
+            KeyScope::Every => HashMap::new(),
+            KeyScope::Documents => self.filter_column_types(schema).await?,
+        };
+        let statement =
+            query::key_page_query(schema, walk, &col_types, after, through, rows, scope)?;
         let mut params = query::params(&statement.filters)?;
         if let Some(after) = after {
             params.push(query::param(after)?);
@@ -292,14 +394,15 @@ impl PgDocumentBuilder {
         let mut window = Window {
             kept: Vec::with_capacity(read.len()),
             last: None,
+            read: 0,
+            ended: read.len() < rows,
+            filtered: statement.filtered,
         };
         for row in &read {
             let within: bool = sql::get(row, query::KEY_PAGE_WITHIN).map_err(super::query_err)?;
             if !within {
-                return Ok(Ok(Window {
-                    last: None,
-                    ..window
-                }));
+                window.ended = true;
+                break;
             }
             let value = value::decode_key(row, query::KEY_PAGE_KEY);
             // A condition that is null keeps no row, as in a `WHERE`.
@@ -311,9 +414,7 @@ impl PgDocumentBuilder {
                 window.kept.push(value.clone());
             }
             window.last = Some(value);
-        }
-        if read.len() < rows {
-            window.last = None;
+            window.read += 1;
         }
         Ok(Ok(window))
     }
@@ -719,6 +820,43 @@ mod tests {
     use kernel::GenericValue;
 
     use super::*;
+
+    /// The next window is sized by what the page has seen: twice the last
+    /// while nothing was kept, else what the rate so far says the missing
+    /// keys take, in whole power-of-two pages within what the page may still
+    /// read. So a walk widens at a low keep rate, not only at none, and
+    /// narrows again where rows are kept.
+    #[test]
+    fn a_window_follows_the_rate_of_rows_kept() {
+        let limit = 1024;
+        let next = |needed, kept, read, before, left| {
+            in_pages(window_for(needed, kept, read, before), limit).min(fitting(left, limit))
+        };
+        // Nothing kept yet: twice the window before.
+        assert_eq!(next(limit, 0, limit, limit, 63 * limit), 2 * limit);
+        assert_eq!(next(limit, 0, 3 * limit, 2 * limit, 61 * limit), 4 * limit);
+        // Two rows in a page kept: far more is needed than may be read, so
+        // the widest window that fits.
+        assert_eq!(next(limit - 2, 2, limit, limit, 63 * limit), 32 * limit);
+        assert_eq!(
+            next(limit - 4, 4, 33 * limit, 32 * limit, 31 * limit),
+            16 * limit
+        );
+        // One row in four kept: four pages for a page of keys.
+        assert_eq!(next(limit, limit / 4, limit, limit, 63 * limit), 4 * limit);
+        // Every row kept: one page, whatever was read before.
+        assert_eq!(
+            next(limit, 64 * limit, 64 * limit, 64 * limit, 64 * limit),
+            limit
+        );
+        // Never less than a page, never more than what is left.
+        assert_eq!(next(1, limit, limit, limit, 63 * limit), limit);
+        assert_eq!(next(limit, 0, 63 * limit, 32 * limit, limit), limit);
+        // Whole pages of any page size.
+        assert_eq!(in_pages(8, 7), 14);
+        assert_eq!(fitting(7 * 5, 7), 28);
+        assert_eq!(in_pages(0, 1), 1);
+    }
 
     /// JSON holds no `NaN` or infinity: a mark keeps a float key's bits, so
     /// every float reads back as itself, `-0` and `NaN` included.

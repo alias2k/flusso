@@ -699,6 +699,11 @@ mod tests {
             Ok(())
         }
 
+        async fn start_empty_as(&self, _: &IndexMapping, _: &Stamp) -> sink::Result<bool> {
+            self.sent("start_empty");
+            Ok(false)
+        }
+
         async fn reindex_as(&self, _: &IndexMapping, _: &Stamp) -> sink::Result<()> {
             self.sent("reindex");
             Ok(())
@@ -871,6 +876,11 @@ mod tests {
             Ok(Ensured::default())
         }
 
+        async fn start_empty(&self, _: &IndexMapping) -> sink::Result<bool> {
+            self.found.lock().unwrap().marker_stamp = None;
+            Ok(true)
+        }
+
         fn records(&self) -> Option<&dyn sink::Records> {
             Some(self)
         }
@@ -924,6 +934,11 @@ mod tests {
         async fn reindex_as(&self, _: &IndexMapping, _: &Stamp) -> sink::Result<()> {
             Ok(())
         }
+
+        async fn start_empty_as(&self, _: &IndexMapping, stamp: &Stamp) -> sink::Result<bool> {
+            self.found.lock().unwrap().marker_stamp = Some(stamp.clone());
+            Ok(true)
+        }
     }
 
     /// The review of round 11, m-2: a sink that keeps records has every
@@ -952,6 +967,24 @@ mod tests {
             known.judge(&mapping.index, &found, at, false),
             Change::Same,
             "this process's own unstamped marker write is taken for another process's"
+        );
+        // The marker `start_empty` moves is stamped the same way.
+        let mappings = std::slice::from_ref(&mapping);
+        assert!(
+            plain
+                .erasing(&rereads, mappings)
+                .start_empty_at_a_fresh_start(&mapping)
+                .await
+                .unwrap()
+        );
+        rereads.closed();
+        rereads.open(async { Ok::<(), ()>(()) }).await.unwrap();
+        let at = rereads.read_begins();
+        let found = plain.detachment(&mapping).await.unwrap();
+        assert_eq!(
+            known.judge(&mapping.index, &found, at, false),
+            Change::Same,
+            "this process's own marker move to an empty target is taken for another process's"
         );
     }
 

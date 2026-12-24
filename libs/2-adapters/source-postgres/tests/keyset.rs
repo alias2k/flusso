@@ -28,10 +28,11 @@ use kernel::{
     FilterValue, FlussoType, GenericValue, IndexName, IndexSchema, NullCheckFilter, NullOp,
     RawFilter, RawFilterValue, SoftDelete, SoftDeleteColumn, TableName, ValueOpFilter,
 };
-use source::document::{Document, DocumentBuilder, DocumentId};
+use source::document::{Document, DocumentBuilder, DocumentId, KeyPage, KeyScope};
 use source::{RowKey, SourceSpec};
 use source_postgres::PgDocumentBuilder;
 use test_postgres::sql::{self, Pool, PoolOptions};
+use testcontainers_modules::testcontainers::ImageExt;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 
 /// Page sizes every walk is taken at: one key, a few, and the engine's page.
@@ -313,8 +314,11 @@ async fn a_migration_between_two_pages_waits_for_nothing() {
         .unwrap();
     let index = index_name("migrated");
     let through = builder.last_key(&index).await.unwrap().unwrap();
-    let first = builder.keys(&index, None, &through, 10).await.unwrap();
-    assert_eq!(first.len(), 10);
+    let first = builder
+        .keys(&index, None, &through, 10, KeyScope::Documents)
+        .await
+        .unwrap();
+    assert_eq!(first.keys.len(), 10);
 
     let migrate = tokio::time::timeout(Duration::from_secs(5), async {
         execute(
@@ -330,10 +334,16 @@ async fn a_migration_between_two_pages_waits_for_nothing() {
     );
 
     let rest = builder
-        .keys(&index, first.last(), &through, 1024)
+        .keys(
+            &index,
+            first.read_through.as_ref(),
+            &through,
+            1024,
+            KeyScope::Documents,
+        )
         .await
         .unwrap();
-    assert_eq!(first.len() + rest.len(), 100);
+    assert_eq!(first.keys.len() + rest.keys.len(), 100);
 }
 
 fn sorted(mut keys: Vec<RowKey>) -> Vec<RowKey> {
@@ -347,6 +357,47 @@ async fn walk(builder: &PgDocumentBuilder, table: &str, limit: usize) -> Vec<Row
     walk_while(builder, table, limit, async |_: &[RowKey]| {}).await
 }
 
+/// One walk's pages, as the engine reads them: each after where the one
+/// before read to, until one says the walk ended.
+async fn pages(
+    builder: &PgDocumentBuilder,
+    index: &IndexName,
+    after: Option<RowKey>,
+    limit: usize,
+    scope: KeyScope,
+    mut between: impl AsyncFnMut(&[RowKey]),
+) -> (Vec<RowKey>, Vec<KeyPage>) {
+    let mut keys: Vec<RowKey> = Vec::new();
+    let mut read = Vec::new();
+    let Some(through) = builder.last_key(index).await.unwrap() else {
+        return (keys, read);
+    };
+    let mut after = after;
+    loop {
+        let page = builder
+            .keys(index, after.as_ref(), &through, limit, scope)
+            .await
+            .unwrap();
+        assert!(
+            page.keys.len() <= limit,
+            "a page of {limit} held {}",
+            page.keys.len()
+        );
+        assert!(
+            page.ended || page.read_through.is_some(),
+            "a page that read nothing must end the walk"
+        );
+        keys.extend(page.keys.iter().cloned());
+        after = page.read_through.clone().or(after);
+        let ended = page.ended;
+        read.push(page);
+        if ended {
+            return (keys, read);
+        }
+        between(&keys).await;
+    }
+}
+
 /// [`walk`], running `between` after every page with the keys read so far.
 async fn walk_while(
     builder: &PgDocumentBuilder,
@@ -354,24 +405,16 @@ async fn walk_while(
     limit: usize,
     mut between: impl AsyncFnMut(&[RowKey]),
 ) -> Vec<RowKey> {
-    let index = index_name(table);
-    let mut keys: Vec<RowKey> = Vec::new();
-    let Some(through) = builder.last_key(&index).await.unwrap() else {
-        return keys;
-    };
-    loop {
-        let page = builder
-            .keys(&index, keys.last(), &through, limit)
-            .await
-            .unwrap();
-        assert!(page.len() <= limit, "a page of {limit} held {}", page.len());
-        let last = page.len() < limit;
-        keys.extend(page);
-        if last {
-            return keys;
-        }
-        between(&keys).await;
-    }
+    pages(
+        builder,
+        &index_name(table),
+        None,
+        limit,
+        KeyScope::Documents,
+        &mut between,
+    )
+    .await
+    .0
 }
 
 async fn build(builder: &PgDocumentBuilder, table: &str, keys: &[RowKey]) -> Vec<Document> {
@@ -738,6 +781,209 @@ async fn a_walk_reads_only_the_keys_whose_rows_are_documents() {
                 "{index}, pages of {limit}"
             );
         }
+        // A walk into a target that may hold documents reads every key,
+        // whatever its index leaves out: each row left out builds a delete.
+        for limit in [64, 1024] {
+            let (all, read) = pages(
+                &builder,
+                &index_name(index),
+                None,
+                limit,
+                KeyScope::Every,
+                async |_: &[RowKey]| {},
+            )
+            .await;
+            assert_eq!(all, every, "{index}, every key, pages of {limit}");
+            assert!(
+                read.iter()
+                    .all(|page| page.ended || page.keys.len() == limit),
+                "{index}: a page of every key is full until the walk ends"
+            );
+        }
+    }
+}
+
+fn id_of(key: &RowKey) -> i64 {
+    match key.0.first() {
+        Some((_, GenericValue::BigInt(id))) => *id,
+        _ => panic!("not an int8 key: {key:?}"),
+    }
+}
+
+/// One page of a walk does a bounded read however few rows are documents
+/// (the review of #675): past 64 pages' worth of rows it answers with the
+/// keys it has and where it read to, so the engine gives the key-read permit
+/// back, records the walk's progress, and asks again. And the windows follow
+/// the rows: wide through a stretch that keeps one row in five hundred or
+/// none, one statement a page; narrow again where every row is a document,
+/// reading no more than the page.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn a_page_of_a_sparse_walk_answers_after_a_bounded_read() {
+    const ROWS: i64 = 100_000;
+    const LIMIT: usize = 64;
+    const MOST: i64 = 64 * 64;
+    let container = test_postgres::image()
+        .with_cmd([
+            "postgres",
+            "-c",
+            "shared_preload_libraries=pg_stat_statements",
+        ])
+        .start()
+        .await
+        .unwrap();
+    let url = url(&container).await;
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
+    // One row in 500 kept, none from 20,000 to 60,000, all of the last
+    // 10,000.
+    for statement in [
+        "CREATE EXTENSION pg_stat_statements".to_owned(),
+        "CREATE TABLE sparse (id int8 PRIMARY KEY, name text, kind text)".to_owned(),
+        format!(
+            "INSERT INTO sparse SELECT g, g::text, \
+             CASE WHEN g > {ROWS} - 10000 THEN 'tool' \
+                  WHEN g BETWEEN 20000 AND 60000 THEN 'part' \
+                  WHEN g % 500 = 0 THEN 'tool' ELSE 'part' END \
+             FROM generate_series(1, {ROWS}) g"
+        ),
+        "ANALYZE sparse".to_owned(),
+    ] {
+        execute(&pool, &statement).await.unwrap();
+    }
+    let expected: Vec<i64> =
+        sql::query_scalar("SELECT id FROM sparse WHERE kind = 'tool' ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let mut schema = schema("sparse");
+    schema.filters = Some(vec![Filter::ValueOp(ValueOpFilter {
+        column: column("kind"),
+        op: FilterOp::Eq,
+        value: FilterValue::Single("tool".into()),
+    })]);
+    let builder = PgDocumentBuilder::connect(
+        &url,
+        Arc::new(SourceSpec::new(
+            [(index_name("sparse"), schema)].into_iter().collect(),
+        )),
+    )
+    .await
+    .unwrap();
+    execute(&pool, "SELECT pg_stat_statements_reset()")
+        .await
+        .unwrap();
+
+    let (keys, read) = pages(
+        &builder,
+        &index_name("sparse"),
+        None,
+        LIMIT,
+        KeyScope::Documents,
+        async |_: &[RowKey]| {},
+    )
+    .await;
+    assert_eq!(keys.iter().map(id_of).collect::<Vec<_>>(), expected);
+
+    let mut after = 0;
+    for page in &read {
+        let through = page.read_through.as_ref().map_or(after, id_of);
+        assert!(
+            through - after <= MOST,
+            "a page read {} rows, past the {MOST} one call may",
+            through - after
+        );
+        after = through;
+    }
+    assert!(
+        read.iter().any(|page| page.keys.is_empty() && !page.ended),
+        "a page of the stretch that keeps no row answers with none and goes on"
+    );
+
+    let (statements, rows): (i64, i64) = sql::query_as(
+        "SELECT coalesce(sum(calls), 0)::int8, coalesce(sum(rows), 0)::int8 \
+         FROM pg_stat_statements WHERE query LIKE '%AS \"kept\"%' \
+         AND query NOT LIKE '%pg_stat_statements%'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let calls = i64::try_from(read.len()).unwrap();
+    assert!(
+        statements <= calls + 8,
+        "{statements} statements for {calls} pages: a page past the first is one window"
+    );
+    assert!(
+        rows <= ROWS + 3 * MOST,
+        "{rows} rows read of a table of {ROWS}: the windows narrow where rows are kept"
+    );
+}
+
+/// `ORDER BY` takes a bare name for an output column before a table's, and
+/// a page selects `key`, `within` and `kept`. A root keyed by a column of
+/// one of those names is walked in its key's order all the same (the review
+/// of #675): ordered by the output, the walk skipped rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn a_key_column_named_as_a_page_names_its_output_is_walked_whole() {
+    const ROWS: i64 = 50;
+    let container = test_postgres::image().start().await.unwrap();
+    let url = url(&container).await;
+    let pool = PoolOptions::new().connect(&url).await.unwrap();
+    let mut indexes = Vec::new();
+    for key in ["kept", "key", "within"] {
+        let table = format!("by_{key}");
+        execute(
+            &pool,
+            &format!(
+                "CREATE TABLE {table} (\"{key}\" int8 PRIMARY KEY, name text, kind text); \
+                 INSERT INTO {table} SELECT g, g::text, \
+                 CASE WHEN g % 2 = 0 THEN 'part' ELSE 'tool' END \
+                 FROM generate_series(1, {ROWS}) g"
+            ),
+        )
+        .await
+        .unwrap();
+        let mut plain = schema(&table);
+        plain.primary_key = Some(column(key));
+        let mut filtered = plain.clone();
+        filtered.filters = Some(vec![Filter::ValueOp(ValueOpFilter {
+            column: column("kind"),
+            op: FilterOp::Eq,
+            value: FilterValue::Single("tool".into()),
+        })]);
+        indexes.push((
+            format!("{table}_all"),
+            plain,
+            (1..=ROWS).collect::<Vec<_>>(),
+        ));
+        indexes.push((
+            format!("{table}_tools"),
+            filtered,
+            (1..=ROWS).filter(|id| id % 2 == 1).collect(),
+        ));
+    }
+    let builder = PgDocumentBuilder::connect(
+        &url,
+        Arc::new(SourceSpec::new(
+            indexes
+                .iter()
+                .map(|(name, schema, _)| (index_name(name), schema.clone()))
+                .collect(),
+        )),
+    )
+    .await
+    .unwrap();
+    for (index, _, expected) in &indexes {
+        for limit in [1, 7, 1024] {
+            let walked: Vec<i64> = walk(&builder, index, limit)
+                .await
+                .iter()
+                .map(id_of)
+                .collect();
+            assert_eq!(&walked, expected, "{index}, pages of {limit}");
+        }
+        let through = builder.last_key(&index_name(index)).await.unwrap().unwrap();
+        assert_eq!(id_of(&through), ROWS, "{index}: the walk's bound");
     }
 }
 
@@ -885,20 +1131,15 @@ async fn a_walk_resumed_after_its_mark_misses_no_row_and_repeats_none() {
                 .await
                 .unwrap()
                 .unwrap_or_else(|| panic!("`{table}` refused its own mark {mark}"));
-            let through = restarted.last_key(&index).await.unwrap().unwrap();
-            let mut resumed: Vec<RowKey> = Vec::new();
-            loop {
-                let from = resumed.last().unwrap_or(&after);
-                let page = restarted
-                    .keys(&index, Some(from), &through, 7)
-                    .await
-                    .unwrap();
-                let last = page.len() < 7;
-                resumed.extend(page);
-                if last {
-                    break;
-                }
-            }
+            let (resumed, _) = pages(
+                &restarted,
+                &index,
+                Some(after),
+                7,
+                KeyScope::Documents,
+                async |_: &[RowKey]| {},
+            )
+            .await;
             let mut joined = whole[..=at].to_vec();
             joined.extend(resumed);
             assert_eq!(

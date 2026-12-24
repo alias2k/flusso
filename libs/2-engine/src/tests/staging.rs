@@ -177,7 +177,11 @@ struct Staged {
 }
 
 fn staged(sink: SlowSink, indexes: usize) -> Staged {
-    let sink = Arc::new(sink);
+    staged_over(Arc::new(sink), indexes)
+}
+
+/// A new process's engine over a sink an earlier one staged.
+fn staged_over(sink: Arc<SlowSink>, indexes: usize) -> Staged {
     let mappings = mappings(indexes);
     let names: Vec<IndexName> = mappings.iter().map(|m| m.index.clone()).collect();
     let stream = Arc::new(ChannelStream::over(
@@ -202,6 +206,28 @@ fn staged(sink: SlowSink, indexes: usize) -> Staged {
 impl Staged {
     async fn requests(&self) -> Vec<Vec<String>> {
         requests(&self.stream).await
+    }
+
+    /// Every backfill request published so far, by index, with whether it
+    /// says its target started empty.
+    async fn from_empty(&self) -> Vec<(String, bool)> {
+        let mut consumer = self.stream.requests().unwrap().consumer;
+        let mut requests = Vec::new();
+        while let Ok(Ok(Some(delivery))) =
+            tokio::time::timeout(Duration::from_millis(1), consumer.recv()).await
+        {
+            let (request, handle) = delivery.into_parts();
+            handle.ack().await.unwrap();
+            let Request::Backfill {
+                index, from_empty, ..
+            } = request
+            else {
+                panic!("a backfill request")
+            };
+            requests.push((index.as_ref().to_owned(), from_empty));
+        }
+        requests.sort();
+        requests
     }
 }
 
@@ -323,6 +349,57 @@ async fn a_fresh_source_starts_an_unseeded_index_from_an_empty_target() {
             "{:?}",
             sink.calls()
         );
+    }
+}
+
+/// Issue #667: a walk may leave out the rows that are no document only
+/// into a target that holds nothing but what this process's lane writes:
+/// one the staging that asks created. Any other unseeded target may hold
+/// the document of a row that stopped being one while no change of it
+/// reached the lane, which only the walk's delete removes, so its request
+/// doesn't say it started empty and its walk builds every key.
+#[tokio::test(start_paused = true)]
+async fn only_a_target_the_asking_staging_created_is_asked_as_empty() {
+    // An index found unseeded as it is, and one created now.
+    let resumed = staged(SlowSink::default().creating([name(1)]), 2);
+    resumed.engine.stage(Continuity::Resumed).await.unwrap();
+    assert_eq!(
+        resumed.from_empty().await,
+        [(name(0), false), (name(1), true)]
+    );
+
+    // With the slot lost: the index holding documents is moved to a new
+    // target, created; one holding none stays, and is not known empty.
+    let fresh = staged(SlowSink::default().holding([name(1)]), 2);
+    fresh.engine.stage(Continuity::Fresh).await.unwrap();
+    assert_eq!(
+        fresh.from_empty().await,
+        [(name(0), false), (name(1), true)]
+    );
+}
+
+/// The review of #675, (a): the slot is lost while a sink takes no
+/// backfill, so nothing empties or rebuilds its unseeded index; a later
+/// start with the backfill on finds the slot, and backfills in place. That
+/// walk builds every key: the index may hold documents of rows soft-deleted
+/// or filtered out while the slot was gone. The same for a start under
+/// `skip_backfill` followed by one without.
+#[tokio::test(start_paused = true)]
+async fn a_backfill_in_place_after_a_start_that_asked_none_is_not_asked_as_empty() {
+    for skipping in [false, true] {
+        let sink = Arc::new(SlowSink::default().holding([name(0)]));
+        let first = staged_over(Arc::clone(&sink), 1);
+        let engine = if skipping {
+            first.engine.skip_backfill(true)
+        } else {
+            first.engine.with_options(SinkOptions { backfill: false })
+        };
+        engine.stage(Continuity::Fresh).await.unwrap();
+        assert!(requests(&first.stream).await.is_empty());
+
+        let second = staged_over(sink, 1);
+        second.engine.stage(Continuity::Resumed).await.unwrap();
+        assert_eq!(second.from_empty().await, [(name(0), false)]);
     }
 }
 

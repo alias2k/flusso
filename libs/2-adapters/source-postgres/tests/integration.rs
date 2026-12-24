@@ -3691,7 +3691,17 @@ async fn keys_and_documents_read_through_a_transaction_pooler_equal_a_direct_bui
     let read = async |builder: &PgDocumentBuilder, index: &str, table_name: &str| -> String {
         let index = index_name(index);
         let last = builder.last_key(&index).await.unwrap().unwrap();
-        let keys = builder.keys(&index, None, &last, 100).await.unwrap();
+        let keys = builder
+            .keys(
+                &index,
+                None,
+                &last,
+                100,
+                source::document::KeyScope::Documents,
+            )
+            .await
+            .unwrap()
+            .keys;
         let ids: Vec<DocumentId> = keys
             .iter()
             .map(|key| DocumentId {

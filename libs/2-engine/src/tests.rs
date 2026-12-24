@@ -279,11 +279,16 @@ impl DocumentBuilder for MockDocuments {
         after: Option<&RowKey>,
         through: &RowKey,
         limit: usize,
-    ) -> source::Result<Vec<RowKey>> {
-        if after.is_none() {
-            self.events.lock().unwrap().push("keys users".to_owned());
+        _scope: source::document::KeyScope,
+    ) -> source::Result<source::document::KeyPage> {
+        let keys: source::Result<Vec<RowKey>> = async {
+            if after.is_none() {
+                self.events.lock().unwrap().push("keys users".to_owned());
+            }
+            Ok(page_of(&self.rows, after, through, limit))
         }
-        Ok(page_of(&self.rows, after, through, limit))
+        .await;
+        Ok(source::document::KeyPage::of(keys?, limit))
     }
 
     async fn index_mappings(&self) -> source::Result<Vec<IndexMapping>> {
@@ -996,6 +1001,7 @@ impl stream::Consumer<stream::Request> for LateConsumer {
                 sink: sink_name("primary"),
                 after: None,
                 ticket: stream::Ticket::default(),
+                from_empty: false,
             };
             let published = futures::FutureExt::now_or_never(self.producer.publish(request));
             assert!(published.is_some_and(|published| published.is_ok()));

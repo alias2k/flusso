@@ -974,9 +974,6 @@ pub trait Records: Send + Sync {
     /// [`Sink::reindex`], the marker it writes stamped `stamp`.
     async fn reindex_as(&self, mapping: &IndexMapping, stamp: &Stamp) -> Result<()>;
 
-    /// [`Sink::start_empty`], the marker it writes stamped `stamp`. The
-    /// default writes nothing and answers `false`.
-    async fn start_empty_as(&self, _: &IndexMapping, _: &Stamp) -> Result<bool> {
-        Ok(false)
-    }
+    /// [`Sink::start_empty`], the marker it writes stamped `stamp`.
+    async fn start_empty_as(&self, mapping: &IndexMapping, stamp: &Stamp) -> Result<bool>;
 }

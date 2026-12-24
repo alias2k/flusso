@@ -25,6 +25,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use kernel::{ColumnName, DatabaseSchema, GenericValue, IndexSchema, TableName, Transform};
+use source::document::KeyScope;
 use source::{Result, SourceError};
 use tokio_postgres::types::Type;
 
@@ -537,7 +538,7 @@ pub(super) const KEY_PAGE_KEPT: &str = "kept";
 
 /// A [`key_page_query`] statement.
 #[derive(Debug)]
-pub(super) struct KeyPage {
+pub(super) struct KeyWindow {
     pub(super) sql: SqlString,
     /// What the filters bind, before the cursor and the bound.
     pub(super) filters: Vec<GenericValue>,
@@ -592,7 +593,9 @@ pub(super) struct WalkKey<'a> {
 /// root's keys after `after`, in key order, each with whether it is at or
 /// before `through` and, when the index leaves rows out, whether its row is
 /// a document ([`KEY_PAGE_KEPT`]). `after` (when there is one) then `through`
-/// are the two parameters after the filters' ([`KeyPage::filters`]).
+/// are the two parameters after the filters' ([`KeyWindow::filters`]).
+/// Under [`KeyScope::Every`] no row is left out, whatever the index filters:
+/// the statement is the one an index with no filter reads.
 ///
 /// Which rows are documents is [`document_query`]'s own condition, the same
 /// fragments over the same `root` alias: the soft-delete predicate and the
@@ -617,7 +620,8 @@ pub(super) fn key_page_query(
     after: Option<&GenericValue>,
     through: &GenericValue,
     limit: usize,
-) -> Result<KeyPage> {
+    scope: KeyScope,
+) -> Result<KeyWindow> {
     let cast = |value: &GenericValue| {
         sql::key_cast(value, key.key_type).ok_or_else(|| {
             SourceError::Query(format!("a backfill page can't bind the key {value:?}"))
@@ -632,8 +636,13 @@ pub(super) fn key_page_query(
         params: Vec::new(),
         seq: 0,
     };
-    let soft_deleted = builder.soft_delete_predicate(schema)?;
-    let root_filters = builder.filters(schema.filters.as_deref(), ROOT, &schema.table)?;
+    let (soft_deleted, root_filters) = match scope {
+        KeyScope::Every => (None, String::new()),
+        KeyScope::Documents => (
+            builder.soft_delete_predicate(schema)?,
+            builder.filters(schema.filters.as_deref(), ROOT, &schema.table)?,
+        ),
+    };
     let filter_params = builder.params;
     let kept = match (soft_deleted, root_filters.is_empty()) {
         (None, true) => String::new(),
@@ -642,17 +651,18 @@ pub(super) fn key_page_query(
         }
         (None, false) => format!(", ((true{root_filters}) IS TRUE) AS \"{KEY_PAGE_KEPT}\""),
     };
-    // The alias the filters name, only where there are filters: an index
-    // that keeps every row reads the statement it always did.
-    let alias = if kept.is_empty() {
-        String::new()
-    } else {
-        format!(" AS \"{ROOT}\"")
-    };
-
     let column = qident(key.column.as_ref());
     let select = super::value::key_select(&column, KEY_PAGE_KEY, key.key_type, key.base_name);
     let table = qtable(&schema.db_schema, &schema.table);
+    // The alias the filters name, only where there are filters.
+    let (alias, ordered) = if kept.is_empty() {
+        (String::new(), walk_order_column(&table, &column))
+    } else {
+        (
+            format!(" AS \"{ROOT}\""),
+            walk_order_column(&qident(ROOT), &column),
+        )
+    };
     let ops = key.operators;
     let mut next = filter_params.len();
     let bound = match after {
@@ -665,12 +675,12 @@ pub(super) fn key_page_query(
     let through_param = next + 1;
     let sql = SqlString::new(format!(
         "SELECT {select}, ({column} {} ${through_param}{}) AS \"{KEY_PAGE_WITHIN}\"{kept} \
-         FROM {table}{alias}{bound} ORDER BY {column} USING {} LIMIT {limit}",
+         FROM {table}{alias}{bound} ORDER BY {ordered} USING {} LIMIT {limit}",
         ops.at_most,
         cast(through)?,
         ops.less,
     ));
-    Ok(KeyPage {
+    Ok(KeyWindow {
         sql,
         filters: filter_params,
         filtered: !kept.is_empty(),
@@ -709,10 +719,20 @@ pub(super) fn last_key_query(schema: &IndexSchema, key: WalkKey<'_>) -> SqlStrin
     let column = qident(key.column.as_ref());
     let select = super::value::key_select(&column, KEY_PAGE_KEY, key.key_type, key.base_name);
     let table = qtable(&schema.db_schema, &schema.table);
+    let ordered = walk_order_column(&table, &column);
     SqlString::new(format!(
-        "SELECT {select} FROM {table} ORDER BY {column} USING {} LIMIT 1",
+        "SELECT {select} FROM {table} ORDER BY {ordered} USING {} LIMIT 1",
         key.operators.greater
     ))
+}
+
+/// The key column as a walk's `ORDER BY` names it: qualified by its
+/// relation. A bare name there is taken for an output column of the same
+/// name first, and the statements select `key`, `within` and `kept`: a root
+/// keyed by a column of one of those names would be ordered by that output,
+/// and its walk would skip rows.
+fn walk_order_column(relation: &str, column: &str) -> String {
+    format!("{relation}.{column}")
 }
 
 /// A query that applies `transforms` to a `NULL` of `sql_type` (a column's

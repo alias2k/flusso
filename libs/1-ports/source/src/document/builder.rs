@@ -35,6 +35,53 @@ impl Document {
     }
 }
 
+/// Which of an index's root keys a backfill's pages hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KeyScope {
+    /// Every root key. A key whose row is no document builds a delete, which
+    /// removes what the walk's target may hold of it.
+    Every,
+    /// The keys whose rows are documents; the source may leave the others
+    /// out. Only for a walk whose target was empty when the walk was asked
+    /// for and has received every change since: it holds no document a
+    /// delete would have to remove.
+    Documents,
+}
+
+/// One page of a backfill's key walk ([`DocumentBuilder::keys`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct KeyPage {
+    /// The keys to build, in walk order.
+    pub keys: Vec<RowKey>,
+    /// How far the page read: every key of the index at or before it that
+    /// the walk is to build is in `keys` or in an earlier page. The next
+    /// page follows it. `None` when the page read no key.
+    pub read_through: Option<RowKey>,
+    /// The walk has no key after this page.
+    pub ended: bool,
+}
+
+impl KeyPage {
+    /// The page of a source that reads exactly `limit` keys a page while
+    /// more follow: read through its last key, ended when shorter.
+    pub fn of(keys: Vec<RowKey>, limit: usize) -> Self {
+        Self {
+            read_through: keys.last().cloned(),
+            ended: keys.len() < limit,
+            keys,
+        }
+    }
+
+    /// The page of a walk with nothing to read.
+    pub fn ended() -> Self {
+        Self {
+            keys: Vec::new(),
+            read_through: None,
+            ended: true,
+        }
+    }
+}
+
 /// Why a document could not be finished: which field failed, and where.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildFailure {
@@ -211,30 +258,36 @@ pub trait DocumentBuilder: std::fmt::Debug + Send + Sync {
 
     /// One page of `index`'s root keys for a backfill: up to `limit` keys,
     /// each the key of one document of `index`, from the start with `after`
-    /// `None`, else the keys that follow `after` (the last key of the
-    /// previous page), never past `through` (the walk's [`last_key`](Self::last_key)),
-    /// in the order the pages walk. A page with fewer than `limit` keys is
-    /// the last.
+    /// `None`, else the keys that follow `after` (the
+    /// [`read_through`](KeyPage::read_through) of the page before), never
+    /// past `through` (the walk's [`last_key`](Self::last_key)), in the
+    /// order the pages walk.
     ///
     /// The engine builds each key as its own document, with no
     /// [`resolve`](Self::resolve). A key is read when its page is: a row that
     /// gets a key behind the walk later is the live stream's to deliver, so a
     /// backfill needs no snapshot shared across pages.
     ///
-    /// A source may leave out the keys it knows build no document (a row the
-    /// index filters out), reading on until the page is full or the walk
-    /// ends: a backfill then writes nothing for them. That is sound because a
-    /// backfill's target holds nothing the stream doesn't correct
-    /// (`Sink::start_empty`).
+    /// Under [`KeyScope::Documents`] a source may leave out the keys it
+    /// knows build no document (a row the index filters out): a backfill
+    /// then writes nothing for them. It must not under [`KeyScope::Every`],
+    /// where the walk's target may hold a document of such a row, which
+    /// only the delete its build answers removes.
     ///
-    /// An index the source can't walk answers an empty page.
+    /// A page does a bounded amount of work: a source that leaves keys out
+    /// answers with fewer than `limit` keys, even none, once it has read
+    /// far enough, and says where it got to. Only
+    /// [`ended`](KeyPage::ended) ends the walk.
+    ///
+    /// An index the source can't walk answers an ended, empty page.
     async fn keys(
         &self,
         index: &IndexName,
         after: Option<&RowKey>,
         through: &RowKey,
         limit: usize,
-    ) -> Result<Vec<RowKey>>;
+        scope: KeyScope,
+    ) -> Result<KeyPage>;
 
     /// The text a sink keeps for how far a walk of `index` got: `key`, and
     /// what the order it was walked in depends on, so a later

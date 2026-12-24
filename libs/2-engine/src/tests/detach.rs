@@ -772,6 +772,10 @@ impl sink::Records for Gate {
         Ok(())
     }
 
+    async fn start_empty_as(&self, _: &IndexMapping, _: &sink::Stamp) -> sink::Result<bool> {
+        Ok(false)
+    }
+
     async fn reindex_as(&self, mapping: &IndexMapping, stamp: &sink::Stamp) -> sink::Result<()> {
         self.dies_before("reindex_as")?;
         self.reindexed

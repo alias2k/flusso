@@ -102,6 +102,7 @@ async fn requests_travel_up_and_are_redelivered_until_acked() {
         sink: sink("a"),
         after: None,
         ticket: stream::Ticket::new(1),
+        from_empty: false,
     };
     requests.producer.publish(request.clone()).await.unwrap();
     let mut consumer = requests.consumer;
@@ -418,6 +419,7 @@ async fn a_dropped_request_wakes_a_recv_already_waiting() {
         sink: sink("a"),
         after: None,
         ticket: stream::Ticket::new(1),
+        from_empty: false,
     };
     requests.producer.publish(request.clone()).await.unwrap();
     let consumer = Arc::new(tokio::sync::Mutex::new(requests.consumer));

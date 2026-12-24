@@ -87,6 +87,10 @@ struct RecordingSink {
     recorded: Arc<Recorded>,
     /// The indexes marked seeded, apart from `recorded`.
     seeded: Arc<Mutex<Vec<String>>>,
+    /// The indexes whose target this sink says it created, empty, the first
+    /// time each is ensured; `None`: it never says so, as a sink that can't
+    /// tell what its target holds.
+    created: Option<Mutex<Vec<String>>>,
 }
 
 impl RecordingSink {
@@ -94,12 +98,34 @@ impl RecordingSink {
         Self {
             recorded: Arc::clone(recorded),
             seeded: Arc::default(),
+            created: None,
+        }
+    }
+
+    /// A sink whose every target starts empty and says so.
+    fn creating(recorded: &Arc<Recorded>) -> Self {
+        Self {
+            created: Some(Mutex::default()),
+            ..Self::new(recorded)
         }
     }
 }
 
 #[async_trait]
 impl Sink for RecordingSink {
+    async fn ensure_index(&self, mapping: &kernel::IndexMapping) -> SinkResult<sink::Ensured> {
+        let Some(created) = &self.created else {
+            return Ok(sink::Ensured::default());
+        };
+        let mut created = created.lock().unwrap();
+        let index = mapping.index.to_string();
+        if created.contains(&index) {
+            return Ok(sink::Ensured::existing(None));
+        }
+        created.push(index);
+        Ok(sink::Ensured::created(None))
+    }
+
     async fn write(
         &self,
         envelopes: &[Envelope],
@@ -1699,24 +1725,20 @@ async fn an_aggregate_expression_rebuilds_from_each_operand() {
     engine.abort();
 }
 
-/// Issue #667: two indexes rooted at one table, told apart by a root filter
-/// on `kind`.
-///
-/// A backfill reads only the keys of the rows its index keeps, so it builds
-/// and deletes nothing for the others.
-///
-/// Live is today's behaviour: every change to a row is resolved to its id in
-/// both indexes, and the index whose filter leaves the row out builds no row
-/// for it, which is a delete: one per change, for a document it never held.
-/// The delete is needed only when the row has just left the filter (the last
-/// step); nothing tells the two apart, since the change carries no old row
-/// under the default replica identity. Those counts pin what happens now,
-/// not what is wanted: lower them when the live half of #667 is fixed. The
-/// last two steps are the ones a fix must keep.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires docker"]
-async fn a_change_to_a_row_a_root_filter_leaves_out_is_a_delete_in_that_index() {
-    let (_container, port, url) = start_logical_postgres().await;
+/// The #667 deployment: `tools` and `parts`, two indexes rooted at `items`
+/// and told apart by a root filter on `kind`, one tool and two parts seeded,
+/// both backfills run to their seeds into `sink`.
+async fn items_by_kind_backfilled(
+    sink: RecordingSink,
+    recorded: &Arc<Recorded>,
+) -> (
+    test_postgres::Container,
+    Pool,
+    tokio::task::JoinHandle<engine::Result<()>>,
+    Arc<engine::Progress>,
+    Vec<String>,
+) {
+    let (container, port, url) = start_logical_postgres().await;
     let pool = PoolOptions::new().connect(&url).await.unwrap();
     for statement in [
         "CREATE TABLE items (id int PRIMARY KEY, kind text NOT NULL, name text)",
@@ -1735,30 +1757,78 @@ async fn a_change_to_a_row_a_root_filter_leaves_out_is_a_delete_in_that_index() 
             .await
             .unwrap(),
     );
-    let recorded = Arc::new(Recorded::default());
-    let sink = Arc::new(RecordingSink::new(&recorded));
+    let sink = Arc::new(sink);
     let seeded = Arc::clone(&sink.seeded);
-    let (mut engine, progress) = deploy(
+    let (engine, progress) = deploy(
         Arc::new(WalChangeCapture::new(replication(port), url.clone())),
         documents,
         sink,
     );
-    // Each backfill wrote its own rows and nothing for the other index's.
     let deadline = Instant::now() + Duration::from_secs(30);
     while seeded.lock().unwrap().len() < 2 {
         assert!(!engine.is_finished(), "the engine stopped in its backfill");
         assert!(Instant::now() < deadline, "the backfills never completed");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    let backfilled = sorted(
+        &recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+    );
+    (container, pool, engine, progress, backfilled)
+}
+
+/// Issue #667: a backfill into a target that may already hold documents
+/// (the sink did not create it for this backfill) builds every root key, and
+/// a row its index leaves out is a delete: nothing else would remove a
+/// document the target holds of a row that stopped being one while no change
+/// of it reached the lane.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires docker"]
+async fn a_backfill_into_a_target_that_may_hold_documents_deletes_what_its_filter_leaves_out() {
+    let recorded = Arc::new(Recorded::default());
+    let (_container, _pool, engine, _progress, backfilled) =
+        items_by_kind_backfilled(RecordingSink::new(&recorded), &recorded).await;
     assert_eq!(
-        sorted(
-            &recorded
-                .lock()
-                .unwrap()
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-        ),
+        backfilled,
+        sorted(&[
+            "delete parts 1",
+            "delete tools 2",
+            "delete tools 3",
+            "upsert parts 2",
+            "upsert parts 3",
+            "upsert tools 1",
+        ]),
+    );
+    engine.abort();
+}
+
+/// Issue #667: two indexes rooted at one table, told apart by a root filter
+/// on `kind`.
+///
+/// A backfill into a target its sink created for it reads only the keys of
+/// the rows its index keeps, so it builds and deletes nothing for the others.
+///
+/// Live is today's behaviour: every change to a row is resolved to its id in
+/// both indexes, and the index whose filter leaves the row out builds no row
+/// for it, which is a delete: one per change, for a document it never held.
+/// The delete is needed only when the row has just left the filter (the last
+/// step); nothing tells the two apart, since the change carries no old row
+/// under the default replica identity. Those counts pin what happens now,
+/// not what is wanted: lower them when the live half of #667 is fixed. The
+/// last two steps are the ones a fix must keep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires docker"]
+async fn a_change_to_a_row_a_root_filter_leaves_out_is_a_delete_in_that_index() {
+    let recorded = Arc::new(Recorded::default());
+    let (_container, pool, mut engine, progress, backfilled) =
+        items_by_kind_backfilled(RecordingSink::creating(&recorded), &recorded).await;
+    // Each backfill wrote its own rows and nothing for the other index's.
+    assert_eq!(
+        backfilled,
         sorted(&["upsert parts 2", "upsert parts 3", "upsert tools 1"]),
     );
 

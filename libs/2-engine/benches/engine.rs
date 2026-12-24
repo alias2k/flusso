@@ -258,16 +258,21 @@ impl DocumentBuilder for MockDocuments {
         after: Option<&RowKey>,
         through: &RowKey,
         limit: usize,
-    ) -> SourceResult<Vec<RowKey>> {
-        let id = |key: &RowKey| match key.0.first() {
-            Some((_, GenericValue::BigInt(id))) => usize::try_from(*id).unwrap(),
-            _ => self.rows,
-        };
-        let start = after.map_or(0, |after| id(after) + 1);
-        let end = self.rows.min(id(through) + 1);
-        Ok((start..end.min(start + limit))
-            .map(|i| key(i as i64))
-            .collect())
+        _scope: source::document::KeyScope,
+    ) -> SourceResult<source::document::KeyPage> {
+        let keys: SourceResult<Vec<RowKey>> = async {
+            let id = |key: &RowKey| match key.0.first() {
+                Some((_, GenericValue::BigInt(id))) => usize::try_from(*id).unwrap(),
+                _ => self.rows,
+            };
+            let start = after.map_or(0, |after| id(after) + 1);
+            let end = self.rows.min(id(through) + 1);
+            Ok((start..end.min(start + limit))
+                .map(|i| key(i as i64))
+                .collect())
+        }
+        .await;
+        Ok(source::document::KeyPage::of(keys?, limit))
     }
 
     async fn index_mappings(&self) -> SourceResult<Vec<IndexMapping>> {

@@ -127,8 +127,11 @@ impl DocumentBuilder for Table {
         after: Option<&RowKey>,
         through: &RowKey,
         limit: usize,
-    ) -> source::Result<Vec<RowKey>> {
-        Ok(page_of(&self.rows, after, through, limit))
+        _scope: source::document::KeyScope,
+    ) -> source::Result<source::document::KeyPage> {
+        let keys: source::Result<Vec<RowKey>> =
+            async { Ok(page_of(&self.rows, after, through, limit)) }.await;
+        Ok(source::document::KeyPage::of(keys?, limit))
     }
 
     async fn walk_mark(&self, _: &IndexName, key: &RowKey) -> source::Result<Option<String>> {
@@ -895,6 +898,7 @@ async fn one_walk_answers_a_lanes_two_requests_under_the_later_ticket() {
                 sink,
                 after: None,
                 ticket: Ticket::new(ticket),
+                from_empty: false,
             })
             .await
             .unwrap();
@@ -1356,6 +1360,7 @@ async fn a_resumed_request_and_a_fresh_one_of_a_lane_are_walked_once_from_the_fi
                 sink: primary(),
                 after: after.map(stream::WalkMark::new),
                 ticket: Ticket::new(ticket),
+                from_empty: false,
             })
             .await
             .unwrap();

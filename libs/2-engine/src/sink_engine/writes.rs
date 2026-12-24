@@ -4177,8 +4177,10 @@ impl<'a> Run<'a> {
             match rebuild {
                 // r3: every page of the rebuild is read after the attach.
                 Some((index, true, target)) => {
+                    // Not known here to be a target this attach's rebuild
+                    // created: its walk builds every key.
                     self.engine
-                        .request_backfill(vec![(index, None, target)])
+                        .request_backfill(vec![(index, None, target, false)])
                         .await?;
                 }
                 // An attach with no backfill (m5): the cut entry the detach

@@ -45,10 +45,13 @@ const INDEXES: [&str; 4] = ["users", "accounts", "orders", "categories"];
 
 /// Records `"<op> <index> <id> <document>"` per applied envelope, and the
 /// indexes it marked seeded. Seeded up front for the indexes it is given.
+/// Each index's target is created, empty, the first time it is ensured, as
+/// a first backfill's is.
 #[derive(Debug, Default)]
 struct RecordingSink {
     applied: Mutex<Vec<String>>,
     seeded: Mutex<BTreeSet<String>>,
+    ensured: Mutex<BTreeSet<String>>,
 }
 
 impl RecordingSink {
@@ -56,12 +59,26 @@ impl RecordingSink {
         Self {
             applied: Mutex::default(),
             seeded: Mutex::new(indexes.iter().map(|i| (*i).to_owned()).collect()),
+            ensured: Mutex::default(),
         }
     }
 }
 
 #[async_trait]
 impl Sink for RecordingSink {
+    async fn ensure_index(&self, mapping: &kernel::IndexMapping) -> SinkResult<sink::Ensured> {
+        let first = self
+            .ensured
+            .lock()
+            .unwrap()
+            .insert(mapping.index.to_string());
+        Ok(if first {
+            sink::Ensured::created(None)
+        } else {
+            sink::Ensured::existing(None)
+        })
+    }
+
     async fn write(
         &self,
         envelopes: &[Envelope],

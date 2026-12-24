@@ -466,6 +466,7 @@ impl OpensearchSink {
         Ok(body.get("count").and_then(Value::as_u64) != Some(0))
     }
 
+    /// The number of primary shards `index` has, if the cluster says.
     pub(crate) async fn primary_shards(&self, index: &str) -> Result<Option<u32>> {
         let url = format!("{}/{index}/_settings/index.number_of_shards", self.base_url);
         let body: Value = self

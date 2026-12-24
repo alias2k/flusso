@@ -150,9 +150,10 @@ impl DocumentBuilder for Reads {
         after: Option<&RowKey>,
         through: &RowKey,
         limit: usize,
-    ) -> source::Result<Vec<RowKey>> {
+        scope: source::document::KeyScope,
+    ) -> source::Result<source::document::KeyPage> {
         self.read(index)?;
-        self.inner.keys(index, after, through, limit).await
+        self.inner.keys(index, after, through, limit, scope).await
     }
 
     async fn index_mappings(&self) -> source::Result<Vec<IndexMapping>> {
@@ -1093,6 +1094,7 @@ async fn a_request_during_a_walks_wait_joins_its_retry() {
                     sink: sink_name(),
                     after: None,
                     ticket: stream::Ticket::new(1_000),
+                    from_empty: false,
                 })
                 .await
                 .unwrap();
@@ -1285,6 +1287,7 @@ async fn a_retry_never_drops_a_walk_in_progress() {
                     sink: sink_name(),
                     after: None,
                     ticket: stream::Ticket::new(1_000),
+                    from_empty: false,
                 })
                 .await
                 .unwrap();
@@ -1473,6 +1476,7 @@ async fn a_poisoned_walks_retries_let_a_newer_walk_past_the_poison_complete() {
             sink: audit(),
             after: Some(stream::WalkMark::new("51")),
             ticket: stream::Ticket::new(1_000),
+            from_empty: false,
         })
         .await
         .unwrap();
