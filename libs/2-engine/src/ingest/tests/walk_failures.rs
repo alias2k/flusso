@@ -28,6 +28,8 @@ struct Marking {
     walked: Mutex<BTreeMap<String, String>>,
     /// Every mark recorded, per index, in order.
     recorded: Mutex<BTreeMap<String, Vec<i64>>>,
+    /// Whether staging finds no target and creates one, empty.
+    creates: AtomicBool,
 }
 
 impl Marking {
@@ -36,12 +38,21 @@ impl Marking {
             inner,
             walked: Mutex::default(),
             recorded: Mutex::default(),
+            creates: AtomicBool::new(false),
         })
     }
 }
 
 #[async_trait]
 impl Sink for Marking {
+    async fn ensure_index(&self, _: &IndexMapping) -> sink::Result<sink::Ensured> {
+        if self.creates.load(Ordering::SeqCst) {
+            Ok(sink::Ensured::created(None))
+        } else {
+            Ok(sink::Ensured::existing(None))
+        }
+    }
+
     async fn write(&self, envelopes: &[Envelope], caught_up: bool) -> sink::Result<WriteReport> {
         self.inner.write(envelopes, caught_up).await
     }
@@ -89,6 +100,10 @@ struct Reads {
     fail_at: Mutex<BTreeSet<usize>>,
     reads: AtomicUsize,
     resumed: Mutex<Vec<String>>,
+    /// The scope of each of `orders`' key pages, with whether a read had
+    /// failed before it.
+    scopes: Mutex<Vec<(bool, source::document::KeyScope)>>,
+    failed: AtomicBool,
 }
 
 impl Reads {
@@ -98,6 +113,8 @@ impl Reads {
             fail_at: Mutex::new(fail_at.into_iter().collect()),
             reads: AtomicUsize::new(0),
             resumed: Mutex::default(),
+            scopes: Mutex::default(),
+            failed: AtomicBool::new(false),
         })
     }
 
@@ -107,6 +124,7 @@ impl Reads {
         }
         let read = self.reads.fetch_add(1, Ordering::SeqCst);
         if self.fail_at.lock().unwrap().remove(&read) {
+            self.failed.store(true, Ordering::SeqCst);
             return Err(SourceError::Query(format!(
                 "orders' key read {read} failed"
             )));
@@ -153,6 +171,10 @@ impl DocumentBuilder for Reads {
         scope: source::document::KeyScope,
     ) -> source::Result<source::document::KeyPage> {
         self.read(index)?;
+        if *index == orders() {
+            let failed = self.failed.load(Ordering::SeqCst);
+            self.scopes.lock().unwrap().push((failed, scope));
+        }
         self.inner.keys(index, after, through, limit, scope).await
     }
 
@@ -497,6 +519,62 @@ async fn a_key_read_failing_mid_walk_resumes_each_lane() {
     assert!(
         resumed.len() >= 3,
         "the restarts resumed from marks: {resumed:?}"
+    );
+}
+
+/// A walk kept for its retry keeps what each request said of its target
+/// (issue #667): `orders`' key read fails mid-walk, and the pages read after
+/// it have the scope of the pages before it.
+async fn scopes_across_a_retry(creates: bool) -> Vec<(bool, source::document::KeyScope)> {
+    let db = Database::new(6200, Vec::new());
+    let builder = Builder::two(
+        &db,
+        Behaviour {
+            resumable: true,
+            ..Behaviour::default()
+        },
+    );
+    let reads = Reads::over(Arc::clone(&builder), [2]);
+    let mut two = TwoSinks::new(
+        &db,
+        Arc::clone(&reads) as Arc<dyn DocumentBuilder>,
+        Feed::new(&db),
+        None,
+        |ingest| ingest.with_batch(batch(64)).with_builds(4),
+    );
+    two.primary.creates.store(creates, Ordering::SeqCst);
+    two.audit.creates.store(creates, Ordering::SeqCst);
+    let failed = tokio::time::timeout(Duration::from_secs(600), two.run(&db, None, 0))
+        .await
+        .expect("the run ends");
+    assert_eq!(failed, 0);
+    assert_eq!(two.counts.failed.load(Ordering::SeqCst), 1);
+    two.assert_rows(&db, "scopes");
+    let scopes = reads.scopes.lock().unwrap().clone();
+    assert!(scopes.iter().any(|(failed, _)| !failed), "{scopes:?}");
+    assert!(scopes.iter().any(|(failed, _)| *failed), "{scopes:?}");
+    scopes
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_walk_retried_into_targets_created_for_it_still_reads_only_the_documents_keys() {
+    let scopes = scopes_across_a_retry(true).await;
+    assert!(
+        scopes
+            .iter()
+            .all(|(_, scope)| *scope == source::document::KeyScope::Documents),
+        "{scopes:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_walk_retried_into_targets_that_were_there_still_reads_every_key() {
+    let scopes = scopes_across_a_retry(false).await;
+    assert!(
+        scopes
+            .iter()
+            .all(|(_, scope)| *scope == source::document::KeyScope::Every),
+        "{scopes:?}"
     );
 }
 

@@ -126,7 +126,7 @@ cargo +nightly fuzz run pgoutput_decode    # fuzz the WAL decoder (from libs/2-a
   docker set lists it; review-ab passes it in `BENCH_ONLY` only in a mode), so `cases.rs` must use nothing old
   bases lack (the setup client aside, which is laid over with it) and plain `review-ab` keeps building any base it built before (guard: `test_review_modes.py`'s
   `HarnessSplit`, a proxy that checks names, not a compile of `cases.rs` against an old base); what `review.rs` needs is one `// review-ab requires: <text>` line each, looked up with
-  `git grep` in the base's `source-postgres/src`, and a base without it is refused by name (from #357 on today).
+  `git grep` in the base's `source-postgres/src`, and a base without it is refused by name (from #675 on today, its `fn walk_window` line: `keys` takes a `KeyScope` and answers a `KeyPage`; an older base takes `--own-review`).
   A mode refuses `--bench`, `--rounds`, `--limit`, `--own-benches`; `--own-review` lays nothing over the base,
   each side running its own `review.rs` over its own `cases.rs` (for a change to what a form calls: the
   backfill form pages `keys` since #386 stage 3, which bases before it lack; refused without the base's harness). **`just review-digest`** (`--digest`): each side builds every
@@ -1752,8 +1752,8 @@ is the one concrete piece.
   resolves each to `DocumentId`s, dedups, then `build_many` assembles each touched document
   **once** for all sinks. A backfill (a *snapshot*) goes through the same build but is **never
   resolved** (issue #385): it walks each requested index's root keys in pages
-  (`DocumentBuilder::keys(index, after, through, limit)`, `engine::KEY_PAGE` = 1,024, the engine
-  holding the last key read; issue #386 stage 3) up to `through`, the index's greatest key read
+  (`DocumentBuilder::keys(index, after, through, limit, scope)`, `engine::KEY_PAGE` = 1,024, the engine
+  holding the page's `read_through`; issue #386 stage 3) up to `through`, the index's greatest key read
   once when its walk starts (`DocumentBuilder::last_key`): a row past it got its key after the slot
   existed, so the live stream delivers it, and writers inserting greater keys can't keep a walk going
   (guards: `tests::snapshot`'s `a_walk_ends_at_the_greatest_key_its_index_had_when_it_started`,
