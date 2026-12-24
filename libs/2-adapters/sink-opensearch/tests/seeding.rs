@@ -2097,6 +2097,22 @@ async fn a_run_that_does_not_load_gives_no_loading_settings_and_takes_them_back(
         (1, false)
     );
 
+    // A generation reads see with a backfill checkpoint and no document yet
+    // is not untouched: a later run that loads leaves its settings alone.
+    let walking = mapping("walking", 1);
+    let generation = format!("{}_1", hash_alias("walking"));
+    let begun = skipping();
+    begun.ensure_index(&walking).await.unwrap();
+    begun.record_walked(&walking.index, "k1").await.unwrap();
+    assert!(!loading(&base).ensure_index(&walking).await.unwrap().created);
+    let settings = index_settings(&client, &base, &generation).await;
+    assert_ne!(settings["translog"]["durability"], "async", "{settings}");
+    assert_eq!(settings["number_of_replicas"], "1");
+    assert_eq!(
+        baseline(&client, &base, &hash_alias("walking")).await,
+        Value::Null
+    );
+
     // Under `--skip-backfill` a reindex is what asks such an index's
     // backfill: it moves to a new generation, never fills the marked one.
     let marked = mapping("marked", 1);

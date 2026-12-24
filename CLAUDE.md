@@ -2089,7 +2089,8 @@ is the one concrete piece.
   _cluster/state/metadata,routing_table/<index>` with a `filter_path`, `cluster:monitor/state`: the
   terms and whether each primary is started), read its durability, **flush it** (the seed's flush
   needs `indices:admin/flush`, which no earlier version used: asked while the index is empty), write
-  the terms into the seed marker (`loading: {generation, primary_terms, lost}`, a partial `_update`
+  the terms into the seed marker (`loading: {generation, primary_terms, lost, left}`, every key written since the partial `_update`
+  merges objects,
   scoped by generation, trusted only while the marker's uuid is the live one), then one `PUT
   _settings`: `index.translog.durability = async`, `index.translog.flush_threshold_size` of `1gb`
   (the user's when larger), `index.number_of_replicas = 0` (left alone under
@@ -2108,7 +2109,8 @@ is the one concrete piece.
   untouched (`untouched`: no `walked` checkpoint and a `_count` of 0 after the staging's refresh, as
   a first generation whose creating staging failed before its baseline; a count that can't be read
   is not empty), else logs at `info` and leaves it (a live-only index later run with backfill on, one
-  keeping a gap); the first generation loads at its creation and resumes through its baseline. **A generation the marker leaves gets its configured
+  keeping a gap, each only once it holds documents: an empty one keeping a gap is tuned until the
+  reindex of its rebuild restores its settings); the first generation loads at its creation and resumes through its baseline. **A generation the marker leaves gets its configured
   settings back first** (`restore_settings`, no flush: a replaced first generation that keeps serving
   reads, `stage_reindex` over a marker with a baseline). **The seed** (`finish_loading`, only when
   the target loads, before the refresh and any alias move) and a run that does not load share one
@@ -2124,7 +2126,9 @@ is the one concrete piece.
   **Staging** (`judge_loading` → `Judged`): a loading generation whose terms hold keeps loading
   (checkpoint kept; where the durability is no longer `async`, a seed or take-back cut short after
   its settings, it is flushed and its terms compared again before the loading settings go back,
-  since a refused `PUT` there drops the baseline); one whose terms moved is
+  since a refused `PUT` there drops the baseline; with `async` in `index_settings` the durability
+  never tells whether the loading settings are on, so every staging of such a loading generation
+  flushes, compares and sets them again); one whose terms moved is
   **replaced, never refilled** (a lost delete would leave its document): deleted and created again
   under its name, or, when the hash alias serves it, left serving while the marker moves to the next
   number; both answer `created`, which cuts the backfill and its checkpoint. A run that does not load

@@ -14,7 +14,8 @@
 //! source. Every such allocation raises the shard's primary term. So:
 //!
 //! 1. Before the settings go on, each shard's primary term is read and kept
-//!    in the seed marker (`loading: {generation, primary_terms}`): the
+//!    in the seed marker (`loading: {generation, primary_terms, lost, left}`,
+//!    every key written, since the partial update merges objects): the
 //!    baseline.
 //! 2. Staging and the seed read the terms again. A term that moved, or a
 //!    primary that isn't active, means writes may be gone: the generation is
@@ -47,10 +48,16 @@
 //! **Never a generation readers rely on.** The first generation loads from
 //! its creation, or at a later staging while it is still untouched (no
 //! checkpoint, no document: the staging that created it failed first). Any
-//! other unseeded generation the hash alias serves (a live-only index later
-//! run with backfill on, one keeping a gap) keeps its settings. And a
-//! generation the marker leaves while it loads gets its configured settings
-//! back first.
+//! other unseeded generation the hash alias serves that holds documents (a
+//! live-only index later run with backfill on, one keeping a gap) keeps its
+//! settings; an empty one keeping a gap is tuned until the reindex of its
+//! rebuild restores them. And a generation the marker leaves while it loads
+//! gets its configured settings back first.
+//!
+//! **`async` in `index_settings`.** The loading settings then change no
+//! durability, so nothing on the index says whether they are on. Every
+//! staging of such a loading generation flushes it, compares its terms and
+//! sets the loading settings again, as after a seed cut short.
 //!
 //! **Once.** A seed that took the settings back says so in the marker
 //! (`left`), so a seed that then fails or waits never tunes the generation
@@ -564,8 +571,9 @@ impl OpensearchSink {
     /// settings: only one provably untouched, with no backfill checkpoint
     /// (`walked`) and no document, as a first generation is when the staging
     /// that created it failed before its baseline was recorded. Anything
-    /// else there is what readers rely on (a live-only index, one keeping a
-    /// gap), and so is one whose count can't be read.
+    /// that holds documents is what readers rely on (a live-only index, one
+    /// keeping a gap), and so is one whose count can't be read. An empty
+    /// one keeping a gap passes: the reindex of its rebuild restores it.
     pub(crate) async fn untouched(&self, index: &str, walked: bool) -> bool {
         if walked {
             return false;
@@ -691,7 +699,9 @@ impl OpensearchSink {
                     return Ok(Judged::Loading(terms));
                 }
                 // A seed or a take-back cut short after its settings left
-                // the configured ones on, perhaps before its flush. The
+                // the configured ones on, perhaps before its flush; or
+                // `index_settings` name `async`, which hides whether the
+                // loading ones are on, so every staging comes here. The
                 // loading ones go back, which the cluster may refuse, and a
                 // refusal drops the baseline: so what was written under
                 // `async` is flushed and compared first, as at a seed.

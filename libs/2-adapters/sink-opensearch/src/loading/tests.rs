@@ -469,7 +469,7 @@ async fn a_read_of_the_terms_that_failed_for_a_moment_fails_the_staging() {
 /// The seed's order: the configured settings, the flush, and only then the
 /// terms, so a term unchanged covers everything the flush committed.
 #[tokio::test]
-async fn a_seed_restores_flushes_then_compares_and_clears_the_baseline() {
+async fn a_seed_restores_flushes_then_compares_and_marks_the_baseline_left() {
     let stub = cluster(Some("async"), (200, state(&[2], "STARTED"))).await;
     let options = options(1, json!({}));
     sink(&stub, true, true)
