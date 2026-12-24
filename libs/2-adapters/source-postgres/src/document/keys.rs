@@ -174,22 +174,26 @@ fn window_for(needed: usize, kept: usize, read: usize, before: usize) -> usize {
 }
 
 /// The rows the planner's statistics count in the table `$1` names, summed
-/// over a partitioned table's leaves; null for a relation that keeps none
-/// (a view) and while a table or one of its leaves was never analysed or
-/// vacuumed (`reltuples` below 0).
+/// over a partitioned table's leaves; null while a table or one of its
+/// leaves was never analysed or vacuumed (`reltuples` below 0), and for any
+/// other kind of relation (none has the primary key a walk needs, so none
+/// is asked about).
 const ESTIMATED_ROWS_SQL: &str = "SELECT CASE \
      WHEN c.relkind = 'p' THEN (\
          SELECT CASE WHEN bool_and(l.reltuples >= 0) THEN sum(l.reltuples) END \
          FROM pg_partition_tree(c.oid) t JOIN pg_class l ON l.oid = t.relid \
          WHERE t.isleaf) \
-     WHEN c.relkind IN ('r', 'm') AND c.reltuples >= 0 THEN c.reltuples \
+     WHEN c.relkind = 'r' AND c.reltuples >= 0 THEN c.reltuples \
      END::float8 \
      FROM pg_class c WHERE c.oid = $1::regclass";
 
 impl PgDocumentBuilder {
     /// About how many keys a walk of `index` reads: its root table's row
     /// count by the planner's statistics. One catalog read, no scan; `None`
-    /// for a root that isn't walked or has no statistics.
+    /// for a root that isn't walked or has no statistics. A parent of
+    /// inheritance children (not partitions) is counted alone while its
+    /// walk reads the children too, so its estimate is low, which costs
+    /// order only.
     pub(super) async fn estimated_rows(&self, index: &IndexName) -> Result<Option<u64>> {
         let schema = self.schema_of(index)?;
         if self.walked_key(index, schema).await?.is_none() {

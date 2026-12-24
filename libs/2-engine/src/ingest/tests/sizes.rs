@@ -30,6 +30,8 @@ struct Sized {
     estimates: bool,
     /// Asking how many rows an index holds fails.
     estimate_fails: bool,
+    /// Every index asked how many rows it holds, once per ask.
+    estimates_asked: Mutex<Vec<String>>,
     /// Every build: its index and when it started.
     builds: Mutex<Vec<(IndexName, tokio::time::Instant)>>,
 }
@@ -43,6 +45,7 @@ impl Sized {
                 .collect(),
             estimates: true,
             estimate_fails: false,
+            estimates_asked: Mutex::default(),
             builds: Mutex::default(),
         })
     }
@@ -82,6 +85,13 @@ impl Sized {
     /// Every document the indexes hold.
     fn documents(&self) -> usize {
         self.sizes.iter().map(|(_, rows)| *rows as usize).sum()
+    }
+
+    /// The indexes asked how many rows they hold, sorted, one entry per ask.
+    fn asked(&self) -> Vec<String> {
+        let mut asked = self.estimates_asked.lock().unwrap().clone();
+        asked.sort();
+        asked
     }
 
     /// How many builds of `index` started.
@@ -143,6 +153,10 @@ impl DocumentBuilder for Sized {
     }
 
     async fn estimated_keys(&self, index: &IndexName) -> source::Result<Option<u64>> {
+        self.estimates_asked
+            .lock()
+            .unwrap()
+            .push(index.as_ref().to_owned());
         if self.estimate_fails {
             return Err(SourceError::Query("no statistics to read".to_owned()));
         }
@@ -529,6 +543,32 @@ async fn a_resumed_walk_is_not_ranked_by_its_whole_tables_estimate() {
         seeded.at
     );
     assert!(seeded.last_of("large") <= 6.0, "{:?}", seeded.at);
+    assert_eq!(
+        source.asked(),
+        ["mid_a", "mid_b", "mid_c", "mid_d", "mid_e", "mid_f"],
+        "the resumed walk is never asked for an estimate"
+    );
+}
+
+/// The source is asked for an estimate once per walk that has keys to read,
+/// and only when several indexes walk: an index with no row has no walk to
+/// rank, and one index alone has nobody to go ahead of.
+#[tokio::test(start_paused = true)]
+async fn an_estimate_is_asked_once_per_walk_and_never_of_one_index_alone() {
+    let source = Sized::new(&MANY);
+    backfill(&source, Setup::default()).await;
+    let mut walked: Vec<String> = MANY
+        .iter()
+        .filter(|(_, rows)| *rows > 0)
+        .map(|(index, _)| (*index).to_owned())
+        .collect();
+    walked.sort();
+    assert_eq!(source.asked(), walked);
+
+    let alone = Sized::new(&[("alone", 6_400)]);
+    let seeded = backfill(&alone, Setup::default()).await;
+    assert_eq!(seeded.at.len(), 1, "{:?}", seeded.at);
+    assert_eq!(alone.asked(), Vec::<String>::new());
 }
 
 /// An estimate the source fails to give fails no walk: every index is

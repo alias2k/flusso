@@ -562,8 +562,9 @@ fn index_name(name: &str) -> IndexName {
 /// A walk's size is estimated from the planner's statistics, with no scan:
 /// the rows of an analysed table, summed over a partitioned table's leaves
 /// at every level, and nothing for a table never analysed (a count below
-/// zero), for a partitioned one with such a leaf or with no partition, for
-/// a view and for a root that isn't walked.
+/// zero), for a partitioned one with such a leaf or with no partition, and
+/// for a root that isn't walked (no primary key: a keyless table, a view).
+/// A root is read in its own schema.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires docker"]
 async fn a_walks_size_is_estimated_from_the_statistics_or_not_at_all() {
@@ -604,23 +605,55 @@ async fn a_walks_size_is_estimated_from_the_statistics_or_not_at_all() {
          CREATE TABLE nested_high PARTITION OF nested FOR VALUES FROM (501) TO (2001) \
              WITH (autovacuum_enabled = off); \
          INSERT INTO nested SELECT g, g::text FROM generate_series(1, 1500) g; \
-         CREATE TABLE bare (id int8 PRIMARY KEY, name text) PARTITION BY HASH (id)",
+         CREATE TABLE bare (id int8 PRIMARY KEY, name text) PARTITION BY HASH (id); \
+         CREATE SCHEMA other; \
+         CREATE TABLE other.apart (id int8 PRIMARY KEY, name text) \
+             WITH (autovacuum_enabled = off); \
+         INSERT INTO other.apart SELECT g, g::text FROM generate_series(1, 500) g; \
+         CREATE TABLE public.apart (id int8 PRIMARY KEY, name text) \
+             WITH (autovacuum_enabled = off); \
+         INSERT INTO public.apart SELECT g, g::text FROM generate_series(1, 7) g; \
+         ANALYZE other.apart; ANALYZE public.apart",
     )
     .await
     .unwrap();
     let tables = [
         "analysed", "fresh", "split", "keyless", "seen", "whole", "nested", "bare",
     ];
-    let builder = PgDocumentBuilder::connect(&url, Arc::new(spec(&tables)))
-        .await
-        .unwrap();
+    let mut indexes: Vec<(IndexName, IndexSchema)> = tables
+        .iter()
+        .map(|table| (index_name(table), schema(table)))
+        .collect();
+    indexes.push((
+        index_name("apart"),
+        IndexSchema {
+            db_schema: DatabaseSchema::try_new("other").unwrap(),
+            ..schema("apart")
+        },
+    ));
+    let builder = PgDocumentBuilder::connect(
+        &url,
+        Arc::new(SourceSpec::new(indexes.into_iter().collect())),
+    )
+    .await
+    .unwrap();
     let estimated = async |table: &str| builder.estimated_keys(&index_name(table)).await.unwrap();
+
+    assert_eq!(
+        estimated("apart").await,
+        Some(500),
+        "the root in its own schema, not its namesake on the search path"
+    );
 
     assert_eq!(estimated("analysed").await, Some(3000));
     assert_eq!(estimated("fresh").await, None, "never analysed");
     assert_eq!(estimated("split").await, None, "one leaf never analysed");
     assert_eq!(estimated("keyless").await, None, "not walked");
-    assert_eq!(estimated("seen").await, None, "a view keeps no statistics");
+    assert_eq!(
+        estimated("seen").await,
+        None,
+        "a view has no primary key, so it isn't walked"
+    );
 
     execute(&pool, "ANALYZE split_1").await.unwrap();
     assert_eq!(estimated("split").await, Some(2000));

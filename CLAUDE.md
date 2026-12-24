@@ -1348,13 +1348,18 @@ is the one concrete piece.
   decorator forwards it), asked once per walk after `last_key`, as a key read of its own (K1: the
   permit is let go between the two, so it is held for one read at a time), only when walks read
   apart (several builders) and the walk starts at the first key, a failure logged at `debug` and
-  read as `None`, never the walk's (`an_estimate_that_cannot_be_read_fails_no_walk`). Postgres
+  read as `None`, never the walk's (`an_estimate_that_cannot_be_read_fails_no_walk`; when it is
+  asked: `an_estimate_is_asked_once_per_walk_and_never_of_one_index_alone`; the decorator's forward:
+  `script`'s `a_backfill_walks_the_inner_builders_keys`). Postgres
   (`document/keys.rs`'s `estimated_rows`): `pg_class.reltuples` of the root, for a
   partitioned root the sum over its leaves at every level (`pg_partition_tree`; the parent's own
   count is never read: it holds no rows), one attended catalog read on the builder's pool, never a
-  scan; `None` for a root that isn't walked, a view, a partitioned root with no partition, and a
+  scan; `None` for a root that isn't walked (no single-column primary key: a keyless table, a view,
+  refused by `walked_key` before any query), a partitioned root with no partition, and a
   table or leaf never analysed (`reltuples` below 0, the meaning from Postgres 14, the oldest tested
-  major); too high under a filter or `soft_delete`, which only orders less exactly.
+  major); too high under a filter or
+  `soft_delete`, too low for a parent of inheritance children (counted alone, walked with them),
+  which only orders less exactly.
   **The sink engine (`writes.rs`'s `pick`)**: among large lanes' backfill, a lane with a
   `SnapshotComplete` that will seed in the window (`ending_in_sight`, one pass over the window per
   backfill pick; `SinkEngine::seeds`: no stop cut it and it `answers` the outstanding request, logging
@@ -1385,7 +1390,8 @@ is the one concrete piece.
   `beside_a_lane_ending_in_sight_every_large_lane_starts_within_four_starts_a_lane`; `ingest::tests::walks`'
   `two_backfilling_indexes_share_the_backfill_grants`; `keyset`'s
   `a_walks_size_is_estimated_from_the_statistics_or_not_at_all` (plain, partitioned on one and two
-  levels, never analysed, a count set below zero, a view, a keyless root; Postgres 14, 16, 18). Measured on the real binary by
+  levels, never analysed, a count set below zero, a view, a keyless root, a root in another schema
+  than its namesake on the search path; Postgres 14, 16, 18). Measured on the real binary by
   `just bench-backfill-sizes` (below).
 
 - **One lane per `(index, sink)` (ADR 0012 stage 7).** `stream::LaneKey { index, sink }`; the daemon
