@@ -20,10 +20,27 @@
 //!
 //! Around each shape the mode reads flusso's `/metrics` and OpenSearch's
 //! counters (`opensearch.rs`). Before each reading it **settles**: the shape
-//! drained, `--trickle-settle-ms` slept (12 s by default, past the
-//! `refresh_interval`, so the scheduled refresh of the last change belongs to
-//! the shape that wrote it), then no merge running, waited for at most
-//! [`MERGES_WITHIN`].
+//! drained, the settle slept, then no merge running, waited for at most
+//! [`MERGES_WITHIN`]. The settle is the longest `index.refresh_interval` the
+//! seeded indexes carry plus [`SETTLE_PAST_REFRESH`] (12 s with the sink's
+//! default), so the scheduled refresh of the last change belongs to the shape
+//! that wrote it; `--trickle-settle-ms` sets it instead.
+//!
+//! Before the first shape comes a **warm-up**: [`WARM_UP_ROUNDS`] commits to
+//! every root, settled like a shape. The first segments written after a
+//! backfill can start a merge of the backfill's own segments; the warm-up
+//! takes that one. It does not take every such merge: on a small index a
+//! later shape's new segments can fold backfill segments in again. Its
+//! numbers are in the report under `warm_up`, never among the shapes.
+//!
+//! **Two refresh counts, two units.** OpenSearch's `refresh.external_total`
+//! counts one per refresh of one shard copy. flusso's `flusso.sink.refreshes`
+//! counts one per refresh *request*, and one request can refresh several
+//! indexes and shards. The report gives both per change, names each unit, and
+//! adds what makes them comparable: the shard copies the counters sum over,
+//! and OpenSearch's count per index beside the changes written to that index
+//! ([`IndexRefreshes`]). For an index of one shard copy that is its refreshes
+//! per change to it.
 //!
 //! ```text
 //! flusso-bench --scenario reference --scale ci --trickle --out target/bench
@@ -33,6 +50,7 @@
 //! shape the [`Headline`] numbers and the attribution table. Not a headline
 //! metric: `bench.yml` does not run it and it adds no history series.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -42,7 +60,7 @@ use serde::Serialize;
 
 use crate::attribution::{Attribution, Scrape};
 use crate::flusso::Flusso;
-use crate::opensearch::{Moved, Snapshot};
+use crate::opensearch::{Layout, Moved, Phase, Snapshot};
 use crate::scale::Scale;
 use crate::scenario::{Root, Scenario, ScenarioName};
 use crate::services;
@@ -58,6 +76,14 @@ const DRAIN_CAP: Duration = Duration::from_secs(120);
 /// The longest a settle waits for OpenSearch's running merges to finish.
 const MERGES_WITHIN: Duration = Duration::from_secs(120);
 
+/// How far past the indexes' `refresh_interval` a settle sleeps.
+const SETTLE_PAST_REFRESH: Duration = Duration::from_secs(2);
+
+/// Rounds of the warm-up before the first shape: commits to each root.
+const WARM_UP_ROUNDS: u64 = 3;
+const WARM_UP_GAP: Duration = Duration::from_millis(200);
+const WARM_UP: &str = "warm-up";
+
 const CLUMP_COMMITS: u64 = 4;
 const CLUMP_WITHIN: Duration = Duration::from_millis(100);
 const CLUMP_EVERY: Duration = Duration::from_secs(3);
@@ -69,8 +95,53 @@ pub(crate) struct Options {
     pub(crate) gaps: Vec<Duration>,
     /// Rounds per gap shape: commits to each index's root table.
     pub(crate) changes: u64,
-    /// Slept after a shape drained, before its counters are read.
-    pub(crate) settle: Duration,
+    /// `--trickle-settle-ms`: slept after a shape drained, before its
+    /// counters are read. `None` derives it from the indexes' settings.
+    pub(crate) settle: Option<Duration>,
+}
+
+/// How long a settle sleeps, and where that came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Settle {
+    wait: Duration,
+    from: String,
+}
+
+impl Settle {
+    /// The settle given, else the longest scheduled refresh of `layouts`
+    /// plus [`SETTLE_PAST_REFRESH`].
+    fn of(given: Option<Duration>, layouts: &BTreeMap<String, Layout>) -> Result<Self> {
+        if let Some(wait) = given {
+            return Ok(Self {
+                wait,
+                from: "--trickle-settle-ms".to_owned(),
+            });
+        }
+        let mut longest: Option<(Duration, &str)> = None;
+        for layout in layouts.values() {
+            if let Some(every) = layout.scheduled_refresh()?
+                && longest.is_none_or(|(longer, _)| every > longer)
+            {
+                longest = Some((every, &layout.refresh_interval));
+            }
+        }
+        Ok(match longest {
+            Some((every, written)) => Self {
+                wait: every + SETTLE_PAST_REFRESH,
+                from: format!(
+                    "the indexes' longest refresh_interval ({written}) plus {} s",
+                    SETTLE_PAST_REFRESH.as_secs()
+                ),
+            },
+            None => Self {
+                wait: SETTLE_PAST_REFRESH,
+                from: format!(
+                    "no index refreshes on a schedule: {} s",
+                    SETTLE_PAST_REFRESH.as_secs()
+                ),
+            },
+        })
+    }
 }
 
 /// One schedule of commits.
@@ -134,15 +205,25 @@ impl Shape {
 }
 
 /// The numbers a shape is read by. `None` where the divisor was zero.
+///
+/// The two refresh numbers are in **different units** and are not to be
+/// subtracted from one another: see each field, and [`IndexRefreshes`] for
+/// the per-index reading that is comparable with the changes.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub(crate) struct Headline {
     /// Commits the shape made: one live change each.
     pub(crate) changes: u64,
-    /// OpenSearch's `refresh.external_total` per change: forced by flusso
-    /// and scheduled by OpenSearch together.
-    pub(crate) external_refreshes_per_change: Option<f64>,
-    /// flusso's `flusso.sink.refreshes` per change: the forced ones alone.
-    pub(crate) flusso_refreshes_per_change: Option<f64>,
+    /// Shard copies the scenario's indexes have, over all of them: what
+    /// OpenSearch's counters are summed over.
+    pub(crate) shard_copies: u64,
+    /// OpenSearch's `refresh.external_total` per change, over every index.
+    /// Unit: one refresh of one shard copy, forced by flusso or scheduled by
+    /// OpenSearch. A request that refreshes three shards counts three.
+    pub(crate) external_shard_refreshes_per_change: Option<f64>,
+    /// flusso's `flusso.sink.refreshes` per change. Unit: one refresh
+    /// request sent (a `?refresh=true` bulk or a `_refresh`), whatever number
+    /// of indexes and shards it refreshed.
+    pub(crate) flusso_refresh_requests_per_change: Option<f64>,
     /// `indexing.index_total` per change: above 1 where a change reaches
     /// several documents.
     pub(crate) indexed_documents_per_change: Option<f64>,
@@ -158,14 +239,21 @@ fn per(amount: f64, of: f64) -> Option<f64> {
 
 impl Headline {
     /// The headline of a shape of `changes` commits, from what OpenSearch's
-    /// counters moved by over it and the refreshes flusso sent.
-    pub(crate) fn of(opensearch: &Moved, changes: u64, flusso_refreshes: f64) -> Self {
+    /// counters moved by over it, summed over `shard_copies`, and the
+    /// refresh requests flusso sent.
+    pub(crate) fn of(
+        opensearch: &Moved,
+        shard_copies: u64,
+        changes: u64,
+        flusso_refresh_requests: f64,
+    ) -> Self {
         let changed = changes as f64;
         let indexed = opensearch.indexed_documents as f64;
         Self {
             changes,
-            external_refreshes_per_change: per(opensearch.external_refreshes as f64, changed),
-            flusso_refreshes_per_change: per(flusso_refreshes, changed),
+            shard_copies,
+            external_shard_refreshes_per_change: per(opensearch.external_refreshes as f64, changed),
+            flusso_refresh_requests_per_change: per(flusso_refresh_requests, changed),
             indexed_documents_per_change: per(indexed, changed),
             merged_documents_per_indexed_document: per(opensearch.merged_documents as f64, indexed),
             refresh_and_merge_time_per_indexing_time: per(
@@ -178,13 +266,77 @@ impl Headline {
     fn row(&self, shape: &str) -> String {
         let cell = |value: Option<f64>| value.map_or_else(|| "—".to_owned(), |v| format!("{v:.2}"));
         format!(
-            "| {shape} | {} | {} | {} | {} | {} | {} |",
+            "| {shape} | {} | {} | {} | {} | {} | {} | {} |",
             self.changes,
-            cell(self.external_refreshes_per_change),
-            cell(self.flusso_refreshes_per_change),
+            self.shard_copies,
+            cell(self.external_shard_refreshes_per_change),
+            cell(self.flusso_refresh_requests_per_change),
             cell(self.indexed_documents_per_change),
             cell(self.merged_documents_per_indexed_document),
             cell(self.refresh_and_merge_time_per_indexing_time)
+        )
+    }
+}
+
+/// One index's refreshes over a shape, by OpenSearch's count, beside the
+/// changes the shape wrote to it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct IndexRefreshes {
+    /// How the index is laid out: `copies_counted` is what its count sums over.
+    pub(crate) shards: Layout,
+    /// Commits the shape made to this index's root table.
+    pub(crate) changes: u64,
+    /// `refresh.external_total` of this index over the shape. Unit: one
+    /// refresh of one shard copy.
+    pub(crate) external_shard_refreshes: i64,
+    /// The same per change to this index. With one shard copy: refreshes of
+    /// this index per change to it. `None` for an index the shape left alone.
+    pub(crate) external_shard_refreshes_per_change: Option<f64>,
+}
+
+impl IndexRefreshes {
+    /// Each index of `layouts` over a shape: what `opensearch` counted for it
+    /// and the commits of `schedule` to its root (`roots[commit.root]`).
+    fn of(
+        layouts: &BTreeMap<String, Layout>,
+        opensearch: &Phase,
+        roots: &[Root],
+        schedule: &[Commit],
+    ) -> BTreeMap<String, Self> {
+        layouts
+            .iter()
+            .map(|(index, layout)| {
+                let changes = schedule
+                    .iter()
+                    .filter(|commit| {
+                        roots
+                            .get(commit.root)
+                            .is_some_and(|root| root.index == index)
+                    })
+                    .count() as u64;
+                let refreshes = opensearch
+                    .indexes
+                    .get(index)
+                    .map_or(0, |moved| moved.external_refreshes);
+                let counted = Self {
+                    shards: layout.clone(),
+                    changes,
+                    external_shard_refreshes: refreshes,
+                    external_shard_refreshes_per_change: per(refreshes as f64, changes as f64),
+                };
+                (index.clone(), counted)
+            })
+            .collect()
+    }
+
+    fn row(&self, shape: &str, index: &str) -> String {
+        format!(
+            "| {shape} | {index} | {} | {} | {} | {} |",
+            self.shards.copies_counted,
+            self.changes,
+            self.external_shard_refreshes,
+            self.external_shard_refreshes_per_change
+                .map_or_else(|| "—".to_owned(), |per| format!("{per:.2}"))
         )
     }
 }
@@ -198,6 +350,8 @@ struct ShapeResult {
     /// From the first commit to the last.
     write_seconds: f64,
     headline: Headline,
+    /// OpenSearch's refreshes per index, beside the changes to that index.
+    indexes: BTreeMap<String, IndexRefreshes>,
     /// The whole shape, its settle included.
     attribution: Attribution,
 }
@@ -219,7 +373,13 @@ struct TrickleReport {
     probe: &'static str,
     changes_per_index: u64,
     settle_ms: u64,
+    /// Where `settle_ms` came from: the indexes' settings, or the flag.
+    settle_from: String,
     backfill: Backfill,
+    /// The commits before the first shape: not a measurement. It takes the
+    /// merge of the backfill's segments that the first new segments start,
+    /// when they start one.
+    warm_up: ShapeResult,
     shapes: Vec<ShapeResult>,
 }
 
@@ -231,15 +391,35 @@ impl TrickleReport {
             .and_then(|name| name.as_str())
             .unwrap_or("unknown");
         let mut out = format!(
-            "# Trickle: {}/{scale}\n\nProbe {}.\n\n\
-             | shape | changes | external refreshes/change | flusso refreshes/change | indexed docs/change | merged docs/indexed doc | (refresh + merge) / indexing time |\n\
-             | --- | ---: | ---: | ---: | ---: | ---: | ---: |\n",
-            self.scenario, self.probe
+            "# Trickle: {}/{scale}\n\nProbe {}.\n\nSettle {} ms: {}.\n\n\
+             | shape | changes | shard copies | OpenSearch external shard refreshes/change | flusso refresh requests/change | indexed docs/change | merged docs/indexed doc | (refresh + merge) / indexing time |\n\
+             | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n",
+            self.scenario, self.probe, self.settle_ms, self.settle_from
         );
         for shape in &self.shapes {
             let _ = writeln!(out, "{}", shape.headline.row(&shape.shape));
         }
+        let _ = write!(
+            out,
+            "\nThe two refresh columns are in different units. OpenSearch counts one per \
+             refresh of one shard copy; flusso counts one per refresh request, which can \
+             refresh several indexes and shards. Per index, OpenSearch's count beside the \
+             changes written to that index:\n\n\
+             | shape | index | shard copies | changes to it | external shard refreshes | per change to it |\n\
+             | --- | --- | ---: | ---: | ---: | ---: |\n"
+        );
+        for shape in &self.shapes {
+            for (index, counted) in &shape.indexes {
+                let _ = writeln!(out, "{}", counted.row(&shape.shape, index));
+            }
+        }
         let _ = write!(out, "\n{}", self.backfill.attribution.markdown());
+        let _ = write!(
+            out,
+            "\nNot a shape: {WARM_UP_ROUNDS} commits to each root before the first one, to take \
+             the merge of the backfill's segments that the first new segments start.\n\n{}",
+            self.warm_up.attribution.markdown()
+        );
         for shape in &self.shapes {
             let _ = write!(out, "\n{}", shape.attribution.markdown());
         }
@@ -306,6 +486,60 @@ fn between(phase: &str, before: &Boundary, after: &Boundary) -> Attribution {
     .with_opensearch(after.opensearch.since(&before.opensearch))
 }
 
+/// The run as it goes from one shape to the next.
+struct Run<'a> {
+    bench: Bench<'a>,
+    writer: &'a test_postgres::sql::tokio_postgres::Client,
+    roots: &'a [Root],
+    layouts: &'a BTreeMap<String, Layout>,
+    /// Commits made so far to each root.
+    written: Vec<u64>,
+    /// The boundary the next shape starts from.
+    before: Option<Boundary>,
+}
+
+impl Run<'_> {
+    /// Commit `schedule`, settle, and read what moved since the last boundary.
+    async fn shape(
+        &mut self,
+        name: String,
+        gap_ms: Option<u64>,
+        schedule: Vec<Commit>,
+    ) -> Result<ShapeResult> {
+        let before = self.before.take().context("no boundary to start from")?;
+        tracing::info!(shape = %name, commits = schedule.len(), "trickling");
+        let started = tokio::time::Instant::now();
+        for commit in &schedule {
+            tokio::time::sleep_until(started + commit.at).await;
+            commit_one(self.writer, self.roots, &mut self.written, commit.root).await?;
+        }
+        let write_seconds = started.elapsed().as_secs_f64();
+        let changes = schedule.len() as u64;
+        let after = self.bench.boundary(before.captured, changes).await?;
+        let attribution = between(&name, &before, &after);
+        let opensearch = attribution.opensearch.clone().unwrap_or_default();
+        let shard_copies = self
+            .layouts
+            .values()
+            .map(|layout| layout.copies_counted)
+            .sum();
+        self.before = Some(after);
+        Ok(ShapeResult {
+            shape: name,
+            gap_ms,
+            write_seconds,
+            headline: Headline::of(
+                &opensearch.total,
+                shard_copies,
+                changes,
+                attribution.refreshes_sent(),
+            ),
+            indexes: IndexRefreshes::of(self.layouts, &opensearch, self.roots, &schedule),
+            attribution,
+        })
+    }
+}
+
 /// Run the mode and write `out/trickle.json` and `out/trickle.md`.
 pub(crate) async fn run(
     scenario: &Scenario,
@@ -359,58 +593,59 @@ pub(crate) async fn run(
         .wait_seeded(empty.at, Duration::from_secs(scale.wall_cap_secs))
         .await?
         .as_secs_f64();
-    tracing::info!(seconds = %format!("{seconds:.1}"), "backfilled; settling");
-    let mut bench = Bench {
+    let layouts = Layout::read(&client, &services.os_url, &indexes).await?;
+    let settle = Settle::of(options.settle, &layouts)?;
+    tracing::info!(
+        seconds = %format!("{seconds:.1}"),
+        settle_ms = settle.wait.as_millis(),
+        from = %settle.from,
+        "backfilled; settling"
+    );
+    let bench = Bench {
         child,
         client,
         os_url: &services.os_url,
         indexes,
-        settle: options.settle,
+        settle: settle.wait,
     };
-    let mut before = bench.boundary(0, 0).await?;
+    let mut run = Run {
+        bench,
+        writer: &writer,
+        roots: &roots,
+        layouts: &layouts,
+        written: vec![0; roots.len()],
+        before: None,
+    };
+    let seeded = run.bench.boundary(0, 0).await?;
     let backfill = Backfill {
         seconds,
         documents: scenario.root_documents(scale),
-        attribution: between("backfill", &empty, &before),
+        attribution: between("backfill", &empty, &seeded),
     };
+    run.before = Some(seeded);
 
+    let warm_up = run
+        .shape(
+            WARM_UP.to_owned(),
+            None,
+            Shape::Gap(WARM_UP_GAP).schedule(WARM_UP_ROUNDS, roots.len()),
+        )
+        .await?;
     let shapes = options
         .gaps
         .iter()
         .map(|gap| Shape::Gap(*gap))
         .chain([Shape::Clumps]);
-    let mut written = vec![0u64; roots.len()];
     let mut results = Vec::new();
     for shape in shapes {
-        let name = shape.name();
+        let gap_ms = match shape {
+            Shape::Gap(gap) => u64::try_from(gap.as_millis()).ok(),
+            Shape::Clumps => None,
+        };
         let schedule = shape.schedule(options.changes, roots.len());
-        tracing::info!(shape = %name, commits = schedule.len(), "trickling");
-        let started = tokio::time::Instant::now();
-        for commit in &schedule {
-            tokio::time::sleep_until(started + commit.at).await;
-            commit_one(&writer, &roots, &mut written, commit.root).await?;
-        }
-        let write_seconds = started.elapsed().as_secs_f64();
-        let changes = schedule.len() as u64;
-        let after = bench.boundary(before.captured, changes).await?;
-        let attribution = between(&name, &before, &after);
-        let moved = attribution
-            .opensearch
-            .as_ref()
-            .map(|phase| phase.total)
-            .unwrap_or_default();
-        results.push(ShapeResult {
-            shape: name,
-            gap_ms: match shape {
-                Shape::Gap(gap) => u64::try_from(gap.as_millis()).ok(),
-                Shape::Clumps => None,
-            },
-            write_seconds,
-            headline: Headline::of(&moved, changes, attribution.refreshes_sent()),
-            attribution,
-        });
-        before = after;
+        results.push(run.shape(shape.name(), gap_ms, schedule).await?);
     }
+    let bench = run.bench;
     bench.child.stop().await?;
 
     let report = TrickleReport {
@@ -420,8 +655,10 @@ pub(crate) async fn run(
         pg_round_trip: services.pg_delay.clone(),
         probe: PROBE,
         changes_per_index: options.changes,
-        settle_ms: u64::try_from(options.settle.as_millis()).unwrap_or(u64::MAX),
+        settle_ms: u64::try_from(settle.wait.as_millis()).unwrap_or(u64::MAX),
+        settle_from: settle.from,
         backfill,
+        warm_up,
         shapes: results,
     };
     std::fs::create_dir_all(out)?;
@@ -516,13 +753,14 @@ mod tests {
 
     #[test]
     fn the_headline_is_each_counter_over_its_divisor() {
-        let headline = Headline::of(&moved(), 20, 18.0);
+        let headline = Headline::of(&moved(), 3, 20, 18.0);
         assert_eq!(
             headline,
             Headline {
                 changes: 20,
-                external_refreshes_per_change: Some(1.5),
-                flusso_refreshes_per_change: Some(0.9),
+                shard_copies: 3,
+                external_shard_refreshes_per_change: Some(1.5),
+                flusso_refresh_requests_per_change: Some(0.9),
                 indexed_documents_per_change: Some(2.0),
                 merged_documents_per_indexed_document: Some(4.0),
                 refresh_and_merge_time_per_indexing_time: Some(5.0),
@@ -530,7 +768,7 @@ mod tests {
         );
         assert_eq!(
             headline.row("gap 200 ms"),
-            "| gap 200 ms | 20 | 1.50 | 0.90 | 2.00 | 4.00 | 5.00 |"
+            "| gap 200 ms | 20 | 3 | 1.50 | 0.90 | 2.00 | 4.00 | 5.00 |"
         );
     }
 
@@ -541,19 +779,131 @@ mod tests {
             refresh_seconds: 0.2,
             ..Moved::default()
         };
-        let headline = Headline::of(&nothing_indexed, 4, 0.0);
-        assert_eq!(headline.external_refreshes_per_change, Some(0.75));
-        assert_eq!(headline.flusso_refreshes_per_change, Some(0.0));
+        let headline = Headline::of(&nothing_indexed, 1, 4, 0.0);
+        assert_eq!(headline.external_shard_refreshes_per_change, Some(0.75));
+        assert_eq!(headline.flusso_refresh_requests_per_change, Some(0.0));
         assert_eq!(headline.merged_documents_per_indexed_document, None);
         assert_eq!(headline.refresh_and_merge_time_per_indexing_time, None);
         assert_eq!(
             headline.row("clumps"),
-            "| clumps | 4 | 0.75 | 0.00 | 0.00 | — | — |"
+            "| clumps | 4 | 1 | 0.75 | 0.00 | 0.00 | — | — |"
         );
         assert_eq!(
-            Headline::of(&moved(), 0, 0.0).external_refreshes_per_change,
+            Headline::of(&moved(), 1, 0, 0.0).external_shard_refreshes_per_change,
             None
         );
+    }
+
+    fn layout(copies_counted: u64, refresh_interval: &str) -> Layout {
+        Layout {
+            primaries: copies_counted,
+            replicas: 1,
+            copies_counted,
+            refresh_interval: refresh_interval.to_owned(),
+        }
+    }
+
+    fn root(index: &'static str) -> Root {
+        Root {
+            index,
+            table: index,
+            rows: 10,
+        }
+    }
+
+    #[test]
+    fn each_index_reads_its_own_refreshes_beside_the_changes_to_it() {
+        let layouts = BTreeMap::from([
+            ("orders".to_owned(), layout(2, "10s")),
+            ("users".to_owned(), layout(1, "10s")),
+        ]);
+        let refreshed = |external_refreshes| Moved {
+            external_refreshes,
+            ..Moved::default()
+        };
+        let opensearch = Phase {
+            indexes: BTreeMap::from([
+                ("orders".to_owned(), refreshed(12)),
+                ("users".to_owned(), refreshed(5)),
+            ]),
+            total: refreshed(17),
+        };
+        // The roots are in the config's order, the layouts in name order.
+        let roots = [root("users"), root("orders")];
+
+        let gap = Shape::Gap(Duration::from_millis(200)).schedule(4, roots.len());
+        let counted = IndexRefreshes::of(&layouts, &opensearch, &roots, &gap);
+        assert_eq!(
+            (
+                counted["users"].changes,
+                counted["users"].external_shard_refreshes,
+                counted["users"].external_shard_refreshes_per_change,
+            ),
+            (4, 5, Some(1.25))
+        );
+        assert_eq!(
+            (
+                counted["orders"].changes,
+                counted["orders"].external_shard_refreshes,
+                counted["orders"].external_shard_refreshes_per_change,
+            ),
+            (4, 12, Some(3.0))
+        );
+        assert_eq!(
+            counted["orders"].row("gap 200 ms", "orders"),
+            "| gap 200 ms | orders | 2 | 4 | 12 | 3.00 |"
+        );
+
+        let clumps = Shape::Clumps.schedule(8, roots.len());
+        let counted = IndexRefreshes::of(&layouts, &opensearch, &roots, &clumps);
+        assert_eq!(counted["users"].changes, 8, "clumps go to the first root");
+        assert_eq!(
+            (
+                counted["orders"].changes,
+                counted["orders"].external_shard_refreshes_per_change
+            ),
+            (0, None),
+            "an index the shape left alone has refreshes and no ratio"
+        );
+        assert_eq!(
+            counted["orders"].row("clumps", "orders"),
+            "| clumps | orders | 2 | 0 | 12 | — |"
+        );
+    }
+
+    #[test]
+    fn the_settle_follows_the_longest_refresh_interval_unless_given() {
+        let layouts = BTreeMap::from([
+            ("orders".to_owned(), layout(1, "30s")),
+            ("products".to_owned(), layout(1, "-1")),
+            ("users".to_owned(), layout(1, "500ms")),
+        ]);
+        let derived = Settle::of(None, &layouts).unwrap();
+        assert_eq!(derived.wait, Duration::from_secs(32));
+        assert!(derived.from.contains("(30s) plus 2 s"), "{}", derived.from);
+
+        let default = BTreeMap::from([("users".to_owned(), layout(1, "10s"))]);
+        assert_eq!(
+            Settle::of(None, &default).unwrap().wait,
+            Duration::from_secs(12),
+            "the sink's default refresh_interval"
+        );
+
+        let given = Settle::of(Some(Duration::from_millis(700)), &layouts).unwrap();
+        assert_eq!(given.wait, Duration::from_millis(700));
+        assert_eq!(given.from, "--trickle-settle-ms");
+
+        let off = BTreeMap::from([("users".to_owned(), layout(1, "-1"))]);
+        let unscheduled = Settle::of(None, &off).unwrap();
+        assert_eq!(unscheduled.wait, SETTLE_PAST_REFRESH);
+        assert!(
+            unscheduled
+                .from
+                .contains("no index refreshes on a schedule")
+        );
+
+        let unread = BTreeMap::from([("users".to_owned(), layout(1, "soon"))]);
+        assert!(Settle::of(None, &unread).is_err());
     }
 
     #[test]
@@ -565,7 +915,16 @@ mod tests {
                 shape: name.to_owned(),
                 gap_ms: None,
                 write_seconds: 1.0,
-                headline: Headline::of(&moved(), changes, 18.0),
+                headline: Headline::of(&moved(), 1, changes, 18.0),
+                indexes: BTreeMap::from([(
+                    "users".to_owned(),
+                    IndexRefreshes {
+                        shards: layout(1, "10s"),
+                        changes,
+                        external_shard_refreshes: 30,
+                        external_shard_refreshes_per_change: per(30.0, changes as f64),
+                    },
+                )]),
                 attribution,
             }
         };
@@ -581,6 +940,7 @@ mod tests {
             probe: PROBE,
             changes_per_index: 20,
             settle_ms: 12_000,
+            settle_from: "the indexes' longest refresh_interval (10s) plus 2 s".to_owned(),
             backfill: Backfill {
                 seconds: 3.0,
                 documents: 100,
@@ -591,6 +951,7 @@ mod tests {
                     3.0,
                 ),
             },
+            warm_up: shape(WARM_UP, 3),
             shapes: vec![shape("gap 200 ms", 20), shape("gap 2000 ms", 40)],
         };
         let markdown = report.markdown();
@@ -599,19 +960,57 @@ mod tests {
             "{markdown}"
         );
         assert!(markdown.contains("no search was sent to the indexes"));
+        assert!(
+            markdown
+                .contains("Settle 12000 ms: the indexes' longest refresh_interval (10s) plus 2 s."),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains(
+                "| shape | changes | shard copies | OpenSearch external shard refreshes/change | flusso refresh requests/change |"
+            ),
+            "each refresh column names its unit:\n{markdown}"
+        );
         let first = markdown
-            .find("| gap 200 ms | 20 | 1.50 | 0.90 | 2.00 | 4.00 | 5.00 |")
+            .find("| gap 200 ms | 20 | 1 | 1.50 | 0.90 | 2.00 | 4.00 | 5.00 |")
             .unwrap();
         let second = markdown
-            .find("| gap 2000 ms | 40 | 0.75 | 0.45 | 1.00 | 4.00 | 5.00 |")
+            .find("| gap 2000 ms | 40 | 1 | 0.75 | 0.45 | 1.00 | 4.00 | 5.00 |")
             .unwrap();
         assert!(first < second, "{markdown}");
+        assert!(
+            markdown.contains("| gap 200 ms | users | 1 | 20 | 30 | 1.50 |"),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains("| gap 2000 ms | users | 1 | 40 | 30 | 0.75 |"),
+            "{markdown}"
+        );
         assert!(markdown.contains("**backfill** (3.00 s wall)"));
+        assert!(
+            !markdown.contains("| warm-up |"),
+            "the warm-up is in no table of shapes:\n{markdown}"
+        );
+        let warm_up = markdown.find("**warm-up** (1.00 s wall)").unwrap();
+        assert!(
+            markdown
+                .find("Not a shape: 3 commits to each root")
+                .unwrap()
+                < warm_up
+                && warm_up < markdown.find("**gap 200 ms**").unwrap(),
+            "{markdown}"
+        );
         let json = serde_json::to_value(&report).unwrap();
         assert_eq!(json["probe"], serde_json::json!(PROBE));
         assert_eq!(
-            json["shapes"][0]["headline"]["external_refreshes_per_change"],
+            json["shapes"][0]["headline"]["external_shard_refreshes_per_change"],
             serde_json::json!(1.5)
         );
+        assert_eq!(
+            json["shapes"][0]["indexes"]["users"]["shards"]["copies_counted"],
+            serde_json::json!(1)
+        );
+        assert_eq!(json["warm_up"]["shape"], serde_json::json!(WARM_UP));
+        assert_eq!(json["shapes"].as_array().unwrap().len(), 2);
     }
 }

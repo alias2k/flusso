@@ -287,7 +287,8 @@ bench-backfill-sizes indexes="21" largest="200000" runs="3":
 
 # What a sparse live stream costs OpenSearch in refreshes and merges: after the
 # backfill, single-row commits at each gap (ms), then in clumps, with no search
-# sent to the indexes. Writes target/bench/<scenario>-<scale>-trickle/trickle.{json,md}.
+# sent to the indexes; a warm-up first, each reading settled past the indexes'
+# refresh_interval. Writes target/bench/<scenario>-<scale>-trickle/trickle.{json,md}.
 # By hand only; about 9 minutes at the defaults.
 bench-trickle scenario="reference" scale="ci" gaps="200,2000,20000" changes="20":
     cargo run -p flusso-bench -- --scenario {{scenario}} --scale {{scale}} --trickle --trickle-gaps-ms {{gaps}} --trickle-changes {{changes}} --out target/bench

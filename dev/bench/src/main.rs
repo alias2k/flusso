@@ -25,10 +25,10 @@
 //! Each of phases 2–4 also gets an **attribution table** (`attribution.rs`):
 //! the share of its wall time each pipeline stage took, per sink, read from
 //! flusso's `flusso.stage.duration` histogram, logged and written to
-//! `attribution.md` and `summary.json` (not a data point). Beside it sits what
-//! the phase cost OpenSearch by its own counters (`opensearch.rs`): refreshes,
-//! merges, documents indexed and segments, read from `_stats` at the same
-//! boundaries.
+//! `attribution.md` and `summary.json` (not a data point). It ends with what
+//! the phase cost OpenSearch by its own counters (`opensearch.rs`): refreshes
+//! per shard copy, merges, documents indexed and segments, read from `_stats`
+//! at the same boundaries.
 //!
 //! ```text
 //! flusso-bench --scenario reference --scale ci --out target/bench/reference-ci
@@ -139,10 +139,11 @@ struct Args {
     #[arg(long, default_value_t = 20, value_name = "CHANGES")]
     trickle_changes: u64,
     /// How long `--trickle` waits after a shape's last change landed before
-    /// it reads the counters: past the sink's `refresh_interval`, so the
-    /// refresh OpenSearch schedules for that change is counted with it.
-    #[arg(long, default_value_t = 12_000, value_name = "MS")]
-    trickle_settle_ms: u64,
+    /// it reads the counters. By default 2 s past the longest
+    /// `refresh_interval` the seeded indexes carry, so the refresh OpenSearch
+    /// schedules for that change is counted with it.
+    #[arg(long, value_name = "MS")]
+    trickle_settle_ms: Option<u64>,
     /// Fail the run when flusso's peak RSS passes this many MiB: a check that
     /// the memory budget (`FLUSSO_MAX_BUILT_MIB`) still binds.
     #[arg(long, value_name = "MIB")]
@@ -210,7 +211,7 @@ async fn main() -> Result<()> {
                 .map(|gap| Duration::from_millis(*gap))
                 .collect(),
             changes: args.trickle_changes,
-            settle: Duration::from_millis(args.trickle_settle_ms),
+            settle: args.trickle_settle_ms.map(Duration::from_millis),
         };
         return trickle::run(&scenario, &scale, &bin, &out, args.pg_delay_ms, options).await;
     }

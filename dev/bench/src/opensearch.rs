@@ -8,23 +8,38 @@
 //! counts) and reports what moved in between:
 //!
 //! ```text
-//! | opensearch | index | external refreshes | refreshes | refresh s | merges | merged docs | merge s | indexed docs | indexing s | segments |
+//! | opensearch | index | external shard refreshes | shard refreshes | refresh s | merges | merged docs | merge s | indexed docs | indexing s | segments |
 //! | | orders | 12 | 14 | 0.310 | 1 | 40 | 0.052 | 20 | 0.480 | 7 (+3) |
 //! ```
 //!
-//! `external refreshes` is `refresh.external_total`: the refreshes that made
-//! documents searchable, flusso's forced ones and OpenSearch's scheduled ones
-//! together. `refreshes` (`refresh.total`) also counts internal ones. A stats
-//! request is no search: it wakes no idle shard and refreshes nothing.
+//! `external shard refreshes` is `refresh.external_total`: the refreshes that
+//! made documents searchable, flusso's forced ones and OpenSearch's scheduled
+//! ones together. `shard refreshes` (`refresh.total`) also counts internal
+//! ones. A stats request is no search: it wakes no idle shard and refreshes
+//! nothing.
+//!
+//! **The unit is one refresh of one shard copy.** OpenSearch counts per
+//! shard, and `_all.total` sums the copies. flusso's own count is in another
+//! unit, one per refresh *request*, and a request can cover several indexes
+//! and shards. [`Layout`] says how many shard copies each index's counters
+//! sum over, which is what makes one index's row comparable with the changes
+//! written to it.
 //!
 //! Counters move when the work completes. A merge still running at a
 //! boundary lands in the next phase; [`Counters::merges_running`] says
 //! whether one was.
+//!
+//! The counters are read through the index's alias. When the alias moves to
+//! another generation inside a phase (a reindex, a rebuild), the two readings
+//! are of two indexes and their difference is no cost. A running total that
+//! went down gives that away: [`Moved::made_anew`] flags the row. A move to a
+//! generation whose every total is higher is not caught.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
 /// The stats groups one request asks for.
@@ -82,6 +97,120 @@ impl Counters {
             segments: counter("segments", "count")?,
         })
     }
+}
+
+/// How one index is laid out and refreshed, read once it is seeded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct Layout {
+    /// `index.number_of_shards`.
+    pub(crate) primaries: u64,
+    /// `index.number_of_replicas`, assigned or not.
+    pub(crate) replicas: u64,
+    /// `_shards.successful` of a stats answer: the shard copies that
+    /// answered, so the copies every counter of the index is summed over. A
+    /// replica with no node to live on is not one of them.
+    pub(crate) copies_counted: u64,
+    /// `index.refresh_interval` as written; OpenSearch's own default, `1s`,
+    /// where the index sets none.
+    pub(crate) refresh_interval: String,
+}
+
+/// OpenSearch's `index.refresh_interval` when an index sets none.
+const DEFAULT_REFRESH_INTERVAL: &str = "1s";
+
+impl Layout {
+    /// Read a layout from an index's `_settings?flat_settings=true` answer
+    /// and one of its `_stats` answers.
+    pub(crate) fn parse(settings: &serde_json::Value, stats: &serde_json::Value) -> Result<Self> {
+        let flat = settings
+            .as_object()
+            .and_then(|indexes| indexes.values().next())
+            .and_then(|index| index.get("settings"))
+            .context("the settings answer names no index")?;
+        let number = |key: &str| {
+            flat.get(key)
+                .and_then(serde_json::Value::as_str)
+                .and_then(|text| text.parse::<u64>().ok())
+                .with_context(|| format!("the settings answer has no `{key}`"))
+        };
+        Ok(Self {
+            primaries: number("index.number_of_shards")?,
+            replicas: number("index.number_of_replicas")?,
+            copies_counted: stats
+                .pointer("/_shards/successful")
+                .and_then(serde_json::Value::as_u64)
+                .context("the stats answer has no `_shards.successful`")?,
+            refresh_interval: flat
+                .get("index.refresh_interval")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(DEFAULT_REFRESH_INTERVAL)
+                .to_owned(),
+        })
+    }
+
+    /// Read the layout of each of `indexes`, by logical index name.
+    pub(crate) async fn read(
+        client: &reqwest::Client,
+        os_url: &str,
+        indexes: &[&str],
+    ) -> Result<BTreeMap<String, Self>> {
+        let mut layouts = BTreeMap::new();
+        for index in indexes {
+            let settings = get(
+                client,
+                format!("{os_url}/{index}/_settings?flat_settings=true"),
+            )
+            .await?;
+            let stats = get(client, format!("{os_url}/{index}/_stats/refresh")).await?;
+            let layout = Self::parse(&settings, &stats)
+                .with_context(|| format!("reading the layout of `{index}`"))?;
+            layouts.insert((*index).to_owned(), layout);
+        }
+        Ok(layouts)
+    }
+
+    /// How often OpenSearch refreshes the index by itself; `None` when it
+    /// never does (`-1`).
+    pub(crate) fn scheduled_refresh(&self) -> Result<Option<Duration>> {
+        refresh_interval(&self.refresh_interval)
+    }
+}
+
+async fn get(client: &reqwest::Client, url: String) -> Result<serde_json::Value> {
+    client
+        .get(&url)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .with_context(|| format!("reading {url}"))?
+        .json()
+        .await
+        .with_context(|| format!("reading {url}"))
+}
+
+/// Read an `index.refresh_interval` value: `-1` is `None`, else a whole
+/// number and one of OpenSearch's time units.
+pub(crate) fn refresh_interval(text: &str) -> Result<Option<Duration>> {
+    let text = text.trim();
+    if text == "-1" {
+        return Ok(None);
+    }
+    let digits = text.chars().take_while(char::is_ascii_digit).count();
+    let (amount, unit) = text.split_at(digits);
+    let amount: u64 = amount
+        .parse()
+        .with_context(|| format!("`{text}` is no refresh interval"))?;
+    let interval = match unit {
+        "nanos" => Duration::from_nanos(amount),
+        "micros" => Duration::from_micros(amount),
+        "ms" => Duration::from_millis(amount),
+        "s" => Duration::from_secs(amount),
+        "m" => Duration::from_secs(amount.saturating_mul(60)),
+        "h" => Duration::from_secs(amount.saturating_mul(3_600)),
+        "d" => Duration::from_secs(amount.saturating_mul(86_400)),
+        _ => bail!("`{text}` is no refresh interval"),
+    };
+    Ok(Some(interval))
 }
 
 /// Every scenario index's counters at one moment, by logical index name.
@@ -160,6 +289,9 @@ pub(crate) struct Moved {
     /// Merges still running at the end of the phase: their documents and
     /// time are counted when they complete.
     pub(crate) merges_running: u64,
+    /// A running total went down: the alias moved to an index made anew
+    /// inside the phase, so this row compares two indexes and is no cost.
+    pub(crate) made_anew: bool,
 }
 
 /// `now - then`, below zero when a counter went down (an index made anew).
@@ -174,18 +306,39 @@ fn seconds(millis: i64) -> f64 {
 
 impl Moved {
     fn between(then: &Counters, now: &Counters) -> Self {
+        let totals = [
+            moved(then.external_refreshes, now.external_refreshes),
+            moved(then.refreshes, now.refreshes),
+            moved(then.refresh_millis, now.refresh_millis),
+            moved(then.merges, now.merges),
+            moved(then.merged_documents, now.merged_documents),
+            moved(then.merge_millis, now.merge_millis),
+            moved(then.indexed_documents, now.indexed_documents),
+            moved(then.indexing_millis, now.indexing_millis),
+        ];
+        let [
+            external_refreshes,
+            refreshes,
+            refresh_millis,
+            merges,
+            merged_documents,
+            merge_millis,
+            indexed_documents,
+            indexing_millis,
+        ] = totals;
         Self {
-            external_refreshes: moved(then.external_refreshes, now.external_refreshes),
-            refreshes: moved(then.refreshes, now.refreshes),
-            refresh_seconds: seconds(moved(then.refresh_millis, now.refresh_millis)),
-            merges: moved(then.merges, now.merges),
-            merged_documents: moved(then.merged_documents, now.merged_documents),
-            merge_seconds: seconds(moved(then.merge_millis, now.merge_millis)),
-            indexed_documents: moved(then.indexed_documents, now.indexed_documents),
-            indexing_seconds: seconds(moved(then.indexing_millis, now.indexing_millis)),
+            external_refreshes,
+            refreshes,
+            refresh_seconds: seconds(refresh_millis),
+            merges,
+            merged_documents,
+            merge_seconds: seconds(merge_millis),
+            indexed_documents,
+            indexing_seconds: seconds(indexing_millis),
             segments: now.segments,
             segments_change: moved(then.segments, now.segments),
             merges_running: now.merges_running,
+            made_anew: totals.iter().any(|total| *total < 0),
         }
     }
 
@@ -202,6 +355,7 @@ impl Moved {
             segments: self.segments + other.segments,
             segments_change: self.segments_change + other.segments_change,
             merges_running: self.merges_running + other.merges_running,
+            made_anew: self.made_anew || other.made_anew,
         }
     }
 
@@ -233,7 +387,7 @@ impl Phase {
     /// The phase's table: a row per index, then `all` when there are several.
     pub(crate) fn markdown(&self) -> String {
         let mut out = String::from(
-            "| opensearch | index | external refreshes | refreshes | refresh s | merges | merged docs | merge s | indexed docs | indexing s | segments |\n\
+            "| opensearch | index | external shard refreshes | shard refreshes | refresh s | merges | merged docs | merge s | indexed docs | indexing s | segments |\n\
              | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n",
         );
         for (index, moved) in &self.indexes {
@@ -247,6 +401,12 @@ impl Phase {
                 out,
                 "\n{} merge(s) still running at the end: counted when they complete.",
                 self.total.merges_running
+            );
+        }
+        for (index, _) in self.indexes.iter().filter(|(_, moved)| moved.made_anew) {
+            let _ = writeln!(
+                out,
+                "\n`{index}`: a counter went down, so the index was made anew in this phase; its row is not a phase cost."
             );
         }
         out
@@ -293,9 +453,16 @@ mod tests {
             },
             "segments": { "count": segments, "memory_in_bytes": 0 },
         });
+        // Primaries alone answer less than every copy together.
+        let primaries = json!({
+            "indexing": { "index_total": 0, "index_time_in_millis": 0 },
+            "merges": { "current": 0, "total": 0, "total_time_in_millis": 0, "total_docs": 0 },
+            "refresh": { "total": 0, "total_time_in_millis": 0, "external_total": 0 },
+            "segments": { "count": 0 },
+        });
         json!({
             "_shards": { "total": 2, "successful": 1, "failed": 0 },
-            "_all": { "primaries": groups, "total": groups },
+            "_all": { "primaries": primaries, "total": groups },
             "indices": {},
         })
     }
@@ -399,6 +566,98 @@ mod tests {
         let before = snapshot(&[("users", answer(30, 50, 100, 80, 9))]);
         let after = snapshot(&[("users", answer(3, 5, 0, 10, 2))]);
         assert_eq!(after.since(&before).indexes["users"].indexed_documents, -70);
+    }
+
+    #[test]
+    fn a_running_total_that_went_down_flags_its_index_as_made_anew() {
+        let before = snapshot(&[
+            ("orders", answer(10, 12, 100, 50, 6)),
+            ("users", answer(30, 50, 100, 80, 9)),
+        ]);
+        let anew = snapshot(&[
+            ("orders", answer(22, 26, 140, 70, 4)),
+            ("users", answer(31, 52, 100, 10, 9)),
+        ]);
+        let phase = anew.since(&before);
+        assert!(
+            phase.indexes["users"].made_anew,
+            "only `indexing.index_total` went down"
+        );
+        assert!(
+            !phase.indexes["orders"].made_anew,
+            "fewer segments after a merge is no index made anew"
+        );
+        assert!(phase.total.made_anew);
+        let table = phase.markdown();
+        assert!(
+            table.contains(
+                "`users`: a counter went down, so the index was made anew in this phase; its row is not a phase cost."
+            ),
+            "{table}"
+        );
+        assert!(!table.contains("`orders`: a counter"), "{table}");
+        let json = serde_json::to_value(&phase).unwrap();
+        assert_eq!(json["indexes"]["users"]["made_anew"], json!(true));
+        assert_eq!(json["indexes"]["orders"]["made_anew"], json!(false));
+
+        let steady = snapshot(&[("users", answer(31, 52, 100, 80, 3))]).since(&before);
+        assert!(!steady.indexes["users"].made_anew);
+        assert!(!steady.markdown().contains("made anew"));
+    }
+
+    #[test]
+    fn a_layout_is_the_shards_the_counters_sum_over_and_the_refresh_interval() {
+        let settings = json!({
+            "users_1a2b3c4d_1": { "settings": {
+                "index.number_of_shards": "3",
+                "index.number_of_replicas": "1",
+                "index.refresh_interval": "10s",
+                "index.uuid": "x",
+            }}
+        });
+        let stats = json!({ "_shards": { "total": 6, "successful": 3, "failed": 0 } });
+        let layout = Layout::parse(&settings, &stats).unwrap();
+        assert_eq!(
+            layout,
+            Layout {
+                primaries: 3,
+                replicas: 1,
+                copies_counted: 3,
+                refresh_interval: "10s".to_owned(),
+            }
+        );
+        assert_eq!(
+            layout.scheduled_refresh().unwrap(),
+            Some(Duration::from_secs(10))
+        );
+
+        let unset = json!({ "users_1": { "settings": {
+            "index.number_of_shards": "1",
+            "index.number_of_replicas": "0",
+        }}});
+        assert_eq!(
+            Layout::parse(&unset, &stats).unwrap().refresh_interval,
+            "1s",
+            "OpenSearch's default where the index sets none"
+        );
+        let error = Layout::parse(&json!({ "users_1": { "settings": {} } }), &stats).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("index.number_of_shards"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn a_refresh_interval_is_read_in_opensearchs_units() {
+        let read = |text| refresh_interval(text).unwrap();
+        assert_eq!(read("10s"), Some(Duration::from_secs(10)));
+        assert_eq!(read("500ms"), Some(Duration::from_millis(500)));
+        assert_eq!(read("2m"), Some(Duration::from_secs(120)));
+        assert_eq!(read("1h"), Some(Duration::from_secs(3_600)));
+        assert_eq!(read("-1"), None, "no scheduled refresh");
+        for wrong in ["", "s", "10", "10 s", "ten", "-2s"] {
+            assert!(refresh_interval(wrong).is_err(), "{wrong:?}");
+        }
     }
 
     #[test]

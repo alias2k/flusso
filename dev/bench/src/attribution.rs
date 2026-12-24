@@ -472,13 +472,13 @@ impl Attribution {
             }
         }
         if !self.refreshes.is_empty() {
-            let _ = writeln!(out, "\n| refreshes | sink | count |\n| --- | --- | ---: |");
+            let _ = writeln!(
+                out,
+                "\n| refresh requests | sink | count |\n| --- | --- | ---: |"
+            );
             for (sink, sent) in &self.refreshes {
                 let _ = writeln!(out, "| | {sink} | {sent:.0} |");
             }
-        }
-        if let Some(opensearch) = &self.opensearch {
-            let _ = write!(out, "\n{}", opensearch.markdown());
         }
         if !self.budget_refused.is_empty() || !self.budget_waits.is_empty() {
             let _ = writeln!(
@@ -501,6 +501,9 @@ impl Attribution {
             for (step, seconds) in &self.startup {
                 let _ = writeln!(out, "| {step} | {seconds:.3} |");
             }
+        }
+        if let Some(opensearch) = &self.opensearch {
+            let _ = write!(out, "\n{}", opensearch.markdown());
         }
         out
     }
@@ -596,7 +599,7 @@ flusso_memory_wait_seconds_count{wake=\"tick\",work=\"live\"} 2
     }
 
     #[test]
-    fn opensearchs_counters_sit_beside_the_refreshes_flusso_sent() {
+    fn opensearchs_counters_end_the_phase_after_every_table_of_flussos() {
         use crate::opensearch::{Counters, Snapshot};
 
         let read = |external_refreshes, indexed_documents| {
@@ -624,11 +627,38 @@ flusso_memory_wait_seconds_count{wake=\"tick\",work=\"live\"} 2
         let attribution = scrapes().with_opensearch(read(19, 60).since(&read(10, 40)));
         assert_eq!(attribution.refreshes_sent(), 7.0);
         let markdown = attribution.markdown();
-        let sent = markdown.find("| | primary | 7 |").unwrap();
         let counted = markdown
             .find("| | users | 9 | 9 | 0.000 | 0 | 0 | 0.000 | 20 | 0.000 | 0 (+0) |")
             .unwrap_or_else(|| panic!("{markdown}"));
-        assert!(sent < counted, "{markdown}");
+        assert!(
+            markdown.find("| | primary | 7 |").unwrap() < counted,
+            "{markdown}"
+        );
+
+        let every_table = format!("{AFTER}flusso_memory_refused_total{{work=\"live\"}} 2\n");
+        let first_phase = Attribution::between(
+            "backfill",
+            &Scrape::default(),
+            &Scrape::parse(&every_table),
+            4.0,
+        )
+        .with_opensearch(read(19, 60).since(&read(10, 40)))
+        .markdown();
+        let counted = first_phase.find("| opensearch | index |").unwrap();
+        assert!(first_phase.ends_with("| 0 (+0) |\n"), "{first_phase}");
+        for earlier in [
+            "| refresh requests | sink | count |",
+            "| budget | work | ended by | waits | seconds |",
+            "| start-up step | seconds |",
+        ] {
+            let at = first_phase
+                .find(earlier)
+                .unwrap_or_else(|| panic!("no `{earlier}` in\n{first_phase}"));
+            assert!(
+                at < counted,
+                "`{earlier}` comes before OpenSearch's counters:\n{first_phase}"
+            );
+        }
         assert_eq!(
             serde_json::to_value(&attribution).unwrap()["opensearch"]["total"]["external_refreshes"],
             serde_json::json!(9)
