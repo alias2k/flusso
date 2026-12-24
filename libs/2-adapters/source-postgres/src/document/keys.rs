@@ -34,13 +34,17 @@
 //!
 //! - **A page of the documents' keys holds the keys whose rows are
 //!   documents** (issue #667). `kept` is the document query's own
-//!   soft-delete predicate and root filters, raw ones included, so a row it
+//!   soft-delete predicate and root filters, so a row it
 //!   leaves out is a row a build would answer with no document. Such a key
 //!   is not handed to the walk: nothing is built for it and no delete is
 //!   written. The engine asks for it only where that is safe: into a target
 //!   created empty for the walk (`Request::Backfill.from_empty`). Any other
 //!   walk asks for [`KeyScope::Every`] and reads the first statement above,
 //!   whatever the index filters: each row left out builds its delete.
+//! - **An index filtered by raw SQL reads every key.** A raw root filter or
+//!   soft-delete condition can change its answer with no change the index
+//!   resolves (`root.expires_at > now()`), and only building the row then
+//!   corrects a document a live change wrote ahead of the walk.
 //! - **The condition is in the select list, not the `WHERE`.** In the `WHERE`
 //!   a filter Postgres thinks selective is planned as a scan of the whole
 //!   table and a sort, on every page. Here the statement is the unfiltered

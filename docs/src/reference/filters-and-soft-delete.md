@@ -50,7 +50,7 @@ filters:
   - { column: archived_at, op: is_null }
 ```
 
-A row outside the set never produces a document. A row that **leaves** the set emits a tombstone on its next rebuild, exactly like `soft_delete`: both fold into the document query's `WHERE`, so "no row came back" means "this document should not exist". A row that enters the set upserts. A backfill applies the same predicate as it reads the root table's keys, and, into an index created for it, [skips the rows outside the set](source-postgres.md#capture): it builds nothing and writes no tombstone for them. Into an index that already existed it writes a tombstone for each.
+A row outside the set never produces a document. A row that **leaves** the set emits a tombstone on its next rebuild, exactly like `soft_delete`: both fold into the document query's `WHERE`, so "no row came back" means "this document should not exist". A row that enters the set upserts. A backfill applies the same predicate as it reads the root table's keys, and, into an index created for it, [skips the rows outside the set](source-postgres.md#capture): it builds nothing and writes no tombstone for them. Into an index that already existed it writes a tombstone for each. An index with a `raw` root filter, or a `raw` soft-delete condition, always reads every key.
 
 ## soft_delete
 

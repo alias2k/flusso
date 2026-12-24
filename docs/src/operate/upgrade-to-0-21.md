@@ -197,7 +197,7 @@ Server notices log under `source_postgres::NOTICE_TARGET`.
 **What changed.**
 
 - **A backfill into a physical index flusso just created skips those rows.** Nothing is built and no delete is sent for them. That covers a first start, a reindex, a schema change and a dropped slot.
-- **Every other backfill is unchanged.** One that continues after a restart, one into an index that already existed, the rebuild of a detached index, and any backfill of the `stdout` sink read every row and send the deletes, since those deletes are what corrects an index that already holds documents. [Capture](../reference/source-postgres.md#capture) has the list.
+- **Every other backfill is unchanged.** One that continues after a restart, one into an index that already existed, the rebuild of a detached index, any backfill of an index with a `raw` root filter or soft-delete condition, and any backfill of the `stdout` sink read every row and send the deletes, since those deletes are what corrects an index that already holds documents. [Capture](../reference/source-postgres.md#capture) has the list.
 - **After a lost slot, an unseeded index that holds documents starts from an empty copy.** Its backfill goes into a new generation; reads stay on the old one until the seed, which drops it. Before, it was backfilled in place and kept the documents of rows deleted while the slot was gone. See [Recover from a dropped slot](dropped-slot.md#options-and-variations).
 
 **Who is affected.** Indexes with root `filters` or `soft_delete`: fewer deletes and a shorter backfill. A consumer of the `stdout` sink sees no change.

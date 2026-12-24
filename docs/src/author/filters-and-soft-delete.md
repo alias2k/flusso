@@ -69,7 +69,7 @@ Only some rows of the root table belong in the index; rows are retired by a flag
 - **Hard deletes of joined rows need the parent link in the WAL.** Deleting (or re-parenting) a `has_one`/`has_many` row, or a junction row, rebuilds the old parent's document only when the child table's replica identity carries the link column. flusso sets that itself when the role owns the table, and `flusso check` names any it can't; see [Deleted and re-parented rows](../reference/source-postgres.md#deleted-and-re-parented-rows).
 - **The marker is read from the current row**, so a boolean flag and a nullable `deleted_at` both work (`{ column: deleted_at, op: is_not_null }` in a root filter, or a `soft_delete` on the column).
 - **Filters are `AND`ed.** For `OR`, use `in`, or a raw filter.
-- **A filtered-out or soft-deleted row during backfill** is skipped when the backfill fills an index created for it: nothing is built and nothing is written. A backfill into an index that already existed writes a delete for it instead ([when](../reference/source-postgres.md#capture)). A live change to such a row still writes a tombstone, since the change alone doesn't say whether the row was a document before.
+- **A filtered-out or soft-deleted row during backfill** is skipped when the backfill fills an index created for it: nothing is built and nothing is written. A backfill into an index that already existed writes a delete for it instead, and so does every backfill of an index with a `raw` root filter ([when](../reference/source-postgres.md#capture)). A live change to such a row still writes a tombstone, since the change alone doesn't say whether the row was a document before.
 
 ## Related
 

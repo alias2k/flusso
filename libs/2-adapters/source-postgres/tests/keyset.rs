@@ -722,6 +722,7 @@ async fn a_walk_reads_only_the_keys_whose_rows_are_documents() {
             None,
             soft(Some(vec![value("purged", FilterOp::Eq, "true")])),
         ),
+        ("combined", Some(vec![tools(), owned()]), soft(None)),
         (
             "every",
             Some(vec![tools(), owned(), raw("root.held > reserved")]),
@@ -774,10 +775,14 @@ async fn a_walk_reads_only_the_keys_whose_rows_are_documents() {
                 documents.len()
             );
         }
+        // Raw SQL can change its answer with no change the index resolves,
+        // so an index filtered by it reads every key.
+        let raw = index.contains("_raw_") || index.ends_with("_every");
+        let walked = if raw { &every } else { &documents };
         for limit in [1, 7, 64, 1024] {
             assert_eq!(
-                walk(&builder, index, limit).await,
-                documents,
+                &walk(&builder, index, limit).await,
+                walked,
                 "{index}, pages of {limit}"
             );
         }

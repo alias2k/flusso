@@ -1776,10 +1776,14 @@ is the one concrete piece.
   **A walk leaves rows out only into a target created for it (issue #667).** `DocumentBuilder::keys`
   takes a `source::document::KeyScope` and answers a `KeyPage { keys, read_through, ended }`.
   `Documents` on an index with root filters or a `soft_delete` reads one more select-list column,
-  `kept`: the document query's own soft-delete predicate and root filters (the `Builder`'s, raw ones
-  included, the table aliased `root` as there), `IS TRUE`; its parameters come first, then the cursor
+  `kept`: the document query's own soft-delete predicate and root filters (the `Builder`'s, the
+  table aliased `root` as there), `IS TRUE`; its parameters come first, then the cursor
   and the bound. A key not kept is dropped by the source, so nothing is built and no delete written
-  for it. `Every`, and an index with neither, read the unfiltered statement. **Never in the
+  for it. `Every`, and an index with neither, read the unfiltered statement, and so does an index
+  whose root filters or soft-delete `when` hold a raw fragment (`query::leaves_out_by_raw_sql`): raw
+  SQL can change its answer with no change the index resolves (`root.expires_at > now()`), so a live
+  upsert written before the walk reaches its row is corrected only by the walk building the row
+  (guard `query::tests`' `a_key_page_of_an_index_filtered_by_raw_sql_reports_no_row_as_left_out`). **Never in the
   `WHERE`**: Postgres plans a filter it thinks selective as a scan of the whole table and a sort, per
   page (seen on 16). **Who may ask for `Documents`**: a delete for a row that is no document is what
   corrects a target that already holds documents, so the sink engine sets
@@ -1804,7 +1808,7 @@ is the one concrete piece.
   sink engine lands and records like any other. Live changes still write a delete per change to a row
   an index leaves out (`resolve_change` names every index rooted at the table; `wal`'s
   `a_change_to_a_row_a_root_filter_leaves_out_is_a_delete_in_that_index`). Guards: `keyset`'s
-  `a_walk_reads_only_the_keys_whose_rows_are_documents` (nine filter shapes, plain and partitioned,
+  `a_walk_reads_only_the_keys_whose_rows_are_documents` (ten filter shapes, the raw ones read whole, plain and partitioned,
   pages of 1 to 1,024, against a `build` of every row, and every key under `Every`),
   `a_page_of_a_sparse_walk_answers_after_a_bounded_read` (`pg_stat_statements`), `keys::tests`'
   `a_window_follows_the_rate_of_rows_kept`, `query::tests`'

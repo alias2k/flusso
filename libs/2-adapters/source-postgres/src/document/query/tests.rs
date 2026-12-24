@@ -2495,9 +2495,6 @@ fn filtered_walk_schema() -> (IndexSchema, HashMap<(String, String), String>) {
             column: ColumnName::try_new("owner").unwrap(),
             op: kernel::NullOp::IsNotNull,
         }),
-        Filter::Raw(kernel::RawFilter {
-            raw: kernel::RawFilterValue::try_new("root.stock > reserved").unwrap(),
-        }),
     ]);
     (schema, types(&[("users", "kind", "pg_catalog.text")]))
 }
@@ -2632,6 +2629,44 @@ fn a_key_page_of_every_key_reports_no_row_as_left_out() {
     assert!(!page.filtered);
     assert!(page.filters.is_empty());
     assert_eq!(page.sql.as_str(), key_page(None, &ops));
+}
+
+/// Raw SQL can change its answer with no change the index resolves, so an
+/// index that leaves rows out by it reads every key: its page reports no
+/// row as left out, under either scope, whether the raw fragment is a root
+/// filter or the soft delete's condition.
+#[test]
+fn a_key_page_of_an_index_filtered_by_raw_sql_reports_no_row_as_left_out() {
+    let raw = || {
+        Filter::Raw(kernel::RawFilter {
+            raw: kernel::RawFilterValue::try_new("root.expires_at > now()").unwrap(),
+        })
+    };
+    let (mut filtered, col_types) = filtered_walk_schema();
+    filtered.filters.as_mut().unwrap().push(raw());
+    let (mut soft_deleted, _) = filtered_walk_schema();
+    soft_deleted.filters = None;
+    soft_deleted.soft_delete = Some(SoftDelete::Column(SoftDeleteColumn {
+        column: ColumnName::try_new("deleted_at").unwrap(),
+        when: Some(vec![raw()]),
+    }));
+    let column = ColumnName::try_new("id").unwrap();
+    let ops = WalkOperators::qualified("pg_catalog");
+    for schema in [filtered, soft_deleted] {
+        let page = key_page_query(
+            &schema,
+            int8_walk(&column, &ops),
+            &col_types,
+            None,
+            &GenericValue::BigInt(99),
+            1024,
+            KeyScope::Documents,
+        )
+        .unwrap();
+        assert!(!page.filtered);
+        assert!(page.filters.is_empty());
+        assert_eq!(page.sql.as_str(), key_page(None, &ops));
+    }
 }
 
 /// `ORDER BY` takes a bare name for an output column first, and a page

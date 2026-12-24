@@ -24,7 +24,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use kernel::{ColumnName, DatabaseSchema, GenericValue, IndexSchema, TableName, Transform};
+use kernel::{
+    ColumnName, DatabaseSchema, Filter, GenericValue, IndexSchema, SoftDelete, TableName, Transform,
+};
 use source::document::KeyScope;
 use source::{Result, SourceError};
 use tokio_postgres::types::Type;
@@ -595,13 +597,12 @@ pub(super) struct WalkKey<'a> {
 /// a document ([`KEY_PAGE_KEPT`]). `after` (when there is one) then `through`
 /// are the two parameters after the filters' ([`KeyWindow::filters`]).
 /// Under [`KeyScope::Every`] no row is left out, whatever the index filters:
-/// the statement is the one an index with no filter reads.
+/// the statement is the one an index with no filter reads. So it is for an
+/// index that leaves rows out by raw SQL ([`leaves_out_by_raw_sql`]).
 ///
 /// Which rows are documents is [`document_query`]'s own condition, the same
 /// fragments over the same `root` alias: the soft-delete predicate and the
-/// root filters. A key is kept exactly when its build would find a row, and
-/// the root is the only relation in scope, so a raw filter resolves its
-/// names as it does there.
+/// root filters. A key is kept exactly when its build would find a row.
 ///
 /// Both the bound and that condition are in the select list, not the
 /// `WHERE`. The bound: as a second range condition a generic plan would
@@ -613,6 +614,28 @@ pub(super) struct WalkKey<'a> {
 /// type (from the catalog), the operators (from the catalog), raw filters
 /// (from the schema) and the limit are written into the text; every value
 /// is a parameter.
+/// Whether the index's root filters or soft-delete condition hold raw SQL.
+///
+/// Raw SQL can change its answer with no change the index resolves
+/// (`root.expires_at > now()`, a table the index doesn't read). A live
+/// upsert written before the walk reaches its row is then corrected only by
+/// the walk building that row and finding no document, so such an index's
+/// walk reads every key.
+pub(super) fn leaves_out_by_raw_sql(schema: &IndexSchema) -> bool {
+    let raw = |filters: Option<&[Filter]>| {
+        filters
+            .unwrap_or_default()
+            .iter()
+            .any(|filter| matches!(filter, Filter::Raw(_)))
+    };
+    let when = match &schema.soft_delete {
+        Some(SoftDelete::Field(marker)) => marker.when.as_deref(),
+        Some(SoftDelete::Column(marker)) => marker.when.as_deref(),
+        None => None,
+    };
+    raw(schema.filters.as_deref()) || raw(when)
+}
+
 pub(super) fn key_page_query(
     schema: &IndexSchema,
     key: WalkKey<'_>,
@@ -638,6 +661,7 @@ pub(super) fn key_page_query(
     };
     let (soft_deleted, root_filters) = match scope {
         KeyScope::Every => (None, String::new()),
+        KeyScope::Documents if leaves_out_by_raw_sql(schema) => (None, String::new()),
         KeyScope::Documents => (
             builder.soft_delete_predicate(schema)?,
             builder.filters(schema.filters.as_deref(), ROOT, &schema.table)?,
