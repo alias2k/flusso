@@ -793,6 +793,8 @@ struct Recorder {
     failed_writes: AtomicUsize,
     /// When each index was marked seeded.
     marked_at: Mutex<BTreeMap<String, tokio::time::Instant>>,
+    /// Where an unseeded index's last backfill got, as the source's mark.
+    walked: Mutex<BTreeMap<String, String>>,
     /// When each document was first written.
     written_at: Mutex<BTreeMap<i64, tokio::time::Instant>>,
     /// Every write of a version: the document, the version, when.
@@ -960,6 +962,16 @@ impl Sink for Recorder {
     async fn is_seeded(&self, index: &IndexName) -> sink::Result<bool> {
         Ok(self.seeded.load(Ordering::SeqCst)
             || self.seeded_indexes.lock().unwrap().contains(index.as_ref()))
+    }
+
+    async fn seeding(&self, index: &IndexName) -> sink::Result<sink::Seeding> {
+        Ok(if self.is_seeded(index).await? {
+            sink::Seeding::Seeded
+        } else {
+            sink::Seeding::Unseeded {
+                walked: self.walked.lock().unwrap().get(index.as_ref()).cloned(),
+            }
+        })
     }
 
     async fn mark_seeded(&self, index: &IndexName) -> sink::Result<()> {

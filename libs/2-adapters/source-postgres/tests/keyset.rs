@@ -560,9 +560,10 @@ fn index_name(name: &str) -> IndexName {
 }
 
 /// A walk's size is estimated from the planner's statistics, with no scan:
-/// the rows of an analysed table, summed over a partitioned table's leaves,
-/// and nothing for a table never analysed, for a partitioned one with such
-/// a leaf, for a view and for a root that isn't walked.
+/// the rows of an analysed table, summed over a partitioned table's leaves
+/// at every level, and nothing for a table never analysed (a count below
+/// zero), for a partitioned one with such a leaf or with no partition, for
+/// a view and for a root that isn't walked.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires docker"]
 async fn a_walks_size_is_estimated_from_the_statistics_or_not_at_all() {
@@ -586,11 +587,30 @@ async fn a_walks_size_is_estimated_from_the_statistics_or_not_at_all() {
          CREATE TABLE keyless (id int8, name text); \
          INSERT INTO keyless SELECT g, g::text FROM generate_series(1, 10) g; \
          ANALYZE keyless; \
-         CREATE VIEW seen AS SELECT id, name FROM analysed",
+         CREATE VIEW seen AS SELECT id, name FROM analysed; \
+         CREATE TABLE whole (id int8 PRIMARY KEY, name text) PARTITION BY HASH (id); \
+         CREATE TABLE whole_0 PARTITION OF whole FOR VALUES WITH (MODULUS 2, REMAINDER 0) \
+             WITH (autovacuum_enabled = off); \
+         CREATE TABLE whole_1 PARTITION OF whole FOR VALUES WITH (MODULUS 2, REMAINDER 1) \
+             WITH (autovacuum_enabled = off); \
+         INSERT INTO whole SELECT g, g::text FROM generate_series(1, 1000) g; \
+         CREATE TABLE nested (id int8 PRIMARY KEY, name text) PARTITION BY RANGE (id); \
+         CREATE TABLE nested_low PARTITION OF nested FOR VALUES FROM (1) TO (501) \
+             PARTITION BY HASH (id); \
+         CREATE TABLE nested_low_0 PARTITION OF nested_low \
+             FOR VALUES WITH (MODULUS 2, REMAINDER 0) WITH (autovacuum_enabled = off); \
+         CREATE TABLE nested_low_1 PARTITION OF nested_low \
+             FOR VALUES WITH (MODULUS 2, REMAINDER 1) WITH (autovacuum_enabled = off); \
+         CREATE TABLE nested_high PARTITION OF nested FOR VALUES FROM (501) TO (2001) \
+             WITH (autovacuum_enabled = off); \
+         INSERT INTO nested SELECT g, g::text FROM generate_series(1, 1500) g; \
+         CREATE TABLE bare (id int8 PRIMARY KEY, name text) PARTITION BY HASH (id)",
     )
     .await
     .unwrap();
-    let tables = ["analysed", "fresh", "split", "keyless", "seen"];
+    let tables = [
+        "analysed", "fresh", "split", "keyless", "seen", "whole", "nested", "bare",
+    ];
     let builder = PgDocumentBuilder::connect(&url, Arc::new(spec(&tables)))
         .await
         .unwrap();
@@ -604,6 +624,28 @@ async fn a_walks_size_is_estimated_from_the_statistics_or_not_at_all() {
 
     execute(&pool, "ANALYZE split_1").await.unwrap();
     assert_eq!(estimated("split").await, Some(2000));
+
+    // A partitioned root holds no rows itself: its own count is never the
+    // estimate, the sum over its leaves is, through every level.
+    assert_eq!(estimated("whole").await, None, "no leaf analysed");
+    assert_eq!(estimated("nested").await, None, "no leaf analysed");
+    assert_eq!(estimated("bare").await, None, "no partition at all");
+    execute(&pool, "ANALYZE whole; ANALYZE nested")
+        .await
+        .unwrap();
+    assert_eq!(estimated("whole").await, Some(1000));
+    assert_eq!(estimated("nested").await, Some(1500));
+
+    // A count below zero is "never analysed", wherever it stands.
+    execute(
+        &pool,
+        "UPDATE pg_class SET reltuples = -1 WHERE relname IN ('analysed', 'nested_low_1')",
+    )
+    .await
+    .unwrap();
+    assert_eq!(estimated("analysed").await, None);
+    assert_eq!(estimated("nested").await, None);
+    assert_eq!(estimated("whole").await, Some(1000));
 }
 
 /// The walk ends at the greatest key it found when it started: a writer

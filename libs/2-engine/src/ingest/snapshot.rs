@@ -48,8 +48,10 @@
 //! ([`DocumentBuilder::estimated_keys`], read once with the walk's bound)
 //! less the keys read; with no estimate, or one the walk has read past, as
 //! many again as it has read, at least a page: the longer a walk of unknown
-//! length has run, the longer it is taken to go on. The rank orders builds
-//! only: a wrong estimate costs order, never a document.
+//! length has run, the longer it is taken to go on. A walk resumed after a
+//! recorded point is ranked that way too: the estimate counts the whole
+//! index, the keys before the point included, so it is not asked for. The
+//! rank orders builds only: a wrong estimate costs order, never a document.
 //!
 //! ```text
 //! left:   tiny 50 (exact)   mid ≈ 6,400 − 2,048 read   unknown, 3 pages read ≈ 3,072
@@ -633,17 +635,22 @@ impl Walk {
                 let documents = Arc::clone(&self.documents);
                 let index = index.clone();
                 let key_reads = Arc::clone(&self.key_reads);
-                // Only walks at once are ranked by what they have left.
-                let ranked = self.apart;
+                // Only walks at once are ranked by what they have left, and
+                // the estimate is the whole index's: it says nothing of what
+                // a walk resumed after a recorded point has left.
+                let estimated = self.apart && self.after.is_none();
                 let read: BoxFuture<'static, source::Result<Fetched>> = match &self.through {
                     None => Box::pin(async move {
-                        let _read = key_reads.acquire_owned().await;
+                        let read = Arc::clone(&key_reads).acquire_owned().await;
                         let through = documents.last_key(&index).await?;
-                        let estimate = if ranked && through.is_some() {
-                            estimated_keys(documents.as_ref(), &index).await
-                        } else {
-                            None
-                        };
+                        drop(read);
+                        if !estimated || through.is_none() {
+                            return Ok(Fetched::Through(through, None));
+                        }
+                        // A read of its own under the permit, so the permit
+                        // is held no longer at a time than one read takes.
+                        let _read = key_reads.acquire_owned().await;
+                        let estimate = estimated_keys(documents.as_ref(), &index).await;
                         Ok(Fetched::Through(through, estimate))
                     }),
                     Some(through) => {

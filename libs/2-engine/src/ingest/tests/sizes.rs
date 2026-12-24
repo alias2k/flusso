@@ -28,6 +28,8 @@ struct Sized {
     sizes: Vec<(IndexName, i64)>,
     /// How many rows the source says each index holds, when it says.
     estimates: bool,
+    /// Asking how many rows an index holds fails.
+    estimate_fails: bool,
     /// Every build: its index and when it started.
     builds: Mutex<Vec<(IndexName, tokio::time::Instant)>>,
 }
@@ -40,6 +42,7 @@ impl Sized {
                 .map(|(name, rows)| (IndexName::try_new(*name).unwrap(), *rows))
                 .collect(),
             estimates: true,
+            estimate_fails: false,
             builds: Mutex::default(),
         })
     }
@@ -48,6 +51,14 @@ impl Sized {
     fn without_estimates(self: Arc<Self>) -> Arc<Self> {
         let mut source = Arc::into_inner(self).unwrap();
         source.estimates = false;
+        Arc::new(source)
+    }
+
+    /// The same source, failing whenever it is asked how many rows an index
+    /// holds.
+    fn with_failing_estimates(self: Arc<Self>) -> Arc<Self> {
+        let mut source = Arc::into_inner(self).unwrap();
+        source.estimate_fails = true;
         Arc::new(source)
     }
 
@@ -132,7 +143,23 @@ impl DocumentBuilder for Sized {
     }
 
     async fn estimated_keys(&self, index: &IndexName) -> source::Result<Option<u64>> {
+        if self.estimate_fails {
+            return Err(SourceError::Query("no statistics to read".to_owned()));
+        }
         Ok(self.estimates.then(|| self.rows(index).1 as u64))
+    }
+
+    async fn resume_after(&self, _: &IndexName, mark: &str) -> source::Result<Option<RowKey>> {
+        Ok(mark.parse().ok().map(key))
+    }
+
+    async fn compare_keys(
+        &self,
+        _: &IndexName,
+        a: &RowKey,
+        b: &RowKey,
+    ) -> source::Result<Option<std::cmp::Ordering>> {
+        Ok(Some(id_of(a).cmp(&id_of(b))))
     }
 
     async fn keys(
@@ -224,6 +251,9 @@ struct Setup {
     /// An index whose sink refuses every document until the others are
     /// seeded.
     stuck: Option<&'static str>,
+    /// An index whose last backfill durably got through this many of its
+    /// rows: its walk resumes after them.
+    resumed: Option<(&'static str, i64)>,
 }
 
 /// Backfill `source`'s indexes together, four builds and four writes at
@@ -238,6 +268,16 @@ async fn backfill(source: &Arc<Sized>, setup: Setup) -> Seeded {
             .lock()
             .unwrap()
             .insert(stuck.to_owned());
+    }
+    let mut walked_before = 0;
+    if let Some((index, rows)) = setup.resumed {
+        let (first, _) = source.rows(&IndexName::try_new(index).unwrap());
+        recorder
+            .walked
+            .lock()
+            .unwrap()
+            .insert(index.to_owned(), (first + rows - 1).to_string());
+        walked_before = rows as usize;
     }
     let stop = Stop::new();
     let mut deployment = Deployment::over(
@@ -299,7 +339,7 @@ async fn backfill(source: &Arc<Sized>, setup: Setup) -> Seeded {
     let large_before = watcher.await.unwrap();
     assert_eq!(
         recorder.state().len(),
-        source.documents(),
+        source.documents() - walked_before,
         "every document of every index was written"
     );
     let at = recorder
@@ -455,4 +495,50 @@ async fn an_index_stuck_on_a_parked_lane_holds_back_no_other_indexs_seed() {
         "the stuck index is seeded once its lane is written again: {:?}",
         seeded.at
     );
+}
+
+/// A resumed walk is not ranked by its whole table: `large` resumes with
+/// ten batches left of its 65,536 rows, beside six fresh indexes of 6,400.
+/// The source's estimate is the table's, not what is left of it, so the
+/// walk is ranked as one of unknown length and, with the least left, is
+/// seeded first, after 4.1 builds' time. Ranked by the table's estimate it
+/// went last but for every fourth grant, and was seeded after 22.1, behind
+/// two of the fresh indexes.
+#[tokio::test(start_paused = true)]
+async fn a_resumed_walk_is_not_ranked_by_its_whole_tables_estimate() {
+    let source = Sized::new(&[
+        ("large", 65_536),
+        ("mid_a", 6_400),
+        ("mid_b", 6_400),
+        ("mid_c", 6_400),
+        ("mid_d", 6_400),
+        ("mid_e", 6_400),
+        ("mid_f", 6_400),
+    ]);
+    let seeded = backfill(
+        &source,
+        Setup {
+            resumed: Some(("large", 65_536 - 10 * BATCH as i64)),
+            ..Setup::default()
+        },
+    )
+    .await;
+    assert!(
+        seeded.last_of("large") < seeded.first_of("mid"),
+        "{:?}",
+        seeded.at
+    );
+    assert!(seeded.last_of("large") <= 6.0, "{:?}", seeded.at);
+}
+
+/// An estimate the source fails to give fails no walk: every index is
+/// backfilled and seeded, ordered as with a source that gives none.
+#[tokio::test(start_paused = true)]
+async fn an_estimate_that_cannot_be_read_fails_no_walk() {
+    let source = Sized::new(&MANY).with_failing_estimates();
+    let seeded = backfill(&source, Setup::default()).await;
+    assert_eq!(seeded.at.len(), MANY.len(), "{:?}", seeded.at);
+    assert!(seeded.last_of("tiny") <= 4.0, "{:?}", seeded.at);
+    assert!(seeded.last_of("small") <= 9.0, "{:?}", seeded.at);
+    assert!(seeded.last_of("large") <= 108.0, "{:?}", seeded.at);
 }

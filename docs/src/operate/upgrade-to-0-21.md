@@ -244,7 +244,7 @@ Server notices log under `source_postgres::NOTICE_TARGET`.
 
 ## Small indexes are seeded first
 
-**What changed.** When several indexes backfill at once, a free build slot goes to the index with the fewest documents left, and each sink writes an index whose last backfill batch is delivered before the others'. Before, the indexes took turns batch by batch, so a small index waited a round of every other index for each of its batches. Every fourth such slot still goes to the backfill that waited longest, so a large index keeps moving. The rule and its limits: [`[concurrency]`](../reference/config-toml.md#concurrency).
+**What changed.** When several indexes backfill at once, a free build slot goes to the index with the fewest documents left, and each sink writes an index whose last backfill batch is delivered before the others'. Before, the indexes took turns batch by batch, so a small index waited a round of every other index for each of its batches. Every fourth such slot still goes to another backfill (the one that waited longest when building, the next in turn when writing), so a large index keeps moving. The rule and its limits: [`[concurrency]`](../reference/config-toml.md#concurrency).
 
 **Who is affected.** A deployment that backfills or reindexes several indexes of different sizes together. One index, and live indexing, are unchanged.
 

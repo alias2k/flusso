@@ -1334,7 +1334,10 @@ is the one concrete piece.
   (`Waiter::set_rank`, `Gate::join_ranked`; `Builds::rank_backfill`, set in `commit.rs`'s `grant`
   from `Snapshot::left`): the documents its walk has left, exact once the walk read its last page
   (the keys in hand), else the source's estimate less the keys read, else as many again as read (at
-  least `KEY_PAGE`); a walk of several indexes is `UNRANKED`. A backfill permit is offered to the
+  least `KEY_PAGE`); a walk resumed after a recorded point is never given the estimate, which counts
+  the whole index (unknown length is self-correcting; guard
+  `a_resumed_walk_is_not_ranked_by_its_whole_tables_estimate`: seeded after 4.1 builds' time, 22.1
+  when ranked by the table); a walk of several indexes is `UNRANKED`. A backfill permit is offered to the
   eligible waiter of the least rank ahead of older ones (equal ranks keep line order), every fourth
   such grant (`OLDEST_BACKFILL_EVERY`, `State.passed_backfill`, counted only while an older waiter
   is passed) to the oldest, so no walk is starved while smaller ones keep arriving. **Budget
@@ -1342,16 +1345,24 @@ is the one concrete piece.
   passes no older waiter holding a limit refusal (`claims`), so under a budget that binds the order
   falls back to turns (measured: a 2 MiB budget moved only the tiny indexes). G4 (live or backfill)
   is decided first. **The estimate** is `DocumentBuilder::estimated_keys(index)` (default `None`; a
-  decorator forwards it), asked once per walk beside `last_key`, under the key reads' permit, only
-  when walks read apart (several builders), a failure logged at `debug` and read as `None`. Postgres
-  (`document/keys.rs`'s `estimated_rows`): `pg_class.reltuples` of the root, summed over a
-  partitioned root's leaves, one catalog read, never a scan; `None` for a root that isn't walked, a
-  view, and a table or leaf never analysed (`reltuples` below 0); too high under a filter or
-  `soft_delete`, which only orders less exactly. A resumed walk's estimate is the whole table's.
-  **The sink engine (`writes.rs`'s `pick`)**: among large lanes' backfill, a lane whose
-  `SnapshotComplete` is in the window (`ends_in_sight`), the one with the fewest documents unwritten,
-  goes before the lane whose turn it is; every fourth start it would take from that lane goes by
-  turn (`TURN_EVERY`, `Run.ending`), and `turn` moves only on a pick by turn. Live items, small
+  decorator forwards it), asked once per walk after `last_key`, as a key read of its own (K1: the
+  permit is let go between the two, so it is held for one read at a time), only when walks read
+  apart (several builders) and the walk starts at the first key, a failure logged at `debug` and
+  read as `None`, never the walk's (`an_estimate_that_cannot_be_read_fails_no_walk`). Postgres
+  (`document/keys.rs`'s `estimated_rows`): `pg_class.reltuples` of the root, for a
+  partitioned root the sum over its leaves at every level (`pg_partition_tree`; the parent's own
+  count is never read: it holds no rows), one attended catalog read on the builder's pool, never a
+  scan; `None` for a root that isn't walked, a view, a partitioned root with no partition, and a
+  table or leaf never analysed (`reltuples` below 0, the meaning from Postgres 14, the oldest tested
+  major); too high under a filter or `soft_delete`, which only orders less exactly.
+  **The sink engine (`writes.rs`'s `pick`)**: among large lanes' backfill, a lane with a
+  `SnapshotComplete` that will seed in the window (`ending_in_sight`, one pass over the window per
+  backfill pick; `SinkEngine::seeds`: no stop cut it and it `answers` the outstanding request, logging
+  nothing, so a completion cut by a new target, #428, puts no lane ahead), the one with the fewest
+  documents to write before that seed (its writes out and its items before the completion, not what
+  it read behind it), goes before the lane whose turn it is; every fourth start of a large lane both
+  wanted goes by turn (`TURN_EVERY`, `Run.ending`, counted only on such starts), and `turn` moves
+  only on a pick by turn, which gives the `16·G` bound stated under #548. Live items, small
   lanes (#548), the lane cap, admission and barriers are unchanged; order per lane and per document
   is untouched (only which index's batch starts next moves). After, same test: with estimates tiny
   2.2 to 3.2, small 4.2 to 8.2, mid 20.2 to 49.2, large 107.2, mean 17.8; without, mid 44.2 to 50.2,
@@ -1368,9 +1379,13 @@ is the one concrete piece.
   `an_index_stuck_on_a_parked_lane_holds_back_no_other_indexs_seed`; `tests::small`'s
   `a_backfill_lane_whose_end_is_in_sight_goes_before_the_lane_whose_turn_it_is`,
   `of_lanes_ending_in_sight_the_one_with_the_least_left_goes_first`,
-  `live_items_keep_their_turns_beside_a_backfill_ending_in_sight`; `ingest::tests::walks`'
+  `live_items_keep_their_turns_beside_a_backfill_ending_in_sight`,
+  `what_a_lane_read_behind_its_completion_does_not_count_as_left`,
+  `a_completion_that_seeds_nothing_puts_its_lane_ahead_of_no_turn`,
+  `beside_a_lane_ending_in_sight_every_large_lane_starts_within_four_starts_a_lane`; `ingest::tests::walks`'
   `two_backfilling_indexes_share_the_backfill_grants`; `keyset`'s
-  `a_walks_size_is_estimated_from_the_statistics_or_not_at_all`. Measured on the real binary by
+  `a_walks_size_is_estimated_from_the_statistics_or_not_at_all` (plain, partitioned on one and two
+  levels, never analysed, a count set below zero, a view, a keyless root; Postgres 14, 16, 18). Measured on the real binary by
   `just bench-backfill-sizes` (below).
 
 - **One lane per `(index, sink)` (ADR 0012 stage 7).** `stream::LaneKey { index, sink }`; the daemon
@@ -1456,9 +1471,10 @@ is the one concrete piece.
   superseded build shrinks a waiting item). Of the starts a small and a large lane both wanted
   (`preferred_live`, `preferred_backfill`: one count per run for each kind, since one shared count
   let the backfill grants take every large turn), three go to a small lane and every fourth (`LARGE_EVERY`) to the
-  large lane in turn (`turn` moves only on a large pick), so each of `G` large lanes with an
-  admissible item starts within `4·G` such starts, and a lone small item meeting the fourth waits for
-  that large write. Among small lanes `pick` takes the oldest front item that has waited the merge
+  large lane in turn (`turn` moves only on a large pick by turn), so each of `G` large lanes with an
+  admissible item starts within `4·G` such starts (backfill while some large lane ends in sight,
+  #666: within `4·G` starts of large lanes, so `16·G` such starts), and a lone small item meeting the
+  fourth waits for that large write. Among small lanes `pick` takes the oldest front item that has waited the merge
   wait since the sink engine took it into its window (`Queued.ready_at`, not since it was published; no fresher front then starts a small write ahead of it), else the front of the lane with the
   fewest documents unwritten. A write holds one class only: small lanes merge with small lanes, oldest item first,
   large with large as before, so a small lane's write never returns with another index's bulk, and a

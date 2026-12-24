@@ -1029,6 +1029,11 @@ async fn an_aged_small_item_leaves_the_large_lane_its_turn_then_goes_first() {
 impl Rig {
     /// Ends `index`'s backfill on its lane.
     async fn complete(&self, index_name: &str) {
+        self.complete_under(index_name, 1).await;
+    }
+
+    /// Ends on its lane the backfill of `index` asked under `ticket`.
+    async fn complete_under(&self, index_name: &str, ticket: u64) {
         let lane = LaneKey::new(index(index_name), sink_name("primary"));
         self.stream
             .lane(&lane)
@@ -1036,7 +1041,7 @@ impl Rig {
             .producer
             .publish(LaneItem::SnapshotComplete {
                 index: index(index_name),
-                ticket: stream::Ticket::new(1),
+                ticket: stream::Ticket::new(ticket),
             })
             .await
             .unwrap();
@@ -1140,5 +1145,111 @@ async fn live_items_keep_their_turns_beside_a_backfill_ending_in_sight() {
         [
             "archive", "orders", "archive", "orders", "archive", "orders"
         ]
+    );
+}
+
+/// What a lane ending in sight has left is what it writes before its seed:
+/// `archive` has two pages before its `SnapshotComplete` and five of a later
+/// walk behind it, `orders` three before its own. `archive` is the closer to
+/// its seed, whatever it read behind the completion.
+#[tokio::test(start_paused = true)]
+async fn what_a_lane_read_behind_its_completion_does_not_count_as_left() {
+    let mut rig = Rig::new(Recorder::taking(ms(10)), 1, &["archive", "orders"]);
+    for slice in 0..2 {
+        rig.publish(page("archive", &format!("a{slice}"), 0..256))
+            .await;
+    }
+    rig.complete("archive").await;
+    for slice in 2..7 {
+        rig.publish(page("archive", &format!("a{slice}"), 0..256))
+            .await;
+    }
+    for slice in 0..3 {
+        rig.publish(page("orders", &format!("o{slice}"), 0..256))
+            .await;
+    }
+    rig.complete("orders").await;
+    rig.start();
+    tokio::time::sleep(ms(500)).await;
+
+    assert!(rig.stream.is_idle());
+    let order = rig.order();
+    assert_eq!(
+        order.get(..2),
+        Some(["archive".to_owned(), "archive".to_owned()].as_slice()),
+        "{order:?}"
+    );
+}
+
+/// A `SnapshotComplete` that seeds nothing puts no lane ahead: `orders`'
+/// answers a request older than the one its index waits for (a backfill a
+/// new target cut), so the two lanes take turns as if it were not there.
+#[tokio::test(start_paused = true)]
+async fn a_completion_that_seeds_nothing_puts_its_lane_ahead_of_no_turn() {
+    let mut rig = Rig::new(Recorder::taking(ms(10)), 1, &["archive", "orders"]);
+    rig.engine
+        .as_ref()
+        .unwrap()
+        .asked(&index("orders"), stream::Ticket::new(2));
+    for slice in 0..4 {
+        rig.publish(page("archive", &format!("a{slice}"), 0..256))
+            .await;
+    }
+    for slice in 0..2 {
+        rig.publish(page("orders", &format!("o{slice}"), 0..256))
+            .await;
+    }
+    rig.complete_under("orders", 1).await;
+    rig.start();
+    tokio::time::sleep(ms(500)).await;
+
+    assert!(rig.stream.is_idle());
+    assert_eq!(
+        rig.order(),
+        [
+            "archive", "orders", "archive", "orders", "archive", "archive"
+        ]
+    );
+}
+
+/// The bound beside a lane ending in sight: with `G` large lanes that end
+/// nowhere in sight, each starts within `4·G` starts of large lanes, since
+/// every fourth start goes by turn and the turn moves only then.
+#[tokio::test(start_paused = true)]
+async fn beside_a_lane_ending_in_sight_every_large_lane_starts_within_four_starts_a_lane() {
+    let waiting = ["archive", "orders", "users"];
+    let mut rig = Rig::new(
+        Recorder::taking(ms(10)),
+        1,
+        &["archive", "orders", "users", "ending"],
+    );
+    for lane in waiting {
+        for slice in 0..4 {
+            rig.publish(page(lane, &format!("{lane}{slice}"), 0..256))
+                .await;
+        }
+    }
+    for slice in 0..20 {
+        rig.publish(page("ending", &format!("e{slice}"), 0..256))
+            .await;
+    }
+    rig.complete("ending").await;
+    rig.start();
+    tokio::time::sleep(ms(1000)).await;
+
+    assert!(rig.stream.is_idle());
+    let order = rig.order();
+    for lane in waiting {
+        let first = order.iter().position(|index| index == lane).unwrap();
+        assert!(first < 4 * waiting.len(), "{lane} at {first}: {order:?}");
+    }
+    assert_eq!(
+        order
+            .iter()
+            .take(12)
+            .filter(|index| *index == "ending")
+            .count(),
+        9,
+        "the lane ending in sight takes three starts in four: {order:?}"
     );
 }
