@@ -49,6 +49,10 @@ struct Refresher {
     now: AtomicUsize,
     most: AtomicUsize,
     refreshes: AtomicUsize,
+    /// The writes holding documents that were caught up.
+    caught_up_writes: AtomicUsize,
+    /// An unforced write is searchable within this long; `Deferred` at 0.
+    unforced_within_ms: u64,
     seeded: Mutex<BTreeSet<String>>,
     records: Mutex<Vec<String>>,
     /// Each non-empty write's `index/id`s, sorted, in the order they started.
@@ -117,6 +121,8 @@ impl Refresher {
         if !caught_up.is_caught_up() {
             let visibility = if empty {
                 Visibility::Immediate
+            } else if self.unforced_within_ms > 0 {
+                Visibility::Within(Duration::from_millis(self.unforced_within_ms))
             } else {
                 Visibility::Deferred
             };
@@ -137,6 +143,8 @@ impl Refresher {
         }
         if empty {
             self.refreshes.fetch_add(1, Ordering::SeqCst);
+        } else {
+            self.caught_up_writes.fetch_add(1, Ordering::SeqCst);
         }
         let visibility = if self.deferred_even_caught_up && !empty {
             Visibility::Deferred
@@ -469,9 +477,9 @@ async fn several_writes_landing_during_one_refresh_all_become_searchable() {
     }
 }
 
-/// A live write that isn't caught up, then a backfill write that is, landing
-/// after it: the backfill part, the lane's last, still sends the caught-up
-/// write the live position needs.
+/// A live write that isn't caught up, then a backfill write landing after
+/// it: the backfill part, the lane's last, forces no refresh itself and still
+/// sends the empty caught-up write the live position needs.
 #[tokio::test(start_paused = true)]
 async fn a_backfill_part_landing_last_on_its_lane_keeps_the_lanes_caught_up_write() {
     let mut sink = Refresher::locked(10, 50);
@@ -486,6 +494,100 @@ async fn a_backfill_part_landing_last_on_its_lane_keeps_the_lanes_caught_up_writ
         rig.searchable.reached(&users(), 1),
         "{:?}",
         rig.searchable.on(&users())
+    );
+    assert_eq!(
+        rig.sink.caught_up_writes.load(Ordering::SeqCst),
+        0,
+        "the backfill write forced no refresh"
+    );
+    assert_eq!(rig.sink.refreshes.load(Ordering::SeqCst), 1);
+}
+
+/// A backfill with nothing live beside it forces no refresh: every page is
+/// its lane's last when it is written, none is caught up, and no empty
+/// caught-up write follows. The seed is what makes the index searchable.
+#[tokio::test(start_paused = true)]
+async fn a_backfill_write_is_never_caught_up() {
+    for writes in [1, 4] {
+        let mut rig = Rig::new(Refresher::locked(10, 50), &[users(), orders()], writes, 1);
+        rig.start();
+        for page in 0..6 {
+            rig.publish(&users(), &format!("u{page}"), None).await;
+            rig.publish(&orders(), &format!("o{page}"), None).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        rig.complete(&users()).await;
+        rig.complete(&orders()).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(rig.stream.is_idle(), "writes {writes}");
+        assert_eq!(rig.sink.writes.lock().unwrap().len(), 12, "writes {writes}");
+        assert_eq!(
+            rig.sink.caught_up_writes.load(Ordering::SeqCst),
+            0,
+            "writes {writes}: no backfill page is written as caught up"
+        );
+        assert_eq!(
+            rig.sink.refreshes.load(Ordering::SeqCst),
+            0,
+            "writes {writes}: and no empty caught-up write is sent for one"
+        );
+        assert_eq!(rig.sink.seeded.lock().unwrap().len(), 2, "writes {writes}");
+    }
+}
+
+/// A live item alone on a lane that is backfilling is caught up as on any
+/// lane: only the kind of the item decides, not the lane's state.
+#[tokio::test(start_paused = true)]
+async fn a_live_write_on_a_backfilling_lane_is_still_caught_up() {
+    let mut rig = Rig::new(Refresher::locked(10, 50), &[users()], 1, 1);
+    rig.start();
+    rig.publish(&users(), "k1", None).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    rig.publish(&users(), "a", Some(1)).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    rig.publish(&users(), "k2", None).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(rig.stream.is_idle());
+    assert!(rig.searchable.reached(&users(), 1));
+    assert_eq!(
+        rig.sink.caught_up_writes.load(Ordering::SeqCst),
+        1,
+        "the live write alone"
+    );
+    assert_eq!(
+        rig.sink.refreshes.load(Ordering::SeqCst),
+        0,
+        "the backfill page after it owes the lane nothing"
+    );
+}
+
+/// A live write that isn't caught up reports an interval, and the interval
+/// passes while the backfill page behind it is written. The page forces no
+/// refresh, so the lane still gets its caught-up write once it is quiet: a
+/// live write is covered by a forced refresh whatever follows it.
+#[tokio::test(start_paused = true)]
+async fn a_live_write_whose_interval_passed_behind_a_backfill_page_is_still_refreshed() {
+    let mut sink = Refresher::locked(10, 50);
+    sink.unforced_within_ms = 5;
+    let mut rig = Rig::new(sink, &[users()], 1, 1);
+    rig.start();
+    rig.publish(&users(), "a", Some(1)).await;
+    rig.publish(&users(), "slow-k", None).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(rig.stream.is_idle());
+    assert!(rig.searchable.reached(&users(), 1));
+    assert_eq!(rig.sink.caught_up_writes.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        rig.sink.refreshes.load(Ordering::SeqCst),
+        1,
+        "one empty caught-up write once the page landed"
+    );
+    rig.publish(&users(), "slow-l", None).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(
+        rig.sink.refreshes.load(Ordering::SeqCst),
+        1,
+        "a later page owes nothing more"
     );
 }
 

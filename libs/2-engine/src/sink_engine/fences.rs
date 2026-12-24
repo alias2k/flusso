@@ -21,6 +21,11 @@
 //! Coverage by a caught-up write is the sink's (the `Sink::write` contract):
 //! the returned-writes counter is shared by every lane.
 //!
+//! Only a live write is ever caught up. Each lane keeps the sequence number
+//! of its latest write that forced no refresh, so a backfill part landing
+//! last on the lane can tell that a live write before it was never covered,
+//! even once that write's interval has passed.
+//!
 //! The state outlives a restart of the engine's run: a released item comes
 //! back under the same key and takes its old place.
 
@@ -58,6 +63,9 @@ struct LaneFences {
     entries: BTreeMap<ItemKey, (Position, Entry)>,
     /// The last item reported applied.
     applied: Option<ItemKey>,
+    /// The sequence number of the lane's latest write that forced no refresh
+    /// of its own (anything but [`Visibility::Immediate`]).
+    unforced: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -109,6 +117,7 @@ impl Fences {
                 .count();
             self.deferred = self.deferred.saturating_sub(deferred);
             fences.entries.clear();
+            fences.unforced = None;
         }
         self.covered_below.remove(lane);
     }
@@ -135,13 +144,15 @@ impl Fences {
         let seq = self.returned;
         self.returned += 1;
         for (lane, key) in written {
-            let Some((_, entry)) = self
-                .lanes
-                .get_mut(lane)
-                .and_then(|fences| fences.entries.get_mut(key))
-            else {
+            let Some(fences) = self.lanes.get_mut(lane) else {
                 continue;
             };
+            let Some((_, entry)) = fences.entries.get_mut(key) else {
+                continue;
+            };
+            if visibility != Visibility::Immediate {
+                fences.unforced = Some(seq);
+            }
             let due = match visibility {
                 Visibility::Immediate => Due::At(now),
                 Visibility::Within(delay) => Due::At(now + delay),
@@ -272,6 +283,20 @@ impl Fences {
                 Entry::Writing => false,
             })
         })
+    }
+
+    /// Whether a live write of `lane` forced no refresh and no caught-up
+    /// write of the lane that returned covered it since, whether or not its
+    /// interval has passed. A backfill write is never caught up, so one
+    /// landing last on its lane asks this: on a pure live lane the next
+    /// caught-up live write covers such a write, behind a backfill page
+    /// nothing else would.
+    pub(super) fn owes_a_caught_up_write(&self, lane: &LaneKey) -> bool {
+        let covered = self.covered_below.get(lane).copied().unwrap_or(0);
+        self.lanes
+            .get(lane)
+            .and_then(|fences| fences.unforced)
+            .is_some_and(|seq| seq >= covered)
     }
 }
 

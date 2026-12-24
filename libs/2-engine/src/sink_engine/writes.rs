@@ -146,8 +146,12 @@
 //! their lanes' fences and are acknowledged in lane order. A write that fails
 //! fails every part, blamed on all their lanes.
 //!
-//! **Caught up.** A write is granted as caught up when some lane of it has
-//! nothing else queued or waiting in the window. Its refresh can't cover a write in
+//! **Caught up.** A live write is granted as caught up when some lane of it
+//! has nothing else queued or waiting in the window. A backfill write never is
+//! (issue #668): nothing vouches for an unseeded copy before its seed, which
+//! refreshes it, so a page forces no refresh; a backfill part landing last on
+//! its lane sends the lane's empty caught-up write when a live write before
+//! it was left without one. A caught-up write's refresh can't cover a write in
 //! flight beside it that returns later, so before the acknowledgement that
 //! leaves the engine idle, a position not yet searchable gets an empty
 //! caught-up write. The item waiting for it is written but not acknowledged:
@@ -2035,11 +2039,14 @@ impl<'a> Run<'a> {
                     tracing::info!(lane = %run.key, probe = run.health.probes, "probing the parked lane again: its front item, alone");
                 }
             }
-            // Caught up for each lane of the write with nothing else queued or
-            // waiting: as with one item per write, that lane's position need
+            // Caught up for each lane of a live write with nothing else queued
+            // or waiting: as with one item per write, that lane's position need
             // not wait out a refresh. Only those lanes' indexes are refreshed.
+            // A backfill part never is: nothing vouches for its documents
+            // before the seed, which refreshes them itself.
             let mut caught_up: Vec<usize> = parts
                 .iter()
+                .filter(|part| part.position.is_some())
                 .map(|part| part.lane)
                 .filter(|lane| {
                     !self.window.iter().any(|queued| queued.lane == *lane)
@@ -3250,11 +3257,17 @@ impl<'a> Run<'a> {
             let oldest = self.is_oldest(lane, part.seq);
             // `wanting` names only lanes this write gave a keyed item: a
             // backfill part landing last on its lane asks the fences, since an
-            // earlier live write of the lane may still want a caught-up write.
+            // earlier live write of the lane may still want a caught-up write,
+            // or be owed one though its interval passed: the part forced no
+            // refresh, and no live write follows to cover it.
             let wants = if !last {
                 Some(false)
             } else if part.key.is_none() {
-                None
+                self.lanes.get(part.lane).map(|run| {
+                    let fences = self.engine.lock_fences();
+                    fences.wants_a_caught_up_write(&run.key, Instant::now())
+                        || fences.owes_a_caught_up_write(&run.key)
+                })
             } else {
                 Some(
                     self.lanes
@@ -3655,7 +3668,8 @@ impl<'a> Run<'a> {
             ready_at,
         };
         let work = work_of(part.position);
-        let quiet = !self.window.iter().any(|queued| queued.lane == lane)
+        let quiet = part.position.is_some()
+            && !self.window.iter().any(|queued| queued.lane == lane)
             && self
                 .lanes
                 .get(lane)

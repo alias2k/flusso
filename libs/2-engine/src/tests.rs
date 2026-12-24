@@ -1827,17 +1827,31 @@ async fn a_deferred_position_waits_for_a_caught_up_immediate_write() {
     );
 }
 
+/// A snapshot batch is never caught up, so its write releases no deferred
+/// position, whatever it reports; the lane's empty caught-up write after it
+/// does.
 #[tokio::test(start_paused = true)]
-async fn an_immediate_snapshot_flush_releases_deferred_positions() {
+async fn a_snapshot_flush_releases_no_deferred_position_itself() {
     use sink::Visibility::{Deferred, Immediate};
-    let rig = PositionRig::start(ScriptedVisibility::new([Deferred, Immediate]));
+    let rig = PositionRig::start(ScriptedVisibility::new([Deferred, Immediate, Deferred]));
+    rig.publish(Some(4)).await;
+    rig.publish(None).await;
+    rig.settle().await;
+    assert_eq!(
+        rig.observer.events(),
+        vec!["applied primary 4"],
+        "the snapshot write covered nothing, and the empty caught-up write after it couldn't \
+         refresh"
+    );
+
+    let rig = PositionRig::start(ScriptedVisibility::new([Deferred, Immediate, Immediate]));
     rig.publish(Some(4)).await;
     rig.publish(None).await;
     rig.settle().await;
     assert_eq!(
         rig.observer.events(),
         vec!["applied primary 4", "searchable primary 4"],
-        "a snapshot batch has no position of its own"
+        "the empty caught-up write the snapshot batch left the lane owed"
     );
 }
 

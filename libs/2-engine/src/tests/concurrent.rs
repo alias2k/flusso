@@ -236,8 +236,13 @@ impl Sink for Probe {
                 }
             }
         }
-        let now = self.now.fetch_add(1, Ordering::SeqCst) + 1;
-        self.most.fetch_max(now, Ordering::SeqCst);
+        // A quiet lane's empty caught-up write holds a write slot only on an
+        // ordered sink.
+        let slot = !envelopes.is_empty() || self.ordered;
+        if slot {
+            let now = self.now.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most.fetch_max(now, Ordering::SeqCst);
+        }
         let live = envelopes.first().is_some_and(|e| e.position.is_some());
         if live {
             let live_now = self.live_now.fetch_add(1, Ordering::SeqCst) + 1;
@@ -298,7 +303,9 @@ impl Sink for Probe {
                 writing.remove(id);
             }
         }
-        self.now.fetch_sub(1, Ordering::SeqCst);
+        if slot {
+            self.now.fetch_sub(1, Ordering::SeqCst);
+        }
         if live {
             self.live_now.fetch_sub(1, Ordering::SeqCst);
         }
