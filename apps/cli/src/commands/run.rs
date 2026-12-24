@@ -357,7 +357,8 @@ pub(crate) async fn execute(args: RunArgs) -> anyhow::Result<()> {
         lag_poll_interval: Duration::from_secs(args.lag_poll_secs),
     };
 
-    let flusso_backends = Arc::new(FlussoBackends::new(args.strict));
+    let flusso_backends =
+        Arc::new(FlussoBackends::new(args.strict).skipping_backfill(args.skip_backfill));
     let backends: Arc<dyn daemon::Backends> = Arc::clone(&flusso_backends) as _;
     let otel_observer: Arc<dyn daemon::Observer> = Arc::new(OtelObserver::new(started));
     let running = Daemon::new(config, Arc::clone(&backends))

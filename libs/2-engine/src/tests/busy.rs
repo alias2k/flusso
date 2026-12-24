@@ -154,6 +154,7 @@ fn opensearch(url: &str) -> BulkOnly {
         refresh_interval: "1s".to_owned(),
         text_analysis: sink_opensearch::TextAnalysis::Builtin,
         auto_subfields: true,
+        backfill_tuning: false,
         index_settings: Default::default(),
     };
     BulkOnly(

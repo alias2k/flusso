@@ -36,13 +36,15 @@ type Answer = Box<dyn Fn(&str, &str) -> (u16, String) + Send + Sync>;
 
 /// A stand-in for OpenSearch answering every request with `answer(line,
 /// body)`, recording each.
-struct Stub {
+pub(crate) struct Stub {
     url: String,
     seen: Arc<Mutex<Vec<Seen>>>,
 }
 
 impl Stub {
-    async fn start(answer: impl Fn(&str, &str) -> (u16, String) + Send + Sync + 'static) -> Self {
+    pub(crate) async fn start(
+        answer: impl Fn(&str, &str) -> (u16, String) + Send + Sync + 'static,
+    ) -> Self {
         let answer: Arc<Answer> = Arc::new(Box::new(answer));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -71,7 +73,7 @@ impl Stub {
         Self { url, seen }
     }
 
-    fn lines(&self) -> Vec<String> {
+    pub(crate) fn lines(&self) -> Vec<String> {
         self.seen
             .lock()
             .unwrap()
@@ -80,16 +82,16 @@ impl Stub {
             .collect()
     }
 
-    fn body(&self, at: usize) -> Value {
+    pub(crate) fn body(&self, at: usize) -> Value {
         serde_json::from_str(&self.seen.lock().unwrap()[at].1).unwrap()
     }
 
-    fn sink(&self) -> OpensearchSink {
+    pub(crate) fn sink(&self) -> OpensearchSink {
         Self::sink_at(&self.url)
     }
 
     /// The sink the tests use, writing to `url`.
-    fn sink_at(url: &str) -> OpensearchSink {
+    pub(crate) fn sink_at(url: &str) -> OpensearchSink {
         let config = OpensearchConfig {
             url: kernel::Secret::Value(url.to_owned()),
             username: None,
@@ -106,6 +108,7 @@ impl Stub {
             refresh_interval: "1s".to_owned(),
             text_analysis: TextAnalysis::Builtin,
             auto_subfields: true,
+            backfill_tuning: false,
             index_settings: Default::default(),
         };
         OpensearchSink::from_config(&SinkName::try_new("primary").unwrap(), &config).unwrap()

@@ -302,6 +302,9 @@ pub fn put_back(kept: &Kept<'_>) -> Result<Option<(Value, u64)>, String> {
         if let Some(walked) = from.get("walked").filter(|walked| !walked.is_null()) {
             fields.insert("walked".to_owned(), walked.clone());
         }
+        if let Some(loading) = loading_of(from) {
+            fields.insert("loading".to_owned(), loading);
+        }
         if let Some(gaps) = kept.marker.and_then(gaps_to_restore) {
             fields.insert("gaps".to_owned(), gaps);
         }
@@ -614,11 +617,24 @@ fn restored(kept: &Kept<'_>, serving: u64) -> Value {
         if let Some(uuid) = from.and_then(uuid) {
             fields.insert("uuid".to_owned(), Value::from(uuid));
         }
+        if let Some(loading) = from.and_then(loading_of) {
+            fields.insert("loading".to_owned(), loading);
+        }
         if let Some(gaps) = kept.marker.and_then(gaps_to_restore) {
             fields.insert("gaps".to_owned(), gaps);
         }
     }
     doc
+}
+
+/// What a marker, or a `detaching_from`, keeps of its generation's loading
+/// settings (`backfill_tuning`). It goes wherever the marker goes back on
+/// that generation: a generation whose baseline is gone would be seeded with
+/// its loading settings on and no check of its shards.
+fn loading_of(doc: &Value) -> Option<Value> {
+    doc.get("loading")
+        .filter(|loading| !loading.is_null())
+        .cloned()
 }
 
 /// Every gap a marker keeps, in `detaching_from` and its own, each once.
@@ -661,13 +677,17 @@ fn is_moved(marker: &Value) -> bool {
 /// What a marker moved off the serving generation keeps of itself, to come
 /// back as it was: generation, seeded, uuid, checkpoint, gaps.
 fn detaching_from(marker: &Value) -> Value {
-    json!({
+    let mut from = json!({
         "generation": marker.get("active_generation"),
         "seeded": marker.get("seeded").and_then(Value::as_bool).unwrap_or(false),
         "uuid": marker.get("uuid"),
         "walked": marker.get("walked"),
         "gaps": gaps_value(&read_gaps(marker)),
-    })
+    });
+    if let (Some(loading), Some(fields)) = (loading_of(marker), from.as_object_mut()) {
+        fields.insert("loading".to_owned(), loading);
+    }
+    from
 }
 
 /// The detach record to write: a fresh one, or `read` brought to `detached`,
@@ -832,6 +852,42 @@ mod tests {
         let (put, _) = put_back(&kept(&moved, None, 3, &[3, 4])).unwrap().unwrap();
         assert_eq!(read_gaps(&put), want);
         assert!(kept_gaps(&whole_marker(5, true, None)).is_empty());
+    }
+
+    /// A marker that goes back on a generation that loads (`backfill_tuning`)
+    /// keeps its baseline: a detach carries it in `detaching_from`, the
+    /// put-back and a live-only demotion restore it. A generation created
+    /// anew gets none of an earlier one's.
+    #[test]
+    fn a_marker_put_back_on_a_loading_generation_keeps_its_baseline() {
+        let loading = json!({ "generation": 1, "primary_terms": [1], "lost": false });
+        let marker = json!({
+            "active_generation": 1, "seeded": false, "uuid": "u1", "loading": loading,
+        });
+        let plan = detach(&kept(&marker, None, 1, &[1]), &Detach::new("x")).unwrap();
+        let moved = markers(&plan)[0].clone();
+        assert_eq!(moved["detaching_from"]["loading"], loading);
+        assert_eq!(
+            moved.get("loading"),
+            None,
+            "the generation it moved to has none"
+        );
+
+        let (put, generation) = put_back(&kept(&moved, None, 1, &[1])).unwrap().unwrap();
+        assert_eq!((generation, &put["loading"]), (1, &loading));
+
+        let detached = record("detached", false, 1);
+        let mut demoting = kept(&moved, Some(&detached), 1, &[1]);
+        demoting.serving_uuid = Some("u1");
+        let demoted = demote(&demoting, true).unwrap();
+        assert_eq!(markers(&demoted)[0]["loading"], loading);
+        let own = demote(&kept(&marker, Some(&detached), 1, &[1]), true).unwrap();
+        assert_eq!(markers(&own)[0]["loading"], loading);
+
+        assert_eq!(rewritten(Some(&marker), 1, None).get("loading"), None);
+        let plain = json!({ "active_generation": 1, "seeded": false, "uuid": "u1" });
+        let plan = detach(&kept(&plain, None, 1, &[1]), &Detach::new("x")).unwrap();
+        assert_eq!(markers(&plan)[0]["detaching_from"].get("loading"), None);
     }
 
     /// This round's sweep: a detach over a `rebuilding` record (its lane

@@ -41,6 +41,9 @@ pub(crate) struct FlussoBackends {
     /// Refuse to start on any error `flusso check` reports, not only on the
     /// kinds that stop every start (`run --strict`).
     pub(crate) strict: bool,
+    /// The run backfills nothing (`run --skip-backfill`), so no sink tunes
+    /// an index for a backfill.
+    skip_backfill: bool,
     /// The health the source's pools share, once the source is built, for a
     /// stop that gives up to cancel what they run.
     source_health: Mutex<Option<SourceHealth>>,
@@ -53,8 +56,16 @@ impl FlussoBackends {
     pub(crate) fn new(strict: bool) -> Self {
         Self {
             strict,
+            skip_backfill: false,
             source_health: Mutex::default(),
         }
+    }
+
+    /// Say whether the run skips every backfill (`run --skip-backfill`).
+    #[must_use]
+    pub(crate) fn skipping_backfill(mut self, skip_backfill: bool) -> Self {
+        self.skip_backfill = skip_backfill;
+        self
     }
 
     /// The health of the source's SQL pools, once [`Backends::source`] built
@@ -156,7 +167,7 @@ impl Backends for FlussoBackends {
     }
 
     async fn sinks(&self, config: &Config) -> anyhow::Result<Vec<SinkParts>> {
-        build_sinks(config)
+        build_sinks(config, self.skip_backfill)
     }
 }
 
@@ -376,6 +387,7 @@ fn plain_opensearch(
         refresh_interval: _,
         text_analysis: _,
         auto_subfields: _,
+        backfill_tuning: _,
         index_settings: _,
         pipeline,
     } = sink;
@@ -614,8 +626,10 @@ fn opensearch_index_settings(
 }
 
 /// Every configured sink as its own engine's parts; with no sink configured,
-/// a plain stdout sink so a first run shows its documents.
-fn build_sinks(config: &Config) -> anyhow::Result<Vec<SinkParts>> {
+/// a plain stdout sink so a first run shows its documents. A sink is told
+/// whether its indexes are backfilled: not under `skip_backfill`, nor with
+/// its own `backfill = false`.
+fn build_sinks(config: &Config, skip_backfill: bool) -> anyhow::Result<Vec<SinkParts>> {
     let mut sinks = Vec::with_capacity(config.sinks.len());
     for (name, entry) in &config.sinks {
         let sink: Arc<dyn Sink> = match adapters::sink_config(name, entry)? {
@@ -623,7 +637,8 @@ fn build_sinks(config: &Config) -> anyhow::Result<Vec<SinkParts>> {
                 OpensearchSink::from_config(name, &os)
                     .with_context(|| format!("building OpenSearch sink '{name}'"))?
                     .with_index_prefix(&config.prefix)
-                    .with_index_settings(opensearch_index_settings(config, name)?),
+                    .with_index_settings(opensearch_index_settings(config, name)?)
+                    .with_backfill(entry.backfill && !skip_backfill),
             ),
             SinkConfig::Stdout(s) => Arc::new(StdoutSink::from_config(name, &s)),
         };
