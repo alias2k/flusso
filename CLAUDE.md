@@ -2492,15 +2492,21 @@ is the one concrete piece.
   past `writes` are only ever taken by backfill items and seeds; `grant` hands `pick` an `Open { live,
   extra }` and `pick` leaves live items out while live is closed; a freed slot still goes to live first
   by the every-fourth rule, so a live item waits for one return, as before; a lane's cap is over all the
-  slots; the window takes an item for a slot past `writes` only while no live item waits
-  (`lane_wants_more`). A failed run's barrier and a parked lane's probe may take any slot (held to the
+  slots; the window (`lane_wants_more`) takes one item for a free slot past `writes` while no live item
+  of the lane waits, to learn its kind, so under live traffic alone a one-lane sink holds `writes + 1`
+  delivered items where it held `writes`; a lane whose live item waits is read on for such a slot only
+  while a backfill write of it is out and no backfill item of it waits (`lane_backfill_writing`): the
+  page behind the live item ends that item's merge hold, as it did when `writes` slots served both
+  kinds. A failed run's barrier and a parked lane's probe may take any slot (held to the
   first `writes` a continuous backfill would starve them). With the two numbers equal nothing new is
   evaluated: the run is the one before #665. The OpenSearch sink (`nodes.rs`) answers twice the
   processors of its **smallest** data node from `GET /_nodes/data:true/os?filter_path=nodes.*.os.allocated_processors`
-  (`cluster:monitor/nodes/info`); a refusal (a `4xx` other than `408`/`429`) is a warning once per sink
-  naming the permission and the key, any other failure a `debug` line, both `None`, never a failed
-  staging. Reported by `Observer::on_backfill_writes` (when the number in force changes, with an `info!`
-  line) → `/status` `sinks.<s>.backfill_writes {limit, source}` (`set`/`suggested`/`writes`). Rig
+  (`cluster:monitor/nodes/info`); the read is bounded by `NODES_WITHIN` (2 s, or the client's timeout when shorter: a staging awaits
+  it); a refusal (a `4xx` other than `408`/`429`) is a warning once per sink naming the permission and
+  the key (`nodes_refused`, spent by a refusal only), any other failure, a timeout or no data node a
+  `debug` line, all `None`, never a failed staging. An ordered sink is `BackfillWrites::ordered()`:
+  limit 1, source `ordered`, its own log line. Reported by `Observer::on_backfill_writes` (when the number in force changes, with an `info!`
+  line) → `/status` `sinks.<s>.backfill_writes {limit, source}` (`set`/`suggested`/`writes`/`ordered`). Rig
   (OpenSearch on 4 processors, 7.75M documents): 59,371 documents a second at 4 writes, about 81,000 at
   8, 77,710 at 16; more builds didn't help. Not done (#665's second half): larger backfill bulks, backing
   off on `429` beyond the sink's bulk retry. Guards: `backfill_writes::tests`, `tests::concurrent`'s
@@ -2513,12 +2519,20 @@ is the one concrete piece.
   `an_ordered_sink_takes_no_backfill_writes`,
   `more_backfill_writes_keep_the_fresh_engines_barrier_and_the_seeds`,
   `more_backfill_writes_still_write_a_failed_runs_item_alone`,
-  `one_lane_backfilling_leaves_a_slot_for_its_sibling`, and the seeded schedule's sets with more
+  `one_lane_backfilling_leaves_a_slot_for_its_sibling`,
+  `a_lane_takes_only_its_share_of_the_live_writes_beside_backfill_slots`,
+  `a_live_item_waits_for_a_live_write_while_backfill_slots_are_free`,
+  `a_sink_that_takes_no_backfill_and_a_staging_under_a_stop_ask_nothing`,
+  `live_traffic_alone_holds_one_item_more_where_backfill_has_its_own_slots`,
+  `a_live_item_behind_which_a_backfill_page_waits_sits_out_no_merge_wait`, `tests::seeding`'s
+  `a_seed_runs_in_a_slot_past_writes_and_counts_toward_the_backfill_writes`, and the seeded schedule's sets with more
   backfill writes than live ones (total at most the backfill number, live at most `writes`); the
   daemon's `tests::backfill_writes`; `nodes::tests` and `seeding`'s
   `the_cluster_suggests_backfill_writes_from_its_data_nodes_processors`; `config_toml`'s
   `backfill_writes` cases, `golden_lock`'s `backfill_writes_never_reaches_the_lock`, the CLI's
-  `run::tests` (`lay_backfill_writes`).
+  `run::tests` (`lay_backfill_writes`) and `tests/backfill_writes.rs` (the real binary: `check`/`build`/
+  `run` alike, env over file, flag over env). The e2e harness sets no number: a test that paces a walk
+  by a delay per bulk passes `live::PACED` (`--backfill-writes 4`).
 - **One schedule for every engine-level retry (`[backoff]`).** `engine::Backoff` (`policy.rs`:
   `initial`, doubling, capped at `max`; 1 s / 60 s by default; equal values wait a constant interval)
   times a failed engine's restart (sink and ingest, `supervise.rs`'s `Backoff`), a parked lane's

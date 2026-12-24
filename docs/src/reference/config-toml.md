@@ -89,15 +89,16 @@ Several writes run at once, but never two holding the same document, so each doc
 
 Live before backfill still comes first: the rule orders indexes within each. There is no option for it, and nothing is written sooner because a [`/wait`](http.md#get-waitpositionposition) is open.
 
-`writes` bounds live writes, and backfill writes too unless a sink runs more of those (below). Live latency and burst drain don't move with it, since resolving changes on the ingest side bounds them. Lower it if the cluster answers `429` to live traffic. Above 64 is refused. Each write holds one delivered batch, so a sink holds up to `writes` + 32 batches beside its lane, its backfill writes in place of `writes` while it backfills: see [stream: channel](stream-channel.md).
+`writes` bounds live writes, and backfill writes too unless a sink runs more of those (below). Live latency and burst drain don't move with it, since resolving changes on the ingest side bounds them. Lower it if the cluster answers `429` to live traffic. Above 64 is refused. Each write holds one delivered batch, so a sink holds up to `writes` + 32 batches beside its lane, its backfill writes in place of `writes` while it backfills (and, where it runs more backfill writes than `writes`, one batch more than `writes` under live changes alone): see [stream: channel](stream-channel.md).
 
 ### Backfill writes
 
 A backfill is bounded by how many bulk requests the destination takes at once, and that follows its processors, not flusso's. So backfill pages have a second number, apart from `writes`:
 
-- **Unset, each sink sizes it.** The OpenSearch sink reads the processors of its data nodes and takes twice those of the smallest one, at least `writes` and at most 16: [Backfill writes](sink-opensearch.md#backfill-writes). A sink with no opinion (stdout, a cluster that can't be asked) keeps `writes`.
+- **Unset, each sink sizes it.** The OpenSearch sink reads the processors of its data nodes and takes twice those of the smallest one, at least `writes` and at most 16: [Backfill writes](sink-opensearch.md#backfill-writes). A sink with no opinion (a cluster that can't be asked) keeps `writes`.
 - **Set, the number goes for every sink**, whatever the sink would suggest. At least `writes`, at most 64; `check`, `build` and `run` refuse a value outside that, naming where it was set.
 - **Live changes never take more than `writes` of them.** A free slot still goes to a live change first, by the same every-fourth rule, so a live change waits for one write to return, as before. The slots past `writes` only ever hold backfill pages and the seeds that end a backfill.
+- **A sink that emits an ordered stream (stdout) writes one item at a time**, whatever `writes` and `backfill_writes` say. `/status` shows it as `{"limit": 1, "source": "ordered"}`.
 - **Nothing else changes with it**: never two writes holding the same document, small and large indexes, the merge hold, a lane's one write at a time after a failure.
 
 | OpenSearch processors | Suggested | In force with `writes = 4` |

@@ -262,10 +262,11 @@ Server notices log under `source_postgres::NOTICE_TARGET`.
 
 - **Nothing**, when the cluster has room: backfills get faster.
 - **To keep 0.20's behaviour**, set `backfill_writes` to the value of `writes` (`[concurrency] backfill_writes = 4`, `--backfill-writes 4` or `FLUSSO_BACKFILL_WRITES=4`). Do it when a backfill makes the cluster answer `429` (the sink then restarts with `… still refused as busy`), or when it shares the cluster with search traffic that a faster backfill slows.
-- **A role without `cluster:monitor/nodes/info`** keeps `writes` for backfill, with one warning at start. Grant it, or set `backfill_writes`.
+- **A role without `cluster:monitor/nodes/info`** keeps `writes` for backfill, with one warning naming the permission. Grant it, or set `backfill_writes`.
+- **A cluster slow to answer** holds a start up by at most 2 seconds for this read, and keeps `writes` for backfill until a later staging reads it.
 - **Code that implements `Sink`** may answer `backfill_writes()` with what suits its destination; the default has no opinion. `SinkEngine::with_backfill_writes(Some(n))` sets the number and skips the question.
 
-`/status` shows what each sink runs: `sinks.<name>.backfill_writes`.
+`/status` shows what each sink runs: `sinks.<name>.backfill_writes` (a stdout sink reads `ordered`: it writes one item at a time, as before).
 
 ## Key pages and backfill requests
 
