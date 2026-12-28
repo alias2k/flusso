@@ -2513,24 +2513,29 @@ is the one concrete piece.
   `a_busy_item_holds_back_only_the_items_sharing_its_documents`, the daemon's
   `writes_default_to_four_unless_the_config_sets_them`, the golden lock (its `flusso.toml` sets
   `[concurrency]`, the lock stays byte-identical), and the sinks' concurrency tests below.
-- **Backfill writes follow the destination, live writes keep `writes` (issue #665, first half).** A sink
+- **Backfill writes follow the destination, live writes keep `writes` (issue #665).** A sink
   engine's run has two numbers: `writes` and the **backfill writes** in force
   (`libs/2-engine/src/backfill_writes.rs`'s `BackfillWrites::in_force`, `SinkEngine::backfill_writes`):
   `[concurrency] backfill_writes` (`--backfill-writes` / `FLUSSO_BACKFILL_WRITES`, flag > env > file,
   never in the lock; one judge, `daemon::backfill_writes`, which `check`, `build`, `run`
   (`lay_backfill_writes`) and `Daemon::start` share: 0, below `writes` or past 64 refused naming each
-  origin; `SinkEngine::with_backfill_writes`) when set, for every sink and with no question asked; else,
+  origin; `SinkEngine::with_backfill_writes`) when set, for every sink, the sink's writes not taken; else,
   **when `writes` was set** (`daemon::writes_set`: `Config.concurrency.writes` is `Some`, from the file,
   `--writes` or `FLUSSO_WRITES`; `None` under `--locked` with no flag; `SinkEngine::with_writes_set`),
-  `writes` itself (`BackfillWrites::at_set_writes`, source `writes_set`), the sink not asked: an explicit
-  `writes` is never passed unasked; else
-  the sink's `Sink::backfill_writes` (default `None`, no opinion), held within `writes` and
-  `MAX_SUGGESTED_BACKFILL_WRITES` (16); else `writes`. **When it is read**: at every
+  `writes` itself (`BackfillWrites::at_set_writes`, source `writes_set`), the sink's writes not taken: an
+  explicit `writes` is never passed unasked; else
+  the writes of the sink's `Sink::backfill_capacity` (default `None`, no opinion; `BackfillCapacity {
+  writes, bytes_in_flight }`, one question for both numbers of the next bullet), held within `writes` and
+  `MAX_SUGGESTED_BACKFILL_WRITES` (16); else `writes`. **When it is asked**: once at every
   `SinkEngine::stage` (the daemon's first staging and each restart of the sink's run), before the
-  indexes are staged, unless either number is set, the sink has `backfill = false`, the sink is ordered (one
-  slot, always) or a stop is requested (`follows_the_sink`; the ask is raced against the stop, which is
-  no answer and reports nothing); no answer keeps the last suggestion of the process; a run takes
-  the number once, at `Run::new`, so it never changes under a run. **The run** (`writes.rs`): writes and
+  indexes are staged, while the writes follow the sink (`follows_the_sink`: neither number set) **or**
+  no size is set for a backfill write (`sizes_by_the_sink`), never for a `backfill = false` or ordered
+  sink nor under a requested stop (the ask is raced against the stop, which is no answer and reports
+  nothing); the answer's writes are taken only while the writes follow the sink, its bytes only while
+  no size is set, so a deployment that set `writes` or `backfill_writes` is asked for the bytes alone
+  and one that set a size too is asked nothing; no answer keeps the last suggestion of the process; a
+  run takes the limit once, at `Run::new`, so it never changes under a run (how many of them are in
+  use does: the next bullet). **The run** (`writes.rs`): writes and
   seeds in flight never pass the backfill number (`backfill_slots`), live writes among them never pass
   `writes` (`live_writing`, and per lane the lane's share of `writes`, `lane_live_cap`), so the slots
   past `writes` are only ever taken by backfill items and seeds; `grant` hands `pick` an `Open { live,
@@ -2544,17 +2549,18 @@ is the one concrete piece.
   kinds. A failed run's barrier and a parked lane's probe may take any slot (held to the
   first `writes` a continuous backfill would starve them). With the two numbers equal nothing new is
   evaluated: the run is the one before #665. The OpenSearch sink (`nodes.rs`) answers twice the
-  processors of its **smallest** data node from `GET /_nodes/data:true/os?filter_path=nodes.*.os.allocated_processors`
+  processors of its **smallest** data node, and a fortieth of its smallest heap as the bytes in flight
+  (`HEAP_PER_BYTE_IN_FLIGHT`; only when every data node names a heap), from one `GET
+  /_nodes/data:true/os,jvm?filter_path=nodes.*.os.allocated_processors,nodes.*.jvm.mem.heap_max_in_bytes`
   (`cluster:monitor/nodes/info`); the read is bounded by `NODES_WITHIN` (2 s, or the client's timeout when shorter: a staging awaits
   it); a refusal (a `4xx` other than `408`/`429`) is a warning once per sink (`nodes_refused`, spent by a
   refusal only): a `401`/`403` names the permission and the key, another status says the cluster does
   not answer the nodes request (`ask_with_status`, `nodes::Unread`), any other failure, a timeout or no data node a
   `debug` line, all `None`, never a failed staging. An ordered sink is `BackfillWrites::ordered()`:
   limit 1, source `ordered`, its own log line. Reported by `Observer::on_backfill_writes` (when the number in force changes, with an `info!`
-  line) → `/status` `sinks.<s>.backfill_writes {limit, source}` (`set`/`suggested`/`writes`/`writes_set`/`ordered`). Rig
+  line) → `/status` `sinks.<s>.backfill_writes {limit, source, in_use}` (`set`/`suggested`/`writes`/`writes_set`/`ordered`). Rig
   (OpenSearch on 4 processors, 7.75M documents): 59,371 documents a second at 4 writes, about 81,000 at
-  8, 77,710 at 16; more builds didn't help. Not done (#665's second half): larger backfill bulks, backing
-  off on `429` beyond the sink's bulk retry. Guards: `backfill_writes::tests`, `tests::concurrent`'s
+  8, 77,710 at 16; more builds didn't help. Guards: `backfill_writes::tests`, `tests::concurrent`'s
   `backfill_writes_run_at_once_up_to_their_setting_and_live_keeps_writes`,
   `live_writes_alone_never_pass_writes_whatever_backfill_may_run`,
   `without_a_setting_or_a_suggestion_backfill_runs_writes_at_once`,
@@ -2570,7 +2576,9 @@ is the one concrete piece.
   `a_sink_that_takes_no_backfill_and_a_staging_under_a_stop_ask_nothing`,
   `live_traffic_alone_holds_one_item_more_where_backfill_has_its_own_slots`,
   `a_live_item_behind_which_a_backfill_page_waits_sits_out_no_merge_wait`,
-  `set_writes_are_the_backfill_writes_and_the_sink_is_not_asked`,
+  `set_writes_are_the_backfill_writes_and_the_sinks_writes_are_not_taken`,
+  `a_staging_asks_once_and_takes_the_writes_only_when_they_follow_the_sink`,
+  `a_deployment_that_set_both_numbers_asks_the_sink_nothing`,
   `a_stop_cuts_the_question_a_sink_has_not_answered`, `tests::seeding`'s
   `a_seed_runs_in_a_slot_past_writes_and_counts_toward_the_backfill_writes`, and the seeded schedule's sets with more
   backfill writes than live ones (total at most the backfill number, live at most `writes`); the
@@ -2580,8 +2588,102 @@ is the one concrete piece.
   `run::tests` (`lay_backfill_writes`) and `tests/backfill_writes.rs` (the real binary: `check`/`build`/
   `run` alike, env over file, flag over env, `writes` counted as set in its three forms). The e2e harness
   sets no number: a test that paces a walk by a delay per bulk passes `live::PACED`
-  (`--backfill-writes 4`); `shutdown`'s killed-backfill test asserts `writes_set` under `--writes 1`,
+  (`--backfill-writes 4 --backfill-write-mib 0`: four pages at once, a page a bulk); `shutdown`'s
+  killed-backfill test asserts `writes_set` under `--writes 1`,
   `detach_rebuild`'s first test `suggested` with nothing set.
+- **A backfill write holds a lane's ready pages up to a size, and backfill writes ease off a busy
+  destination (issue #665, second half).** Live items, their merging, the merge wait and live writes are
+  untouched by both. **A size per item**: `stream::Hold::sized(guard, bytes)` / `Hold::bytes()`
+  (equality and serde as before); `ingest/commit.rs`'s `holds()` gives every published item its index's
+  charge in bytes of built documents, the unit `max_built_mib` counts; the channel's ledger keeps the
+  `Batch`, so a redelivered item keeps its size; an item that names no size is never merged past the
+  live limit. **The size in force** (`backfill_writes.rs`'s `BackfillBulk { bytes, source }`,
+  `SinkEngine::backfill_bulk`, taken once per run at `Run::new`): `[concurrency] backfill_write_mib`
+  (`--backfill-write-mib` / `FLUSSO_BACKFILL_WRITE_MIB`, flag > env > file, whole MiB of built
+  documents, never in the lock; one judge, `daemon::backfill_write_mib`, which `check`, `build`, `run`
+  (`lay_backfill_write_mib`) and `Daemon::start` share: past 1,024 refused naming its origin;
+  `SinkEngine::with_backfill_write_bytes`) when set, not held to the suggestion's bounds, `0` meaning no
+  size (a backfill write sized as a live one, source `set`); else the sink's `bytes_in_flight` shared
+  by the backfill writes in force, held within `MIN_SUGGESTED_BULK` (1 MiB) and `MAX_SUGGESTED_BULK`
+  (8 MiB), source `suggested`; else none (`batch`); an ordered sink merges nothing (`ordered`).
+  Reported by `Observer::on_backfill_bulk` at each staging → `/status` `sinks.<s>.backfill_write
+  {bytes, source}`. **The merge** (`writes.rs`'s `fill_backfill_bulk`, a second phase of `pick` after
+  the existing merge loop, which is unchanged): only when the pick is backfill, its first lane is not
+  small (#548), it is not in lane order (ordered sink, barrier, probe), a size is in force and every
+  item the first phase picked is the first lane's. It adds the lane's remaining admissible backfill
+  candidates in window order, stopping at the first that fails one of: the parts' bytes within the
+  size (an item with no size stops it), the documents within `Sink::write_limit()` (OpenSearch:
+  `batch_size`), and the lane's **share**, its ready candidates over the slots it could still take
+  (`ready.div_ceil(free)`, `free` the lesser of the backfill writes in use less the writes out and the
+  lane's cap less its own), so as many writes start as with a page a write and pages merge only when
+  more are ready than slots. Admission is decided before any merging (a candidate shares no document
+  with an earlier unfinished item), each page stays a part with its own acknowledgement, walk mark and
+  budget hold, a lane's `SnapshotComplete` ends what is merged, and a part of a backfill write is never
+  caught up (#668). A refusal is placed by index, so a `stop` rejection in a merged write of one lane
+  parks the lane with every part of that write unacknowledged. `could_join_the_front` also answers true
+  for a backfill front with a size in force when more batch items wait than backfill writes are in
+  use. **Easing** (`sink_engine/easing.rs`'s `Easing`, kept on the `SinkEngine` so a failed run's cut
+  reaches the next run; `Run.eased`): the sink says busy as `WriteReport.busy` (the resends a busy
+  answer cost; the OpenSearch sink counts each bulk answer with busy items and each request refused
+  `429`/`503`) or `SinkError::Busy` (its retries spent on a busy answer; displayed as a failed write),
+  its own bulk retry unchanged. A write of any kind that returns busy and was sent after the last cut
+  (`Run.cut_before`, by flight number) halves the backfill writes **in use**, never below `writes`
+  (`Easing::busy`), applied in `landed` before the write's failure is handled; any busy return
+  restarts the come-back clock; a return with no busy answer brings back one write per
+  `EASE_BACK_EVERY` (10 s) the clock has run, up to the limit (`Easing::clean`; no timer: the number
+  moves when a write returns). It holds backfill only: `Open.backfill` is `writing < eased`, `pick`
+  leaves a lane's backfill candidates out while it is closed or the lane holds `cap_of(eased)` writes,
+  an item in lane order (a failed run's barrier, a parked lane's probe) takes any slot, seeds,
+  completions, caught-up writes and checkpoints are untouched, and a live item starts while fewer than
+  `writes` live writes are out whatever is eased; `lane_wants_more` still takes one item for a slot
+  past `writes` to learn its kind (by the slots in all: a live item behind a page must be seen), and
+  reads on past a waiting live item only for a backfill write in use. Nothing is eased with no
+  backfill write past `writes`, nor once a stop is requested; a staging holds the number within the
+  limit it settles (`Easing::hold_within`). `BackfillWrites.in_use`, reported by
+  `Observer::on_backfill_writes` on every cut and step back (`info!` on a cut and when back at the
+  limit). Guards: `stream`'s `a_sized_hold_reports_its_bytes_and_an_unsized_one_none`, the channel's
+  `a_redelivered_item_keeps_its_size`, `tests::lanes`' `a_published_item_carries_its_index_charges_bytes`;
+  `backfill_writes::tests` (the size's sources and bounds), `easing::tests`; `tests::merge`'s
+  `ready_backfill_pages_of_one_lane_go_out_in_one_write_up_to_the_size`,
+  `with_no_size_in_force_a_backfill_write_is_sized_as_a_live_one`,
+  `a_page_that_names_no_size_ends_the_write`,
+  `a_merged_backfill_write_holds_no_more_documents_than_the_sink_takes`,
+  `as_many_backfill_writes_start_as_with_a_page_a_write`,
+  `pages_of_several_lanes_share_a_write_only_within_the_live_limit`,
+  `live_items_are_never_merged_past_the_live_limit`,
+  `a_snapshot_complete_ends_what_a_backfill_write_merges`,
+  `a_page_is_never_merged_with_an_earlier_build_of_its_documents`,
+  `a_stop_rejection_in_a_merged_backfill_write_parks_its_lane_with_its_parts_unacknowledged`,
+  `a_failed_merged_backfill_write_is_redelivered_whole`; `tests::resume`'s
+  `pages_written_in_merged_writes_record_the_last_landed_mark`,
+  `a_merged_write_still_out_holds_the_record_before_its_pages`; `tests::concurrent`'s
+  `a_sink_that_names_no_bytes_leaves_backfill_writes_sized_as_live_ones`,
+  `a_busy_backfill_write_halves_the_backfill_writes_in_use`,
+  `only_a_write_sent_after_the_last_cut_cuts_again`,
+  `the_backfill_writes_come_back_one_every_ten_seconds_without_a_busy_answer`,
+  `a_busy_answer_restarts_the_come_back_clock`,
+  `a_write_refused_as_busy_cuts_and_the_next_run_keeps_the_cut`,
+  `live_writes_are_not_held_while_backfill_is_eased`, `a_busy_live_write_eases_the_backfill_writes`,
+  `with_no_backfill_writes_past_writes_a_busy_answer_eases_nothing`,
+  `while_eased_one_lane_leaves_a_backfill_write_for_its_sibling`,
+  `a_staging_holds_the_writes_in_use_within_its_limit`, `a_busy_answer_after_a_stop_eases_nothing`,
+  and the seeded schedule's two sets with a size four pages fill over a sink answering busy to one
+  write in four (`…_with_merged_backfill_writes_and_a_busy_destination`); the sink port's
+  `write_parts_sums_the_busy_counts_of_its_parts`; the OpenSearch sink's `transport::tests`
+  (`a_write_whose_items_were_resent_as_busy_reports_how_often`,
+  `a_request_refused_with_429_counts_as_busy`, `items_still_busy_after_the_retries_fail_the_write_as_busy`,
+  `a_transport_failure_is_not_busy`, `a_request_refused_with_400_is_not_busy`,
+  `a_merged_write_past_max_bytes_is_split_into_requests`), `nodes::tests`
+  (`the_smallest_heap_gives_the_bytes_in_flight`, `a_node_without_a_heap_figure_suggests_writes_only`,
+  `the_sink_asks_the_data_nodes_processors_and_heaps_in_one_request`); the daemon's
+  `tests::backfill_writes` (`the_backfill_write_size_is_automatic_unless_set_and_refused_past_its_cap`,
+  `the_status_shows_how_large_each_sinks_backfill_write_may_be`,
+  `a_backfill_write_size_past_its_cap_stops_the_start`); `config_toml`'s `backfill_write_mib` cases,
+  `golden_lock`'s `backfill_write_mib_never_reaches_the_lock`, the CLI's `run::tests`
+  (`lay_backfill_write_mib`) and `tests/backfill_write_mib.rs` (the real binary); and `pipeline`'s
+  `a_backfill_written_in_merged_bulks_equals_a_build_of_every_row` (Docker: one write at a time and a
+  64 MiB size, writes of more than a page and at most `batch_size` documents, every row indexed once
+  as built). Not measured here: the gain, which needs a rig run against `main`.
 - **One schedule for every engine-level retry (`[backoff]`).** `engine::Backoff` (`policy.rs`:
   `initial`, doubling, capped at `max`; 1 s / 60 s by default; equal values wait a constant interval)
   times a failed engine's restart (sink and ingest, `supervise.rs`'s `Backoff`), a parked lane's
@@ -4827,7 +4929,7 @@ Two CI guards in the `designer-frontend` job enforce this and will fail the buil
 
 | To work on… | Go to |
 | --- | --- |
-| The sync loops / batching / ack ordering | `libs/2-engine/src/` — `ingest.rs` (`IngestEngine`: the builder's loop; `ingest/reader.rs` the reader: read, resolve, mark, the lead; `ingest/together.rs` the reader, the dispatcher and the builders polled as one task; `ingest/dispatcher.rs` requests forwarded, confirmation, the tick, the end and the stop; `ingest/builder.rs` the builder's loop, request coalescing and its restart in place (slice 8); `ingest/restart.rs` whose failure restarts one builder alone, and its waits; `ingest/live.rs` the queued runs formed into batches, `ingest/builds.rs` admission and the grant-ordered slots, `ingest/gate.rs` the build permits (live first, every fourth contested grant to backfill), `ingest/commit.rs` granting and publishing, `ingest/snapshot.rs` request coalescing and the key walk, `ingest/confirm.rs` confirming `Progress::landed`; `progress.rs` the per-lane `Progress`; `budget.rs` the memory budget: `Budget`, `Reservation`/`Charge`, the heap walk), `sink_engine.rs` (`SinkEngine`: `stage`, reindex staging) with `sink_engine/writes.rs` (the run: window, admission, live-first selection, barriers, concurrent writes, failure policies) and `sink_engine/fences.rs` (applied/searchable in item-key order), `sink_engine/flights.rs` (the writes in flight, polled when woken), `sink_engine/walked.rs` (the landed prefix of a backfill walk, recorded for resume), `policy.rs` (`BatchPolicy`/`FailurePolicies`), `tests.rs` (drives both engines over a real `ChannelStream`) |
+| The sync loops / batching / ack ordering | `libs/2-engine/src/` — `ingest.rs` (`IngestEngine`: the builder's loop; `ingest/reader.rs` the reader: read, resolve, mark, the lead; `ingest/together.rs` the reader, the dispatcher and the builders polled as one task; `ingest/dispatcher.rs` requests forwarded, confirmation, the tick, the end and the stop; `ingest/builder.rs` the builder's loop, request coalescing and its restart in place (slice 8); `ingest/restart.rs` whose failure restarts one builder alone, and its waits; `ingest/live.rs` the queued runs formed into batches, `ingest/builds.rs` admission and the grant-ordered slots, `ingest/gate.rs` the build permits (live first, every fourth contested grant to backfill), `ingest/commit.rs` granting and publishing, `ingest/snapshot.rs` request coalescing and the key walk, `ingest/confirm.rs` confirming `Progress::landed`; `progress.rs` the per-lane `Progress`; `budget.rs` the memory budget: `Budget`, `Reservation`/`Charge`, the heap walk), `sink_engine.rs` (`SinkEngine`: `stage`, reindex staging) with `sink_engine/writes.rs` (the run: window, admission, live-first selection, barriers, concurrent writes, failure policies) and `sink_engine/fences.rs` (applied/searchable in item-key order), `sink_engine/flights.rs` (the writes in flight, polled when woken), `sink_engine/easing.rs` (the backfill writes in use while the destination answers busy), `backfill_writes.rs` (`BackfillWrites`, `BackfillBulk`: the backfill writes and write size in force), `sink_engine/walked.rs` (the landed prefix of a backfill walk, recorded for resume), `policy.rs` (`BatchPolicy`/`FailurePolicies`), `tests.rs` (drives both engines over a real `ChannelStream`) |
 | Pipeline observability trait (`Observer`, `BuildStats`/`CommitStats`, `EngineId`, `FanOut`) | `libs/2-engine/src/observer.rs` |
 | Per-index ingest state an operator reads (slice 7: exemption, holds, walk, working) | engine `libs/2-engine/src/index_states.rs` (`IndexStates`); daemon `status.rs` (`ingest.indexes.<name>`, `index_ingest`), `stall.rs` (`backlog`); CLI `http/mod.rs` (`/indexes/{name}/status`), `telemetry/metrics.rs` (`register_index_gauges`), `telemetry/observer.rs` (`flusso.reader.waits`); alert `FlussoIndexBacklog` in `dev/prometheus/rules/` and `deploy/helm/flusso/templates/prometheusrule.yaml` |
 | Script fields (Rhai): compile, run, strip input-only fields, the `DocumentBuilder` decorator, the sandbox, value conversion, typed dates | `libs/2-script/src/` — `scripts.rs` (`Scripts`: plan + apply), `builder.rs` (`ScriptedBuilder`), `sandbox.rs`, `value.rs`, `dates.rs` + `dates/library.rs` (the date types + their Rhai registration), `view.rs` (a `map` of dates typed for scripts), `input.rs` (JSON typed by the schema); `benches/scripted.rs`; CLI `commands/script.rs` (`flusso script run`), `telemetry/script_log.rs` |

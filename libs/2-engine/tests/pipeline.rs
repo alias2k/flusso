@@ -444,6 +444,110 @@ async fn a_backfill_forces_no_refresh_before_its_seed() {
     live.shutdown();
 }
 
+/// The documents of each backfill write a sink engine made.
+#[derive(Debug, Default)]
+struct BackfillWritesSeen(std::sync::Mutex<Vec<usize>>);
+
+impl engine::Observer for BackfillWritesSeen {
+    fn on_batch_committed(&self, _: &SinkName, stats: engine::CommitStats) {
+        if stats.work == engine::Work::Backfill && stats.envelopes > 0 {
+            self.0.lock().unwrap().push(stats.envelopes);
+        }
+    }
+}
+
+/// A backfill written in merged bulks indexes what a backfill of a page a
+/// write does (issue #665). One write at a time and a size far past a page
+/// make the pages wait and go out together, up to the sink's `batch_size`
+/// documents; every row is then in the index once, as built, and the index
+/// is seeded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires docker"]
+async fn a_backfill_written_in_merged_bulks_equals_a_build_of_every_row() {
+    const ROWS: usize = 8000;
+    let pg = start_postgres().await;
+    let os = start_opensearch().await;
+    create_table(
+        &pg.pool,
+        "CREATE TABLE merged (id int PRIMARY KEY, name text)",
+    )
+    .await;
+    exec(
+        &pg.pool,
+        &format!(
+            "INSERT INTO merged (id, name) SELECT n, 'row ' || n FROM generate_series(1, {ROWS}) AS n"
+        ),
+    )
+    .await;
+    exec(&pg.pool, "CREATE PUBLICATION flusso FOR TABLE \"merged\"").await;
+    exec(
+        &pg.pool,
+        "SELECT pg_create_logical_replication_slot('flusso', 'pgoutput')",
+    )
+    .await;
+
+    let spec = SourceSpec::new(BTreeMap::from([(
+        index_name("merged"),
+        simple_schema("merged", None),
+    )]));
+    let seen = Arc::new(BackfillWritesSeen::default());
+    let observer = Arc::clone(&seen) as Arc<dyn engine::Observer>;
+    let live = spawn_pipeline_tuned(
+        &pg,
+        &os,
+        spec,
+        FailurePolicies::default(),
+        Box::new(move |engine| {
+            engine
+                .with_writes(1)
+                .with_backfill_writes(Some(1))
+                .with_backfill_write_bytes(Some(64 << 20))
+                .with_observer(observer)
+        }),
+    )
+    .await;
+    live.await_seeded(1).await;
+
+    let writes = seen.0.lock().unwrap().clone();
+    assert_eq!(writes.iter().sum::<usize>(), ROWS, "{writes:?}");
+    assert!(
+        writes.iter().any(|documents| *documents > 256),
+        "some write held more than one page: {writes:?}"
+    );
+    assert!(
+        writes.iter().all(|documents| *documents <= 1000),
+        "no write held more than the sink's batch_size: {writes:?}"
+    );
+
+    live.http
+        .post(format!("{}/merged/_refresh", live.os_url))
+        .send()
+        .await
+        .unwrap();
+    let found: serde_json::Value = live
+        .http
+        .post(format!("{}/merged/_search", live.os_url))
+        .json(&serde_json::json!({ "size": 10_000, "track_total_hits": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let hits = found["hits"]["hits"].as_array().unwrap();
+    assert_eq!(found["hits"]["total"]["value"], ROWS, "every row once");
+    assert_eq!(hits.len(), ROWS);
+    for hit in hits {
+        let id = hit["_id"].as_str().unwrap();
+        assert_eq!(
+            hit["_source"]["name"],
+            format!("row {id}"),
+            "document {id} is its row's build"
+        );
+    }
+    live.shutdown();
+}
+
 // ─────────────────── tests 4 + 5: the seed marker can lie ────────────────────
 
 /// Seed a `things` index from `rows` (SQL `VALUES` tuples) and stop the engine
@@ -3042,6 +3146,20 @@ async fn spawn_pipeline_with(
     spec: SourceSpec,
     policies: FailurePolicies,
 ) -> Pipeline {
+    spawn_pipeline_tuned(pg, os, spec, policies, Box::new(|engine| engine)).await
+}
+
+/// What a test sets on the sink engine beside its policies.
+type Tune = Box<dyn FnOnce(SinkEngine) -> SinkEngine + Send>;
+
+/// [`spawn_pipeline_with`] with the sink engine passed through `tune`.
+async fn spawn_pipeline_tuned(
+    pg: &Pg,
+    os: &Os,
+    spec: SourceSpec,
+    policies: FailurePolicies,
+    tune: Tune,
+) -> Pipeline {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_test_writer()
@@ -3072,7 +3190,7 @@ async fn spawn_pipeline_with(
     let slot = Arc::clone(&sink_engine);
     Pipeline {
         engine: tokio::spawn(async move {
-            let result = run_deployment(capture, documents, sink, policies, slot).await;
+            let result = run_deployment(capture, documents, sink, policies, slot, tune).await;
             *record.lock().unwrap() = Some(result);
         }),
         outcome,
@@ -3091,6 +3209,7 @@ async fn run_deployment(
     sink: Arc<dyn Sink>,
     policies: FailurePolicies,
     slot: SinkEngineSlot,
+    tune: Tune,
 ) -> engine::Result<()> {
     let name = SinkName::try_new("e2e").unwrap();
     let stream: Arc<dyn Stream> = Arc::new(ChannelStream::over(
@@ -3104,7 +3223,7 @@ async fn run_deployment(
         documents.backfill_indexes(),
         [name.clone()],
     ));
-    let sink_engine = Arc::new(
+    let sink_engine = Arc::new(tune(
         SinkEngine::new(
             name.clone(),
             sink,
@@ -3113,7 +3232,7 @@ async fn run_deployment(
             Arc::clone(&progress),
         )
         .with_failure_policies(policies),
-    );
+    ));
     *slot.lock().unwrap() = Some(Arc::clone(&sink_engine));
     sink_engine.stage(continuity).await?;
     let ingest = IngestEngine::new(capture, documents, stream, vec![name], progress)
