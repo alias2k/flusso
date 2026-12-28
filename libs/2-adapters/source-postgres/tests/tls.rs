@@ -67,19 +67,30 @@ async fn ssl_only_postgres_with(cert: &[u8], key: &[u8]) -> test_postgres::Conta
     // PG 14+ is required: the replication client requests the pgoutput
     // `messages` option, added in 14 (same as the engine's wal e2e).
     test_postgres::image()
-        .with_copy_to("/tls/server.crt", CopyDataSource::Data(cert.to_vec()))
-        .with_copy_to("/tls/server.key", CopyDataSource::Data(key.to_vec()))
+        .with_copy_to(
+            "/tls/server.crt",
+            CopyDataSource::Data(cert.to_vec().into()),
+        )
+        .with_copy_to("/tls/server.key", CopyDataSource::Data(key.to_vec().into()))
         .with_copy_to(
             "/tls/next.crt",
-            CopyDataSource::Data(include_bytes!("fixtures/tls/rotation-server-b.crt").to_vec()),
+            CopyDataSource::Data(
+                include_bytes!("fixtures/tls/rotation-server-b.crt")
+                    .to_vec()
+                    .into(),
+            ),
         )
         .with_copy_to(
             "/tls/next.key",
-            CopyDataSource::Data(include_bytes!("fixtures/tls/rotation-server-b.key").to_vec()),
+            CopyDataSource::Data(
+                include_bytes!("fixtures/tls/rotation-server-b.key")
+                    .to_vec()
+                    .into(),
+            ),
         )
         .with_copy_to(
             "/tls/pg_hba.conf",
-            CopyDataSource::Data(PG_HBA.as_bytes().to_vec()),
+            CopyDataSource::Data(PG_HBA.as_bytes().to_vec().into()),
         )
         .with_cmd(["sh", "-c", BOOT])
         .start()
