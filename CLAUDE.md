@@ -1143,7 +1143,7 @@ is the one concrete piece.
   wait, a failure while stopping ending the run, an inline build panic, one index ending the run, an
   open stream's backlog and walk served after the restart, a lane's positions never going down across
   a restart, a quiet restarted index free again, `ingest::tests::walk_failures` (a walk failing alone
-  over two sinks: live documents flowing, later backfill slots discarded, a request joining the retry, a
+  over two sinks: live documents flowing, later backfill slots discarded (a batch already built behind the failed one thrown away and built again: `a_resumed_walk_whose_later_batches_were_building_when_it_failed_restarts`), a request joining the retry, a
   stop during the wait, a live failure keeping the walk's retry, one-off failures each waiting the first
   wait, the random two-sink schedules), `builds::tests`' `a_hold_after_a_lone_held_index_restarted_is_counted`, a failure beside a slow build held at once, a walk
   resuming where its lanes are, a poison backfill row backing off beside live traffic, one budget wait

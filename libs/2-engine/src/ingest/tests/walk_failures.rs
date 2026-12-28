@@ -12,6 +12,17 @@ use super::*;
 use crate::observer::Observer;
 use sink::Seeding;
 
+/// Wait for `done`, at most a virtual minute, then fail naming `what`.
+async fn until(what: &str, done: impl Fn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}"));
+}
+
 fn audit() -> SinkName {
     SinkName::try_new("audit").unwrap()
 }
@@ -902,11 +913,33 @@ async fn a_change_marked_while_its_build_runs_keeps_the_given_back_position() {
 /// must land on both sinks.
 #[tokio::test(start_paused = true)]
 async fn a_resumed_walk_beside_a_sink_that_has_applied_nothing_and_restarts() {
+    a_stalled_audit_restarts_beside_a_walk_failing_twice(false).await;
+}
+
+/// The same with row 81's batch already building when row 41's failure is
+/// taken: the batch in front of row 41's builds for longer, and a failed
+/// batch is taken only once every batch before it landed, so the walk is
+/// granted the batches behind it meanwhile. Their builds are thrown away.
+#[tokio::test(start_paused = true)]
+async fn a_resumed_walk_whose_later_batches_were_building_when_it_failed_restarts() {
+    a_stalled_audit_restarts_beside_a_walk_failing_twice(true).await;
+}
+
+/// `front_slow` holds the build of the batch in front of row 41's until
+/// row 81's batch was built beside it.
+///
+/// Row 81 is made to fail only once row 41's failure is reported and no
+/// build is left running: the mock counts a failure per build, and a build
+/// granted before the failure was taken is thrown away with its result
+/// (#680), so a failure set from the start can be spent unreported.
+async fn a_stalled_audit_restarts_beside_a_walk_failing_twice(front_slow: bool) {
+    const FRONT: i64 = 33;
     let db = Database::new(160, Vec::new());
     let builder = Builder::two(
         &db,
         Behaviour {
-            fail_times: Mutex::new(BTreeMap::from([(41, 1), (81, 1)])),
+            fail_times: Mutex::new(BTreeMap::from([(41, 1)])),
+            held: Mutex::new(HashSet::from_iter(front_slow.then_some(FRONT))),
             resumable: true,
             delay: Some(Duration::from_millis(3)),
             ..Behaviour::default()
@@ -920,23 +953,44 @@ async fn a_resumed_walk_beside_a_sink_that_has_applied_nothing_and_restarts() {
         |ingest| ingest.with_batch(batch(4)).with_builds(4),
     );
     two.audit.inner.stall();
-    let releaser = {
-        let audit = Arc::clone(&two.audit.inner);
-        let counts = Arc::clone(&two.counts);
-        tokio::spawn(async move {
-            while counts.failed.load(Ordering::SeqCst) < 2 {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-            audit.fail_next.store(true, Ordering::SeqCst);
-            audit.resume();
-        })
+    let audit = Arc::clone(&two.audit.inner);
+    let counts = Arc::clone(&two.counts);
+    let builds_of_81 = || {
+        let grants = builder.grants();
+        grants.iter().filter(|ids| ids.contains(&81)).count()
     };
-    let failed = tokio::time::timeout(Duration::from_secs(600), two.run(&db, None, 0))
-        .await
-        .expect("the run ends");
-    releaser.await.unwrap();
-    assert_eq!(failed, 0);
+    let schedule = async {
+        if front_slow {
+            until(
+                "row 81's batch was never built beside the slow batch",
+                || builds_of_81() > 0 && builder.now.load(Ordering::SeqCst) == 1,
+            )
+            .await;
+            builder.release(FRONT);
+        }
+        until("the first walk failure's builds never ended", || {
+            counts.failed.load(Ordering::SeqCst) >= 1 && builder.now.load(Ordering::SeqCst) == 0
+        })
+        .await;
+        builder.behaviour.fail_times.lock().unwrap().insert(81, 1);
+        until("the second walk failure was never reported", || {
+            counts.failed.load(Ordering::SeqCst) >= 2
+        })
+        .await;
+        audit.fail_next.store(true, Ordering::SeqCst);
+        audit.resume();
+    };
+    let run = tokio::time::timeout(Duration::from_secs(600), two.run(&db, None, 0));
+    let (failed, ()) = tokio::join!(run, schedule);
+    assert_eq!(failed.expect("the run ends"), 0);
     assert!(two.counts.failed.load(Ordering::SeqCst) >= 2);
+    if front_slow {
+        assert_eq!(
+            builds_of_81(),
+            3,
+            "row 81's batch: thrown away, failed, built"
+        );
+    }
     assert!(
         !two.audit.inner.fail_next.load(Ordering::SeqCst),
         "audit's write failed once"
