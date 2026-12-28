@@ -2,7 +2,7 @@
 status: accepted
 ---
 
-> **Implementation status (the first merge, PR #422).** In: stages 1–2 (already on `main`) and 3–7, 8b's backfill resume, 8c (stall age, WAL behind, the alert), and #379 (a fence holds while an index is seeded or rebuilt). Some 8a groundwork is in as well: the build permits and resolution on its own connection. `Progress`'s pending sets live on `feat/concurrency-8a` with the rest of 8a. **Not yet:** 8a's reader and index tasks, the per-index budget half, per-index restart (8b), and stage 9 (per-lane failure). Until then one ingest task builds every index, and a failure stops a sink's whole run.
+> **Implementation status.** Stages 1 to 9 are on `main`: the reader and one builder per index (8a), the per-index share of the memory budget, a builder that restarts alone, backfill resume (8b), stall age and its alert (8c), and a failure that parks one lane instead of its sink (9). Stage 10, detaching and rebuilding a stalled index (#394), is in up to its third slice: the detach, the attach, the rebuild and `reattach` work, and no threshold detaches a lane yet.
 
 # Each index runs on its own task; order is kept per document
 
