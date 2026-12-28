@@ -1,6 +1,6 @@
 # Upgrade to 0.20
 
-0.20 notices connections to Postgres that died without closing, opens its SQL connections itself on tokio-postgres instead of sqlx, tunes and orders backfills for speed, makes `/status` say what each sink found of each index, gives the visual designer a program of its own, and updates every dependency. Each change below links to its section.
+0.20 notices connections to Postgres that died without closing, reports a source query that runs too long, opens its SQL connections itself on tokio-postgres instead of sqlx, tunes and orders backfills for speed, makes `/status` say what each sink found of each index, gives the visual designer a program of its own, and updates every dependency. Each change below links to its section.
 
 **Check before upgrading: running flusso**
 
