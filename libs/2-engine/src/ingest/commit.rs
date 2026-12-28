@@ -926,7 +926,7 @@ impl IngestEngine {
             // One index keeps no record: its hold is the charge's.
             return charges
                 .into_iter()
-                .map(|(index, charge)| (index, sized(charge)))
+                .map(|(index, charge)| (index, Hold::new(charge)))
                 .collect();
         };
         groups
@@ -934,21 +934,11 @@ impl IngestEngine {
             .map(|index| {
                 let charge = charges.remove(index);
                 let hold = match (exemption.outstanding.publish(index), charge) {
-                    (Some(outstanding), Some(charge)) => {
-                        let bytes = charge.bytes();
-                        Hold::sized(
-                            Arc::new(PublishedItem {
-                                _charge: Some(charge),
-                                _outstanding: outstanding,
-                            }),
-                            bytes,
-                        )
-                    }
-                    (Some(outstanding), None) => Hold::new(Arc::new(PublishedItem {
-                        _charge: None,
+                    (Some(outstanding), charge) => Hold::new(Arc::new(PublishedItem {
+                        charge,
                         _outstanding: outstanding,
                     })),
-                    (None, Some(charge)) => sized(charge),
+                    (None, Some(charge)) => Hold::new(charge),
                     (None, None) => Hold::default(),
                 };
                 (index.clone(), hold)
@@ -1012,17 +1002,18 @@ fn turn_or_never(builds: &Builds) -> impl std::future::Future<Output = ()> + Sen
     }
 }
 
-/// A hold on `charge` that says how many bytes of built documents it counts:
-/// what a sink engine sizes a merged backfill write by.
-fn sized(charge: Arc<crate::budget::Charge>) -> Hold {
-    let bytes = charge.bytes();
-    Hold::sized(charge, bytes)
+/// What one index's lane items of a published batch keep alive. It says the
+/// bytes of built documents its charge counts: what a sink engine sizes a
+/// merged backfill write by.
+struct PublishedItem {
+    charge: Option<Arc<crate::budget::Charge>>,
+    _outstanding: super::outstanding::Published,
 }
 
-/// What one index's lane items of a published batch keep alive.
-struct PublishedItem {
-    _charge: Option<Arc<crate::budget::Charge>>,
-    _outstanding: super::outstanding::Published,
+impl stream::Held for PublishedItem {
+    fn bytes(&self) -> Option<usize> {
+        self.charge.as_ref().map(|charge| charge.bytes())
+    }
 }
 
 /// A live build's grant: its live run's newest position, how many changes

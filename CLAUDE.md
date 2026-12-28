@@ -2589,13 +2589,16 @@ is the one concrete piece.
   `run` alike, env over file, flag over env, `writes` counted as set in its three forms). The e2e harness
   sets no number: a test that paces a walk by a delay per bulk passes `live::PACED`
   (`--backfill-writes 4 --backfill-write-mib 0`: four pages at once, a page a bulk); `shutdown`'s
-  killed-backfill test asserts `writes_set` under `--writes 1`,
+  killed-backfill test asserts `writes_set` under `--writes 1` and paces itself with
+  `--backfill-write-mib 0` too,
   `detach_rebuild`'s first test `suggested` with nothing set.
 - **A backfill write holds a lane's ready pages up to a size, and backfill writes ease off a busy
   destination (issue #665, second half).** Live items, their merging, the merge wait and live writes are
-  untouched by both. **A size per item**: `stream::Hold::sized(guard, bytes)` / `Hold::bytes()`
-  (equality and serde as before); `ingest/commit.rs`'s `holds()` gives every published item its index's
-  charge in bytes of built documents, the unit `max_built_mib` counts; the channel's ledger keeps the
+  untouched by both. **A size per item**: `stream::Hold::bytes()`, read off the guard the hold keeps
+  (`stream::Held::bytes`, default none; the engine's `Charge` and `commit.rs`'s `PublishedItem` name
+  theirs, so a `Hold` stays one pointer wide and costs no allocation; `Hold::sized(guard, bytes)` wraps
+  any guard, for tests; equality and serde as before); `ingest/commit.rs`'s `holds()` gives every
+  published item its index's charge in bytes of built documents, the unit `max_built_mib` counts; the channel's ledger keeps the
   `Batch`, so a redelivered item keeps its size; an item that names no size is never merged past the
   live limit. **The size in force** (`backfill_writes.rs`'s `BackfillBulk { bytes, source }`,
   `SinkEngine::backfill_bulk`, taken once per run at `Run::new`): `[concurrency] backfill_write_mib`

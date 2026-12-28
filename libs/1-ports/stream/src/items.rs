@@ -204,6 +204,30 @@ impl WalkMark {
     }
 }
 
+/// What a [`Hold`] keeps alive for a batch: a guard its producer made, which
+/// may say how many bytes of built documents the batch is counted as.
+pub trait Held: Send + Sync + 'static {
+    /// The bytes of built documents the batch is counted as, when the
+    /// producer counts them.
+    fn bytes(&self) -> Option<usize> {
+        None
+    }
+}
+
+impl Held for () {}
+
+/// A guard with a size said beside it.
+struct Sized {
+    _guard: Arc<dyn Held>,
+    bytes: usize,
+}
+
+impl Held for Sized {
+    fn bytes(&self) -> Option<usize> {
+        Some(self.bytes)
+    }
+}
+
 /// An opaque guard a [`Batch`] carries while any copy of it lives, shared by
 /// every copy: the producer counts the batch's bytes until its last copy is
 /// dropped. Equal to any other, whatever its size, so it never changes a
@@ -220,26 +244,24 @@ impl WalkMark {
 /// ```
 #[derive(Clone, Default)]
 pub struct Hold {
-    guard: Option<Arc<dyn std::any::Any + Send + Sync>>,
-    bytes: Option<usize>,
+    guard: Option<Arc<dyn Held>>,
 }
 
 impl Hold {
-    /// Keep `guard` alive as long as any copy of the batch.
-    pub fn new(guard: Arc<dyn std::any::Any + Send + Sync>) -> Self {
-        Self {
-            guard: Some(guard),
-            bytes: None,
-        }
+    /// Keep `guard` alive as long as any copy of the batch; the batch is
+    /// counted as the bytes the guard names, if it names any.
+    pub fn new(guard: Arc<dyn Held>) -> Self {
+        Self { guard: Some(guard) }
     }
 
     /// Keep `guard` alive as long as any copy of the batch, and say how many
-    /// `bytes` of built documents the batch is counted as.
-    pub fn sized(guard: Arc<dyn std::any::Any + Send + Sync>, bytes: usize) -> Self {
-        Self {
-            guard: Some(guard),
-            bytes: Some(bytes),
-        }
+    /// `bytes` of built documents the batch is counted as. One allocation
+    /// more than [`new`](Self::new) with a guard that names its own bytes.
+    pub fn sized(guard: Arc<dyn Held>, bytes: usize) -> Self {
+        Self::new(Arc::new(Sized {
+            _guard: guard,
+            bytes,
+        }))
     }
 
     /// Whether it keeps a guard.
@@ -250,7 +272,7 @@ impl Hold {
     /// The bytes of built documents the batch is counted as, when its
     /// producer said.
     pub fn bytes(&self) -> Option<usize> {
-        self.bytes
+        self.guard.as_ref().and_then(|guard| guard.bytes())
     }
 }
 
