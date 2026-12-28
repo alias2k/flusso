@@ -1064,15 +1064,15 @@ async fn ssl_only_postgres() -> (test_postgres::Container, String) {
     let container = test_postgres::image()
         .with_copy_to(
             "/tls/server.crt",
-            CopyDataSource::Data(fixture("rotation-server-a.crt")),
+            CopyDataSource::Data(fixture("rotation-server-a.crt").into()),
         )
         .with_copy_to(
             "/tls/server.key",
-            CopyDataSource::Data(fixture("rotation-server-a.key")),
+            CopyDataSource::Data(fixture("rotation-server-a.key").into()),
         )
         .with_copy_to(
             "/tls/pg_hba.conf",
-            CopyDataSource::Data(PG_HBA.as_bytes().to_vec()),
+            CopyDataSource::Data(PG_HBA.as_bytes().to_vec().into()),
         )
         .with_cmd(["sh", "-c", BOOT])
         .start()
