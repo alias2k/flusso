@@ -72,6 +72,37 @@ async fn a_delivery_and_its_redelivery_share_the_published_envelopes() {
     assert!(Arc::ptr_eq(&envelopes, envelopes_of(&redelivered)));
 }
 
+/// A sink engine sizes a merged backfill write by its items' sizes: the
+/// ledger keeps the batch, so a redelivered item says what it said before.
+#[tokio::test]
+async fn a_redelivered_item_keeps_its_size() {
+    let size_of = |item: &LaneItem| match item {
+        LaneItem::Batch(batch) => batch.hold.bytes(),
+        _ => None,
+    };
+    let stream = ChannelStream::new(8, [key("a")]);
+    let lane = stream.lane(&key("a")).unwrap();
+    lane.producer
+        .publish(LaneItem::Batch(Batch {
+            hold: stream::Hold::sized(Arc::new(()), 4096),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+
+    let mut consumer = lane.consumer;
+    let delivery = consumer.recv().await.unwrap().unwrap();
+    assert_eq!(size_of(delivery.item()), Some(4096));
+    delivery.nack().await.unwrap();
+    let (redelivered, handle) = consumer.recv().await.unwrap().unwrap().into_parts();
+    assert_eq!(size_of(&redelivered), Some(4096));
+    drop(handle);
+    drop(consumer);
+    let mut restarted = stream.lane(&key("a")).unwrap().consumer;
+    let (again, _) = restarted.recv().await.unwrap().unwrap().into_parts();
+    assert_eq!(size_of(&again), Some(4096), "to a restarted engine too");
+}
+
 #[tokio::test]
 async fn an_unacked_item_is_redelivered_to_the_next_consumer() {
     let stream = ChannelStream::new(8, [key("a")]);

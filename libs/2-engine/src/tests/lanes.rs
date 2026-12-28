@@ -1397,3 +1397,104 @@ async fn a_quiet_lanes_caught_up_write_waits_beside_another_lanes_refresh() {
         "the engine stopped driving the write holding the refresh"
     );
 }
+
+/// The batches waiting on `lane`, in lane order.
+async fn batches_on(stream: &ChannelStream, lane: &LaneKey) -> Vec<Batch> {
+    let mut consumer = stream.lane(lane).unwrap().consumer;
+    let mut batches = Vec::new();
+    // Kept unacknowledged until every item is read: a handle dropped sooner
+    // puts its item back on the lane.
+    let mut handles = Vec::new();
+    while !consumer.is_empty() {
+        let (item, handle) = consumer.recv().await.unwrap().unwrap().into_parts();
+        handles.push(handle);
+        if let LaneItem::Batch(batch) = item {
+            batches.push(batch);
+        }
+    }
+    batches
+}
+
+/// What a sink engine sizes a merged backfill write by (issue #665): every
+/// published item names the bytes of built documents its index's budget
+/// charge counts, live and backfill, with one index (the hold is the charge)
+/// and with several (the hold also keeps the index's outstanding record).
+#[tokio::test]
+async fn a_published_item_carries_its_index_charges_bytes() {
+    let primary = sink_name("primary");
+
+    let stream = Arc::new(ChannelStream::over(64, [users()], [primary.clone()]));
+    let source = MockSource::new(vec![upsert(1)]).with_snapshot(vec![upsert(10), upsert(11)]);
+    let documents = MockDocuments::paging(&source);
+    let budget = Arc::new(crate::Budget::new(usize::MAX / 4));
+    stream
+        .requests()
+        .unwrap()
+        .producer
+        .publish(stream::Request::Backfill {
+            index: users(),
+            sink: primary.clone(),
+            after: None,
+            ticket: stream::Ticket::default(),
+            from_empty: false,
+        })
+        .await
+        .unwrap();
+    IngestEngine::new(
+        Arc::new(source) as Arc<dyn ChangeCapture>,
+        Arc::new(documents) as Arc<dyn DocumentBuilder>,
+        Arc::clone(&stream) as Arc<dyn Stream>,
+        vec![primary.clone()],
+        Arc::new(crate::Progress::of([users()], [primary.clone()])),
+    )
+    .with_budget(Arc::clone(&budget))
+    .run()
+    .await
+    .unwrap();
+    let batches = batches_on(&stream, &LaneKey::new(users(), primary.clone())).await;
+    let sized = |live: bool| -> usize {
+        batches
+            .iter()
+            .filter(|batch| batch.position.is_some() == live)
+            .map(|batch| batch.hold.bytes().expect("every item says its size"))
+            .sum()
+    };
+    assert!(
+        batches.iter().any(|batch| batch.position.is_some())
+            && batches.iter().any(|batch| batch.position.is_none()),
+        "a live item and a backfill item were published: {batches:?}"
+    );
+    let held = budget.held();
+    assert_eq!(sized(false), held.backfill, "the backfill charge's bytes");
+    assert_eq!(sized(true), held.total - held.backfill, "the live one's");
+    assert!(sized(true) > 0 && sized(false) > 0);
+
+    let indexes = [orders(), users()];
+    let stream = Arc::new(ChannelStream::over(64, indexes.clone(), [primary.clone()]));
+    let budget = Arc::new(crate::Budget::new(usize::MAX / 4));
+    IngestEngine::new(
+        Arc::new(MockSource::new(vec![
+            change("users", 1),
+            change("orders", 2),
+        ])) as Arc<dyn ChangeCapture>,
+        Arc::new(TwoIndexes) as Arc<dyn DocumentBuilder>,
+        Arc::clone(&stream) as Arc<dyn Stream>,
+        vec![primary.clone()],
+        Arc::new(crate::Progress::of(indexes.clone(), [primary.clone()])),
+    )
+    .with_budget(Arc::clone(&budget))
+    .run()
+    .await
+    .unwrap();
+    let mut counted = 0;
+    for index in indexes {
+        let batches = batches_on(&stream, &LaneKey::new(index.clone(), primary.clone())).await;
+        assert_eq!(batches.len(), 1, "one item of {index}");
+        for batch in &batches {
+            let bytes = batch.hold.bytes().expect("every item says its size");
+            assert_eq!(bytes, budget.held_by(&index), "{index}'s charge");
+            counted += bytes;
+        }
+    }
+    assert_eq!(counted, budget.held().total);
+}

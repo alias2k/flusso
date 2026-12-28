@@ -926,19 +926,30 @@ impl IngestEngine {
             // One index keeps no record: its hold is the charge's.
             return charges
                 .into_iter()
-                .map(|(index, charge)| (index, Hold::new(charge)))
+                .map(|(index, charge)| (index, sized(charge)))
                 .collect();
         };
         groups
             .keys()
             .map(|index| {
                 let charge = charges.remove(index);
-                let hold = match exemption.outstanding.publish(index) {
-                    Some(outstanding) => Hold::new(Arc::new(PublishedItem {
-                        _charge: charge,
+                let hold = match (exemption.outstanding.publish(index), charge) {
+                    (Some(outstanding), Some(charge)) => {
+                        let bytes = charge.bytes();
+                        Hold::sized(
+                            Arc::new(PublishedItem {
+                                _charge: Some(charge),
+                                _outstanding: outstanding,
+                            }),
+                            bytes,
+                        )
+                    }
+                    (Some(outstanding), None) => Hold::new(Arc::new(PublishedItem {
+                        _charge: None,
                         _outstanding: outstanding,
                     })),
-                    None => charge.map_or_else(Hold::default, |charge| Hold::new(charge)),
+                    (None, Some(charge)) => sized(charge),
+                    (None, None) => Hold::default(),
                 };
                 (index.clone(), hold)
             })
@@ -999,6 +1010,13 @@ fn turn_or_never(builds: &Builds) -> impl std::future::Future<Output = ()> + Sen
             None => std::future::pending().await,
         }
     }
+}
+
+/// A hold on `charge` that says how many bytes of built documents it counts:
+/// what a sink engine sizes a merged backfill write by.
+fn sized(charge: Arc<crate::budget::Charge>) -> Hold {
+    let bytes = charge.bytes();
+    Hold::sized(charge, bytes)
 }
 
 /// What one index's lane items of a published batch keep alive.
