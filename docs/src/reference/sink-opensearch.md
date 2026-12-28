@@ -310,7 +310,7 @@ url = "https://search.internal:9200"
 backfill_tuning = false
 ```
 
-Every generation is then created, backfilled and seeded with its configured settings, as before 0.21. `refresh_interval` is still `-1` until the seed.
+Every generation is then created, backfilled and seeded with its configured settings, as before 0.20. `refresh_interval` is still `-1` until the seed.
 
 ## Backfill writes
 

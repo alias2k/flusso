@@ -95,7 +95,7 @@ Live before backfill still comes first: the rule orders indexes within each. The
 
 A backfill is bounded by how many bulk requests the destination takes at once, and that follows its processors, not flusso's. So backfill pages have a second number, apart from `writes`:
 
-- **With `writes` set and `backfill_writes` not, backfill pages are written `writes` at once**, as before 0.21, and no sink is asked what would suit it. Setting `writes` (in the file, by `--writes` or by `FLUSSO_WRITES`, to any value, 4 included) says how many bulk requests the cluster should get at once; flusso sends no more of them on its own.
+- **With `writes` set and `backfill_writes` not, backfill pages are written `writes` at once**, as before 0.20, and no sink is asked what would suit it. Setting `writes` (in the file, by `--writes` or by `FLUSSO_WRITES`, to any value, 4 included) says how many bulk requests the cluster should get at once; flusso sends no more of them on its own.
 - **With neither set, each sink sizes it.** The OpenSearch sink reads the processors of its data nodes and takes twice those of the smallest one, at least `writes` and at most 16: [Backfill writes](sink-opensearch.md#backfill-writes). A sink with no opinion (a cluster that can't be asked) keeps `writes`.
 - **Set, the number goes for every sink**, whatever the sink would suggest. At least `writes`, at most 64; `check`, `build` and `run` refuse a value outside that, naming where it was set.
 - **Live changes never take more than `writes` of them.** A free slot still goes to a live change first, by the same every-fourth rule, so a live change waits for one write to return, as before. The slots past `writes` only ever hold backfill pages and the seeds that end a backfill.
