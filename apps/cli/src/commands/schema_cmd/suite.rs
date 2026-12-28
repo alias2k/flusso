@@ -206,6 +206,7 @@ fn accepts(text: &str) -> Result<(), String> {
     daemon::max_waiting(&config).map_err(refused)?;
     daemon::max_pending_documents(&config).map_err(refused)?;
     daemon::backfill_writes(&config).map_err(refused)?;
+    daemon::backfill_write_mib(&config).map_err(refused)?;
     loads(text)
 }
 

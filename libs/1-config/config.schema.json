@@ -166,6 +166,16 @@
           "description": "Bulk writes each sink runs at once while it writes backfill pages\n(default: automatic). Unset, each sink sizes it for its destination:\nthe OpenSearch sink takes twice the processors of its smallest data\nnode, at least `writes` and at most 16; a sink with no opinion keeps\n`writes`. Set, the number goes for every sink. Live changes never\ntake more than `writes` of them. At least `writes`, at most 64;\n`check`, `build` and `run` refuse a value outside that.",
           "maximum": 64
         },
+        "backfill_write_mib": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "description": "MiB of built documents one backfill write holds at most (default:\nautomatic). A sink merges the backfill pages of one index that are\nready together into one write up to it, never past the sink's own\ndocuments per write. Unset, each sink sizes it for its destination:\nthe OpenSearch sink shares a fortieth of its smallest data node's\nheap among its backfill writes, between 1 and 8 MiB a write; a sink\nwith no opinion writes a page a write. `0` writes a page a write\ntoo. Live writes are never sized by it. At most 1024; `check`,\n`build` and `run` refuse a larger value.",
+          "maximum": 1024
+        },
         "builds": {
           "type": [
             "integer",
@@ -224,7 +234,7 @@
           "description": "Documents every held index together may have waiting before the\ningest engine stops reading changes for every index (default\n1,000,000). With two or more indexes, an index held by the memory\nbudget or a full lane stops no other index's reading once it has\n`max_waiting_per_index` documents waiting: its changes are kept as\ndocuments to build, about 266 B each, up to this many over every such\nindex. At least 1; `check`, `build` and `run` refuse 0."
         }
       },
-      "description": "How much the pipeline does at once, from a `flusso.toml` `[concurrency]`\ntable. A property of the machine that runs flusso, not of the deployment:\nit is never written into `flusso.lock`, so `run --locked` takes it from\n`--writes` / `FLUSSO_WRITES`, `--backfill-writes` /\n`FLUSSO_BACKFILL_WRITES` and `--builds` / `FLUSSO_BUILDS` or the\ndefaults. Every key is optional."
+      "description": "How much the pipeline does at once, from a `flusso.toml` `[concurrency]`\ntable. A property of the machine that runs flusso, not of the deployment:\nit is never written into `flusso.lock`, so `run --locked` takes it from\n`--writes` / `FLUSSO_WRITES`, `--backfill-writes` /\n`FLUSSO_BACKFILL_WRITES`, `--backfill-write-mib` /\n`FLUSSO_BACKFILL_WRITE_MIB` and `--builds` / `FLUSSO_BUILDS` or the\ndefaults. Every key is optional."
     },
     "Backoff": {
       "type": "object",

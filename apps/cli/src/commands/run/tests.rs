@@ -1,6 +1,6 @@
 use super::{
-    ConfigPlan, bind_then_compare_clusters, lay_backfill_writes, lay_backoff,
-    lay_index_budget_share, lay_max_pending_documents, lay_max_waiting, plan_config,
+    ConfigPlan, bind_then_compare_clusters, lay_backfill_write_mib, lay_backfill_writes,
+    lay_backoff, lay_index_budget_share, lay_max_pending_documents, lay_max_waiting, plan_config,
 };
 use std::path::{Path, PathBuf};
 
@@ -622,6 +622,99 @@ fn backfill_writes_outside_its_range_is_refused_naming_where_it_came_from() {
         refused
             .to_string()
             .contains("FLUSSO_BACKFILL_WRITES: `many` is not a whole number"),
+        "{refused}"
+    );
+}
+
+fn backfill_write_mib_laid(
+    table: &str,
+    flag: Option<u64>,
+    env: &[(&str, &str)],
+) -> anyhow::Result<Option<(u64, config::Origin)>> {
+    let mut config = with_concurrency(table);
+    lay_backfill_write_mib(&mut config, flag, vars(env))?;
+    Ok(config
+        .concurrency
+        .backfill_write_mib
+        .map(|value| (value.count, value.origin)))
+}
+
+/// `backfill_write_mib` (#665): the flag over the variable over the file;
+/// unset, nothing is set and each sink sizes it; 0 is a value.
+#[test]
+fn backfill_write_mib_takes_the_flag_over_the_variable_over_the_file() {
+    use config::Origin::{Env, File, Flag};
+    let file = "backfill_write_mib = 6";
+    let env = [("FLUSSO_BACKFILL_WRITE_MIB", "8")];
+    assert_eq!(
+        backfill_write_mib_laid(file, None, &[]).unwrap(),
+        Some((6, File))
+    );
+    assert_eq!(
+        backfill_write_mib_laid(file, None, &env).unwrap(),
+        Some((8, Env))
+    );
+    assert_eq!(
+        backfill_write_mib_laid(file, Some(12), &env).unwrap(),
+        Some((12, Flag))
+    );
+    assert_eq!(
+        backfill_write_mib_laid(file, Some(0), &env).unwrap(),
+        Some((0, Flag)),
+        "0 is a value: a page a write"
+    );
+    assert_eq!(backfill_write_mib_laid("", None, &[]).unwrap(), None);
+    assert_eq!(
+        daemon::backfill_write_mib(&with_concurrency("")).unwrap(),
+        None,
+        "unset is automatic"
+    );
+    assert_eq!(
+        daemon::backfill_write_mib(&with_concurrency("backfill_write_mib = 1024")).unwrap(),
+        Some(1024)
+    );
+}
+
+/// A value past the cap is refused, naming where it came from; a word is no
+/// number.
+#[test]
+fn backfill_write_mib_past_its_cap_is_refused_naming_where_it_came_from() {
+    for (table, flag, env, said) in [
+        (
+            "backfill_write_mib = 1025",
+            None,
+            &[][..],
+            "backfill_write_mib = 1025 (set in flusso.toml's [concurrency] backfill_write_mib) \
+             is past the cap of 1024 MiB a write",
+        ),
+        (
+            "",
+            Some(4096),
+            &[][..],
+            "backfill_write_mib = 4096 (set by --backfill-write-mib) is past the cap",
+        ),
+        (
+            "backfill_write_mib = 4",
+            None,
+            &[("FLUSSO_BACKFILL_WRITE_MIB", "2000")][..],
+            "backfill_write_mib = 2000 (set by FLUSSO_BACKFILL_WRITE_MIB) is past the cap",
+        ),
+    ] {
+        let refused = backfill_write_mib_laid(table, flag, env).unwrap_err();
+        assert!(refused.to_string().contains(said), "{refused}");
+        assert!(
+            refused
+                .to_string()
+                .contains("--backfill-write-mib or FLUSSO_BACKFILL_WRITE_MIB"),
+            "{refused}"
+        );
+    }
+    let refused =
+        backfill_write_mib_laid("", None, &[("FLUSSO_BACKFILL_WRITE_MIB", "big")]).unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("FLUSSO_BACKFILL_WRITE_MIB: `big` is not a whole number of MiB"),
         "{refused}"
     );
 }

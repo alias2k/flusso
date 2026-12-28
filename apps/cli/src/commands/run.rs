@@ -175,6 +175,17 @@ pub(crate) struct RunArgs {
     #[arg(long, value_parser = config::parse_backfill_writes)]
     backfill_writes: Option<u64>,
 
+    /// MiB of built documents one backfill write holds at most. Overrides
+    /// `[concurrency].backfill_write_mib` from config. A sink merges the
+    /// ready backfill pages of one index into one write up to it. Unset,
+    /// each sink sizes it for its destination: the OpenSearch sink shares a
+    /// fortieth of its smallest data node's heap among its backfill writes,
+    /// between 1 and 8 MiB a write. `0` writes a page a write. Live writes
+    /// are never sized by it. At most 1024. Never written into the lock.
+    /// [env: FLUSSO_BACKFILL_WRITE_MIB]
+    #[arg(long, value_parser = config::parse_backfill_write_mib)]
+    backfill_write_mib: Option<u64>,
+
     /// Document builds the ingest engine runs at once. Overrides
     /// `[concurrency].builds` from config; defaults to 4. A document is never
     /// built twice at once, each lane gets batches in the order they started,
@@ -318,6 +329,9 @@ pub(crate) async fn execute(args: RunArgs) -> anyhow::Result<()> {
         std::env::var(name).ok()
     })?;
     lay_backfill_writes(&mut config, args.backfill_writes, |name| {
+        std::env::var(name).ok()
+    })?;
+    lay_backfill_write_mib(&mut config, args.backfill_write_mib, |name| {
         std::env::var(name).ok()
     })?;
 
@@ -781,6 +795,31 @@ fn lay_backfill_writes(
         });
     }
     daemon::backfill_writes(config)?;
+    Ok(())
+}
+
+/// Lay `--backfill-write-mib`, else `FLUSSO_BACKFILL_WRITE_MIB`, over
+/// `[concurrency]`, keeping where it was set, then check it with the
+/// daemon's judge, so a value past the cap fails before anything connects.
+fn lay_backfill_write_mib(
+    config: &mut config::Config,
+    flag: Option<u64>,
+    env: impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<()> {
+    const NAME: &str = "FLUSSO_BACKFILL_WRITE_MIB";
+    if let Some(count) = flag {
+        config.concurrency.backfill_write_mib = Some(config::CountValue {
+            count,
+            origin: config::Origin::Flag,
+        });
+    } else if let Some(text) = env(NAME).filter(|text| !text.is_empty()) {
+        config.concurrency.backfill_write_mib = Some(config::CountValue {
+            count: config::parse_backfill_write_mib(&text)
+                .map_err(|why| anyhow::anyhow!("{NAME}: {why}"))?,
+            origin: config::Origin::Env,
+        });
+    }
+    daemon::backfill_write_mib(config)?;
     Ok(())
 }
 

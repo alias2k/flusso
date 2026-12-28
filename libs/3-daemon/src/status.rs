@@ -299,6 +299,8 @@ pub struct SinkStatus {
     checkpoints: Mutex<BTreeMap<IndexName, u64>>,
     /// The backfill writes the sink's engine last settled on, once it staged.
     backfill_writes: Mutex<Option<engine::BackfillWrites>>,
+    /// The backfill write size the sink's engine last settled on.
+    backfill_write: Mutex<Option<engine::BackfillBulk>>,
 }
 
 impl SinkStatus {
@@ -318,6 +320,7 @@ impl SinkStatus {
             last_flush_micros: AtomicU64::new(0),
             checkpoints: Mutex::new(BTreeMap::new()),
             backfill_writes: Mutex::new(None),
+            backfill_write: Mutex::new(None),
         }
     }
 
@@ -328,6 +331,11 @@ impl SinkStatus {
             backfill_writes: lock(&self.backfill_writes).map(|writes| BackfillWritesSnapshot {
                 limit: writes.limit,
                 source: writes.source.as_str(),
+                in_use: writes.in_use,
+            }),
+            backfill_write: lock(&self.backfill_write).map(|bulk| BackfillWriteSnapshot {
+                bytes: bulk.bytes,
+                source: bulk.source.as_str(),
             }),
             applied_position: positions.applied,
             searchable_position: positions.searchable,
@@ -993,10 +1001,18 @@ impl Status {
         self.recompute_phase();
     }
 
-    /// `sink`'s engine settled its backfill writes at a staging.
+    /// `sink`'s engine settled its backfill writes at a staging, or moved
+    /// how many of them are in use.
     pub(crate) fn set_backfill_writes(&self, sink: &SinkName, writes: engine::BackfillWrites) {
         if let Some(status) = self.sink(sink) {
             *lock(&status.backfill_writes) = Some(writes);
+        }
+    }
+
+    /// `sink`'s engine settled how large a backfill write may be.
+    pub(crate) fn set_backfill_write(&self, sink: &SinkName, bulk: engine::BackfillBulk) {
+        if let Some(status) = self.sink(sink) {
+            *lock(&status.backfill_write) = Some(bulk);
         }
     }
 
@@ -1712,6 +1728,22 @@ pub struct BackfillWritesSnapshot {
     /// was not: the same number, the sink not asked) or `ordered` (the sink
     /// writes one item at a time).
     pub source: &'static str,
+    /// How many of them are in use: fewer than `limit` for a while after
+    /// the destination answered busy, never fewer than the live writes.
+    pub in_use: usize,
+}
+
+/// How large one of a sink's backfill writes may be, in `/status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BackfillWriteSnapshot {
+    /// The bytes of built documents one backfill write holds at most: ready
+    /// backfill pages of one index are merged up to it. `null`: a backfill
+    /// write is sized as a live one.
+    pub bytes: Option<usize>,
+    /// `set` (`[concurrency] backfill_write_mib`), `suggested` (by the sink,
+    /// for its destination), `batch` (nothing set, no suggestion) or
+    /// `ordered` (the sink writes one item at a time).
+    pub source: &'static str,
 }
 
 /// One sink's slice of the `/status` document.
@@ -1726,6 +1758,10 @@ pub struct SinkSnapshot {
     /// where the number came from. Absent until the sink's first staging.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backfill_writes: Option<BackfillWritesSnapshot>,
+    /// How large one backfill write may be, and where the number came from.
+    /// Absent until the sink's first staging.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backfill_write: Option<BackfillWriteSnapshot>,
     pub indexes: BTreeMap<String, IndexState>,
     /// Live changes this sink has landed: each read counts once every lane
     /// of the sink has landed it, or had nothing for it, with every change

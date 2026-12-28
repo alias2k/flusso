@@ -1,6 +1,7 @@
-//! How many backfill writes each sink runs at once (issue #665): the one
-//! judge of `[concurrency] backfill_writes`, a start it refuses, and what
-//! `/status` shows per sink once its engine staged.
+//! How many backfill writes each sink runs at once and how large one may be
+//! (issue #665): the judges of `[concurrency] backfill_writes` and
+//! `backfill_write_mib`, a start each refuses, and what `/status` shows per
+//! sink once its engine staged.
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -11,7 +12,9 @@ use sink::{Sink, WriteReport};
 
 use super::committed::{backends_over, scripted, two_indexes};
 use super::{primary, wait_until};
-use crate::{BackfillWritesSnapshot, Daemon, backfill_writes};
+use crate::{
+    BackfillWriteSnapshot, BackfillWritesSnapshot, Daemon, backfill_write_mib, backfill_writes,
+};
 
 fn set(count: u64, origin: config::Origin) -> Option<config::CountValue> {
     Some(config::CountValue { count, origin })
@@ -79,7 +82,8 @@ fn backfill_writes_are_refused_at_zero_below_writes_and_past_the_cap() {
     );
 }
 
-/// A seeded sink that suggests a number of backfill writes.
+/// A seeded sink that suggests a number of backfill writes, and 16 MiB in
+/// flight beside them.
 #[derive(Debug)]
 struct Suggests(Option<usize>);
 
@@ -104,6 +108,7 @@ impl Sink for Suggests {
         self.0
             .and_then(NonZeroUsize::new)
             .map(sink::BackfillCapacity::of)
+            .map(|capacity| capacity.with_bytes_in_flight(std::num::NonZeroU64::new(16 << 20)))
     }
 }
 
@@ -114,6 +119,20 @@ fn audit() -> SinkName {
 /// What `/status` shows of each sink's backfill writes once the daemon ran
 /// with `config`, over one sink suggesting 8 and one with no opinion.
 async fn shown(config: config::Config) -> Vec<Option<BackfillWritesSnapshot>> {
+    shown_of(config)
+        .await
+        .into_iter()
+        .map(|(writes, _)| writes)
+        .collect()
+}
+
+/// As [`shown`], with how large each sink's backfill write may be.
+async fn shown_of(
+    config: config::Config,
+) -> Vec<(
+    Option<BackfillWritesSnapshot>,
+    Option<BackfillWriteSnapshot>,
+)> {
     let (source, _end) = scripted(vec![]);
     let sinks: Vec<(SinkName, Arc<dyn Sink>)> = vec![
         (primary(), Arc::new(Suggests(Some(8)))),
@@ -129,7 +148,7 @@ async fn shown(config: config::Config) -> Vec<Option<BackfillWritesSnapshot>> {
             .snapshot()
             .sinks
             .values()
-            .all(|sink| sink.backfill_writes.is_none()),
+            .all(|sink| sink.backfill_writes.is_none() && sink.backfill_write.is_none()),
         "nothing is shown before a sink staged"
     );
     let run = tokio::spawn(running.run(std::future::pending::<()>()));
@@ -138,18 +157,126 @@ async fn shown(config: config::Config) -> Vec<Option<BackfillWritesSnapshot>> {
             .snapshot()
             .sinks
             .values()
-            .all(|sink| sink.backfill_writes.is_some())
+            .all(|sink| sink.backfill_writes.is_some() && sink.backfill_write.is_some())
     })
     .await;
     run.abort();
     let snapshot = status.snapshot();
     ["primary", "audit"]
-        .map(|sink| snapshot.sinks[sink].backfill_writes.clone())
+        .map(|sink| {
+            let sink = &snapshot.sinks[sink];
+            (sink.backfill_writes.clone(), sink.backfill_write.clone())
+        })
         .to_vec()
 }
 
 fn snapshot(limit: usize, source: &'static str) -> Option<BackfillWritesSnapshot> {
-    Some(BackfillWritesSnapshot { limit, source })
+    Some(BackfillWritesSnapshot {
+        limit,
+        source,
+        in_use: limit,
+    })
+}
+
+fn sized(bytes: Option<usize>, source: &'static str) -> Option<BackfillWriteSnapshot> {
+    Some(BackfillWriteSnapshot { bytes, source })
+}
+
+#[test]
+fn the_backfill_write_size_is_automatic_unless_set_and_refused_past_its_cap() {
+    let mut config = two_indexes();
+    assert_eq!(backfill_write_mib(&config).unwrap(), None);
+    for mib in [0, 1, 1024] {
+        config.concurrency.backfill_write_mib = set(mib, config::Origin::File);
+        assert_eq!(
+            backfill_write_mib(&config).unwrap(),
+            Some(usize::try_from(mib).unwrap())
+        );
+    }
+    for (origin, said) in [
+        (
+            config::Origin::File,
+            "backfill_write_mib = 1025 (set in flusso.toml's [concurrency] backfill_write_mib) \
+             is past the cap of 1024 MiB a write",
+        ),
+        (
+            config::Origin::Env,
+            "backfill_write_mib = 1025 (set by FLUSSO_BACKFILL_WRITE_MIB) is past the cap",
+        ),
+        (
+            config::Origin::Flag,
+            "backfill_write_mib = 1025 (set by --backfill-write-mib) is past the cap",
+        ),
+    ] {
+        config.concurrency.backfill_write_mib = set(1025, origin);
+        let refused = backfill_write_mib(&config).unwrap_err().to_string();
+        assert!(refused.contains(said), "{refused}");
+        assert!(
+            refused.contains(
+                "Set 0 to 1024 with flusso.toml's [concurrency] backfill_write_mib, \
+                 --backfill-write-mib or FLUSSO_BACKFILL_WRITE_MIB (0 writes a page a write), or \
+                 leave it unset"
+            ),
+            "{refused}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_status_shows_how_large_each_sinks_backfill_write_may_be() {
+    const MIB: usize = 1 << 20;
+    let sizes = |shown: Vec<(_, Option<BackfillWriteSnapshot>)>| -> Vec<_> {
+        shown.into_iter().map(|(_, size)| size).collect()
+    };
+    assert_eq!(
+        sizes(shown_of(two_indexes()).await),
+        [sized(Some(2 * MIB), "suggested"), sized(None, "batch")],
+        "unset: 16 MiB in flight over the sink's 8 writes, and no size for a sink with no opinion"
+    );
+
+    let mut config = two_indexes();
+    config.concurrency.writes = NonZeroUsize::new(2);
+    assert_eq!(
+        sizes(shown_of(config).await),
+        [sized(Some(8 * MIB), "suggested"), sized(None, "batch")],
+        "`writes` set: the sink is still asked how large a write may be"
+    );
+
+    let mut config = two_indexes();
+    config.concurrency.backfill_write_mib = set(3, config::Origin::Flag);
+    assert_eq!(
+        sizes(shown_of(config).await),
+        [sized(Some(3 * MIB), "set"), sized(Some(3 * MIB), "set")],
+        "a set size goes for every sink"
+    );
+
+    let mut config = two_indexes();
+    config.concurrency.backfill_write_mib = set(0, config::Origin::File);
+    assert_eq!(
+        sizes(shown_of(config).await),
+        [sized(None, "set"), sized(None, "set")],
+        "0: a backfill write is sized as a live one"
+    );
+}
+
+#[tokio::test]
+async fn a_backfill_write_size_past_its_cap_stops_the_start() {
+    let mut config = two_indexes();
+    config.concurrency.backfill_write_mib = set(2048, config::Origin::Env);
+    let (source, _end) = scripted(vec![]);
+    let sink: Arc<dyn Sink> = Arc::new(Suggests(None));
+    let error = Daemon::new(
+        config,
+        backends_over(Arc::new(source), vec![(primary(), sink)]),
+    )
+    .start()
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("backfill_write_mib = 2048 (set by FLUSSO_BACKFILL_WRITE_MIB) is past"),
+        "{error}"
+    );
 }
 
 #[tokio::test]

@@ -12,6 +12,7 @@ max_delay_ms = 10
 [concurrency]
 writes = 8
 backfill_writes = 12
+backfill_write_mib = 6
 builds = 6
 max_built_mib = 256
 
