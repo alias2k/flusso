@@ -402,9 +402,19 @@ pub trait Observer: std::fmt::Debug + Send + Sync {
     /// A sink engine settled how many backfill writes it runs at once, at a
     /// staging: set for the deployment, suggested by the sink for its
     /// destination, or its live writes. Reported at every staging that
-    /// settles it, changed or not.
+    /// settles it, changed or not, and whenever the number
+    /// [in use](crate::BackfillWrites::in_use) moves: down when the
+    /// destination answers busy, back up as it stops.
     fn on_backfill_writes(&self, sink: &SinkName, writes: crate::BackfillWrites) {
         let _ = (sink, writes);
+    }
+
+    /// A sink engine settled how large one backfill write may be, at a
+    /// staging: set for the deployment, suggested by the sink for its
+    /// destination, or sized as a live write. Reported at every staging that
+    /// settles it, changed or not.
+    fn on_backfill_bulk(&self, sink: &SinkName, bulk: crate::BackfillBulk) {
+        let _ = (sink, bulk);
     }
 
     /// A sink engine is about to stage a fresh generation of `index` (a
@@ -675,6 +685,12 @@ impl Observer for FanOut {
     fn on_backfill_writes(&self, sink: &SinkName, writes: crate::BackfillWrites) {
         for observer in &self.observers {
             observer.on_backfill_writes(sink, writes);
+        }
+    }
+
+    fn on_backfill_bulk(&self, sink: &SinkName, bulk: crate::BackfillBulk) {
+        for observer in &self.observers {
+            observer.on_backfill_bulk(sink, bulk);
         }
     }
 

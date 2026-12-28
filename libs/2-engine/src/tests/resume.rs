@@ -12,6 +12,7 @@
 //! randomized test replays with `FLUSSO_SCHEDULE_SEED=<seed>`.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -61,6 +62,8 @@ struct Store {
     fail_once: Mutex<HashSet<String>>,
     delays: Option<Mutex<Rng>>,
     ahead: Mutex<Vec<String>>,
+    /// The writes the engine sent, a merged one counted once.
+    sent: AtomicUsize,
 }
 
 impl Store {
@@ -107,6 +110,18 @@ impl Sink for Store {
             return Err(sink::SinkError::Write("failed once".to_owned()));
         }
         self.written.lock().unwrap().extend(ids);
+        Ok(WriteReport::clean())
+    }
+
+    async fn write_parts(
+        &self,
+        parts: &[&[Envelope]],
+        _: sink::CaughtUp<'_>,
+    ) -> sink::Result<WriteReport> {
+        self.sent.fetch_add(1, Ordering::SeqCst);
+        for part in parts {
+            self.write(part, false).await?;
+        }
         Ok(WriteReport::clean())
     }
 
@@ -169,10 +184,18 @@ struct Rig {
     control: tokio::sync::mpsc::Sender<SinkControl>,
     running: Option<tokio::task::JoinHandle<Result<()>>>,
     stop: Stop,
+    /// The bytes each page says it holds (`None`: it names none).
+    page_bytes: Option<usize>,
 }
 
 impl Rig {
     fn new(store: Store, writes: usize) -> Self {
+        Self::sized(store, writes, None)
+    }
+
+    /// As [`new`](Self::new), with backfill writes sized to `bulk` bytes and
+    /// every page saying it holds one.
+    fn sized(store: Store, writes: usize, bulk: Option<usize>) -> Self {
         let name = sink_name("primary");
         let stream = Arc::new(ChannelStream::over(1024, [users()], [name.clone()]));
         let lane = stream
@@ -195,6 +218,7 @@ impl Rig {
             )
             .with_writes(writes)
             .with_write_documents(1)
+            .with_backfill_write_bytes(bulk)
             .with_stop(stop.clone()),
         );
         let (control, _) = tokio::sync::mpsc::channel(4);
@@ -206,6 +230,7 @@ impl Rig {
             control,
             running: None,
             stop,
+            page_bytes: bulk.map(|_| 1),
         }
     }
 
@@ -235,7 +260,10 @@ impl Rig {
                     chrono::Utc::now(),
                 )]
                 .into(),
-                hold: Default::default(),
+                hold: match self.page_bytes {
+                    Some(bytes) => stream::Hold::sized(Arc::new(()), bytes),
+                    None => Default::default(),
+                },
                 walked: Some(WalkMark::new(key)),
                 ticket: None,
                 ..Default::default()
@@ -333,6 +361,58 @@ async fn a_record_is_the_landed_prefix_never_past_an_item_still_out() {
     rig.page("k06").await;
     until("a second record", || rig.store.records().len() == 2).await;
     assert_eq!(rig.store.records(), ["k01", "k06"]);
+    assert!(rig.store.ahead.lock().unwrap().is_empty());
+}
+
+/// Pages written in merged writes are recorded as any others: each page
+/// keeps its own mark, and the record is the last page of the landed prefix.
+#[tokio::test(start_paused = true)]
+async fn pages_written_in_merged_writes_record_the_last_landed_mark() {
+    let mut rig = Rig::sized(Store::default(), 2, Some(1_000));
+    let keys: Vec<String> = (0..40).map(|n| format!("k{n:02}")).collect();
+    for key in &keys {
+        rig.page(key).await;
+    }
+    rig.start();
+    until("k39", || rig.store.written.lock().unwrap().contains("k39")).await;
+    assert!(
+        rig.store.sent.load(Ordering::SeqCst) < 40,
+        "the pages went out merged"
+    );
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    rig.page("k40").await;
+    until("a record", || !rig.store.records().is_empty()).await;
+    assert_eq!(rig.store.records(), ["k40"]);
+    assert!(rig.store.ahead.lock().unwrap().is_empty());
+}
+
+/// A merged write still out holds the record before its first page, however
+/// many later writes landed.
+#[tokio::test(start_paused = true)]
+async fn a_merged_write_still_out_holds_the_record_before_its_pages() {
+    let mut rig = Rig::sized(Store::default().holding(&["k25"]), 4, Some(1_000));
+    let keys: Vec<String> = (0..40).map(|n| format!("k{n:02}")).collect();
+    for key in &keys {
+        rig.page(key).await;
+    }
+    rig.start();
+    until("k39", || rig.store.written.lock().unwrap().contains("k39")).await;
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    rig.page("k40").await;
+    until("a record", || !rig.store.records().is_empty()).await;
+    let record = rig.store.records()[0].clone();
+    assert!(
+        record.as_str() < "k25",
+        "the record stays before the write still out: {record}"
+    );
+    assert!(rig.store.ahead.lock().unwrap().is_empty());
+
+    rig.store.release("k25");
+    until("k25", || rig.store.written.lock().unwrap().contains("k25")).await;
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    rig.page("k41").await;
+    until("a second record", || rig.store.records().len() == 2).await;
+    assert_eq!(rig.store.records()[1], "k41");
     assert!(rig.store.ahead.lock().unwrap().is_empty());
 }
 

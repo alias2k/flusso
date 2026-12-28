@@ -100,8 +100,10 @@ impl Sink for Suggests {
     async fn reindex(&self, _: &IndexMapping) -> sink::Result<()> {
         Ok(())
     }
-    async fn backfill_writes(&self) -> Option<NonZeroUsize> {
-        self.0.and_then(NonZeroUsize::new)
+    async fn backfill_capacity(&self) -> Option<sink::BackfillCapacity> {
+        self.0
+            .and_then(NonZeroUsize::new)
+            .map(sink::BackfillCapacity::of)
     }
 }
 

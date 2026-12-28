@@ -73,12 +73,22 @@ struct Probe {
     /// What the sink suggests for its backfill writes, and how often it was
     /// asked.
     suggests: Mutex<Option<usize>>,
+    /// The bytes in flight it names beside them.
+    suggests_bytes: Mutex<Option<u64>>,
     asked: AtomicUsize,
     /// Never answer what is asked about backfill writes.
     silent: AtomicBool,
     held: Mutex<HashSet<String>>,
     released: Notify,
     fail_once: Mutex<HashSet<String>>,
+    /// A write holding one of these reports the destination busy, every
+    /// time, and still lands.
+    busy: Mutex<HashSet<String>>,
+    /// A write holding one of these fails once as refused busy.
+    busy_fail_once: Mutex<HashSet<String>>,
+    /// One write in four reports the destination busy, from the delays'
+    /// generator.
+    busy_at_random: AtomicBool,
     /// Up to this many writes fail at random (one in eight), from the delays'
     /// generator, so a seed replays them.
     random_failures: AtomicUsize,
@@ -108,11 +118,15 @@ impl Probe {
             refreshes_most: AtomicUsize::new(0),
             refreshes_total: AtomicUsize::new(0),
             suggests: Mutex::default(),
+            suggests_bytes: Mutex::default(),
             asked: AtomicUsize::new(0),
             silent: AtomicBool::new(false),
             held: Mutex::default(),
             released: Notify::new(),
             fail_once: Mutex::default(),
+            busy: Mutex::default(),
+            busy_fail_once: Mutex::default(),
+            busy_at_random: AtomicBool::new(false),
             random_failures: AtomicUsize::new(0),
             rejects: Mutex::default(),
             delays: None,
@@ -126,6 +140,12 @@ impl Probe {
     /// Suggest this many backfill writes when asked.
     fn suggesting(self, writes: usize) -> Self {
         *self.suggests.lock().unwrap() = Some(writes);
+        self
+    }
+
+    /// Name this many bytes in flight beside the suggested writes.
+    fn suggesting_bytes(self, bytes: u64) -> Self {
+        *self.suggests_bytes.lock().unwrap() = Some(bytes);
         self
     }
 
@@ -151,6 +171,29 @@ impl Probe {
             .lock()
             .unwrap()
             .extend(ids.iter().map(|id| (*id).to_owned()));
+        self
+    }
+
+    /// Report the destination busy from every write holding one of `ids`.
+    fn busy_on(self, ids: &[&str]) -> Self {
+        self.busy
+            .lock()
+            .unwrap()
+            .extend(ids.iter().map(|id| (*id).to_owned()));
+        self
+    }
+
+    /// Fail the first write of each of `ids` as refused busy.
+    fn refusing_busy_once(self, ids: &[&str]) -> Self {
+        self.busy_fail_once
+            .lock()
+            .unwrap()
+            .extend(ids.iter().map(|id| (*id).to_owned()));
+        self
+    }
+
+    fn busy_at_random(self) -> Self {
+        self.busy_at_random.store(true, Ordering::SeqCst);
         self
     }
 
@@ -307,6 +350,21 @@ impl Sink for Probe {
                 })
                 .is_ok());
 
+        let refused_busy = !failed && {
+            let mut once = self.busy_fail_once.lock().unwrap();
+            ids.iter().any(|id| once.remove(id))
+        };
+        let busy = {
+            let busy = self.busy.lock().unwrap();
+            ids.iter().any(|id| busy.contains(id))
+        } || (!envelopes.is_empty()
+            && self.busy_at_random.load(Ordering::SeqCst)
+            && self
+                .delays
+                .as_ref()
+                .is_some_and(|rng| rng.lock().unwrap().below(4) == 0));
+        let failed = failed || refused_busy;
+
         if !failed {
             let mut versions = self.versions.lock().unwrap();
             for envelope in envelopes {
@@ -340,6 +398,9 @@ impl Sink for Probe {
             .lock()
             .unwrap()
             .push(format!("{} {label}", if failed { "failed" } else { "end" }));
+        if refused_busy {
+            return Err(sink::SinkError::Busy(format!("{label} refused as busy")));
+        }
         if failed {
             return Err(sink::SinkError::Write(format!("{label} failed")));
         }
@@ -357,6 +418,7 @@ impl Sink for Probe {
         };
         Ok(WriteReport::clean()
             .rejecting(rejected)
+            .busy(u32::from(busy))
             .visible((self.visibility)(caught_up)))
     }
 
@@ -373,15 +435,22 @@ impl Sink for Probe {
         self.ordered
     }
 
-    async fn backfill_writes(&self) -> Option<std::num::NonZeroUsize> {
+    async fn backfill_capacity(&self) -> Option<sink::BackfillCapacity> {
         self.asked.fetch_add(1, Ordering::SeqCst);
         if self.silent.load(Ordering::SeqCst) {
             std::future::pending::<()>().await;
         }
-        self.suggests
+        let writes = self
+            .suggests
             .lock()
             .unwrap()
-            .and_then(std::num::NonZeroUsize::new)
+            .and_then(std::num::NonZeroUsize::new)?;
+        let bytes = self
+            .suggests_bytes
+            .lock()
+            .unwrap()
+            .and_then(std::num::NonZeroU64::new);
+        Some(sink::BackfillCapacity::of(writes).with_bytes_in_flight(bytes))
     }
 
     async fn reindex(&self, mapping: &IndexMapping) -> sink::Result<()> {
@@ -416,6 +485,8 @@ struct Rig {
     published: HashMap<String, i64>,
     /// The last live position published on each index's lane.
     last_live: HashMap<IndexName, u64>,
+    /// The bytes each backfill page says it holds (`None`: it names none).
+    page_bytes: Option<usize>,
 }
 
 /// How a [`Rig`]'s engine is set up beside its writes.
@@ -428,6 +499,8 @@ struct Shape {
     takes_backfill: bool,
     /// Whether `writes` was set for the deployment, not defaulted.
     writes_set: bool,
+    /// The bytes set for one backfill write (`None`: the sink is asked).
+    bulk: Option<usize>,
 }
 
 impl Rig {
@@ -499,6 +572,7 @@ impl Rig {
                 backfill,
                 takes_backfill: true,
                 writes_set: false,
+                bulk: None,
             },
         )
     }
@@ -540,6 +614,7 @@ impl Rig {
                 backfill: None,
                 takes_backfill: true,
                 writes_set: false,
+                bulk: None,
             },
         )
     }
@@ -552,6 +627,7 @@ impl Rig {
             backfill,
             takes_backfill,
             writes_set,
+            bulk,
         } = shape;
         let name = sink_name("primary");
         let indexes: Vec<IndexName> = if two {
@@ -592,6 +668,7 @@ impl Rig {
         .with_writes(writes)
         .with_writes_set(writes_set)
         .with_backfill_writes(backfill)
+        .with_backfill_write_bytes(bulk)
         .with_options(sink::SinkOptions {
             backfill: takes_backfill,
         })
@@ -619,6 +696,7 @@ impl Rig {
             version: 0,
             published: HashMap::new(),
             last_live: HashMap::new(),
+            page_bytes: None,
         }
     }
 
@@ -771,12 +849,16 @@ impl Rig {
     async fn backfill(&mut self, ids: &[&str]) {
         for (index, mine) in self.split(ids) {
             let envelopes = self.envelopes(&mine, None);
+            let hold = match self.page_bytes {
+                Some(bytes) => stream::Hold::sized(Arc::new(()), bytes),
+                None => stream::Hold::default(),
+            };
             self.producer(&index)
                 .publish(LaneItem::Batch(Batch {
                     key: None,
                     position: None,
                     envelopes,
-                    hold: Default::default(),
+                    hold,
                     walked: None,
                     ticket: None,
                     ..Default::default()
@@ -863,49 +945,78 @@ fn seeds() -> Vec<u64> {
 /// run again with every write on a task of its own, and two more sets run
 /// with more backfill writes than live ones (4 beside 2, 8 beside 4): the
 /// writes at once stay within the backfill setting and the live ones within
-/// `writes`.
+/// `writes`. The same two sets run once more with a size for a backfill
+/// write that four pages fill, so ready pages of a lane go out merged, over
+/// a sink that answers busy to one write in four, so the backfill writes in
+/// use are cut and come back while the schedule runs.
 mod a_document_is_never_written_twice_at_once_and_its_versions_never_go_down {
+    use super::{EVERY_SETTING, MERGED_AND_BUSY};
+
     #[test]
     fn on_one_index() {
-        super::every_schedule_holds(false, false);
+        super::every_schedule_holds(false, false, &EVERY_SETTING);
     }
 
     #[test]
     fn on_two_indexes() {
-        super::every_schedule_holds(false, true);
+        super::every_schedule_holds(false, true, &EVERY_SETTING);
     }
 
     #[test]
     fn on_one_index_behind_a_refresh_lock() {
-        super::every_schedule_holds(true, false);
+        super::every_schedule_holds(true, false, &EVERY_SETTING);
     }
 
     #[test]
     fn on_two_indexes_behind_a_refresh_lock() {
-        super::every_schedule_holds(true, true);
+        super::every_schedule_holds(true, true, &EVERY_SETTING);
+    }
+
+    #[test]
+    fn on_one_index_with_merged_backfill_writes_and_a_busy_destination() {
+        super::every_schedule_holds(false, false, &MERGED_AND_BUSY);
+    }
+
+    #[test]
+    fn on_two_indexes_with_merged_backfill_writes_and_a_busy_destination() {
+        super::every_schedule_holds(false, true, &MERGED_AND_BUSY);
     }
 }
+
+/// One setting of a schedule: the live writes, every write on a task of its
+/// own, the backfill writes set, and whether backfill writes are merged up
+/// to a size over a sink that answers busy.
+type Setting = (usize, bool, Option<usize>, bool);
+
+const EVERY_SETTING: [Setting; 6] = [
+    (1, false, None, false),
+    (2, false, None, false),
+    (4, false, None, false),
+    (4, true, None, false),
+    (2, false, Some(4), false),
+    (4, true, Some(8), false),
+];
+
+const MERGED_AND_BUSY: [Setting; 2] = [(2, false, Some(4), true), (4, true, Some(8), true)];
+
+/// The bytes a backfill page of the schedules names, and the size of a
+/// backfill write where they merge.
+const PAGE_BYTES: usize = 1_000;
+const BULK_BYTES: usize = 4 * PAGE_BYTES;
 
 /// A quarter of the schedules described above: every seed over every setting
 /// of the writes, with merging off and on, for one sink (`locked`: it holds
 /// one lock across its caught-up writes) and one or `two` indexes. Four tests
 /// share the schedules because together they run longer than the three
 /// minutes an engine unit test may take on a loaded runner.
-fn every_schedule_holds(locked: bool, two: bool) {
+fn every_schedule_holds(locked: bool, two: bool, settings: &[Setting]) {
     let mut concurrent = false;
     let mut restarted = false;
     for merge in [false, true] {
-        for (writes, apart, backfill) in [
-            (1, false, None),
-            (2, false, None),
-            (4, false, None),
-            (4, true, None),
-            (2, false, Some(4)),
-            (4, true, Some(8)),
-        ] {
+        for (writes, apart, backfill, bulk) in settings.iter().copied() {
             for seed in seeds() {
                 let (at_once, failed) = super::paused_runtime().block_on(one_schedule(
-                    seed, writes, merge, two, locked, apart, backfill,
+                    seed, writes, merge, two, locked, apart, backfill, bulk,
                 ));
                 concurrent |= at_once;
                 restarted |= failed;
@@ -926,6 +1037,7 @@ async fn one_schedule(
     locked: bool,
     apart: bool,
     backfill: Option<usize>,
+    bulk: bool,
 ) -> (bool, bool) {
     const IDS: [&str; 6] = ["a", "b", "c", "d", "e", "f"];
     let mut restarted = false;
@@ -936,6 +1048,7 @@ async fn one_schedule(
     } else {
         probe
     };
+    let probe = if bulk { probe.busy_at_random() } else { probe };
     let mut rig = if backfill.is_some() {
         let write_documents = if merge {
             crate::BatchPolicy::default().max_changes
@@ -953,6 +1066,7 @@ async fn one_schedule(
                 backfill,
                 takes_backfill: true,
                 writes_set: false,
+                bulk: bulk.then_some(BULK_BYTES),
             },
         )
     } else if apart {
@@ -965,6 +1079,7 @@ async fn one_schedule(
         Rig::new(probe, writes)
     }
     .start();
+    rig.page_bytes = bulk.then_some(PAGE_BYTES);
     let mut last: HashMap<&str, i64> = HashMap::new();
     let mut position = 0;
     for _ in 0..60 {
@@ -992,7 +1107,9 @@ async fn one_schedule(
         if rig.engine.as_ref().is_some_and(|run| run.is_finished()) {
             assert!(rig.ended().await.is_err(), "only a failure ends the run");
             restarted = true;
+            let page_bytes = rig.page_bytes;
             rig = rig.start();
+            rig.page_bytes = page_bytes;
         }
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
@@ -2009,8 +2126,8 @@ async fn a_run_writes_backfill_by_the_suggestion_its_staging_read() {
     assert_eq!(rig.probe.most_at_once(), 3);
 }
 
-/// A number set for the deployment wins over the sink's suggestion, and the
-/// sink is not asked.
+/// A number set for the deployment wins over the sink's suggestion: the
+/// sink is asked only for how large a backfill write may be.
 #[tokio::test(start_paused = true)]
 async fn a_set_number_of_backfill_writes_wins_over_the_sinks_suggestion() {
     let held = ["b0", "b1", "b2", "b3", "b4", "b5", "b6"];
@@ -2019,7 +2136,7 @@ async fn a_set_number_of_backfill_writes_wins_over_the_sinks_suggestion() {
         .stage(source::cdc::Continuity::Resumed)
         .await
         .unwrap();
-    assert_eq!(rig.probe.asked.load(Ordering::SeqCst), 0);
+    assert_eq!(rig.probe.asked.load(Ordering::SeqCst), 1);
     assert_eq!(
         rig.observer.backfill_writes(),
         [(5, crate::BackfillWritesSource::Set)]
@@ -2270,6 +2387,7 @@ async fn a_sink_that_takes_no_backfill_and_a_staging_under_a_stop_ask_nothing() 
         backfill: None,
         takes_backfill,
         writes_set: false,
+        bulk: None,
     };
     let live_only = Rig::assembled(
         Probe::new().suggesting(8),
@@ -2357,6 +2475,7 @@ async fn a_live_item_behind_which_a_backfill_page_waits_sits_out_no_merge_wait()
             backfill: Some(4),
             takes_backfill: true,
             writes_set: false,
+            bulk: None,
         },
     )
     .warm_two()
@@ -2382,10 +2501,11 @@ async fn a_live_item_behind_which_a_backfill_page_waits_sits_out_no_merge_wait()
 }
 
 /// A deployment that set `writes` and no backfill number writes backfill
-/// `writes` at once, whatever its sink would suggest, and the sink is not
-/// asked. With both set, the backfill number is the one set.
+/// `writes` at once, whatever its sink would suggest: the sink is asked (for
+/// how large a backfill write may be) and its writes are not taken. With
+/// both set, the backfill number is the one set.
 #[tokio::test(start_paused = true)]
-async fn set_writes_are_the_backfill_writes_and_the_sink_is_not_asked() {
+async fn set_writes_are_the_backfill_writes_and_the_sinks_writes_are_not_taken() {
     use crate::BackfillWritesSource::{Set, WritesSet};
     let shape = |backfill| Shape {
         write_documents: 1,
@@ -2394,6 +2514,7 @@ async fn set_writes_are_the_backfill_writes_and_the_sink_is_not_asked() {
         backfill,
         takes_backfill: true,
         writes_set: true,
+        bulk: None,
     };
     let held = ["b0", "b1", "b2", "b3"];
     let rig = Rig::assembled(
@@ -2406,7 +2527,7 @@ async fn set_writes_are_the_backfill_writes_and_the_sink_is_not_asked() {
         .stage(source::cdc::Continuity::Resumed)
         .await
         .unwrap();
-    assert_eq!(rig.probe.asked.load(Ordering::SeqCst), 0);
+    assert_eq!(rig.probe.asked.load(Ordering::SeqCst), 1);
     assert_eq!(rig.observer.backfill_writes(), [(2, WritesSet)]);
     let mut rig = rig.warm().await;
     for id in held {
@@ -2434,7 +2555,7 @@ async fn set_writes_are_the_backfill_writes_and_the_sink_is_not_asked() {
         .stage(source::cdc::Continuity::Resumed)
         .await
         .unwrap();
-    assert_eq!(both.probe.asked.load(Ordering::SeqCst), 0);
+    assert_eq!(both.probe.asked.load(Ordering::SeqCst), 1);
     assert_eq!(both.observer.backfill_writes(), [(5, Set)]);
 }
 
@@ -2454,4 +2575,452 @@ async fn a_stop_cuts_the_question_a_sink_has_not_answered() {
     assert!(staging.is_finished(), "the stop ended the wait");
     staging.await.unwrap().unwrap();
     assert_eq!(rig.observer.backfill_writes(), []);
+}
+
+const MIB: usize = 1 << 20;
+
+fn sized(backfill: Option<usize>, writes_set: bool, bulk: Option<usize>) -> Shape {
+    Shape {
+        write_documents: 1,
+        two: false,
+        apart: false,
+        backfill,
+        takes_backfill: true,
+        writes_set,
+        bulk,
+    }
+}
+
+async fn staged(probe: Probe, writes: usize, shape: Shape) -> Rig {
+    let rig = Rig::assembled(probe, writes, FailurePolicies::default(), shape);
+    rig.sink_engine
+        .stage(source::cdc::Continuity::Resumed)
+        .await
+        .unwrap();
+    rig
+}
+
+/// One question per staging answers both numbers. The sink's writes are
+/// taken only while the writes follow the sink; its bytes in flight size a
+/// backfill write whenever no size is set, shared by the backfill writes in
+/// force and held within 1 MiB and 8 MiB.
+#[tokio::test(start_paused = true)]
+async fn a_staging_asks_once_and_takes_the_writes_only_when_they_follow_the_sink() {
+    use crate::BackfillBulkSource::Suggested as Sized;
+    use crate::BackfillWritesSource::{Set, Suggested, WritesSet};
+    let probe = || Probe::new().suggesting(8).suggesting_bytes(16 * MIB as u64);
+    for (shape, writes, bytes, why) in [
+        (
+            sized(None, false, None),
+            (8, Suggested),
+            2 * MIB,
+            "the writes follow the sink",
+        ),
+        (
+            sized(None, true, None),
+            (2, WritesSet),
+            8 * MIB,
+            "`writes` was set: the sink's writes are not taken, its bytes are",
+        ),
+        (
+            sized(Some(5), false, None),
+            (5, Set),
+            16 * MIB / 5,
+            "the backfill writes were set: the same",
+        ),
+    ] {
+        let rig = staged(probe(), 2, shape).await;
+        assert_eq!(rig.probe.asked.load(Ordering::SeqCst), 1, "{why}");
+        assert_eq!(rig.observer.backfill_writes(), [writes], "{why}");
+        let bulk = rig.sink_engine.backfill_bulk();
+        assert_eq!((bulk.bytes, bulk.source), (Some(bytes), Sized), "{why}");
+        assert_eq!(rig.observer.backfill_bulks(), [bulk], "{why}");
+    }
+}
+
+/// With a size set for a backfill write, the sink is asked only while its
+/// writes are followed; with both numbers set it is asked nothing. A size of
+/// 0 sizes a backfill write as a live one.
+#[tokio::test(start_paused = true)]
+async fn a_deployment_that_set_both_numbers_asks_the_sink_nothing() {
+    use crate::BackfillBulkSource::Set;
+    let probe = || Probe::new().suggesting(8).suggesting_bytes(16 * MIB as u64);
+    for (shape, asked, bytes, why) in [
+        (
+            sized(Some(5), false, Some(3 * MIB)),
+            0,
+            Some(3 * MIB),
+            "both",
+        ),
+        (
+            sized(None, true, Some(3 * MIB)),
+            0,
+            Some(3 * MIB),
+            "`writes`",
+        ),
+        (sized(Some(5), false, Some(0)), 0, None, "as a live write"),
+        (
+            sized(None, false, Some(64 * MIB)),
+            1,
+            Some(64 * MIB),
+            "the writes follow the sink; a set size is not held to the suggestion's bounds",
+        ),
+    ] {
+        let rig = staged(probe(), 2, shape).await;
+        assert_eq!(rig.probe.asked.load(Ordering::SeqCst), asked, "{why}");
+        let bulk = rig.sink_engine.backfill_bulk();
+        assert_eq!((bulk.bytes, bulk.source), (bytes, Set), "{why}");
+    }
+}
+
+/// A sink that names no bytes leaves backfill writes sized as live ones; one
+/// that named them keeps its last answer when a later one names none; an
+/// ordered sink merges nothing and is not asked.
+#[tokio::test(start_paused = true)]
+async fn a_sink_that_names_no_bytes_leaves_backfill_writes_sized_as_live_ones() {
+    use crate::BackfillBulkSource::{Batch, Ordered, Suggested};
+    let rig = staged(Probe::new().suggesting(8), 2, sized(None, false, None)).await;
+    let bulk = rig.sink_engine.backfill_bulk();
+    assert_eq!((bulk.bytes, bulk.source), (None, Batch));
+
+    *rig.probe.suggests_bytes.lock().unwrap() = Some(64 * MIB as u64);
+    rig.sink_engine
+        .stage(source::cdc::Continuity::Resumed)
+        .await
+        .unwrap();
+    let bulk = rig.sink_engine.backfill_bulk();
+    assert_eq!((bulk.bytes, bulk.source), (Some(8 * MIB), Suggested));
+    *rig.probe.suggests_bytes.lock().unwrap() = None;
+    rig.sink_engine
+        .stage(source::cdc::Continuity::Resumed)
+        .await
+        .unwrap();
+    assert_eq!(rig.sink_engine.backfill_bulk(), bulk, "the last answer");
+
+    let ordered = Probe::new()
+        .ordered()
+        .suggesting(8)
+        .suggesting_bytes(1 << 30);
+    let rig = staged(ordered, 2, sized(None, false, Some(4 * MIB))).await;
+    let bulk = rig.sink_engine.backfill_bulk();
+    assert_eq!((bulk.bytes, bulk.source), (None, Ordered));
+    assert_eq!(rig.probe.asked.load(Ordering::SeqCst), 0);
+}
+
+fn in_use(rig: &Rig) -> usize {
+    rig.sink_engine.backfill_writes().in_use
+}
+
+fn pages(prefix: &str, count: usize) -> Vec<String> {
+    (0..count).map(|page| format!("{prefix}{page}")).collect()
+}
+
+/// A rig of 2 live writes and 8 backfill writes, warm, with `count` pages
+/// `b0..` published, each held, of which `busy` report the destination busy.
+async fn eased_rig(count: usize, busy: &[&str], two: bool) -> Rig {
+    let held = pages("b", count);
+    let held: Vec<&str> = held.iter().map(String::as_str).collect();
+    let probe = Probe::new().holding(&held).busy_on(busy);
+    let rig = Rig::backfilling(probe, 2, Some(8), two);
+    let mut rig = if two {
+        rig.warm_two().await
+    } else {
+        rig.warm().await
+    };
+    for id in held {
+        rig.backfill(&[id]).await;
+    }
+    settle().await;
+    rig
+}
+
+/// A backfill write that returns with the destination busy halves the
+/// backfill writes in use: no further page starts until fewer writes are out
+/// than that.
+#[tokio::test(start_paused = true)]
+async fn a_busy_backfill_write_halves_the_backfill_writes_in_use() {
+    let rig = eased_rig(12, &["b0"], false).await;
+    assert_eq!(rig.probe.starts().len(), 8, "every backfill write is out");
+    assert_eq!(in_use(&rig), 8);
+
+    rig.probe.release("b0");
+    settle().await;
+    assert_eq!(in_use(&rig), 4, "the busy answer halved them");
+    assert_eq!(rig.probe.starts().len(), 8, "7 are out: nothing starts");
+    for id in ["b1", "b2", "b3"] {
+        rig.probe.release(id);
+    }
+    settle().await;
+    assert_eq!(rig.probe.starts().len(), 8, "4 are out: nothing starts");
+    rig.probe.release("b4");
+    settle().await;
+    assert_eq!(rig.probe.starts().len(), 9, "3 are out: one page starts");
+    assert_eq!(rig.observer.backfill_in_use(), [4]);
+    let writes = rig.sink_engine.backfill_writes();
+    assert_eq!(
+        (writes.limit, writes.source),
+        (8, crate::BackfillWritesSource::Set),
+        "the limit and its source stay"
+    );
+    for id in pages("b", 12) {
+        rig.probe.release(&id);
+    }
+    until("the lane to drain", || rig.stream.is_idle()).await;
+}
+
+/// A write sent before the last cut tells nothing of the number in use since:
+/// returning busy it cuts nothing more. One sent after it does, and the
+/// number never goes below the live writes.
+#[tokio::test(start_paused = true)]
+async fn only_a_write_sent_after_the_last_cut_cuts_again() {
+    let mut rig = eased_rig(8, &["b0", "b1", "c0", "c1", "c2"], false).await;
+    rig.probe.release("b0");
+    settle().await;
+    assert_eq!(in_use(&rig), 4);
+    rig.probe.release("b1");
+    settle().await;
+    assert_eq!(in_use(&rig), 4, "b1 was sent before the cut");
+
+    for id in pages("b", 8) {
+        rig.probe.release(&id);
+    }
+    until("the lane to drain", || rig.stream.is_idle()).await;
+    for (page, expected) in [("c0", 2), ("c1", 2), ("c2", 2)] {
+        rig.backfill(&[page]).await;
+        until("the lane to drain", || rig.stream.is_idle()).await;
+        assert_eq!(in_use(&rig), expected, "after {page}: never below `writes`");
+    }
+    assert_eq!(rig.observer.backfill_in_use(), [4, 2]);
+}
+
+/// The writes come back one for every ten seconds without a busy answer,
+/// when a write returns, up to the limit.
+#[tokio::test(start_paused = true)]
+async fn the_backfill_writes_come_back_one_every_ten_seconds_without_a_busy_answer() {
+    let mut rig = eased_rig(1, &["b0"], false).await;
+    rig.probe.release("b0");
+    until("the lane to drain", || rig.stream.is_idle()).await;
+    assert_eq!(in_use(&rig), 4);
+    for (wait, page, expected) in [
+        (9, "c0", 4),
+        (1, "c1", 5),
+        (25, "c2", 7),
+        (5, "c3", 8),
+        (60, "c4", 8),
+    ] {
+        tokio::time::sleep(Duration::from_secs(wait)).await;
+        rig.backfill(&[page]).await;
+        until("the lane to drain", || rig.stream.is_idle()).await;
+        settle().await;
+        assert_eq!(in_use(&rig), expected, "after {page}");
+    }
+    assert_eq!(rig.observer.backfill_in_use(), [4, 5, 7, 8]);
+}
+
+/// Any busy return restarts the come-back clock, one that cuts nothing
+/// included.
+#[tokio::test(start_paused = true)]
+async fn a_busy_answer_restarts_the_come_back_clock() {
+    let mut rig = eased_rig(2, &["b0", "b1"], false).await;
+    rig.probe.release("b0");
+    settle().await;
+    assert_eq!(in_use(&rig), 4);
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    rig.probe.release("b1");
+    until("the lane to drain", || rig.stream.is_idle()).await;
+    assert_eq!(in_use(&rig), 4, "sent before the cut: no further cut");
+
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    rig.backfill(&["c0"]).await;
+    until("the lane to drain", || rig.stream.is_idle()).await;
+    assert_eq!(
+        in_use(&rig),
+        4,
+        "12 s after the cut, 4 s after the last busy answer"
+    );
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    rig.backfill(&["c1"]).await;
+    until("the lane to drain", || rig.stream.is_idle()).await;
+    assert_eq!(in_use(&rig), 5);
+}
+
+/// A write the sink gave up on as busy cuts before its run fails, and the
+/// restarted run writes backfill by the cut number.
+#[tokio::test(start_paused = true)]
+async fn a_write_refused_as_busy_cuts_and_the_next_run_keeps_the_cut() {
+    let held = pages("b", 8);
+    let held: Vec<&str> = held.iter().map(String::as_str).collect();
+    let probe = Probe::new().holding(&held).refusing_busy_once(&["b0"]);
+    let mut rig = Rig::backfilling(probe, 2, Some(8), false).warm().await;
+    for id in &held {
+        rig.backfill(&[id]).await;
+    }
+    settle().await;
+    for id in &held {
+        rig.probe.release(id);
+    }
+    let error = rig.ended().await.unwrap_err();
+    assert!(error.to_string().contains("refused as busy"), "{error}");
+    assert_eq!(in_use(&rig), 4, "cut before the failure ended the run");
+
+    let later = pages("c", 6);
+    rig.probe.held.lock().unwrap().extend(later.iter().cloned());
+    rig.probe.log.lock().unwrap().clear();
+    let mut rig = rig.start();
+    for id in &later {
+        rig.backfill(&[id]).await;
+    }
+    until("the redelivered page and four more", || {
+        rig.probe.starts().len() == 5
+    })
+    .await;
+    settle().await;
+    assert_eq!(
+        rig.probe.starts(),
+        ["b0", "c0", "c1", "c2", "c3"],
+        "the redelivered page alone, then four at once, no more"
+    );
+    for id in &later {
+        rig.probe.release(id);
+    }
+    until("the lane to drain", || rig.stream.is_idle()).await;
+}
+
+/// Easing holds backfill only: with the backfill writes cut to `writes` and
+/// that many backfill writes out, a live item starts at once and a further
+/// page does not.
+#[tokio::test(start_paused = true)]
+async fn live_writes_are_not_held_while_backfill_is_eased() {
+    let held = ["b0", "b1", "b2", "b3", "b4", "l1"];
+    let probe = Probe::new().holding(&held).busy_on(&["b0"]);
+    let mut rig = Rig::backfilling(probe, 2, Some(4), false).warm().await;
+    for id in &held[..4] {
+        rig.backfill(&[id]).await;
+    }
+    settle().await;
+    rig.probe.release("b0");
+    settle().await;
+    assert_eq!(in_use(&rig), 2);
+
+    rig.backfill(&["b4"]).await;
+    rig.live(1, &["l1"]).await;
+    settle().await;
+    assert_eq!(
+        rig.probe.starts(),
+        ["b0", "b1", "b2", "b3", "l1"],
+        "three backfill writes are out of two in use: the page waits, the live item does not"
+    );
+    for id in held {
+        rig.probe.release(id);
+    }
+    until("the lane to drain", || rig.stream.is_idle()).await;
+    assert_eq!(super::covered(&rig.progress), Some(Position::new(1)));
+}
+
+/// A live write that returns busy eases the backfill writes too: the
+/// destination is one.
+#[tokio::test(start_paused = true)]
+async fn a_busy_live_write_eases_the_backfill_writes() {
+    let probe = Probe::new().busy_on(&["l1"]);
+    let mut rig = Rig::backfilling(probe, 2, Some(8), false).warm().await;
+    rig.live(1, &["l1"]).await;
+    until("the lane to drain", || rig.stream.is_idle()).await;
+    assert_eq!(in_use(&rig), 4);
+}
+
+/// With no backfill write past `writes` there is nothing to ease: a busy
+/// answer changes nothing and reports nothing.
+#[tokio::test(start_paused = true)]
+async fn with_no_backfill_writes_past_writes_a_busy_answer_eases_nothing() {
+    let probe = Probe::new().busy_on(&["b0"]);
+    let mut rig = Rig::backfilling(probe, 2, None, false).warm().await;
+    rig.backfill(&["b0"]).await;
+    until("the lane to drain", || rig.stream.is_idle()).await;
+    let writes = rig.sink_engine.backfill_writes();
+    assert_eq!((writes.limit, writes.in_use), (2, 2));
+    assert_eq!(rig.observer.backfill_in_use(), [] as [usize; 0]);
+}
+
+/// While eased, one lane holds all but one of the backfill writes in use, so
+/// a sibling index still has one to start in.
+#[tokio::test(start_paused = true)]
+async fn while_eased_one_lane_leaves_a_backfill_write_for_its_sibling() {
+    let mut rig = eased_rig(9, &["b0"], true).await;
+    assert_eq!(rig.probe.starts().len(), 7, "all but one of eight");
+    rig.probe.release("b0");
+    settle().await;
+    assert_eq!(in_use(&rig), 4);
+    for id in ["b1", "b2", "b3"] {
+        rig.probe.release(id);
+    }
+    settle().await;
+    assert_eq!(
+        rig.probe.starts().len(),
+        7,
+        "three of the lane's writes are out, all but one of four"
+    );
+    rig.probe
+        .held
+        .lock()
+        .unwrap()
+        .insert("orders-page".to_owned());
+    rig.backfill(&["orders-page"]).await;
+    settle().await;
+    assert_eq!(rig.probe.starts()[7..], ["orders-page"]);
+    rig.probe.release("b4");
+    settle().await;
+    assert_eq!(rig.probe.starts()[8..], ["b7"], "the lane has two out");
+    rig.probe.release("orders-page");
+    settle().await;
+    assert_eq!(
+        rig.probe.starts().len(),
+        9,
+        "three are out of four in use, all the lane's: its next page waits"
+    );
+    for id in pages("b", 9) {
+        rig.probe.release(&id);
+    }
+    until("the lanes to drain", || rig.stream.is_idle()).await;
+}
+
+/// A staging holds the writes in use within the limit it settles, and a
+/// limit at or below them ends the easing.
+#[tokio::test(start_paused = true)]
+async fn a_staging_holds_the_writes_in_use_within_its_limit() {
+    let probe = Probe::new().suggesting(16).busy_on(&["b0"]);
+    let rig = staged(probe, 2, sized(None, false, None)).await;
+    let mut rig = rig.warm().await;
+    rig.backfill(&["b0"]).await;
+    until("the lane to drain", || rig.stream.is_idle()).await;
+    assert_eq!(in_use(&rig), 8);
+    rig.engine.take().unwrap().abort();
+
+    for (suggests, expected, why) in [
+        (12, (12, 8), "a limit above the cut keeps it"),
+        (4, (4, 4), "a limit below the cut ends the easing"),
+        (16, (16, 16), "which a larger limit does not bring back"),
+    ] {
+        *rig.probe.suggests.lock().unwrap() = Some(suggests);
+        rig.sink_engine
+            .stage(source::cdc::Continuity::Resumed)
+            .await
+            .unwrap();
+        let writes = rig.sink_engine.backfill_writes();
+        assert_eq!((writes.limit, writes.in_use), expected, "{why}");
+    }
+}
+
+/// Once a stop is requested nothing more starts, so nothing is eased: a busy
+/// answer then leaves the number for the next start as it was.
+#[tokio::test(start_paused = true)]
+async fn a_busy_answer_after_a_stop_eases_nothing() {
+    let rig = eased_rig(2, &["b0"], false).await;
+    rig.stop.request();
+    settle().await;
+    for id in ["b0", "b1"] {
+        rig.probe.release(id);
+    }
+    until("the lane to drain", || rig.stream.is_idle()).await;
+    assert_eq!(in_use(&rig), 8);
+    assert_eq!(rig.observer.backfill_in_use(), [] as [usize; 0]);
 }

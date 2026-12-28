@@ -118,6 +118,10 @@ struct Parts {
     writes: Mutex<Vec<Write>>,
     delay: Duration,
     rejects: Option<IndexName>,
+    /// The most documents the sink takes in one write, as its own limit.
+    limit: Option<usize>,
+    /// Fail the first write, whole.
+    fail_first: std::sync::atomic::AtomicBool,
 }
 
 impl Parts {
@@ -155,6 +159,12 @@ impl Sink for Parts {
         if !self.delay.is_zero() {
             tokio::time::sleep(self.delay).await;
         }
+        if self
+            .fail_first
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(sink::SinkError::Write("the first write fails".to_owned()));
+        }
         let mut rejected = Vec::new();
         let mut write = Vec::new();
         for part in parts {
@@ -181,6 +191,10 @@ impl Sink for Parts {
 
     async fn is_seeded(&self, _: &IndexName) -> sink::Result<bool> {
         Ok(true)
+    }
+
+    fn write_limit(&self) -> Option<usize> {
+        self.limit
     }
 }
 
@@ -742,4 +756,363 @@ async fn a_parts_bytes_are_back_when_its_acknowledgement_returns() {
         "each acknowledgement finds its part's bytes already returned, only the other part's \
          left: {held:?}"
     );
+}
+
+/// A backfill page of `index_name` saying it holds `bytes` of built
+/// documents (`None`: it names no size), as the ingest engine publishes it.
+fn page(index_name: &str, ids: std::ops::Range<i64>, bytes: Option<usize>) -> LaneItem {
+    let LaneItem::Batch(mut batch) = item(index_name, ids, None) else {
+        unreachable!("item builds a batch")
+    };
+    if let Some(bytes) = bytes {
+        batch.hold = stream::Hold::sized(Arc::new(()), bytes);
+    }
+    LaneItem::Batch(batch)
+}
+
+/// The documents of a page: more than a live write merges, so no two pages
+/// share a write unless backfill writes are sized apart.
+const PAGE: i64 = 300;
+const PAGE_BYTES: usize = 1_000;
+
+/// `pages` pages of `index_name`, each of [`PAGE`] documents of its own.
+async fn publish_pages(rig: &Rig, index_name: &str, pages: i64, bytes: Option<usize>) {
+    for n in 0..pages {
+        rig.publish(
+            index_name,
+            page(index_name, n * PAGE..(n + 1) * PAGE, bytes),
+        )
+        .await;
+    }
+}
+
+/// Ready pages of one lane go out in one write up to the size set for a
+/// backfill write, in lane order, each page a part of its own.
+#[tokio::test]
+async fn ready_backfill_pages_of_one_lane_go_out_in_one_write_up_to_the_size() {
+    let rig = Rig::new();
+    publish_pages(&rig, "users", 8, Some(PAGE_BYTES)).await;
+    let sink = Arc::new(Parts::default());
+    let engine = rig
+        .engine(Arc::clone(&sink))
+        .with_writes(1)
+        .with_backfill_write_bytes(Some(4 * PAGE_BYTES));
+    let task = spawn(engine);
+    wait_for(|| rig.stream.is_idle()).await;
+    task.abort();
+    assert_eq!(sink.documents_per_write(), [1200, 1200]);
+    let firsts: Vec<Vec<String>> = sink
+        .writes()
+        .iter()
+        .map(|write| write.iter().map(|(_, ids)| ids[0].clone()).collect())
+        .collect();
+    assert_eq!(
+        firsts,
+        [["0", "300", "600", "900"], ["1200", "1500", "1800", "2100"]],
+        "four pages a write, each a part, in lane order"
+    );
+}
+
+/// With no size in force, and with one set to 0, a backfill write is sized
+/// as a live one: a page a write here.
+#[tokio::test]
+async fn with_no_size_in_force_a_backfill_write_is_sized_as_a_live_one() {
+    for bytes in [None, Some(0)] {
+        let rig = Rig::new();
+        publish_pages(&rig, "users", 4, Some(PAGE_BYTES)).await;
+        let sink = Arc::new(Parts::default());
+        let engine = rig
+            .engine(Arc::clone(&sink))
+            .with_writes(1)
+            .with_backfill_write_bytes(bytes);
+        let task = spawn(engine);
+        wait_for(|| rig.stream.is_idle()).await;
+        task.abort();
+        assert_eq!(sink.documents_per_write(), [300; 4], "set to {bytes:?}");
+    }
+}
+
+/// A page that names no size is never merged past the live limit, nor is
+/// anything behind it: the write ends there.
+#[tokio::test]
+async fn a_page_that_names_no_size_ends_the_write() {
+    let rig = Rig::new();
+    publish_pages(&rig, "users", 2, Some(PAGE_BYTES)).await;
+    rig.publish("users", page("users", 600..900, None)).await;
+    rig.publish("users", page("users", 900..1200, Some(PAGE_BYTES)))
+        .await;
+    let sink = Arc::new(Parts::default());
+    let engine = rig
+        .engine(Arc::clone(&sink))
+        .with_writes(1)
+        .with_backfill_write_bytes(Some(64 * PAGE_BYTES));
+    let task = spawn(engine);
+    wait_for(|| rig.stream.is_idle()).await;
+    task.abort();
+    assert_eq!(sink.documents_per_write(), [600, 300, 300]);
+}
+
+/// A merged backfill write holds no more documents than the sink takes in
+/// one write.
+#[tokio::test]
+async fn a_merged_backfill_write_holds_no_more_documents_than_the_sink_takes() {
+    let rig = Rig::new();
+    publish_pages(&rig, "users", 8, Some(PAGE_BYTES)).await;
+    let sink = Arc::new(Parts {
+        limit: Some(700),
+        ..Parts::default()
+    });
+    let engine = rig
+        .engine(Arc::clone(&sink))
+        .with_writes(1)
+        .with_write_documents(1024)
+        .with_backfill_write_bytes(Some(64 * PAGE_BYTES));
+    let task = spawn(engine);
+    wait_for(|| rig.stream.is_idle()).await;
+    task.abort();
+    assert_eq!(sink.documents_per_write(), [600; 4]);
+}
+
+/// Pages merge only when more are ready than writes could take one each: as
+/// many writes start as with a page a write, and the ready pages are shared
+/// among them.
+#[tokio::test(start_paused = true)]
+async fn as_many_backfill_writes_start_as_with_a_page_a_write() {
+    for (pages, expected) in [
+        (3, vec![300; 3]),
+        (6, vec![600; 3]),
+        (7, vec![900, 600, 600]),
+    ] {
+        let rig = Rig::new();
+        publish_pages(&rig, "users", pages, Some(PAGE_BYTES)).await;
+        let sink = Arc::new(Parts {
+            delay: Duration::from_millis(5),
+            ..Parts::default()
+        });
+        let engine = rig
+            .engine(Arc::clone(&sink))
+            .with_writes(1)
+            .with_backfill_writes(Some(4))
+            .with_backfill_write_bytes(Some(64 * PAGE_BYTES));
+        let task = spawn(engine);
+        wait_for(|| rig.stream.is_idle()).await;
+        task.abort();
+        assert_eq!(
+            sink.documents_per_write(),
+            expected,
+            "{pages} pages over the three writes one lane of several may hold"
+        );
+    }
+}
+
+/// Pages of several lanes share a write only within the live limit: the
+/// size of a backfill write is for one lane's pages, so lanes keep their
+/// turns and their own failures.
+#[tokio::test]
+async fn pages_of_several_lanes_share_a_write_only_within_the_live_limit() {
+    let rig = Rig::new();
+    for n in 0..4 {
+        for name in ["users", "orders"] {
+            rig.publish(name, page(name, n * 100..(n + 1) * 100, Some(PAGE_BYTES)))
+                .await;
+        }
+    }
+    let sink = Arc::new(Parts::default());
+    let engine = rig
+        .engine(Arc::clone(&sink))
+        .with_writes(1)
+        .with_backfill_write_bytes(Some(64 * PAGE_BYTES));
+    let task = spawn(engine);
+    wait_for(|| rig.stream.is_idle()).await;
+    task.abort();
+    let writes = sink.writes();
+    for write in &writes {
+        let lanes: std::collections::BTreeSet<&String> =
+            write.iter().map(|(index, _)| index).collect();
+        let documents: usize = write.iter().map(|(_, ids)| ids.len()).sum();
+        assert!(
+            lanes.len() == 1 || documents <= 256,
+            "a write of two lanes stays within the live limit: {writes:?}"
+        );
+    }
+    assert_eq!(sink.documents_per_write().iter().sum::<usize>(), 800);
+}
+
+/// Live items keep the live limit whatever is set for backfill writes.
+#[tokio::test]
+async fn live_items_are_never_merged_past_the_live_limit() {
+    let rig = Rig::new();
+    for n in 0..4 {
+        let LaneItem::Batch(mut batch) = item("users", n * PAGE..(n + 1) * PAGE, Some(n as u64))
+        else {
+            unreachable!("item builds a batch")
+        };
+        batch.hold = stream::Hold::sized(Arc::new(()), PAGE_BYTES);
+        rig.publish("users", LaneItem::Batch(batch)).await;
+    }
+    let sink = Arc::new(Parts::default());
+    let engine = rig
+        .engine(Arc::clone(&sink))
+        .with_writes(1)
+        .with_backfill_write_bytes(Some(64 * PAGE_BYTES));
+    let task = spawn(engine);
+    wait_for(|| rig.stream.is_idle()).await;
+    task.abort();
+    assert_eq!(sink.documents_per_write(), [300; 4]);
+}
+
+/// A lane's `SnapshotComplete` ends what a write merges: pages behind it go
+/// out only after it.
+#[tokio::test]
+async fn a_snapshot_complete_ends_what_a_backfill_write_merges() {
+    let rig = Rig::new();
+    publish_pages(&rig, "users", 2, Some(PAGE_BYTES)).await;
+    rig.publish(
+        "users",
+        LaneItem::SnapshotComplete {
+            index: index("users"),
+            ticket: stream::Ticket::new(1),
+        },
+    )
+    .await;
+    for n in 2..4 {
+        rig.publish(
+            "users",
+            page("users", n * PAGE..(n + 1) * PAGE, Some(PAGE_BYTES)),
+        )
+        .await;
+    }
+    let sink = Arc::new(Parts::default());
+    let engine = rig
+        .engine(Arc::clone(&sink))
+        .with_writes(1)
+        .with_backfill_write_bytes(Some(64 * PAGE_BYTES));
+    let task = spawn(engine);
+    wait_for(|| rig.stream.is_idle()).await;
+    task.abort();
+    assert_eq!(sink.documents_per_write(), [600, 600]);
+}
+
+/// A page holding a document an earlier page of its lane holds is never in
+/// that page's write: admission decides what is ready, before any merging.
+#[tokio::test]
+async fn a_page_is_never_merged_with_an_earlier_build_of_its_documents() {
+    let rig = Rig::new();
+    rig.publish("users", page("users", 0..PAGE, Some(PAGE_BYTES)))
+        .await;
+    rig.publish("users", page("users", 0..PAGE, Some(PAGE_BYTES)))
+        .await;
+    rig.publish("users", page("users", PAGE..2 * PAGE, Some(PAGE_BYTES)))
+        .await;
+    let sink = Arc::new(Parts::default());
+    let engine = rig
+        .engine(Arc::clone(&sink))
+        .with_writes(1)
+        .with_backfill_write_bytes(Some(64 * PAGE_BYTES));
+    let task = spawn(engine);
+    wait_for(|| rig.stream.is_idle()).await;
+    task.abort();
+    let writes = sink.writes();
+    for write in &writes {
+        let ids: Vec<&String> = write.iter().flat_map(|(_, ids)| ids).collect();
+        let mut distinct = ids.clone();
+        distinct.sort();
+        distinct.dedup();
+        assert_eq!(ids.len(), distinct.len(), "{writes:?}");
+    }
+    assert_eq!(sink.documents_per_write().iter().sum::<usize>(), 900);
+}
+
+/// A `stop` rejection in a merged backfill write is its lane's: the lane
+/// parks with every part of the write unacknowledged (a refusal is placed by
+/// index), the run goes on, and a later run gets every page back.
+#[tokio::test]
+async fn a_stop_rejection_in_a_merged_backfill_write_parks_its_lane_with_its_parts_unacknowledged()
+{
+    let rig = Rig::new();
+    publish_pages(&rig, "users", 4, Some(PAGE_BYTES)).await;
+    rig.publish("orders", page("orders", 0..PAGE, Some(PAGE_BYTES)))
+        .await;
+    let sink = Arc::new(Parts {
+        rejects: Some(index("users")),
+        ..Parts::default()
+    });
+    let engine = Arc::new(
+        rig.engine(Arc::clone(&sink))
+            .with_writes(1)
+            .with_backfill_write_bytes(Some(2 * PAGE_BYTES))
+            .with_failure_policies(FailurePolicies::new(FailurePolicy::Stop)),
+    );
+    let running = Arc::clone(&engine);
+    let task = tokio::spawn(async move {
+        let (_keep, mut control) = mpsc::channel::<SinkControl>(1);
+        running.run(&mut control).await
+    });
+    let users_lane = LaneKey::new(index("users"), sink_name("primary"));
+    wait_for(|| !engine.lane_health(&users_lane).is_open()).await;
+    wait_for(|| sink.documents_per_write().contains(&300)).await;
+    assert!(!task.is_finished(), "the rejection parks its lane only");
+    let mut sizes = sink.documents_per_write();
+    sizes.sort_unstable();
+    assert_eq!(
+        sizes,
+        [300, 600],
+        "the lane's one merged write, and its sibling's page"
+    );
+    task.abort();
+    let _ = task.await;
+
+    let again = Arc::new(Parts::default());
+    let engine = rig
+        .engine(Arc::clone(&again))
+        .with_writes(1)
+        .with_backfill_write_bytes(Some(2 * PAGE_BYTES));
+    let task = spawn(engine);
+    wait_for(|| rig.stream.is_idle()).await;
+    task.abort();
+    let users: usize = again
+        .writes()
+        .iter()
+        .flatten()
+        .filter(|(index, _)| index == "users")
+        .map(|(_, ids)| ids.len())
+        .sum();
+    assert_eq!(users, 1200, "every page of the parked lane comes back");
+    assert!(
+        again
+            .writes()
+            .iter()
+            .flatten()
+            .all(|(index, _)| index == "users"),
+        "the other lane's page landed and was acknowledged"
+    );
+}
+
+/// A merged backfill write that fails acknowledges none of its pages: the
+/// run ends, and the next one writes them all.
+#[tokio::test]
+async fn a_failed_merged_backfill_write_is_redelivered_whole() {
+    let rig = Rig::new();
+    publish_pages(&rig, "users", 4, Some(PAGE_BYTES)).await;
+    let sink = Arc::new(Parts {
+        fail_first: std::sync::atomic::AtomicBool::new(true),
+        ..Parts::default()
+    });
+    let engine = rig
+        .engine(Arc::clone(&sink))
+        .with_writes(1)
+        .with_backfill_write_bytes(Some(64 * PAGE_BYTES));
+    let outcome = spawn(engine).await.unwrap();
+    assert!(outcome.is_err(), "the failed write ends the run");
+    assert!(sink.writes().is_empty(), "nothing landed");
+
+    let again = Arc::new(Parts::default());
+    let engine = rig
+        .engine(Arc::clone(&again))
+        .with_writes(1)
+        .with_backfill_write_bytes(Some(64 * PAGE_BYTES));
+    let task = spawn(engine);
+    wait_for(|| rig.stream.is_idle()).await;
+    task.abort();
+    assert_eq!(again.documents_per_write(), [1200]);
 }
