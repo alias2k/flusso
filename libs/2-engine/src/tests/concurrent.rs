@@ -864,29 +864,51 @@ fn seeds() -> Vec<u64> {
 /// with more backfill writes than live ones (4 beside 2, 8 beside 4): the
 /// writes at once stay within the backfill setting and the live ones within
 /// `writes`.
-#[test]
-fn a_document_is_never_written_twice_at_once_and_its_versions_never_go_down() {
+mod a_document_is_never_written_twice_at_once_and_its_versions_never_go_down {
+    #[test]
+    fn on_one_index() {
+        super::every_schedule_holds(false, false);
+    }
+
+    #[test]
+    fn on_two_indexes() {
+        super::every_schedule_holds(false, true);
+    }
+
+    #[test]
+    fn on_one_index_behind_a_refresh_lock() {
+        super::every_schedule_holds(true, false);
+    }
+
+    #[test]
+    fn on_two_indexes_behind_a_refresh_lock() {
+        super::every_schedule_holds(true, true);
+    }
+}
+
+/// A quarter of the schedules described above: every seed over every setting
+/// of the writes, with merging off and on, for one sink (`locked`: it holds
+/// one lock across its caught-up writes) and one or `two` indexes. Four tests
+/// share the schedules because together they run longer than the three
+/// minutes an engine unit test may take on a loaded runner.
+fn every_schedule_holds(locked: bool, two: bool) {
     let mut concurrent = false;
     let mut restarted = false;
-    for locked in [false, true] {
-        for two in [false, true] {
-            for merge in [false, true] {
-                for (writes, apart, backfill) in [
-                    (1, false, None),
-                    (2, false, None),
-                    (4, false, None),
-                    (4, true, None),
-                    (2, false, Some(4)),
-                    (4, true, Some(8)),
-                ] {
-                    for seed in seeds() {
-                        let (at_once, failed) = super::paused_runtime().block_on(one_schedule(
-                            seed, writes, merge, two, locked, apart, backfill,
-                        ));
-                        concurrent |= at_once;
-                        restarted |= failed;
-                    }
-                }
+    for merge in [false, true] {
+        for (writes, apart, backfill) in [
+            (1, false, None),
+            (2, false, None),
+            (4, false, None),
+            (4, true, None),
+            (2, false, Some(4)),
+            (4, true, Some(8)),
+        ] {
+            for seed in seeds() {
+                let (at_once, failed) = super::paused_runtime().block_on(one_schedule(
+                    seed, writes, merge, two, locked, apart, backfill,
+                ));
+                concurrent |= at_once;
+                restarted |= failed;
             }
         }
     }
@@ -894,7 +916,7 @@ fn a_document_is_never_written_twice_at_once_and_its_versions_never_go_down() {
     assert!(restarted, "some schedule failed a write and restarted");
 }
 
-/// One schedule of the test above, on its own runtime so a seed replays
+/// One schedule of the tests above, on its own runtime so a seed replays
 /// alone: whether it wrote several items at once, and whether it restarted.
 async fn one_schedule(
     seed: u64,
