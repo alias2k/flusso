@@ -1680,14 +1680,15 @@ async fn two_urls_of_one_cluster_answer_one_cluster_uuid() {
 }
 
 /// Issue #665 on a real cluster: the sink suggests twice the processors
-/// OpenSearch allocated to its data node, read in one request the proxy
-/// sees, and a cluster that refuses that request gives no suggestion.
+/// OpenSearch allocated to its data node and a fortieth of that node's heap,
+/// read in one request the proxy sees, and a cluster that refuses that
+/// request gives no suggestion.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Docker (starts an OpenSearch container)"]
 async fn the_cluster_suggests_backfill_writes_from_its_data_nodes_processors() {
     let (_container, base) = start_opensearch().await;
     let nodes: Value = reqwest::Client::new()
-        .get(format!("{base}/_nodes/os"))
+        .get(format!("{base}/_nodes/os,jvm"))
         .send()
         .await
         .unwrap()
@@ -1711,19 +1712,32 @@ async fn the_cluster_suggests_backfill_writes_from_its_data_nodes_processors() {
         .min()
         .unwrap();
     assert!(processors >= 1);
+    let heap = nodes["nodes"]
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|node| node["jvm"]["mem"]["heap_max_in_bytes"].as_u64().unwrap())
+        .min()
+        .unwrap();
+    assert!(heap >= 40);
 
     let proxy = FaultProxy::start(&base).await;
-    let suggested = sink(&proxy.url).backfill_writes().await;
+    let suggested = sink(&proxy.url).backfill_capacity().await.unwrap();
+    assert_eq!(suggested.writes.get(), 2 * processors as usize);
     assert_eq!(
-        suggested.map(std::num::NonZeroUsize::get),
-        Some(2 * processors as usize)
+        suggested.bytes_in_flight.map(std::num::NonZeroU64::get),
+        Some(heap / 40),
+        "a fortieth of the one node's heap"
     );
     let seen: Vec<String> = proxy.take().iter().map(Seen::line).collect();
     assert_eq!(seen.len(), 1, "one request: {seen:?}");
-    assert!(seen[0].starts_with("GET /_nodes/data:true/os"), "{seen:?}");
+    assert!(
+        seen[0].starts_with("GET /_nodes/data:true/os,jvm"),
+        "{seen:?}"
+    );
 
     proxy.refuse(|seen, _| seen.path.contains("_nodes"));
-    assert_eq!(sink(&proxy.url).backfill_writes().await, None);
+    assert_eq!(sink(&proxy.url).backfill_capacity().await, None);
 }
 
 /// Each of `ids` in the meta index: its sequence number and source.

@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use futures::stream::{BoxStream, StreamExt};
 use kernel::{Envelope, IndexMapping, IndexName, RowKey};
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 
 use crate::Result;
 
@@ -62,6 +62,50 @@ pub struct WriteReport {
     /// sink: `_refresh` calls and `_bulk` requests with `?refresh=true`).
     /// Reported as a metric only.
     pub refreshes: u64,
+    /// How often the write sent documents again because the destination
+    /// answered that it was busy (the OpenSearch sink: a `429` or `503`, for
+    /// the request or for some of its items), before everything was written.
+    /// The engine runs fewer backfill writes at once for a while after one.
+    pub busy: u32,
+}
+
+/// What a destination takes while a backfill is written (see
+/// [`Sink::backfill_capacity`]).
+///
+/// ```
+/// use sink::BackfillCapacity;
+/// use std::num::{NonZeroU64, NonZeroUsize};
+///
+/// let writes = NonZeroUsize::new(8).unwrap();
+/// let capacity = BackfillCapacity::of(writes).with_bytes_in_flight(NonZeroU64::new(64 << 20));
+/// assert_eq!(capacity.writes, writes);
+/// assert_eq!(BackfillCapacity::of(writes).bytes_in_flight, None);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct BackfillCapacity {
+    /// Backfill writes at once that suit the destination.
+    pub writes: NonZeroUsize,
+    /// Bytes of documents the destination takes in those writes together,
+    /// when the sink can tell.
+    pub bytes_in_flight: Option<NonZeroU64>,
+}
+
+impl BackfillCapacity {
+    /// `writes` at once, with no opinion on their size.
+    pub fn of(writes: NonZeroUsize) -> Self {
+        Self {
+            writes,
+            bytes_in_flight: None,
+        }
+    }
+
+    /// Set the bytes of documents the writes may hold together.
+    #[must_use]
+    pub fn with_bytes_in_flight(mut self, bytes: Option<NonZeroU64>) -> Self {
+        self.bytes_in_flight = bytes;
+        self
+    }
 }
 
 /// When the documents of one [`write`](Sink::write) become searchable.
@@ -198,6 +242,22 @@ impl WriteReport {
     #[must_use]
     pub fn refreshed(mut self, refreshes: u64) -> Self {
         self.refreshes = refreshes;
+        self
+    }
+
+    /// Set how often the write resent documents the destination was too
+    /// busy to take.
+    ///
+    /// ```
+    /// use sink::WriteReport;
+    ///
+    /// let report = WriteReport::clean().busy(2);
+    /// assert_eq!(report.busy, 2);
+    /// assert!(report.is_clean(), "everything was written in the end");
+    /// ```
+    #[must_use]
+    pub fn busy(mut self, resends: u32) -> Self {
+        self.busy = resends;
         self
     }
 
@@ -675,7 +735,8 @@ pub trait Sink: std::fmt::Debug + Send + Sync {
     /// passing whether it is caught up to the last only (the earlier ones have
     /// returned before it, so it covers them; a scope is widened to every
     /// index, which covers more than asked), and folds the reports:
-    /// rejections together, bytes summed, visibility the latest of them, or
+    /// rejections together, bytes and busy resends summed, visibility the
+    /// latest of them, or
     /// `Immediate` when the caught-up last part reported it. Correct for any
     /// sink; a sink that can send several parts in one request (OpenSearch's
     /// `_bulk`), or refresh one index, overrides it.
@@ -695,6 +756,7 @@ pub trait Sink: std::fmt::Debug + Send + Sync {
             folded.visibility = folded.visibility.later(report.visibility);
             bytes = sum_bytes(bytes, report.bytes);
             folded.refreshes += report.refreshes;
+            folded.busy += report.busy;
             folded.rejected.extend(report.rejected);
             folded.blocked.extend(report.blocked);
             folded.missing.extend(report.missing);
@@ -707,6 +769,7 @@ pub trait Sink: std::fmt::Debug + Send + Sync {
         };
         folded.bytes = sum_bytes(bytes, report.bytes);
         folded.refreshes += report.refreshes;
+        folded.busy += report.busy;
         folded.rejected.extend(report.rejected);
         folded.blocked.extend(report.blocked);
         folded.missing.extend(report.missing);
@@ -722,13 +785,16 @@ pub trait Sink: std::fmt::Debug + Send + Sync {
         None
     }
 
-    /// How many backfill writes at once suit the destination, if the sink
-    /// can tell (the OpenSearch sink: twice the processors of its smallest
-    /// data node). `None`: no opinion, which is also the answer when the
-    /// destination can't be asked; it never fails. The sink engine asks at
-    /// each staging and runs backfill writes up to it, never fewer than its
-    /// live writes; live writes keep their own setting.
-    async fn backfill_writes(&self) -> Option<NonZeroUsize> {
+    /// What the destination takes while a backfill is written, if the sink
+    /// can tell: how many writes at once, and how many bytes of documents in
+    /// those writes together (the OpenSearch sink: twice the processors of
+    /// its smallest data node, and a share of its smallest heap). `None`: no
+    /// opinion, which is also the answer when the destination can't be
+    /// asked; it never fails. The sink engine asks at each staging: it runs
+    /// backfill writes up to `writes`, never fewer than its live writes, and
+    /// merges a lane's ready backfill items into one write up to its share of
+    /// `bytes_in_flight`. Live writes keep their own settings.
+    async fn backfill_capacity(&self) -> Option<BackfillCapacity> {
         None
     }
 
@@ -991,4 +1057,46 @@ pub trait Records: Send + Sync {
 
     /// [`Sink::start_empty`], the marker it writes stamped `stamp`.
     async fn start_empty_as(&self, mapping: &IndexMapping, stamp: &Stamp) -> Result<bool>;
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    /// Reports each write as resent once per envelope it holds.
+    #[derive(Debug)]
+    struct Resending;
+
+    #[async_trait]
+    impl Sink for Resending {
+        async fn write(&self, envelopes: &[Envelope], _: bool) -> Result<WriteReport> {
+            Ok(WriteReport::clean().busy(u32::try_from(envelopes.len()).unwrap()))
+        }
+    }
+
+    fn envelopes(count: usize) -> Vec<Envelope> {
+        let index = IndexName::try_new("users").unwrap();
+        (0..count)
+            .map(|id| {
+                Envelope::delete(
+                    index.clone(),
+                    id.to_string(),
+                    None,
+                    chrono::DateTime::UNIX_EPOCH,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn write_parts_sums_the_busy_counts_of_its_parts() {
+        let (one, two, none) = (envelopes(1), envelopes(2), envelopes(0));
+        let parts: [&[Envelope]; 3] = [&one, &two, &none];
+        let report =
+            futures::executor::block_on(Resending.write_parts(&parts, CaughtUp::No)).unwrap();
+        assert_eq!(report.busy, 3);
+        assert!(report.is_clean(), "a resend is no rejection");
+    }
 }
