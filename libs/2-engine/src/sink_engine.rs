@@ -376,11 +376,12 @@ pub struct SinkEngine {
     advanced: AtomicU64,
     /// Lane items written at once.
     writes: usize,
-    /// Backfill writes at once, when set for the deployment: the sink is
-    /// then not asked.
+    /// Backfill writes at once, when set for the deployment: the sink's own
+    /// number is then not taken.
     backfill_writes_set: Option<usize>,
     /// `writes` was set for the deployment: with no backfill number set,
-    /// backfill writes are `writes` and the sink is not asked.
+    /// backfill writes are `writes` and the sink's own number is not taken
+    /// (it is asked only for the size of a backfill write, unless set).
     writes_set: bool,
     /// The sink's last suggestion for its backfill writes; 0 for none yet.
     /// Kept when a later ask gets no answer.

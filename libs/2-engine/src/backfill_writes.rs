@@ -73,7 +73,9 @@ pub enum BackfillWritesSource {
     /// Nothing set and no suggestion: the live writes.
     Writes,
     /// The live writes were set for the deployment and the backfill writes
-    /// were not: backfill follows that number, and the sink is not asked.
+    /// were not: backfill follows that number, whatever the sink suggests.
+    /// The sink is still asked how large a backfill write may be, unless
+    /// that is set too.
     WritesSet,
     /// The sink takes its items in order, one write at a time, whatever is
     /// set or suggested.
