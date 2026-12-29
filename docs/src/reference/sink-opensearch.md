@@ -26,6 +26,7 @@ A busy document never reaches [`on_error`](index-and-on-error.md#on_error): unde
 What a long busy spell costs:
 
 - **The sink falls behind.** While it retries (a full disk, a cluster refusing work for minutes) its lane fills, the ingest engine is paced to it, and the replication slot keeps WAL on the Postgres server until the sink catches up. Watch the sink's lag and the slot's retained WAL; see [Watch it run](../operate/watch-it-run.md).
+- **A backfill slows itself down.** A sink that runs more backfill writes than `writes` halves them at a busy answer and takes them back one every 10 seconds without one: [When the destination is busy](config-toml.md#when-the-destination-is-busy). Live writes keep `writes`.
 - **A redelivered batch is written again in full.** The documents OpenSearch accepted before the write failed are rewritten, with `refresh=true` when the sink is caught up: more load on a cluster that is already refusing work. Each resend logs `OpenSearch refused documents as busy; resending them` with the count and OpenSearch's reason; a write that runs out of retries fails with `… still refused as busy after <n> retries`.
 
 ## Write blocks
@@ -85,7 +86,7 @@ A refused connection ends in `tcp connect error: Connection refused` instead. Cr
 | A user that can create, alias, write, and delete flusso's indexes, and read their settings | Plus the small `{prefix}flusso_meta` index. Staging and seeding read each generation's `index.uuid` (`GET /{generation}/_settings/index.uuid`). Staging reads each index's [meta documents](#the-meta-documents) with `POST /{prefix}flusso_meta/_mget`, so the role needs `indices:data/read/mget` there (the `read` action group has it); without it the sink retries its staging and writes nothing. |
 | `cluster:monitor/state` | Only with [`backfill_tuning`](#backfill-tuning) on (the default): flusso reads each loading generation's primary terms with `GET /_cluster/state/metadata,routing_table/{generation}`. A role without it still works: its indexes are backfilled with their configured settings, and a warning says so. |
 | `indices:admin/flush` on flusso's indexes | Only with `backfill_tuning` on: a generation that loaded is flushed (`POST /{generation}/_flush`) before it is seeded, which no earlier version did. Asked once before a generation is tuned, so a role without it also keeps its configured settings, with a warning. The tuning's settings updates need what the seed's `refresh_interval` update already did. |
-| `cluster:monitor/nodes/info` | Only while neither [`[concurrency] backfill_writes`](config-toml.md#backfill-writes) nor `writes` is set (the default): flusso reads the data nodes' processors with `GET /_nodes/data:true/os`. A role without it still works: backfill pages are written `writes` at once, and one warning names the permission. See [Backfill writes](#backfill-writes). |
+| `cluster:monitor/nodes/info` | Unless both the number of backfill writes ([`[concurrency] backfill_writes`](config-toml.md#backfill-writes) or `writes`) and their size ([`backfill_write_mib`](config-toml.md#backfill-write-size)) are set: flusso reads the data nodes' processors and heaps with `GET /_nodes/data:true/os,jvm`. A role without it still works: backfill pages are written `writes` at once, each write sized as a live one, and one warning names the permission. See [Backfill writes](#backfill-writes). |
 | `analysis-icu` on every node | Only with `text_analysis = "icu"`. |
 | `GET /` (`cluster:monitor/main`) | Only with two or more OpenSearch sinks: `check` and `run` read each cluster's `cluster_uuid` there to refuse [two sinks on one cluster](checks.md#two-opensearch-sinks-on-one-cluster). Without it the comparison is skipped with a warning, and the run goes on. |
 | A cluster of its own | Per OpenSearch sink of a deployment: two on one cluster are [refused](checks.md#two-opensearch-sinks-on-one-cluster). |
@@ -314,18 +315,40 @@ Every generation is then created, backfilled and seeded with its configured sett
 
 ## Backfill writes
 
-How many bulk requests a backfill sends at once follows the cluster. While neither [`[concurrency] backfill_writes`](config-toml.md#backfill-writes) nor `writes` is set, the sink asks the cluster for its data nodes' processors and suggests **twice those of the smallest data node**; flusso runs that many backfill writes at once, at least `writes` and at most 16. Live writes keep `writes`.
+How many bulk requests a backfill sends at once, and how much each holds, follow the cluster. The sink asks it one question and suggests two numbers from the answer:
+
+| Suggested | From | In force |
+| --- | --- | --- |
+| **Backfill writes at once** | Twice the processors of the smallest data node. | At least `writes`, at most 16. Only while neither [`[concurrency] backfill_writes`](config-toml.md#backfill-writes) nor `writes` is set. |
+| **The size of one backfill write** | A fortieth of the smallest data node's heap, shared by the backfill writes in force. | At least 1 MiB, at most 8 MiB of built documents. Only while [`backfill_write_mib`](config-toml.md#backfill-write-size) is not set. |
+
+Live writes keep `writes` and their size.
+
+**Why a fortieth of the heap.** OpenSearch refuses indexing once the requests a node is working on hold a tenth of its heap (`indexing_pressure.memory.limit`, its default). The sink aims for a quarter of that over all its backfill writes together, which leaves room for replicas, live writes and the node's own copies of a request.
+
+| Smallest heap | In flight | 4 writes | 8 writes | 16 writes |
+| --- | --- | --- | --- | --- |
+| 512 MiB | 12.8 MiB | 3.2 MiB | 1.6 MiB | 1 MiB |
+| 1 GiB | 25.6 MiB | 6.4 MiB | 3.2 MiB | 1.6 MiB |
+| 4 GiB | 102.4 MiB | 8 MiB | 8 MiB | 6.4 MiB |
+| 8 GiB or more | 204.8 MiB or more | 8 MiB | 8 MiB | 8 MiB |
+
+A write is still at most `batch_size` documents, and a write whose request passes `max_bytes` goes out as several requests (both in the options table at the top of this page). What the size changes for a backfill, and what it never touches: [Backfill write size](config-toml.md#backfill-write-size).
 
 | | |
 | --- | --- |
-| The request | `GET /_nodes/data:true/os?filter_path=nodes.*.os.allocated_processors`: one small answer, each data node's `allocated_processors`. It needs `cluster:monitor/nodes/info`. |
-| When it is sent | Each time the sink is staged: at start, and when the sink restarts after a failure. A node resized while flusso runs is picked up then. Never with `writes` or `backfill_writes` set; a stop requested meanwhile ends the wait. |
-| Several data nodes | The smallest decides: an index with one primary shard sends every bulk to one node. |
+| The request | `GET /_nodes/data:true/os,jvm?filter_path=nodes.*.os.allocated_processors,nodes.*.jvm.mem.heap_max_in_bytes`: one small answer, each data node's `allocated_processors` and `heap_max_in_bytes`. It needs `cluster:monitor/nodes/info`. |
+| When it is sent | Each time the sink is staged: at start, and when the sink restarts after a failure. A node resized while flusso runs is picked up then. Not sent when both numbers are set (`writes` or `backfill_writes`, and `backfill_write_mib`), for a sink with `backfill = false`, or once a stop is requested. |
+| What is taken from it | The writes only while they follow the cluster, the size only while none is set. A deployment that set `writes` is asked for the size alone. |
+| Several data nodes | The smallest decides both: an index with one primary shard sends every bulk to one node. |
+| A node that names no heap | No size is suggested (that node may be the smallest); the writes still are. Backfill writes are then sized as live ones. |
 | How long it may take | 2 seconds, or `timeout_secs` when that is shorter. A staging waits for the answer, so a cluster that doesn't answer holds a start up by no more. |
-| **Refused** (a `4xx` other than `408` and `429`) | No suggestion: a number read earlier in the process is kept, else backfill pages are written `writes` at once. The first refusal is the one warning: a `401` or `403` names `cluster:monitor/nodes/info` (grant it, or set `backfill_writes`); any other status (`404`, `400`, `405`: a managed service that doesn't expose the endpoint) says the cluster does not answer the nodes request, with the status. |
-| **Failed** (no answer in time, a `5xx`), or no data node answers | No suggestion this time, logged at `debug`; a number read earlier in the process is kept, else `writes`. It is read again at the next staging. |
+| **Refused** (a `4xx` other than `408` and `429`) | No suggestion: numbers read earlier in the process are kept, else backfill pages are written `writes` at once and sized as live writes. The first refusal is the one warning: a `401` or `403` names `cluster:monitor/nodes/info` (grant it, or set `backfill_writes` and `backfill_write_mib`); any other status (`404`, `400`, `405`: a managed service that doesn't expose the endpoint) says the cluster does not answer the nodes request, with the status. |
+| **Failed** (no answer in time, a `5xx`), or no data node answers | No suggestion this time, logged at `debug`; numbers read earlier in the process are kept, else `writes` and a live write's size. It is read again at the next staging. |
 
-The read never fails a start or a staging. `/status` shows the number in force ([`sinks.<name>.backfill_writes`](http.md#get-status)).
+The read never fails a start or a staging. `/status` shows both numbers in force ([`sinks.<name>.backfill_writes` and `backfill_write`](http.md#get-status)).
+
+**A busy cluster gets fewer backfill writes.** A `429` or `503`, on single documents or a whole request, is [resent](#retries) as before, and also halves the backfill writes in use, down to `writes` at the least; they come back one every 10 seconds without a busy answer. The rule: [When the destination is busy](config-toml.md#when-the-destination-is-busy).
 
 ## Seeding
 
