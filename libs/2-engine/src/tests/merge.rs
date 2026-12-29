@@ -118,6 +118,8 @@ struct Parts {
     writes: Mutex<Vec<Write>>,
     delay: Duration,
     rejects: Option<IndexName>,
+    /// Reject the one document with this id, wherever it is written.
+    rejects_id: Option<String>,
     /// The most documents the sink takes in one write, as its own limit.
     limit: Option<usize>,
     /// Fail the first write, whole.
@@ -180,6 +182,15 @@ impl Sink for Parts {
                     reason: "refused".to_owned(),
                 }));
             }
+            rejected.extend(
+                part.iter()
+                    .filter(|e| self.rejects_id.as_ref() == Some(&e.id))
+                    .map(|e| RejectedDocument {
+                        index: e.index.to_string(),
+                        id: e.id.clone(),
+                        reason: "refused".to_owned(),
+                    }),
+            );
             write.push((
                 first.index.to_string(),
                 part.iter().map(|e| e.id.clone()).collect(),
@@ -938,6 +949,44 @@ async fn pages_of_several_lanes_share_a_write_only_within_the_live_limit() {
     assert_eq!(sink.documents_per_write().iter().sum::<usize>(), 800);
 }
 
+/// A backfill write that merged another lane's page within the live limit
+/// takes nothing more: only a write of one lane alone grows up to the size,
+/// so a failed write never blames two lanes for more than a live write holds.
+#[tokio::test]
+async fn a_backfill_write_that_merged_another_lanes_item_takes_nothing_more() {
+    let rig = Rig::new();
+    for n in 0..4 {
+        for name in ["users", "orders"] {
+            rig.publish(name, page(name, n * 80..(n + 1) * 80, Some(PAGE_BYTES)))
+                .await;
+        }
+    }
+    let sink = Arc::new(Parts::default());
+    let engine = rig
+        .engine(Arc::clone(&sink))
+        .with_writes(1)
+        .with_backfill_write_bytes(Some(64 * PAGE_BYTES));
+    let task = spawn(engine);
+    wait_for(|| rig.stream.is_idle()).await;
+    task.abort();
+    let writes = sink.writes();
+    let lanes_of = |write: &Write| -> std::collections::BTreeSet<String> {
+        write.iter().map(|(index, _)| index.clone()).collect()
+    };
+    assert!(
+        writes.iter().any(|write| lanes_of(write).len() == 2),
+        "pages of 80 documents share a write across lanes within the live limit: {writes:?}"
+    );
+    for write in &writes {
+        let documents: usize = write.iter().map(|(_, ids)| ids.len()).sum();
+        assert!(
+            lanes_of(write).len() == 1 || documents <= 256,
+            "a write of two lanes stays within the live limit: {writes:?}"
+        );
+    }
+    assert_eq!(sink.documents_per_write().iter().sum::<usize>(), 640);
+}
+
 /// Live items keep the live limit whatever is set for backfill writes.
 #[tokio::test]
 async fn live_items_are_never_merged_past_the_live_limit() {
@@ -1085,6 +1134,51 @@ async fn a_stop_rejection_in_a_merged_backfill_write_parks_its_lane_with_its_par
             .flatten()
             .all(|(index, _)| index == "users"),
         "the other lane's page landed and was acknowledged"
+    );
+}
+
+/// After a `stop` rejection in a merged backfill write, the lane gets back
+/// to the refused page a probe at a time: each page ahead of it lands alone
+/// as the lane's probe, which opens the lane, and the merged write of what
+/// is left parks it again, until the refused page is the front and is the
+/// only thing probed. A page ahead of it is written twice, never more.
+#[tokio::test(start_paused = true)]
+async fn a_lane_parked_on_a_merged_backfill_write_probes_its_way_to_the_refused_page() {
+    let rig = Rig::new();
+    publish_pages(&rig, "users", 4, Some(PAGE_BYTES)).await;
+    let sink = Arc::new(Parts {
+        rejects_id: Some((2 * PAGE).to_string()),
+        ..Parts::default()
+    });
+    let engine = rig
+        .engine(Arc::clone(&sink))
+        .with_writes(1)
+        .with_backfill_write_bytes(Some(64 * PAGE_BYTES))
+        .with_failure_policies(FailurePolicies::new(FailurePolicy::Stop));
+    let task = spawn(engine);
+    wait_for(|| sink.writes().len() >= 6).await;
+    assert!(!task.is_finished(), "a rejection parks its lane only");
+    task.abort();
+    let firsts: Vec<Vec<String>> = sink
+        .writes()
+        .iter()
+        .map(|write| write.iter().map(|(_, ids)| ids[0].clone()).collect())
+        .collect();
+    assert_eq!(
+        firsts[..6],
+        [
+            vec!["0", "300", "600", "900"],
+            vec!["0"],
+            vec!["300", "600", "900"],
+            vec!["300"],
+            vec!["600", "900"],
+            vec!["600"],
+        ],
+        "the merged write, then a landing probe and what is left, down to the refused page"
+    );
+    assert!(
+        firsts[6..].iter().all(|write| write == &["600"]),
+        "from then on only the refused page is probed: {firsts:?}"
     );
 }
 
