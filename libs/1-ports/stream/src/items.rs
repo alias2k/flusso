@@ -217,12 +217,12 @@ pub trait Held: Send + Sync + 'static {
 impl Held for () {}
 
 /// A guard with a size said beside it.
-struct Sized {
+struct SizedGuard {
     _guard: Arc<dyn Held>,
     bytes: usize,
 }
 
-impl Held for Sized {
+impl Held for SizedGuard {
     fn bytes(&self) -> Option<usize> {
         Some(self.bytes)
     }
@@ -258,7 +258,7 @@ impl Hold {
     /// `bytes` of built documents the batch is counted as. One allocation
     /// more than [`new`](Self::new) with a guard that names its own bytes.
     pub fn sized(guard: Arc<dyn Held>, bytes: usize) -> Self {
-        Self::new(Arc::new(Sized {
+        Self::new(Arc::new(SizedGuard {
             _guard: guard,
             bytes,
         }))
