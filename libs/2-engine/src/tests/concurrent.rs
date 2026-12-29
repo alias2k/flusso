@@ -477,6 +477,8 @@ struct Rig {
     /// With a second index (`orders`), its lane: ids `d`, `e`, `f` and
     /// `orders-*` go there, every other to `users`.
     orders: Option<Box<dyn Producer<LaneItem>>>,
+    /// With a third index (`items`), its lane: ids `items-*` go there.
+    items: Option<Box<dyn Producer<LaneItem>>>,
     control: tokio::sync::mpsc::Sender<SinkControl>,
     engine: Option<tokio::task::JoinHandle<Result<()>>>,
     stop: Stop,
@@ -493,6 +495,8 @@ struct Rig {
 struct Shape {
     write_documents: usize,
     two: bool,
+    /// A third index, `items`, beside the two.
+    three: bool,
     apart: bool,
     backfill: Option<usize>,
     /// Whether the sink is ever backfilled (`backfill = false` when not).
@@ -568,6 +572,7 @@ impl Rig {
             Shape {
                 write_documents: 1,
                 two,
+                three: false,
                 apart: false,
                 backfill,
                 takes_backfill: true,
@@ -610,6 +615,7 @@ impl Rig {
             Shape {
                 write_documents,
                 two,
+                three: false,
                 apart,
                 backfill: None,
                 takes_backfill: true,
@@ -623,6 +629,7 @@ impl Rig {
         let Shape {
             write_documents,
             two,
+            three,
             apart,
             backfill,
             takes_backfill,
@@ -630,11 +637,12 @@ impl Rig {
             bulk,
         } = shape;
         let name = sink_name("primary");
-        let indexes: Vec<IndexName> = if two {
-            vec![orders(), users()]
-        } else {
-            vec![users()]
+        let indexes: Vec<IndexName> = match (two, three) {
+            (_, true) => vec![items(), orders(), users()],
+            (true, false) => vec![orders(), users()],
+            (false, false) => vec![users()],
         };
+        let two = two || three;
         let stream = Arc::new(ChannelStream::over(1024, indexes.clone(), [name.clone()]));
         let lane = stream
             .lane(&LaneKey::new(users(), name.clone()))
@@ -643,6 +651,12 @@ impl Rig {
         let orders_lane = two.then(|| {
             stream
                 .lane(&LaneKey::new(orders(), name.clone()))
+                .unwrap()
+                .producer
+        });
+        let items_lane = three.then(|| {
+            stream
+                .lane(&LaneKey::new(items(), name.clone()))
                 .unwrap()
                 .producer
         });
@@ -690,6 +704,7 @@ impl Rig {
             observer,
             lane,
             orders: orders_lane,
+            items: items_lane,
             control,
             engine: None,
             stop,
@@ -756,7 +771,11 @@ impl Rig {
 
     /// The index an id belongs to.
     fn index_of(&self, id: &str) -> IndexName {
-        if self.orders.is_some() && (matches!(id, "d" | "e" | "f") || id.starts_with("orders-")) {
+        if self.items.is_some() && id.starts_with("items-") {
+            items()
+        } else if self.orders.is_some()
+            && (matches!(id, "d" | "e" | "f") || id.starts_with("orders-"))
+        {
             orders()
         } else {
             users()
@@ -766,7 +785,7 @@ impl Rig {
     /// The ids of each index, users first; an index with none is left out.
     fn split<'a>(&self, ids: &[&'a str]) -> Vec<(IndexName, Vec<&'a str>)> {
         let mut parts: Vec<(IndexName, Vec<&str>)> = Vec::new();
-        for index in [users(), orders()] {
+        for index in [users(), orders(), items()] {
             let mine: Vec<&str> = ids
                 .iter()
                 .copied()
@@ -780,8 +799,9 @@ impl Rig {
     }
 
     fn producer(&self, index: &IndexName) -> &dyn Producer<LaneItem> {
-        match &self.orders {
-            Some(orders_lane) if *index == orders() => orders_lane.as_ref(),
+        match (&self.orders, &self.items) {
+            (_, Some(items_lane)) if *index == items() => items_lane.as_ref(),
+            (Some(orders_lane), _) if *index == orders() => orders_lane.as_ref(),
             _ => self.lane.as_ref(),
         }
     }
@@ -837,7 +857,8 @@ impl Rig {
             );
         }
         if self.orders.is_some() {
-            for index in [users(), orders()] {
+            let third = self.items.is_some().then(items);
+            for index in [users(), orders()].into_iter().chain(third) {
                 if !parts.iter().any(|(touched, _)| *touched == index) {
                     self.progress
                         .skipped(&LaneKey::new(index, self.name.clone()), position);
@@ -1062,6 +1083,7 @@ async fn one_schedule(
             Shape {
                 write_documents,
                 two,
+                three: false,
                 apart,
                 backfill,
                 takes_backfill: true,
@@ -1961,6 +1983,10 @@ fn orders() -> IndexName {
     IndexName::try_new("orders").unwrap()
 }
 
+fn items() -> IndexName {
+    IndexName::try_new("items").unwrap()
+}
+
 /// With backfill writes set above `writes`, backfill items are written up
 /// to that many at once, and live writes still never pass `writes`: a freed
 /// slot goes to a live item while fewer than `writes` live writes are out,
@@ -2383,6 +2409,7 @@ async fn a_sink_that_takes_no_backfill_and_a_staging_under_a_stop_ask_nothing() 
     let shape = |takes_backfill| Shape {
         write_documents: 1,
         two: false,
+        three: false,
         apart: false,
         backfill: None,
         takes_backfill,
@@ -2471,6 +2498,7 @@ async fn a_live_item_behind_which_a_backfill_page_waits_sits_out_no_merge_wait()
         Shape {
             write_documents: crate::BatchPolicy::default().max_changes,
             two: true,
+            three: false,
             apart: false,
             backfill: Some(4),
             takes_backfill: true,
@@ -2510,6 +2538,7 @@ async fn set_writes_are_the_backfill_writes_and_the_sinks_writes_are_not_taken()
     let shape = |backfill| Shape {
         write_documents: 1,
         two: false,
+        three: false,
         apart: false,
         backfill,
         takes_backfill: true,
@@ -2583,6 +2612,7 @@ fn sized(backfill: Option<usize>, writes_set: bool, bulk: Option<usize>) -> Shap
     Shape {
         write_documents: 1,
         two: false,
+        three: false,
         apart: false,
         backfill,
         takes_backfill: true,
@@ -3023,4 +3053,178 @@ async fn a_busy_answer_after_a_stop_eases_nothing() {
     until("the lane to drain", || rig.stream.is_idle()).await;
     assert_eq!(in_use(&rig), 8);
     assert_eq!(rig.observer.backfill_in_use(), [] as [usize; 0]);
+}
+
+/// The number in use is the sink's, over every lane: after a cut no backfill
+/// write starts until fewer writes than that are out, whichever lane has
+/// room under its own cap.
+#[tokio::test(start_paused = true)]
+async fn after_a_cut_no_backfill_write_starts_until_fewer_than_the_eased_number_are_out() {
+    let users_pages = pages("b", 6);
+    let orders_pages = pages("orders-", 6);
+    let held: Vec<&str> = users_pages
+        .iter()
+        .chain(&orders_pages)
+        .map(String::as_str)
+        .collect();
+    let probe = Probe::new().holding(&held).busy_on(&["b0"]);
+    let mut rig = Rig::backfilling(probe, 2, Some(8), true).warm_two().await;
+    for (user, order) in users_pages.iter().zip(&orders_pages) {
+        rig.backfill(&[user]).await;
+        rig.backfill(&[order]).await;
+    }
+    settle().await;
+    let started = rig.probe.starts();
+    assert_eq!(started.len(), 8, "every backfill write is out");
+    assert!(started.contains(&"b0".to_owned()), "{started:?}");
+    let mut out: Vec<Vec<String>> = vec![Vec::new(), Vec::new()];
+    for id in started.iter().filter(|id| *id != "b0") {
+        out[usize::from(id.starts_with("orders-"))].push(id.clone());
+    }
+    assert!(
+        out.iter().all(|lane| lane.len() >= 3),
+        "both lanes have pages out and pages waiting: {started:?}"
+    );
+
+    rig.probe.release("b0");
+    settle().await;
+    assert_eq!(in_use(&rig), 4, "the busy answer halved them");
+    // Return the writes of the lane with the most out, so the other lane
+    // always has room under its own cap of three.
+    let release_one = |out: &mut Vec<Vec<String>>| {
+        let lane = usize::from(out[1].len() > out[0].len());
+        let id = out[lane].pop().unwrap();
+        rig.probe.release(&id);
+    };
+    while out.iter().map(Vec::len).sum::<usize>() > 4 {
+        release_one(&mut out);
+        settle().await;
+        assert_eq!(
+            rig.probe.starts().len(),
+            8,
+            "{} writes are out of four in use, a lane with {} of them has pages waiting: \
+             nothing starts",
+            out.iter().map(Vec::len).sum::<usize>(),
+            out.iter().map(Vec::len).min().unwrap(),
+        );
+    }
+    assert!(
+        out.iter().any(|lane| lane.len() < 3),
+        "a lane was under its own cap all along: {out:?}"
+    );
+    release_one(&mut out);
+    settle().await;
+    assert_eq!(
+        rig.probe.starts().len(),
+        9,
+        "three are out: one page starts"
+    );
+    for id in held {
+        rig.probe.release(id);
+    }
+    until("the lanes to drain", || rig.stream.is_idle()).await;
+}
+
+/// An item in lane order starts whatever the eased number: with as many
+/// writes out as backfill has in use and every live write taken, a parked
+/// lane's probe (as a failed run's barrier item, granted the same way) still
+/// takes a free slot, so a sibling's backfill never holds a lane's recovery.
+#[tokio::test(start_paused = true)]
+async fn a_parked_lanes_probe_starts_whatever_the_eased_number() {
+    let held = ["u0", "orders-b0", "orders-b1", "orders-live", "items-live"];
+    let probe = Probe::new()
+        .holding(&held)
+        .rejecting(&["u0"])
+        .busy_on(&["u0"]);
+    let rig = Rig::assembled(
+        probe,
+        2,
+        FailurePolicies::new(FailurePolicy::Stop),
+        Shape {
+            three: true,
+            ..sized(Some(8), false, None)
+        },
+    );
+    let mut rig = rig.start();
+    rig.live(1, &["warm", "orders-warm", "items-warm"]).await;
+    until("the warm-up writes", || {
+        super::covered(&rig.progress) == Some(Position::new(1))
+    })
+    .await;
+    rig.probe.log.lock().unwrap().clear();
+
+    rig.backfill(&["u0"]).await;
+    rig.backfill(&["orders-b0"]).await;
+    rig.backfill(&["orders-b1"]).await;
+    rig.live(2, &["orders-live", "items-live"]).await;
+    settle().await;
+    assert_eq!(rig.probe.starts().len(), 5, "{:?}", rig.probe.starts());
+
+    rig.probe.release("u0");
+    settle().await;
+    assert_eq!(in_use(&rig), 4, "the busy answer halved the eight");
+    let users_lane = LaneKey::new(users(), rig.name.clone());
+    assert!(
+        !rig.sink_engine.lane_health(&users_lane).is_open(),
+        "the refused page parked its lane"
+    );
+    assert_eq!(
+        rig.probe.most_live_at_once(),
+        2,
+        "every live write is taken"
+    );
+
+    // Four writes are out of four in use and both live writes are taken:
+    // neither kind may start, and the probe does once its backoff is over.
+    until("the parked lane's probe", || {
+        rig.probe.starts().iter().filter(|id| *id == "u0").count() == 2
+    })
+    .await;
+    assert_eq!(
+        rig.probe.starts().len(),
+        6,
+        "the probe alone started: {:?}",
+        rig.probe.starts()
+    );
+}
+
+/// A run starts from the number its engine eased to, before any of its
+/// writes returned: after a run that failed on a busy refusal, the lanes it
+/// did not blame start no more backfill writes than are in use.
+#[tokio::test(start_paused = true)]
+async fn a_run_after_a_cut_starts_no_more_backfill_writes_than_are_in_use() {
+    let probe = Probe::new().holding(&["b0"]).refusing_busy_once(&["b0"]);
+    let mut rig = Rig::backfilling(probe, 2, Some(8), true).warm_two().await;
+    rig.backfill(&["b0"]).await;
+    settle().await;
+    rig.probe.release("b0");
+    let error = rig.ended().await.unwrap_err();
+    assert!(error.to_string().contains("refused as busy"), "{error}");
+    assert_eq!(in_use(&rig), 4, "cut before the failure ended the run");
+
+    let later = pages("orders-", 8);
+    {
+        let mut held = rig.probe.held.lock().unwrap();
+        held.insert("b0".to_owned());
+        held.extend(later.iter().cloned());
+    }
+    rig.probe.log.lock().unwrap().clear();
+    let mut rig = rig.start();
+    for id in &later {
+        rig.backfill(&[id]).await;
+    }
+    settle().await;
+    let started = rig.probe.starts();
+    assert_eq!(
+        started.len(),
+        4,
+        "the redelivered page and three of its sibling's, with no write returned yet: \
+         {started:?}"
+    );
+    assert_eq!(in_use(&rig), 4);
+    rig.probe.release("b0");
+    for id in &later {
+        rig.probe.release(id);
+    }
+    until("the lanes to drain", || rig.stream.is_idle()).await;
 }
