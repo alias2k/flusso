@@ -214,7 +214,7 @@ fn the_backfill_write_size_is_automatic_unless_set_and_refused_past_its_cap() {
         assert!(
             refused.contains(
                 "Set 0 to 1024 with flusso.toml's [concurrency] backfill_write_mib, \
-                 --backfill-write-mib or FLUSSO_BACKFILL_WRITE_MIB (0 writes a page a write), or \
+                 --backfill-write-mib or FLUSSO_BACKFILL_WRITE_MIB (0 sizes it as a live write), or \
                  leave it unset"
             ),
             "{refused}"

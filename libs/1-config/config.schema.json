@@ -173,7 +173,7 @@
           ],
           "format": "uint64",
           "minimum": 0,
-          "description": "MiB of built documents one backfill write holds at most (default:\nautomatic). A sink merges the backfill pages of one index that are\nready together into one write up to it, never past the sink's own\ndocuments per write. Unset, each sink sizes it for its destination:\nthe OpenSearch sink shares a fortieth of its smallest data node's\nheap among its backfill writes, between 1 and 8 MiB a write; a sink\nwith no opinion writes a page a write. `0` writes a page a write\ntoo. Live writes are never sized by it. At most 1024; `check`,\n`build` and `run` refuse a larger value.",
+          "description": "MiB of built documents one backfill write holds at most (default:\nautomatic). A sink merges the backfill pages of one index that are\nready together into one write up to it, never past the sink's own\ndocuments per write. Unset, each sink sizes it for its destination:\nthe OpenSearch sink shares a fortieth of its smallest data node's\nheap among its backfill writes, between 1 and 8 MiB a write; a sink\nwith no opinion sizes a backfill write as a live one, at most\n`[batch] max_changes` documents, as before. `0` does too. Live\nwrites are never sized by it. At most 1024; `check`, `build` and\n`run` refuse a larger value.",
           "maximum": 1024
         },
         "builds": {

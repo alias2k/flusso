@@ -180,7 +180,8 @@ pub(crate) struct RunArgs {
     /// ready backfill pages of one index into one write up to it. Unset,
     /// each sink sizes it for its destination: the OpenSearch sink shares a
     /// fortieth of its smallest data node's heap among its backfill writes,
-    /// between 1 and 8 MiB a write. `0` writes a page a write. Live writes
+    /// between 1 and 8 MiB a write. `0` sizes a backfill write as a live
+    /// one, at most `--batch-max-changes` documents, as before. Live writes
     /// are never sized by it. At most 1024. Never written into the lock.
     /// [env: FLUSSO_BACKFILL_WRITE_MIB]
     #[arg(long, value_parser = config::parse_backfill_write_mib)]

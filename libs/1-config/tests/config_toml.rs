@@ -295,7 +295,7 @@ fn concurrency_section_converts_and_is_optional_and_strict() {
             .concurrency
             .backfill_write_mib,
         Some(config::CountValue::from_file(0)),
-        "0 is a value: a page a write"
+        "0 is a value: sized as a live write"
     );
     assert_eq!(config.concurrency.builds, std::num::NonZeroUsize::new(6));
     assert_eq!(

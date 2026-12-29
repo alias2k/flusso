@@ -59,9 +59,10 @@ pub struct Concurrency {
     /// documents per write. Unset, each sink sizes it for its destination:
     /// the OpenSearch sink shares a fortieth of its smallest data node's
     /// heap among its backfill writes, between 1 and 8 MiB a write; a sink
-    /// with no opinion writes a page a write. `0` writes a page a write
-    /// too. Live writes are never sized by it. At most 1024; `check`,
-    /// `build` and `run` refuse a larger value.
+    /// with no opinion sizes a backfill write as a live one, at most
+    /// `[batch] max_changes` documents, as before. `0` does too. Live
+    /// writes are never sized by it. At most 1024; `check`, `build` and
+    /// `run` refuse a larger value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 0, max = 1024))]
     pub backfill_write_mib: Option<u64>,

@@ -661,7 +661,7 @@ fn backfill_write_mib_takes_the_flag_over_the_variable_over_the_file() {
     assert_eq!(
         backfill_write_mib_laid(file, Some(0), &env).unwrap(),
         Some((0, Flag)),
-        "0 is a value: a page a write"
+        "0 is a value: sized as a live write"
     );
     assert_eq!(backfill_write_mib_laid("", None, &[]).unwrap(), None);
     assert_eq!(

@@ -308,8 +308,9 @@ pub fn writes(config: &Config) -> usize {
 
 /// Whether `[concurrency] writes` was set (file, `--writes` or
 /// `FLUSSO_WRITES`) and not left at [`DEFAULT_WRITES`]. A deployment that
-/// set it and no `backfill_writes` writes backfill `writes` at once, and its
-/// sinks are not asked what suits their destination.
+/// set it and no `backfill_writes` writes backfill `writes` at once, whatever
+/// its sinks suggest; they are still asked how large a backfill write may be
+/// unless `backfill_write_mib` is set too.
 pub fn writes_set(config: &Config) -> bool {
     config.concurrency.writes.is_some()
 }
@@ -385,7 +386,7 @@ pub fn backfill_write_mib(config: &Config) -> anyhow::Result<Option<usize>> {
         "[concurrency] {KEY} = {} ({}) is past the cap of {MAX_BACKFILL_WRITE_MIB} MiB a write. \
          It is how many MiB of built documents one backfill write holds at most: a sink merges \
          the ready backfill pages of one index up to it. Set 0 to {MAX_BACKFILL_WRITE_MIB} with \
-         {} (0 writes a page a write), or leave it unset and each sink sizes it for its \
+         {} (0 sizes it as a live write), or leave it unset and each sink sizes it for its \
          destination; a flag wins over its variable, a variable over the file",
         value.count,
         waiting_origin(value, KEY),
