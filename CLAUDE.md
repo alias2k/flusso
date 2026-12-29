@@ -1455,7 +1455,10 @@ is the one concrete piece.
   item as before, then every other admissible item of the same kind (live or backfill), across lanes
   and of one lane, up to `SinkEngine::with_write_documents` (the daemon passes `[batch] max_changes`)
   and `Sink::write_limit` (OpenSearch: `batch_size`), never splitting an item, never waiting; it keeps
-  the no-hash front pick unless another item could fit (`could_join_the_front`). One `writes` slot per
+  the no-hash front pick unless another item could fit (`could_join_the_front`). **The one exception
+  to the document limit** is a backfill write of one large lane alone, which a second phase grows past
+  `with_write_documents` up to a size in bytes (#665, the "A backfill write holds a lane's ready pages"
+  bullet below; live writes and writes of several lanes never pass it). One `writes` slot per
   write; the engine calls `Sink::write_parts(&[&[Envelope]], caught_up)` (default: `write` per part,
   `caught_up` on the last, reports folded; OpenSearch overrides it with one `_bulk`). Each part is
   decided alone: a `stop` rejection keeps that part unacknowledged and blames its lane only, the others
@@ -2623,7 +2626,10 @@ is the one concrete piece.
   with an earlier unfinished item), each page stays a part with its own acknowledgement, walk mark and
   budget hold, a lane's `SnapshotComplete` ends what is merged, and a part of a backfill write is never
   caught up (#668). A refusal is placed by index, so a `stop` rejection in a merged write of one lane
-  parks the lane with every part of that write unacknowledged. `could_join_the_front` also answers true
+  parks the lane with every part of that write unacknowledged, as a merged live write of one lane's
+  items always did (`landed` partitions parts by `held` index); the pages ahead of the refused one are
+  then written once more, each as a probe that lands and opens the lane before the next merged write
+  is refused, until the refused page is the lane's front. `could_join_the_front` also answers true
   for a backfill front with a size in force when more batch items wait than backfill writes are in
   use. **Easing** (`sink_engine/easing.rs`'s `Easing`, kept on the `SinkEngine` so a failed run's cut
   reaches the next run; `Run.eased`): the sink says busy as `WriteReport.busy` (the resends a busy
@@ -2653,10 +2659,13 @@ is the one concrete piece.
   `a_merged_backfill_write_holds_no_more_documents_than_the_sink_takes`,
   `as_many_backfill_writes_start_as_with_a_page_a_write`,
   `pages_of_several_lanes_share_a_write_only_within_the_live_limit`,
+  `a_backfill_write_that_merged_another_lanes_item_takes_nothing_more` (a write of two lanes built by
+  the first phase is not grown),
   `live_items_are_never_merged_past_the_live_limit`,
   `a_snapshot_complete_ends_what_a_backfill_write_merges`,
   `a_page_is_never_merged_with_an_earlier_build_of_its_documents`,
   `a_stop_rejection_in_a_merged_backfill_write_parks_its_lane_with_its_parts_unacknowledged`,
+  `a_lane_parked_on_a_merged_backfill_write_probes_its_way_to_the_refused_page`,
   `a_failed_merged_backfill_write_is_redelivered_whole`; `tests::resume`'s
   `pages_written_in_merged_writes_record_the_last_landed_mark`,
   `a_merged_write_still_out_holds_the_record_before_its_pages`; `tests::concurrent`'s
@@ -2666,6 +2675,10 @@ is the one concrete piece.
   `the_backfill_writes_come_back_one_every_ten_seconds_without_a_busy_answer`,
   `a_busy_answer_restarts_the_come_back_clock`,
   `a_write_refused_as_busy_cuts_and_the_next_run_keeps_the_cut`,
+  `a_run_after_a_cut_starts_no_more_backfill_writes_than_are_in_use` (before any write of the new run
+  returned), `after_a_cut_no_backfill_write_starts_until_fewer_than_the_eased_number_are_out` (two
+  lanes: the sink-wide bound, where each lane's own cap has room),
+  `a_parked_lanes_probe_starts_whatever_the_eased_number` (three lanes, both kinds closed),
   `live_writes_are_not_held_while_backfill_is_eased`, `a_busy_live_write_eases_the_backfill_writes`,
   `with_no_backfill_writes_past_writes_a_busy_answer_eases_nothing`,
   `while_eased_one_lane_leaves_a_backfill_write_for_its_sibling`,
