@@ -1239,8 +1239,16 @@ fn unique() -> u128 {
 async fn a_killed_backfill_resumes_and_reads_fewer_rows_than_a_full_one() {
     const ROWS: i64 = 1_000_000;
     // Slow enough for several checkpoints, ten seconds apart.
-    // A set `--writes` is the backfill writes too: one page at a time.
-    const PACE: &[&str] = &["--writes", "1", "--batch-max-changes", "64"];
+    // A set `--writes` is the backfill writes too, and a size of 0 keeps a
+    // page a bulk: one page at a time.
+    const PACE: &[&str] = &[
+        "--writes",
+        "1",
+        "--batch-max-changes",
+        "64",
+        "--backfill-write-mib",
+        "0",
+    ];
     let postgres = test_postgres::image()
         .with_cmd([
             "postgres",
@@ -1307,8 +1315,13 @@ async fn a_killed_backfill_resumes_and_reads_fewer_rows_than_a_full_one() {
             .unwrap();
         assert_eq!(
             status["sinks"]["primary"]["backfill_writes"],
-            serde_json::json!({ "limit": 1, "source": "writes_set" }),
+            serde_json::json!({ "limit": 1, "source": "writes_set", "in_use": 1 }),
             "a set `--writes` is the backfill writes, whatever the cluster would suggest"
+        );
+        assert_eq!(
+            status["sinks"]["primary"]["backfill_write"],
+            serde_json::json!({ "bytes": null, "source": "set" }),
+            "a size of 0 writes a page a bulk"
         );
         flusso.signal("KILL");
         let _ = flusso.exit_within(Duration::from_secs(10));

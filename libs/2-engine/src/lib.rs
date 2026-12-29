@@ -17,7 +17,10 @@ mod stop;
 #[cfg(test)]
 mod tests;
 
-pub use backfill_writes::{BackfillWrites, BackfillWritesSource, MAX_SUGGESTED_BACKFILL_WRITES};
+pub use backfill_writes::{
+    BackfillBulk, BackfillBulkSource, BackfillWrites, BackfillWritesSource,
+    MAX_SUGGESTED_BACKFILL_WRITES, MAX_SUGGESTED_BULK, MIN_SUGGESTED_BULK,
+};
 pub use budget::{
     Admission, Budget, Charge, FLOOR, Held, Refusal, Reservation, document_bytes, value_bytes,
 };

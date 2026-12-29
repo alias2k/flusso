@@ -27,7 +27,8 @@ pub const MAX_BUILT_MIB: usize = 1 << 20;
 /// table. A property of the machine that runs flusso, not of the deployment:
 /// it is never written into `flusso.lock`, so `run --locked` takes it from
 /// `--writes` / `FLUSSO_WRITES`, `--backfill-writes` /
-/// `FLUSSO_BACKFILL_WRITES` and `--builds` / `FLUSSO_BUILDS` or the
+/// `FLUSSO_BACKFILL_WRITES`, `--backfill-write-mib` /
+/// `FLUSSO_BACKFILL_WRITE_MIB` and `--builds` / `FLUSSO_BUILDS` or the
 /// defaults. Every key is optional.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -52,6 +53,19 @@ pub struct Concurrency {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1, max = 64))]
     pub backfill_writes: Option<u64>,
+    /// MiB of built documents one backfill write holds at most (default:
+    /// automatic). A sink merges the backfill pages of one index that are
+    /// ready together into one write up to it, never past the sink's own
+    /// documents per write. Unset, each sink sizes it for its destination:
+    /// the OpenSearch sink shares a fortieth of its smallest data node's
+    /// heap among its backfill writes, between 1 and 8 MiB a write; a sink
+    /// with no opinion sizes a backfill write as a live one, at most
+    /// `[batch] max_changes` documents, as before. `0` does too. Live
+    /// writes are never sized by it. At most 1024; `check`, `build` and
+    /// `run` refuse a larger value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0, max = 1024))]
+    pub backfill_write_mib: Option<u64>,
     /// Document builds the ingest engine runs at once (default 4). A document
     /// is never built twice at once, and each lane still gets batches in the
     /// order they were started. Live batches go before backfill pages. `1`
@@ -163,6 +177,15 @@ pub fn parse_backfill_writes(text: &str) -> Result<u64, String> {
         .map_err(|_| format!("`{text}` is not a whole number of writes, at least 1"))
 }
 
+/// `backfill_write_mib` from a flag or an env var: a whole number of MiB,
+/// 0 included. Its cap is judged with the file's value, naming where each
+/// came from.
+pub fn parse_backfill_write_mib(text: &str) -> Result<u64, String> {
+    text.trim()
+        .parse()
+        .map_err(|_| format!("`{text}` is not a whole number of MiB"))
+}
+
 /// `max_built_mib`, refused outside [`MIN_BUILT_MIB`]..=[`MAX_BUILT_MIB`].
 fn bounded_built_mib<'de, D: Deserializer<'de>>(
     deserializer: D,
@@ -252,6 +275,7 @@ impl Concurrency {
     pub fn is_empty(&self) -> bool {
         self.writes.is_none()
             && self.backfill_writes.is_none()
+            && self.backfill_write_mib.is_none()
             && self.builds.is_none()
             && self.max_built_mib.is_none()
             && self.index_budget_share.is_none()

@@ -267,6 +267,7 @@ fn concurrency_section_converts_and_is_optional_and_strict() {
         [concurrency]
         writes = 8
         backfill_writes = 12
+        backfill_write_mib = 6
         builds = 6
         max_built_mib = 256
         "#,
@@ -284,6 +285,18 @@ fn concurrency_section_converts_and_is_optional_and_strict() {
         None,
         "unset is automatic"
     );
+    assert_eq!(
+        config.concurrency.backfill_write_mib,
+        Some(config::CountValue::from_file(6)),
+        "kept as written, with where it was set: the daemon judges its cap"
+    );
+    assert_eq!(
+        convert("[source]\ntype = \"postgres\"\n\n[concurrency]\nbackfill_write_mib = 0\n")
+            .concurrency
+            .backfill_write_mib,
+        Some(config::CountValue::from_file(0)),
+        "0 is a value: sized as a live write"
+    );
     assert_eq!(config.concurrency.builds, std::num::NonZeroUsize::new(6));
     assert_eq!(
         config.concurrency.max_built_mib,
@@ -294,6 +307,8 @@ fn concurrency_section_converts_and_is_optional_and_strict() {
         ("builds = 0", "builds"),
         ("backfill_writes = -1", "backfill_writes"),
         ("backfill_writes = \"auto\"", "backfill_writes"),
+        ("backfill_write_mib = -1", "backfill_write_mib"),
+        ("backfill_write_mib = 1.5", "backfill_write_mib"),
         ("reads = 4", "reads"),
     ] {
         let error = parse(&format!(

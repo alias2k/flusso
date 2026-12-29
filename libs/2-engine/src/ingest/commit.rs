@@ -933,12 +933,13 @@ impl IngestEngine {
             .keys()
             .map(|index| {
                 let charge = charges.remove(index);
-                let hold = match exemption.outstanding.publish(index) {
-                    Some(outstanding) => Hold::new(Arc::new(PublishedItem {
-                        _charge: charge,
+                let hold = match (exemption.outstanding.publish(index), charge) {
+                    (Some(outstanding), charge) => Hold::new(Arc::new(PublishedItem {
+                        charge,
                         _outstanding: outstanding,
                     })),
-                    None => charge.map_or_else(Hold::default, |charge| Hold::new(charge)),
+                    (None, Some(charge)) => Hold::new(charge),
+                    (None, None) => Hold::default(),
                 };
                 (index.clone(), hold)
             })
@@ -1001,10 +1002,18 @@ fn turn_or_never(builds: &Builds) -> impl std::future::Future<Output = ()> + Sen
     }
 }
 
-/// What one index's lane items of a published batch keep alive.
+/// What one index's lane items of a published batch keep alive. It says the
+/// bytes of built documents its charge counts: what a sink engine sizes a
+/// merged backfill write by.
 struct PublishedItem {
-    _charge: Option<Arc<crate::budget::Charge>>,
+    charge: Option<Arc<crate::budget::Charge>>,
     _outstanding: super::outstanding::Published,
+}
+
+impl stream::Held for PublishedItem {
+    fn bytes(&self) -> Option<usize> {
+        self.charge.as_ref().map(|charge| charge.bytes())
+    }
 }
 
 /// A live build's grant: its live run's newest position, how many changes

@@ -204,21 +204,75 @@ impl WalkMark {
     }
 }
 
+/// What a [`Hold`] keeps alive for a batch: a guard its producer made, which
+/// may say how many bytes of built documents the batch is counted as.
+pub trait Held: Send + Sync + 'static {
+    /// The bytes of built documents the batch is counted as, when the
+    /// producer counts them.
+    fn bytes(&self) -> Option<usize> {
+        None
+    }
+}
+
+impl Held for () {}
+
+/// A guard with a size said beside it.
+struct SizedGuard {
+    _guard: Arc<dyn Held>,
+    bytes: usize,
+}
+
+impl Held for SizedGuard {
+    fn bytes(&self) -> Option<usize> {
+        Some(self.bytes)
+    }
+}
+
 /// An opaque guard a [`Batch`] carries while any copy of it lives, shared by
 /// every copy: the producer counts the batch's bytes until its last copy is
-/// dropped. Equal to any other, so it never changes a batch's equality.
+/// dropped. Equal to any other, whatever its size, so it never changes a
+/// batch's equality.
+///
+/// ```
+/// use std::sync::Arc;
+/// use stream::Hold;
+///
+/// let hold = Hold::sized(Arc::new(()), 4096);
+/// assert_eq!(hold.bytes(), Some(4096));
+/// assert_eq!(Hold::default().bytes(), None, "nothing counted, no size known");
+/// assert_eq!(hold, Hold::default());
+/// ```
 #[derive(Clone, Default)]
-pub struct Hold(Option<Arc<dyn std::any::Any + Send + Sync>>);
+pub struct Hold {
+    guard: Option<Arc<dyn Held>>,
+}
 
 impl Hold {
-    /// Keep `guard` alive as long as any copy of the batch.
-    pub fn new(guard: Arc<dyn std::any::Any + Send + Sync>) -> Self {
-        Self(Some(guard))
+    /// Keep `guard` alive as long as any copy of the batch; the batch is
+    /// counted as the bytes the guard names, if it names any.
+    pub fn new(guard: Arc<dyn Held>) -> Self {
+        Self { guard: Some(guard) }
+    }
+
+    /// Keep `guard` alive as long as any copy of the batch, and say how many
+    /// `bytes` of built documents the batch is counted as. One allocation
+    /// more than [`new`](Self::new) with a guard that names its own bytes.
+    pub fn sized(guard: Arc<dyn Held>, bytes: usize) -> Self {
+        Self::new(Arc::new(SizedGuard {
+            _guard: guard,
+            bytes,
+        }))
     }
 
     /// Whether it keeps a guard.
     pub fn is_held(&self) -> bool {
-        self.0.is_some()
+        self.guard.is_some()
+    }
+
+    /// The bytes of built documents the batch is counted as, when its
+    /// producer said.
+    pub fn bytes(&self) -> Option<usize> {
+        self.guard.as_ref().and_then(|guard| guard.bytes())
     }
 }
 
@@ -387,6 +441,28 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn a_sized_hold_reports_its_bytes_and_an_unsized_one_none() {
+        assert_eq!(Hold::sized(Arc::new(()), 4096).bytes(), Some(4096));
+        assert_eq!(Hold::sized(Arc::new(()), 0).bytes(), Some(0));
+        assert_eq!(Hold::new(Arc::new(())).bytes(), None);
+        assert_eq!(Hold::default().bytes(), None);
+        assert!(Hold::sized(Arc::new(()), 1).is_held());
+    }
+
+    #[test]
+    fn holds_of_any_size_are_equal() {
+        let sized = Hold::sized(Arc::new(()), 4096);
+        assert_eq!(sized, Hold::sized(Arc::new(()), 1));
+        assert_eq!(sized, Hold::new(Arc::new(())));
+        assert_eq!(sized, Hold::default());
+        let batch = |hold| Batch {
+            hold,
+            ..Batch::default()
+        };
+        assert_eq!(batch(sized), batch(Hold::default()));
+    }
 
     /// Stage 9: a build's ids live only in memory. An item read back from
     /// bytes carries none, so its lane's probe writes the item itself (F2)

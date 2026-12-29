@@ -70,6 +70,7 @@ Precedence is flag (`--batch-max-changes` / `--batch-max-delay-ms`), then `FLUSS
 | --- | --- | --- | --- |
 | `writes` | integer 1–64 | `4` | Bulk writes each sink runs at once. `1` writes one batch at a time. A sink that emits an ordered stream (stdout) always writes one at a time. |
 | `backfill_writes` | integer `writes`–64 | automatic | Bulk writes each sink runs at once while it writes backfill pages. Unset, it is `writes` when that is set, else each sink sizes it for its destination. See [Backfill writes](#backfill-writes). |
+| `backfill_write_mib` | integer 0–1,024 | automatic | MiB of built documents one backfill write holds at most. Unset, each sink sizes it for its destination. `0` sizes a backfill write as a live one. See [Backfill write size](#backfill-write-size). |
 | `builds` | integer 1–32 | `4` | Batches of documents the ingest engine builds at once. `1` builds one batch at a time. The source's document builder keeps `builds` + 2 Postgres connections. |
 | `max_built_mib` | integer 16–1,048,576 | `512` | MiB of built documents held until every sink acknowledges them. Past it the ingest engine builds nothing more until a sink acknowledges some. |
 | `index_budget_share` | number above 0, at most 1 | `0.5` | The share of `max_built_mib` one index's live documents may hold while two or more indexes run. With one index it does nothing. |
@@ -95,7 +96,7 @@ Live before backfill still comes first: the rule orders indexes within each. The
 
 A backfill is bounded by how many bulk requests the destination takes at once, and that follows its processors, not flusso's. So backfill pages have a second number, apart from `writes`:
 
-- **With `writes` set and `backfill_writes` not, backfill pages are written `writes` at once**, as before 0.20, and no sink is asked what would suit it. Setting `writes` (in the file, by `--writes` or by `FLUSSO_WRITES`, to any value, 4 included) says how many bulk requests the cluster should get at once; flusso sends no more of them on its own.
+- **With `writes` set and `backfill_writes` not, backfill pages are written `writes` at once**, as before 0.20, whatever a sink would suggest. Setting `writes` (in the file, by `--writes` or by `FLUSSO_WRITES`, to any value, 4 included) says how many bulk requests the cluster should get at once; flusso sends no more of them on its own. The sink is still asked [how large a backfill write may be](#backfill-write-size), unless that is set too.
 - **With neither set, each sink sizes it.** The OpenSearch sink reads the processors of its data nodes and takes twice those of the smallest one, at least `writes` and at most 16: [Backfill writes](sink-opensearch.md#backfill-writes). A sink with no opinion (a cluster that can't be asked) keeps `writes`.
 - **Set, the number goes for every sink**, whatever the sink would suggest. At least `writes`, at most 64; `check`, `build` and `run` refuse a value outside that, naming where it was set.
 - **Live changes never take more than `writes` of them.** A free slot still goes to a live change first, by the same every-fourth rule, so a live change waits for one write to return, as before. The slots past `writes` only ever hold backfill pages and the seeds that end a backfill.
@@ -110,7 +111,43 @@ A backfill is bounded by how many bulk requests the destination takes at once, a
 
 Measured on a rig with OpenSearch held to 4 processors (`reference`, 7.75M documents, 4 builds): 29,594 documents a second at 2 writes, 59,371 at 4, 81,008 and 81,867 at 8, 77,710 at 16. More builds didn't help. A cluster of 2 processors was not measured, and keeps 4.
 
-More backfill writes means more bulk requests reach the cluster at once during a backfill or a reindex, and a few more built batches wait in each sink, inside the half of [`max_built_mib`](#concurrency) a backfill may hold. To pin it, set `writes`, or set `backfill_writes` to the number wanted. `/status` shows the number in force per sink and where it came from ([`sinks.<name>.backfill_writes`](http.md#get-status)), and a log line says so when each sink starts.
+More backfill writes means more bulk requests reach the cluster at once during a backfill or a reindex, and a few more built batches wait in each sink, inside the half of [`max_built_mib`](#concurrency) a backfill may hold. To pin it, set `writes`, or set `backfill_writes` to the number wanted. `/status` shows the number in force per sink, how many of them are in use and where the number came from ([`sinks.<name>.backfill_writes`](http.md#get-status)), and a log line says so when each sink starts.
+
+### When the destination is busy
+
+A sink that runs more backfill writes than `writes` gives some of them up while its destination says it is busy, and takes them back once it stops saying so. Nothing is set for it.
+
+- **Busy** is the destination's own word: for OpenSearch an HTTP `429` or `503`, on single documents or a whole request ([Retries](sink-opensearch.md#retries)). The sink still resends as before; the answer is also the sign to send less at once.
+- **A busy answer halves the backfill writes in use**, never below `writes`. With 16 in force and `writes = 4`: 16, then 8, then 4.
+- **One cut per wave.** The writes already out when the number was cut were sent under the old number. When they come back busy too, they cut nothing more.
+- **One write comes back for every 10 seconds without a busy answer**, up to the number in force. Any busy answer starts the 10 seconds again.
+- **Only backfill writes are held.** A live change still starts while fewer than `writes` live writes are out, and a busy answer to a live write eases the backfill writes too. Seeds, a parked lane's probe and the one-at-a-time write after a failure are not held.
+- **It lasts across a restart of the sink**: a sink that failed on `still refused as busy` starts again with the lower number, not the full one.
+- **Nothing eases where backfill writes equal `writes`** (`writes` set, a small cluster, a sink with no suggestion), nor once a stop is requested.
+
+`/status` shows the number as `in_use` beside `limit`. The log has one `info` line at each cut (`the destination answered busy: fewer backfill writes at once, one more every 10 s without a busy answer`, with the new number, the limit and `writes`) and one when all are back (`no busy answer for a while: every backfill write is in use again`); the steps between are logged at `debug`.
+
+### Backfill write size
+
+A bulk request costs the destination about the same whatever it holds. So a backfill write may hold several pages: the pages of one index that are ready together go out as one write, up to a size. The size is counted in **built documents**, the unit [`max_built_mib`](#concurrency) counts; the request it becomes is smaller.
+
+| `backfill_write_mib` | A backfill write holds |
+| --- | --- |
+| unset (the default) | What the sink suggests for its destination, between 1 and 8 MiB. The OpenSearch sink reads it off its smallest data node's heap: [Backfill writes](sink-opensearch.md#backfill-writes). A sink with no opinion (a cluster that can't be asked) gives no size: as `0`. |
+| `1`–`1024` | That many MiB at most, for every sink, whatever a sink would suggest and not held to its 1–8 MiB. |
+| `0` | No size: a backfill write is sized as a live one. Ready pages still merge up to `[batch] max_changes` documents, as before 0.20. |
+
+What a size changes, and what it doesn't:
+
+- **Only pages that wait anyway are merged.** As many writes start as with a page each: an index's pages share a write only when more of them are ready than it has free write slots. A sink that keeps up with the builds writes a page a write, as before.
+- **One index per grown write.** A write grows past `max_changes` documents only with pages of the index it started with. Pages of several indexes still share a write only within `max_changes`.
+- **Never past the sink's own limits.** An OpenSearch write holds at most [`batch_size`](sink-opensearch.md) documents, and one whose request passes `max_bytes` is sent as several requests. With the defaults (pages of 256 documents, `batch_size = 1000`) a write holds three pages at most: raise `batch_size` to let small documents fill the size.
+- **A page is never split**, and a page whose size isn't known ends the write.
+- **Live writes are never sized by it.** Neither are an [index with little to write](#concurrency), a sink that emits an ordered stream (stdout: one item a write, `/status` says `ordered`), a lane writing one item at a time after a failure, and a parked lane's probe.
+- **Each page still stands alone.** It is acknowledged, checkpointed and counted in the memory budget on its own; no two builds of one document share a write; and nothing is merged past the end of a backfill, so the seed still follows its last page.
+- **A refused document parks the index with the whole write.** Under [`on_error = "stop"`](index-and-on-error.md#on_error) a rejection in a merged write leaves every page of that write unacknowledged. The pages ahead of the refused one are then written once more, one at a time, until the refused page is the one the lane waits on. Nothing is lost or skipped; a few pages are sent twice.
+
+`check`, `build` and `run` refuse a value past 1,024, naming where it was set. `/status` shows the size in force per sink and where it came from ([`sinks.<name>.backfill_write`](http.md#get-status)); a log line says it when each sink starts: `a backfill write of this sink holds ready pages of one index up to this many bytes of built documents (live writes are sized as before)`, or `a backfill write of this sink is sized as a live one`.
 
 Several builds run at once, but never two holding the same document, and each sink gets one index's built batches in the order they were started, so a document's later version still lands after its earlier one. Indexes don't wait for each other: one index's batch can land before an older batch of another. Live batches go before backfill batches, except every fourth build slot both could take. A second live build of an index starts only while the batch waiting behind its first is full, so a trickle of changes still batches itself. A backfill gains while building is what holds it back. On the `reference` benchmark, 2 and 4 builds backfilled about 15% faster than one; past that the sink's writes bound it. Peak memory rose there, from about 120 to 300–400 MiB, because built batches wait in the sink's lane. Each build holds a Postgres connection; behind PgBouncer count `builds` + 2 server connections in transaction mode. Up to `2 × builds` built batches of an index wait behind a slow one before that index starts nothing more.
 
@@ -155,7 +192,7 @@ There is no option for it. An index stuck on a [parked lane](../operate/stalled-
 
 Watch `flusso.memory.refused`: if it grows steadily while the sinks are healthy, the budget sets the pace and raising it helps. If it grows only while a sink is down, the budget is doing its job.
 
-The table is a property of the machine that runs flusso, so it is **never written into `flusso.lock`**: `run` with a `flusso.toml` reads it, `run --locked` takes the flag or the env var, else the default. Precedence is flag (`--writes`, `--backfill-writes`, `--builds`, `--max-built-mib`, `--index-budget-share`, `--max-waiting-per-index`, `--max-waiting`, `--max-pending-documents`), then `FLUSSO_WRITES` / `FLUSSO_BACKFILL_WRITES` / `FLUSSO_BUILDS` / `FLUSSO_MAX_BUILT_MIB` / `FLUSSO_INDEX_BUDGET_SHARE` / `FLUSSO_MAX_WAITING_PER_INDEX` / `FLUSSO_MAX_WAITING` / `FLUSSO_MAX_PENDING_DOCUMENTS`, then this table, then the default. See [CLI](cli.md#run).
+The table is a property of the machine that runs flusso, so it is **never written into `flusso.lock`**: `run` with a `flusso.toml` reads it, `run --locked` takes the flag or the env var, else the default. Precedence is flag (`--writes`, `--backfill-writes`, `--backfill-write-mib`, `--builds`, `--max-built-mib`, `--index-budget-share`, `--max-waiting-per-index`, `--max-waiting`, `--max-pending-documents`), then `FLUSSO_WRITES` / `FLUSSO_BACKFILL_WRITES` / `FLUSSO_BACKFILL_WRITE_MIB` / `FLUSSO_BUILDS` / `FLUSSO_MAX_BUILT_MIB` / `FLUSSO_INDEX_BUDGET_SHARE` / `FLUSSO_MAX_WAITING_PER_INDEX` / `FLUSSO_MAX_WAITING` / `FLUSSO_MAX_PENDING_DOCUMENTS`, then this table, then the default. See [CLI](cli.md#run).
 
 **A share outside (0, 1] is refused**, `nan` included, by `check`, `build` and `run`, before anything connects. The message names where the value came from and every way to set it:
 

@@ -11,6 +11,13 @@ pub enum SinkError {
     #[error("write failed: {0}")]
     Write(String),
 
+    /// The destination kept answering that it was too busy to take the
+    /// write, past the sink's own retries (the OpenSearch sink: a `429` or
+    /// `503`). A failed write like [`Write`](Self::Write), and the sign that
+    /// fewer writes at once would suit the destination.
+    #[error("write failed: {0}")]
+    Busy(String),
+
     /// Reading from the destination failed, or its answer can't be used:
     /// nothing was written. The text says what was asked and what came back.
     #[error("{0}")]

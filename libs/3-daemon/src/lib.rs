@@ -20,11 +20,11 @@ pub use observer::StatusObserver;
 pub use stall::{BACKLOG_SPAN, LaneStall, SAMPLE_EVERY, STALL_WARN, StallEvent, Stalls};
 pub use status::LaneGap;
 pub use status::{
-    BackfillSnapshot, BackfillState, BackfillWritesSnapshot, DetachedLane, Exemption, IndexErrors,
-    IndexFailure, IndexHold, IndexIngestSnapshot, IndexRestarts, IndexState, IngestSnapshot,
-    IngestState, LaneHealthState, LaneHealthView, LaneSnapshot, LastScriptFailure, Phase, PinnedBy,
-    ScriptFailures, SinkPhase, SinkSnapshot, SlowQueryState, StatementsState, Status,
-    StatusSnapshot,
+    BackfillSnapshot, BackfillState, BackfillWriteSnapshot, BackfillWritesSnapshot, DetachedLane,
+    Exemption, IndexErrors, IndexFailure, IndexHold, IndexIngestSnapshot, IndexRestarts,
+    IndexState, IngestSnapshot, IngestState, LaneHealthState, LaneHealthView, LaneSnapshot,
+    LastScriptFailure, Phase, PinnedBy, ScriptFailures, SinkPhase, SinkSnapshot, SlowQueryState,
+    StatementsState, Status, StatusSnapshot,
 };
 pub use supervise::{ControlError, DaemonControl};
 
@@ -308,8 +308,9 @@ pub fn writes(config: &Config) -> usize {
 
 /// Whether `[concurrency] writes` was set (file, `--writes` or
 /// `FLUSSO_WRITES`) and not left at [`DEFAULT_WRITES`]. A deployment that
-/// set it and no `backfill_writes` writes backfill `writes` at once, and its
-/// sinks are not asked what suits their destination.
+/// set it and no `backfill_writes` writes backfill `writes` at once, whatever
+/// its sinks suggest; they are still asked how large a backfill write may be
+/// unless `backfill_write_mib` is set too.
 pub fn writes_set(config: &Config) -> bool {
     config.concurrency.writes.is_some()
 }
@@ -354,6 +355,39 @@ pub fn backfill_writes(config: &Config) -> anyhow::Result<Option<usize>> {
          once while it writes backfill pages. Set {live} to {MAX_BACKFILL_WRITES} with {}, or \
          leave it unset and each sink sizes it for its destination; a flag wins over its \
          variable, a variable over the file",
+        value.count,
+        waiting_origin(value, KEY),
+        waiting_ways(KEY),
+    )
+}
+
+/// The most MiB `[concurrency] backfill_write_mib` takes: past a GiB a write
+/// is no request a destination takes, and the count can't overflow.
+pub const MAX_BACKFILL_WRITE_MIB: usize = 1024;
+
+/// MiB of built documents one backfill write holds at most, when set:
+/// `[concurrency] backfill_write_mib` (flag > env > file); 0 sizes a
+/// backfill write as a live one. `None`, the default, leaves it to each sink
+/// (a share of what its destination takes in flight, between
+/// [`engine::MIN_SUGGESTED_BULK`] and [`engine::MAX_SUGGESTED_BULK`]).
+/// Refused past [`MAX_BACKFILL_WRITE_MIB`], naming where it came from and
+/// how to change it. The one judge `run`, `check`, `build` and
+/// [`Daemon::start`] share.
+pub fn backfill_write_mib(config: &Config) -> anyhow::Result<Option<usize>> {
+    const KEY: &str = "backfill_write_mib";
+    let Some(value) = config.concurrency.backfill_write_mib else {
+        return Ok(None);
+    };
+    let set = count(value.count);
+    if set <= MAX_BACKFILL_WRITE_MIB {
+        return Ok(Some(set));
+    }
+    anyhow::bail!(
+        "[concurrency] {KEY} = {} ({}) is past the cap of {MAX_BACKFILL_WRITE_MIB} MiB a write. \
+         It is how many MiB of built documents one backfill write holds at most: a sink merges \
+         the ready backfill pages of one index up to it. Set 0 to {MAX_BACKFILL_WRITE_MIB} with \
+         {} (0 sizes it as a live write), or leave it unset and each sink sizes it for its \
+         destination; a flag wins over its variable, a variable over the file",
         value.count,
         waiting_origin(value, KEY),
         waiting_ways(KEY),
@@ -446,6 +480,8 @@ impl Daemon {
         let max_waiting = max_waiting(&config)?;
         let max_pending_documents = max_pending_documents(&config)?;
         let backfill_writes = backfill_writes(&config)?;
+        let backfill_write_bytes =
+            backfill_write_mib(&config)?.map(|mib| mib.saturating_mul(1 << 20));
         tracing::info!(
             source = %config.source.kind,
             stream = %config.stream.kind,
@@ -579,6 +615,7 @@ impl Daemon {
                 .with_writes(writes(&config))
                 .with_writes_set(writes_set(&config))
                 .with_backfill_writes(backfill_writes)
+                .with_backfill_write_bytes(backfill_write_bytes)
                 .with_write_documents(batch_policy(&config).max_changes)
                 .with_merge_wait(batch_policy(&config).max_delay)
                 .with_backoff(backoff)

@@ -62,6 +62,7 @@ Every flag but `check --fix` and `reattach`'s `--sink` and `--accept-gap` reads 
 | `FLUSSO_BATCH_MAX_DELAY_MS` | `--batch-max-delay-ms` | `run` |
 | `FLUSSO_WRITES` | `--writes` | `run` |
 | `FLUSSO_BACKFILL_WRITES` | `--backfill-writes` | `run` |
+| `FLUSSO_BACKFILL_WRITE_MIB` | `--backfill-write-mib` | `run` |
 | `FLUSSO_BUILDS` | `--builds` | `run` |
 | `FLUSSO_MAX_BUILT_MIB` | `--max-built-mib` | `run` |
 | `FLUSSO_INDEX_BUDGET_SHARE` | `--index-budget-share` | `run` |
@@ -85,7 +86,7 @@ Every flag but `check --fix` and `reattach`'s `--sink` and `--accept-gap` reads 
 | `FLUSSO_SCRIPT_FIELD` | `--field` | `script run` |
 | `FLUSSO_SCRIPT_WATCH` | `--watch` | `script run` |
 
-Setting `FLUSSO_WRITES` (or `--writes`, or `[concurrency] writes`) and no backfill number makes backfill pages follow it too: [Backfill writes](config-toml.md#backfill-writes).
+Setting `FLUSSO_WRITES` (or `--writes`, or `[concurrency] writes`) and no backfill number makes backfill pages follow it too: [Backfill writes](config-toml.md#backfill-writes). How large a backfill write may be is a number of its own, `FLUSSO_BACKFILL_WRITE_MIB`: [Backfill write size](config-toml.md#backfill-write-size).
 
 Defaults and semantics are on the [CLI](cli.md) page.
 

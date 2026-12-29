@@ -1,32 +1,45 @@
-//! How many backfill writes at once suit the cluster: twice the processors
-//! of its smallest data node.
+//! What the cluster takes while a backfill is written: how many writes at
+//! once, and how many bytes of documents in them together.
 //!
-//! A backfill against a 4-processor node ran fastest at 8 concurrent bulks
-//! and no faster at 16 (issue #654), so the sink suggests two a processor.
-//! Every bulk may land on one node (an index with one primary shard), so
-//! with several data nodes the smallest one decides. The sink engine holds
-//! the suggestion within its own bounds; here it is only read.
+//! **Writes**: twice the processors of the smallest data node. A backfill
+//! against a 4-processor node ran fastest at 8 concurrent bulks and no faster
+//! at 16 (issue #654). **Bytes in flight**: a fortieth of the smallest data
+//! node's heap. OpenSearch refuses indexing once the bytes of the requests it
+//! is working on pass a tenth of a node's heap (`indexing_pressure.memory.limit`,
+//! its default); the sink suggests a quarter of that, a judgement that leaves
+//! room for replicas, live writes and the request's own copies. Every bulk
+//! may land on one node (an index with one primary shard), so with several
+//! data nodes the smallest one decides both. The sink engine holds the
+//! suggestion within its own bounds; here it is only read.
 //!
-//! One request, [`NODES`]: `allocated_processors` of every data node, which
-//! needs `cluster:monitor/nodes/info`. A cluster that refuses it, fails,
-//! takes longer than [`NODES_WITHIN`] or names no data node gives no
-//! suggestion; it never fails a staging, and holds one up by that bound at
-//! most.
+//! One request, [`NODES`]: `allocated_processors` and `heap_max_in_bytes` of
+//! every data node, which needs `cluster:monitor/nodes/info`. A cluster that
+//! refuses it, fails, takes longer than [`NODES_WITHIN`] or names no data
+//! node gives no suggestion; it never fails a staging, and holds one up by
+//! that bound at most. Bytes are suggested only when every data node of the
+//! answer names its heap: a node that doesn't may be the smallest.
 
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use serde_json::Value;
+use sink::BackfillCapacity;
 
 use crate::OpensearchSink;
 use crate::loading::Unanswered;
 
-/// The request: each data node's `os.allocated_processors`, nothing else.
-pub(crate) const NODES: &str = "_nodes/data:true/os?filter_path=nodes.*.os.allocated_processors";
+/// The request: each data node's `os.allocated_processors` and
+/// `jvm.mem.heap_max_in_bytes`, nothing else.
+pub(crate) const NODES: &str = "_nodes/data:true/os,jvm?filter_path=nodes.*.os.allocated_processors,nodes.*.jvm.mem.heap_max_in_bytes";
 
 /// Backfill writes suggested per processor of the smallest data node.
 const WRITES_PER_PROCESSOR: NonZeroUsize = NonZeroUsize::MIN.saturating_add(1);
+
+/// The share of the smallest data node's heap suggested for the documents of
+/// the backfill writes out at once: a quarter of the tenth OpenSearch lets
+/// indexing requests hold by default.
+const HEAP_PER_BYTE_IN_FLIGHT: u64 = 40;
 
 /// The least `allocated_processors` over the nodes of a nodes-info answer;
 /// `None` when it names no node with one.
@@ -40,9 +53,28 @@ pub(crate) fn least_processors(answer: &Value) -> Option<NonZeroUsize> {
         .min()
 }
 
+/// The least `heap_max_in_bytes` over the nodes of a nodes-info answer;
+/// `None` unless every node names one above zero.
+pub(crate) fn least_heap(answer: &Value) -> Option<NonZeroU64> {
+    answer
+        .get("nodes")?
+        .as_object()?
+        .values()
+        .map(|node| NonZeroU64::new(node.pointer("/jvm/mem/heap_max_in_bytes")?.as_u64()?))
+        .collect::<Option<Vec<NonZeroU64>>>()?
+        .into_iter()
+        .min()
+}
+
 /// The backfill writes suggested for a smallest data node of `processors`.
 pub(crate) fn suggested(processors: NonZeroUsize) -> NonZeroUsize {
     processors.saturating_mul(WRITES_PER_PROCESSOR)
+}
+
+/// The bytes of documents suggested for the backfill writes out at once,
+/// for a smallest data node with a heap of `heap` bytes.
+pub(crate) fn bytes_in_flight(heap: NonZeroU64) -> Option<NonZeroU64> {
+    NonZeroU64::new(heap.get() / HEAP_PER_BYTE_IN_FLIGHT)
 }
 
 /// The longest the nodes read may take. Its answer is advice and a staging
@@ -62,10 +94,10 @@ enum Unread {
 }
 
 impl OpensearchSink {
-    /// The processors of the cluster's smallest data node; `None` when no
-    /// data node names any. Bounded by [`NODES_WITHIN`], or by the client's
-    /// own timeout when that is shorter.
-    async fn data_node_processors(&self) -> Result<Option<NonZeroUsize>, Unread> {
+    /// What the cluster's smallest data node suggests; `None` when no data
+    /// node names its processors. Bounded by [`NODES_WITHIN`], or by the
+    /// client's own timeout when that is shorter.
+    async fn data_nodes_capacity(&self) -> Result<Option<BackfillCapacity>, Unread> {
         let url = format!("{}/{NODES}", self.base_url);
         let request = self
             .client
@@ -87,21 +119,27 @@ impl OpensearchSink {
                 "the cluster's nodes can't be read: {error}: {text}"
             ))
         })?;
-        Ok(least_processors(&answer))
+        Ok(least_processors(&answer).map(|processors| {
+            BackfillCapacity::of(suggested(processors))
+                .with_bytes_in_flight(least_heap(&answer).and_then(bytes_in_flight))
+        }))
     }
 
-    /// Twice the processors of the smallest data node, or `None` with the
-    /// reason logged. A cluster that refuses the request is a `warn` once
-    /// per process and a `debug` after it: a `401` or `403` names the
-    /// permission, another `4xx` says the cluster doesn't answer the request.
-    /// A read that failed, timed out or named no data node is a `debug`,
-    /// since the next staging reads again.
-    pub(crate) async fn suggested_backfill_writes(&self) -> Option<NonZeroUsize> {
-        let refused = match self.data_node_processors().await {
-            Ok(Some(processors)) => {
-                let writes = suggested(processors);
-                tracing::debug!(%processors, %writes, "the cluster's smallest data node suggests its backfill writes");
-                return Some(writes);
+    /// Twice the processors of the smallest data node and a fortieth of its
+    /// heap, or `None` with the reason logged. A cluster that refuses the
+    /// request is a `warn` once per process and a `debug` after it: a `401`
+    /// or `403` names the permission, another `4xx` says the cluster doesn't
+    /// answer the request. A read that failed, timed out or named no data
+    /// node is a `debug`, since the next staging reads again.
+    pub(crate) async fn suggested_backfill_capacity(&self) -> Option<BackfillCapacity> {
+        let refused = match self.data_nodes_capacity().await {
+            Ok(Some(capacity)) => {
+                tracing::debug!(
+                    writes = %capacity.writes,
+                    bytes_in_flight = capacity.bytes_in_flight.map(NonZeroU64::get),
+                    "the cluster's smallest data node suggests its backfill writes"
+                );
+                return Some(capacity);
             }
             Ok(None) => {
                 tracing::debug!(
@@ -133,8 +171,8 @@ impl OpensearchSink {
 fn forbidden_warning(why: &str) -> String {
     format!(
         "the cluster refused the read of its processors, so this sink suggests no backfill \
-         writes for it: {why}. The read needs cluster:monitor/nodes/info: grant it, or set \
-         [concurrency] backfill_writes"
+         writes and no size for them: {why}. The read needs cluster:monitor/nodes/info: grant \
+         it, or set [concurrency] backfill_writes and [concurrency] backfill_write_mib"
     )
 }
 
@@ -142,28 +180,77 @@ fn forbidden_warning(why: &str) -> String {
 fn unsupported_warning(status: reqwest::StatusCode, why: &str) -> String {
     format!(
         "the cluster does not answer the nodes request (HTTP {}), so this sink suggests no \
-         backfill writes for it: {why}. To run more backfill writes than `writes`, set \
-         [concurrency] backfill_writes",
+         backfill writes and no size for them: {why}. To run more backfill writes than \
+         `writes`, set [concurrency] backfill_writes; to write larger ones, [concurrency] \
+         backfill_write_mib",
         status.as_u16()
     )
 }
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroUsize;
+    use std::num::{NonZeroU64, NonZeroUsize};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU16, Ordering};
 
     use serde_json::json;
     use sink::Sink;
 
-    use super::{least_processors, suggested};
+    use super::{bytes_in_flight, least_heap, least_processors, suggested};
     use crate::detachment::tests::Stub;
 
-    const REQUEST: &str = "GET /_nodes/data:true/os?filter_path=nodes.*.os.allocated_processors";
+    const REQUEST: &str = "GET /_nodes/data:true/os,jvm?filter_path=nodes.*.os.allocated_processors,nodes.*.jvm.mem.heap_max_in_bytes";
+
+    const GIB: u64 = 1 << 30;
 
     fn node(processors: u64) -> serde_json::Value {
         json!({ "os": { "allocated_processors": processors } })
+    }
+
+    fn node_with_heap(processors: u64, heap: u64) -> serde_json::Value {
+        json!({
+            "os": { "allocated_processors": processors },
+            "jvm": { "mem": { "heap_max_in_bytes": heap } },
+        })
+    }
+
+    #[test]
+    fn the_smallest_heap_gives_the_bytes_in_flight() {
+        let answer = json!({ "nodes": {
+            "a": node_with_heap(8, 8 * GIB),
+            "b": node_with_heap(16, 2 * GIB),
+            "c": node_with_heap(4, 4 * GIB),
+        } });
+        assert_eq!(least_heap(&answer), NonZeroU64::new(2 * GIB));
+        assert_eq!(
+            least_heap(&answer).and_then(bytes_in_flight),
+            NonZeroU64::new(2 * GIB / 40),
+            "a quarter of the tenth of the heap indexing requests may hold"
+        );
+        assert_eq!(
+            bytes_in_flight(NonZeroU64::new(39).unwrap()),
+            None,
+            "a heap too small to name a byte suggests none"
+        );
+    }
+
+    /// A node that names no heap may be the smallest: no size is suggested
+    /// then, and the writes still are.
+    #[tokio::test]
+    async fn a_node_without_a_heap_figure_suggests_writes_only() {
+        for nodes in [
+            json!({ "a": node_with_heap(4, 4 * GIB), "b": node(6) }),
+            json!({ "a": node_with_heap(4, 0), "b": node_with_heap(6, GIB) }),
+            json!({ "a": node(4) }),
+        ] {
+            let answer = json!({ "nodes": nodes });
+            assert_eq!(least_heap(&answer), None, "{answer}");
+            let body = answer.to_string();
+            let stub = Stub::start(move |_, _| (200, body.clone())).await;
+            let capacity = stub.sink().backfill_capacity().await.unwrap();
+            assert_eq!(Some(capacity.writes), writes(8));
+            assert_eq!(capacity.bytes_in_flight, None);
+        }
     }
 
     fn writes(n: usize) -> Option<NonZeroUsize> {
@@ -204,18 +291,25 @@ mod tests {
         );
     }
 
-    /// One request, for the data nodes' processors alone; twice the smallest
-    /// node's is the suggestion.
+    /// One request, for the data nodes' processors and heaps alone; twice
+    /// the smallest node's processors and a fortieth of the smallest heap are
+    /// the suggestion.
     #[tokio::test]
-    async fn the_sink_asks_the_data_nodes_processors_in_one_request() {
+    async fn the_sink_asks_the_data_nodes_processors_and_heaps_in_one_request() {
         let stub = Stub::start(|_, _| {
             (
                 200,
-                json!({ "nodes": { "a": node(4), "b": node(6) } }).to_string(),
+                json!({ "nodes": {
+                    "a": node_with_heap(4, 8 * GIB),
+                    "b": node_with_heap(6, 4 * GIB),
+                } })
+                .to_string(),
             )
         })
         .await;
-        assert_eq!(stub.sink().backfill_writes().await, writes(8));
+        let capacity = stub.sink().backfill_capacity().await.unwrap();
+        assert_eq!(Some(capacity.writes), writes(8));
+        assert_eq!(capacity.bytes_in_flight, NonZeroU64::new(4 * GIB / 40));
         assert_eq!(stub.lines(), [REQUEST]);
     }
 
@@ -236,8 +330,12 @@ mod tests {
             let answer = body.clone();
             let stub = Stub::start(move |_, _| (status, answer.clone())).await;
             let sink = stub.sink();
-            assert_eq!(sink.backfill_writes().await, None, "HTTP {status}: {body}");
-            assert_eq!(sink.backfill_writes().await, None, "asked again");
+            assert_eq!(
+                sink.backfill_capacity().await,
+                None,
+                "HTTP {status}: {body}"
+            );
+            assert_eq!(sink.backfill_capacity().await, None, "asked again");
             assert_eq!(stub.lines(), [REQUEST, REQUEST]);
         }
     }
@@ -254,11 +352,11 @@ mod tests {
         let warned = || sink.nodes_refused.load(Ordering::SeqCst);
         for unanswered in [503, 200] {
             status.store(unanswered, Ordering::SeqCst);
-            assert_eq!(sink.backfill_writes().await, None);
+            assert_eq!(sink.backfill_capacity().await, None);
             assert!(!warned(), "HTTP {unanswered} is no refusal");
         }
         status.store(403, Ordering::SeqCst);
-        assert_eq!(sink.backfill_writes().await, None);
+        assert_eq!(sink.backfill_capacity().await, None);
         assert!(warned(), "the refusal is the one warned about");
     }
 
@@ -269,6 +367,8 @@ mod tests {
     fn the_warning_names_the_permission_only_for_a_role_that_may_not() {
         let forbidden = super::forbidden_warning("HTTP 403 Forbidden: no permissions");
         assert!(forbidden.contains("cluster:monitor/nodes/info: grant it"));
+        assert!(forbidden.contains("[concurrency] backfill_writes"));
+        assert!(forbidden.contains("[concurrency] backfill_write_mib"));
         for code in [400_u16, 404, 405] {
             let status = reqwest::StatusCode::from_u16(code).unwrap();
             let warning = super::unsupported_warning(status, "no handler found");
@@ -286,7 +386,7 @@ mod tests {
     async fn a_cluster_without_the_nodes_request_spends_the_one_warning_too() {
         let stub = Stub::start(|_, _| (404, "no handler found".to_owned())).await;
         let sink = stub.sink();
-        assert_eq!(sink.backfill_writes().await, None);
+        assert_eq!(sink.backfill_capacity().await, None);
         assert!(sink.nodes_refused.load(Ordering::SeqCst));
     }
 
@@ -305,7 +405,7 @@ mod tests {
         });
         let sink = Stub::sink_at(&url);
         let asked = tokio::time::Instant::now();
-        assert_eq!(sink.backfill_writes().await, None);
+        assert_eq!(sink.backfill_capacity().await, None);
         assert_eq!(asked.elapsed(), super::NODES_WITHIN);
         silent.abort();
     }
@@ -314,6 +414,6 @@ mod tests {
     #[tokio::test]
     async fn a_cluster_that_is_down_gives_no_suggestion() {
         let sink = Stub::sink_at("http://127.0.0.1:9");
-        assert_eq!(sink.backfill_writes().await, None);
+        assert_eq!(sink.backfill_capacity().await, None);
     }
 }

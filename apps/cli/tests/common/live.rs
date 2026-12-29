@@ -559,9 +559,10 @@ impl PgProxy {
 }
 
 /// Flags for a `flusso run` whose walk a test paces with a delay per bulk,
-/// sized for four pages at once: the cluster's own suggestion would end the
-/// walk before the checkpoint or the stream's end the test waits for.
-pub(crate) const PACED: &[&str] = &["--backfill-writes", "4"];
+/// sized for four writes at once, each sized as a live write (a full page
+/// fills one): the cluster's own suggestion of either would end the walk
+/// before the checkpoint or the stream's end the test waits for.
+pub(crate) const PACED: &[&str] = &["--backfill-writes", "4", "--backfill-write-mib", "0"];
 
 /// A one-index deployment over `t` in its own folder.
 #[derive(Debug, Clone)]

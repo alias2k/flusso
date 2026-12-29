@@ -142,6 +142,7 @@ impl Sink for OpensearchSink {
 
         let mut blocked: BTreeMap<IndexName, String> = BTreeMap::new();
         let mut missing: BTreeMap<IndexName, String> = BTreeMap::new();
+        let mut busy = 0u32;
         let mut start = 0usize;
         for &count in &plan {
             let end = start + count;
@@ -154,6 +155,7 @@ impl Sink for OpensearchSink {
             let chunk = self
                 .send_bulk_chunk(&body, chunk_actions, caught_up.is_caught_up())
                 .await?;
+            busy = busy.saturating_add(chunk.busy);
             rejected.extend(chunk.rejected);
             for (refused, into) in [(chunk.blocked, &mut blocked), (chunk.missing, &mut missing)] {
                 for (physical, reason) in refused {
@@ -197,7 +199,8 @@ impl Sink for OpensearchSink {
         Ok(report
             .visible(visibility)
             .sent(total_bytes as u64)
-            .refreshed(refreshing_bulks + refreshes))
+            .refreshed(refreshing_bulks + refreshes)
+            .busy(busy))
     }
 
     /// `batch_size`: the engine merges ready items up to it, so a merged
@@ -206,9 +209,10 @@ impl Sink for OpensearchSink {
         Some(self.batch_size)
     }
 
-    /// Twice the processors of the cluster's smallest data node (`nodes`).
-    async fn backfill_writes(&self) -> Option<std::num::NonZeroUsize> {
-        self.suggested_backfill_writes().await
+    /// Twice the processors of the cluster's smallest data node, and a
+    /// fortieth of its heap (`nodes`).
+    async fn backfill_capacity(&self) -> Option<sink::BackfillCapacity> {
+        self.suggested_backfill_capacity().await
     }
 
     async fn is_seeded(&self, index: &IndexName) -> Result<bool> {

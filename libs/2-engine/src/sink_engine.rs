@@ -153,6 +153,7 @@ const STAGING_AT_THE_STOP: &str =
 /// sink reads as idle in every scrape, not as one spike when work resumes.
 const IDLE_TICK: Duration = Duration::from_secs(1);
 
+mod easing;
 mod fences;
 pub(crate) mod flights;
 mod health;
@@ -375,18 +376,32 @@ pub struct SinkEngine {
     advanced: AtomicU64,
     /// Lane items written at once.
     writes: usize,
-    /// Backfill writes at once, when set for the deployment: the sink is
-    /// then not asked.
+    /// Backfill writes at once, when set for the deployment: the sink's own
+    /// number is then not taken.
     backfill_writes_set: Option<usize>,
     /// `writes` was set for the deployment: with no backfill number set,
-    /// backfill writes are `writes` and the sink is not asked.
+    /// backfill writes are `writes` and the sink's own number is not taken
+    /// (it is asked only for the size of a backfill write, unless set).
     writes_set: bool,
     /// The sink's last suggestion for its backfill writes; 0 for none yet.
     /// Kept when a later ask gets no answer.
     backfill_writes_suggested: AtomicUsize,
     /// The backfill writes last reported, as `limit` and source, so the log
     /// says it once per change.
-    backfill_writes_logged: Mutex<Option<crate::BackfillWrites>>,
+    backfill_writes_logged: Mutex<Option<(usize, crate::BackfillWritesSource)>>,
+    /// The bytes one backfill write may hold, when set for the deployment;
+    /// 0 sizes it as a live write. The sink is then not asked for bytes.
+    backfill_write_bytes_set: Option<usize>,
+    /// The bytes the sink last said its destination takes in the backfill
+    /// writes together; 0 for none yet. Kept when a later ask gets no answer.
+    backfill_bytes_suggested: AtomicU64,
+    /// The backfill write size last reported, so the log says it once per
+    /// change.
+    backfill_bulk_logged: Mutex<Option<crate::BackfillBulk>>,
+    /// How many backfill writes are in use while the destination answers
+    /// busy. Outlives a run: a run that failed on a busy write leaves its cut
+    /// to the next.
+    easing: Mutex<easing::Easing>,
     /// The most documents one write holds when ready items are merged.
     write_documents: usize,
     /// The most documents of a write the run polls itself.
@@ -502,6 +517,10 @@ impl SinkEngine {
             writes_set: false,
             backfill_writes_suggested: AtomicUsize::new(0),
             backfill_writes_logged: Mutex::new(None),
+            backfill_write_bytes_set: None,
+            backfill_bytes_suggested: AtomicU64::new(0),
+            backfill_bulk_logged: Mutex::new(None),
+            easing: Mutex::default(),
             write_documents: crate::BatchPolicy::default().max_changes,
             polled_here: writes::POLLED_HERE,
             merge_wait: crate::BatchPolicy::default().max_delay,
@@ -1744,9 +1763,9 @@ impl SinkEngine {
 
     /// How many writes this engine runs at once while backfill items are
     /// written, set for the deployment: `None`, the default, asks the sink
-    /// at each staging ([`Sink::backfill_writes`]; not when
-    /// [`with_writes_set`](Self::with_writes_set) says `writes` was chosen)
-    /// and follows its suggestion up to
+    /// at each staging ([`Sink::backfill_capacity`]; its writes are not taken
+    /// when [`with_writes_set`](Self::with_writes_set) says `writes` was
+    /// chosen) and follows its suggestion up to
     /// [`MAX_SUGGESTED_BACKFILL_WRITES`](crate::MAX_SUGGESTED_BACKFILL_WRITES).
     /// Never fewer than [`with_writes`](Self::with_writes), which live
     /// writes keep: only backfill writes take the slots past it. The daemon
@@ -1759,28 +1778,58 @@ impl SinkEngine {
     /// Whether [`with_writes`](Self::with_writes) holds a number the
     /// deployment set (`[concurrency] writes`, its flag or variable), not the
     /// default. With no backfill number set, backfill writes are then
-    /// `writes` and the sink is not asked: a deployment that chose how many
+    /// `writes`, whatever the sink suggests: a deployment that chose how many
     /// writes its destination takes gets no more of them unasked.
     pub fn with_writes_set(mut self, set: bool) -> Self {
         self.writes_set = set;
         self
     }
 
-    /// Whether the sink's suggestion is what decides: no backfill number
-    /// set, `writes` left at its default, a sink that is backfilled and
-    /// takes several writes at once.
+    /// How many bytes of built documents one backfill write may hold, set
+    /// for the deployment: ready backfill items of one lane are merged into
+    /// one write up to it, never past the sink's own
+    /// [`write_limit`](sink::Sink::write_limit) in documents. `Some(0)`
+    /// merges nothing past a live write's size. `None`, the default, asks the
+    /// sink at each staging ([`Sink::backfill_capacity`]) and shares the
+    /// bytes it names over the backfill writes, within
+    /// [[`MIN_SUGGESTED_BULK`](crate::MIN_SUGGESTED_BULK),
+    /// [`MAX_SUGGESTED_BULK`](crate::MAX_SUGGESTED_BULK)]. Live writes are
+    /// sized as before. The daemon sets `[concurrency] backfill_write_mib`.
+    pub fn with_backfill_write_bytes(mut self, bytes: Option<usize>) -> Self {
+        self.backfill_write_bytes_set = bytes;
+        self
+    }
+
+    /// Whether the sink is one a backfill is ever sized for: it is
+    /// backfilled, and takes several writes at once.
+    fn sizes_backfill(&self) -> bool {
+        self.options.backfill && !self.sink.ordered()
+    }
+
+    /// Whether the sink's suggestion decides the backfill writes: no
+    /// backfill number set, `writes` left at its default.
     fn follows_the_sink(&self) -> bool {
-        self.backfill_writes_set.is_none()
-            && !self.writes_set
-            && self.options.backfill
-            && !self.sink.ordered()
+        self.backfill_writes_set.is_none() && !self.writes_set && self.sizes_backfill()
+    }
+
+    /// Whether the sink's suggestion decides how large a backfill write is:
+    /// no size set.
+    fn sizes_by_the_sink(&self) -> bool {
+        self.backfill_write_bytes_set.is_none() && self.sizes_backfill()
     }
 
     /// The backfill writes in force: what was set, else `writes` when that
     /// was set, else the sink's last suggestion within its bounds, else the
-    /// live writes. An ordered sink writes one item at a time whatever is
-    /// set, and says so as its source.
+    /// live writes; and how many of them are in use while the destination is
+    /// busy. An ordered sink writes one item at a time whatever is set, and
+    /// says so as its source.
     pub fn backfill_writes(&self) -> crate::BackfillWrites {
+        let writes = self.backfill_writes_limit();
+        let in_use = self.lock_easing().in_use(self.writes, writes.limit);
+        writes.eased_to(in_use, self.writes.min(writes.limit))
+    }
+
+    fn backfill_writes_limit(&self) -> crate::BackfillWrites {
         if self.sink.ordered() {
             return crate::BackfillWrites::ordered();
         }
@@ -1795,31 +1844,111 @@ impl SinkEngine {
         )
     }
 
-    /// Ask the sink how many backfill writes suit its destination, unless
-    /// either number is set or the sink takes no backfill, and report what
-    /// is in force. A sink with no answer this time keeps its last one, and
-    /// a stop requested meanwhile is no answer: nothing waits for the sink
-    /// then, and nothing is reported.
+    /// How large a backfill write may be: what was set, else the sink's last
+    /// suggestion shared by the backfill writes in force, else no target. An
+    /// ordered sink merges nothing.
+    pub fn backfill_bulk(&self) -> crate::BackfillBulk {
+        if self.sink.ordered() {
+            return crate::BackfillBulk::ordered();
+        }
+        let suggested = self.backfill_bytes_suggested.load(Ordering::Relaxed);
+        crate::BackfillBulk::in_force(
+            self.backfill_write_bytes_set,
+            (suggested > 0).then_some(suggested),
+            self.backfill_writes_limit().limit,
+        )
+    }
+
+    fn lock_easing(&self) -> std::sync::MutexGuard<'_, easing::Easing> {
+        self.easing.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A write of the run returned: busy (the sink resent for a busy answer,
+    /// or gave up on one) or with no busy answer. `cuts`: a busy write was
+    /// sent after the last cut. Moves the backfill writes in use, reports a
+    /// change, and answers the number now in use.
+    pub(super) fn ease(&self, busy: bool, cuts: bool) -> usize {
+        let limit = self.backfill_writes_limit().limit;
+        let now = tokio::time::Instant::now();
+        let (before, after) = {
+            let mut easing = self.lock_easing();
+            let before = easing.in_use(self.writes, limit);
+            if busy {
+                easing.busy(cuts, now, self.writes, limit);
+            } else {
+                easing.clean(now, self.writes, limit);
+            }
+            (before, easing.in_use(self.writes, limit))
+        };
+        if after == before {
+            return after;
+        }
+        if after < before {
+            tracing::info!(
+                sink = %self.name,
+                backfill_writes = after,
+                limit,
+                writes = self.writes,
+                "the destination answered busy: fewer backfill writes at once, one more every \
+                 {} s without a busy answer",
+                easing::EASE_BACK_EVERY.as_secs(),
+            );
+        } else if after >= limit {
+            tracing::info!(
+                sink = %self.name,
+                backfill_writes = after,
+                "no busy answer for a while: every backfill write is in use again",
+            );
+        } else {
+            tracing::debug!(
+                sink = %self.name,
+                backfill_writes = after,
+                limit,
+                "no busy answer for a while: one more backfill write at once",
+            );
+        }
+        self.observer
+            .on_backfill_writes(&self.name, self.backfill_writes());
+        after
+    }
+
+    /// Ask the sink what its destination takes while a backfill is written,
+    /// unless everything it would decide is set or the sink takes no
+    /// backfill, and report what is in force. One question answers both
+    /// numbers: its writes are taken only while the writes follow the sink,
+    /// its bytes only while no size is set. A sink with no answer this time
+    /// keeps its last one, and a stop requested meanwhile is no answer:
+    /// nothing waits for the sink then, and nothing is reported.
     async fn settle_backfill_writes(&self) {
-        if self.follows_the_sink() {
-            let suggested = tokio::select! {
+        let (takes_writes, takes_bytes) = (self.follows_the_sink(), self.sizes_by_the_sink());
+        if takes_writes || takes_bytes {
+            let capacity = tokio::select! {
                 biased;
                 () = self.stop.requested() => return,
-                suggested = self.sink.backfill_writes() => suggested,
+                capacity = self.sink.backfill_capacity() => capacity,
             };
-            if let Some(suggested) = suggested {
-                self.backfill_writes_suggested
-                    .store(suggested.get(), Ordering::Relaxed);
+            if let Some(capacity) = capacity {
+                if takes_writes {
+                    self.backfill_writes_suggested
+                        .store(capacity.writes.get(), Ordering::Relaxed);
+                }
+                if let (true, Some(bytes)) = (takes_bytes, capacity.bytes_in_flight) {
+                    self.backfill_bytes_suggested
+                        .store(bytes.get(), Ordering::Relaxed);
+                }
             }
         }
+        let limit = self.backfill_writes_limit().limit;
+        self.lock_easing().hold_within(self.writes, limit);
         let writes = self.backfill_writes();
         let changed = {
             let mut logged = self
                 .backfill_writes_logged
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let changed = *logged != Some(writes);
-            *logged = Some(writes);
+            let settled = (writes.limit, writes.source);
+            let changed = *logged != Some(settled);
+            *logged = Some(settled);
             changed
         };
         if changed && self.sink.ordered() {
@@ -1838,6 +1967,33 @@ impl SinkEngine {
             );
         }
         self.observer.on_backfill_writes(&self.name, writes);
+        let bulk = self.backfill_bulk();
+        let changed = {
+            let mut logged = self
+                .backfill_bulk_logged
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let changed = *logged != Some(bulk);
+            *logged = Some(bulk);
+            changed
+        };
+        if changed && !self.sink.ordered() {
+            match bulk.bytes {
+                Some(bytes) => tracing::info!(
+                    sink = %self.name,
+                    backfill_write_bytes = bytes,
+                    source = bulk.source.as_str(),
+                    "a backfill write of this sink holds ready pages of one index up to this \
+                     many bytes of built documents (live writes are sized as before)",
+                ),
+                None => tracing::info!(
+                    sink = %self.name,
+                    source = bulk.source.as_str(),
+                    "a backfill write of this sink is sized as a live one",
+                ),
+            }
+        }
+        self.observer.on_backfill_bulk(&self.name, bulk);
     }
 
     /// The most documents one write holds: items ready at once (across lanes,

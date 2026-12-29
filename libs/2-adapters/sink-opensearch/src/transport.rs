@@ -34,6 +34,19 @@ pub(crate) struct Chunk {
     pub(crate) blocked: Vec<(String, String)>,
     /// Physical index and why, per item whose target is gone.
     pub(crate) missing: Vec<(String, String)>,
+    /// How often the request was sent again because OpenSearch answered busy:
+    /// for some of its items, or for the request as a whole.
+    pub(crate) busy: u32,
+}
+
+/// The statuses OpenSearch answers a whole bulk request with when it is too
+/// busy to take it: a full write queue or a circuit breaker (`429`), no
+/// cluster manager or an unavailable shard (`503`).
+fn is_busy_status(status: reqwest::StatusCode) -> bool {
+    matches!(
+        status,
+        reqwest::StatusCode::TOO_MANY_REQUESTS | reqwest::StatusCode::SERVICE_UNAVAILABLE
+    )
 }
 
 /// A `reqwest` failure as a [`SinkError::Write`]: `context`, the error, and
@@ -126,6 +139,12 @@ impl OpensearchSink {
     /// the sink engine restarts with its own backoff and the batch is
     /// redelivered; a busy item never reaches `on_error`.
     ///
+    /// **Busy is told apart** (issue #665): each busy answer, for items or
+    /// for the request (`429`, `503`), is counted in [`Chunk::busy`], and a
+    /// write whose last failure was one fails as [`SinkError::Busy`], so the
+    /// sink engine runs fewer backfill writes at once for a while. The retry
+    /// itself is the same for both.
+    ///
     /// **Item-level rejections** — a mapping conflict, a malformed value — are
     /// **not** retried: re-sending the same document yields the same rejection.
     /// They are returned as [`RejectedDocument`]s, each once, for the engine's
@@ -155,6 +174,7 @@ impl OpensearchSink {
         let mut sending: Vec<&BulkAction> = actions.iter().collect();
         let mut resend_body: Option<String> = None;
         let mut last_err: Option<SinkError> = None;
+        let mut busy = 0u32;
 
         for attempt in 0..=self.max_retries {
             if attempt > 0 {
@@ -199,8 +219,10 @@ impl OpensearchSink {
                         }));
                     }
                     if read.busy.is_empty() {
+                        chunk.busy = busy;
                         return Ok(chunk);
                     }
+                    busy += 1;
                     sending = read
                         .busy
                         .iter()
@@ -227,7 +249,7 @@ impl OpensearchSink {
                     );
                     let documents = sending.len();
                     let plural = if documents == 1 { "" } else { "s" };
-                    last_err = Some(SinkError::Write(format!(
+                    last_err = Some(SinkError::Busy(format!(
                         "{documents} document{plural} still refused as busy after {} retries \
                          (last: {reason}); failing the write so the batch is redelivered",
                         self.max_retries
@@ -236,9 +258,13 @@ impl OpensearchSink {
                 Ok(resp) => {
                     let status = resp.status();
                     let text = resp.text().await.unwrap_or_default();
-                    last_err = Some(SinkError::Write(format!(
-                        "bulk request failed: HTTP {status}: {text}"
-                    )));
+                    let failed = format!("bulk request failed: HTTP {status}: {text}");
+                    last_err = Some(if is_busy_status(status) {
+                        busy += 1;
+                        SinkError::Busy(failed)
+                    } else {
+                        SinkError::Write(failed)
+                    });
                 }
                 Err(e) if is_certificate_error(&e) => {
                     return Err(request_error(

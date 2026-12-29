@@ -307,6 +307,7 @@ export interface ConfigToml {
   concurrency?: {
     writes?: number;
     backfill_writes?: number;
+    backfill_write_mib?: number;
     builds?: number;
     max_built_mib?: number;
     index_budget_share?: number;

@@ -716,6 +716,12 @@ impl Charge {
     }
 }
 
+impl stream::Held for Charge {
+    fn bytes(&self) -> Option<usize> {
+        Some(self.bytes)
+    }
+}
+
 impl Drop for Charge {
     fn drop(&mut self) {
         self.budget

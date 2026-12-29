@@ -1644,6 +1644,10 @@ struct PositionObserver {
     searchable: Mutex<Vec<(IndexName, u64)>>,
     /// The backfill writes each staging reported.
     backfill_writes: Mutex<Vec<(usize, crate::BackfillWritesSource)>>,
+    /// The backfill writes in use, at each report.
+    backfill_in_use: Mutex<Vec<usize>>,
+    /// The backfill write size each staging reported.
+    backfill_bulks: Mutex<Vec<crate::BackfillBulk>>,
 }
 
 impl PositionObserver {
@@ -1657,6 +1661,14 @@ impl PositionObserver {
 
     fn backfill_writes(&self) -> Vec<(usize, crate::BackfillWritesSource)> {
         self.backfill_writes.lock().unwrap().clone()
+    }
+
+    fn backfill_in_use(&self) -> Vec<usize> {
+        self.backfill_in_use.lock().unwrap().clone()
+    }
+
+    fn backfill_bulks(&self) -> Vec<crate::BackfillBulk> {
+        self.backfill_bulks.lock().unwrap().clone()
     }
 
     /// The positions reported searchable on `index`'s lane.
@@ -1677,6 +1689,11 @@ impl Observer for PositionObserver {
             .lock()
             .unwrap()
             .push((writes.limit, writes.source));
+        self.backfill_in_use.lock().unwrap().push(writes.in_use);
+    }
+
+    fn on_backfill_bulk(&self, _: &SinkName, bulk: crate::BackfillBulk) {
+        self.backfill_bulks.lock().unwrap().push(bulk);
     }
 
     fn on_position_applied(&self, lane: &stream::LaneKey, position: Position) {

@@ -66,6 +66,10 @@ impl Observer for StatusObserver {
         self.status.set_backfill_writes(sink, writes);
     }
 
+    fn on_backfill_bulk(&self, sink: &SinkName, bulk: engine::BackfillBulk) {
+        self.status.set_backfill_write(sink, bulk);
+    }
+
     fn on_index_staged(&self, sink: &SinkName, index: &IndexName, found: engine::IndexStaging) {
         self.status.mark_index_staged(sink, index, found);
     }

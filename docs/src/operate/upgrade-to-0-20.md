@@ -44,6 +44,7 @@
 - **A backfill into a new index writes no delete for a row its filters leave out**, and an unseeded index starts from an empty copy after a lost slot: [Backfills skip rows that are no documents](#backfills-skip-rows-that-are-no-documents).
 - **Of several indexes backfilling, the smallest are built and seeded first**: [Small indexes are seeded first](#small-indexes-are-seeded-first).
 - **A backfill sends more bulk requests at once**, as many as the OpenSearch cluster's processors suggest, up to 16: [Backfill writes follow the cluster](#backfill-writes-follow-the-cluster).
+- **A backfill's bulk requests hold more**, sized from the cluster's heap, and a backfill sends fewer at once while the cluster answers `429` or `503`: [Backfill writes are larger and ease off](#backfill-writes-are-larger-and-ease-off).
 - **A backfill sends no `refresh=true`**: its documents become searchable with the seed, where 0.19 also refreshed at a page with nothing queued behind it: [A backfill forces no refresh](#a-backfill-forces-no-refresh).
 - **Every bulk request asks OpenSearch for errors only**, and a delete of a missing document is no longer a rejection: [Bulk answers are read by position](#bulk-answers-are-read-by-position).
 
@@ -52,7 +53,7 @@
 - **`flusso-query`'s `diesel-async` feature needs diesel-async 0.10** and diesel 2.4 (breaking), `flusso-script`'s `Zone::Named` holds jiff 1's `TimeZone` (breaking), and the crates need newer `serde_json`, `rustls` and `webpki-root-certs`: [Dependencies of the crates](#dependencies-of-the-crates).
 - **A response `flusso-query` can't parse is `Error::Decode`**, no longer `Error::Http` (breaking for code that matches or retries on it): [Unreadable responses are Error::Decode](#unreadable-responses-are-errordecode).
 - **`DocumentBuilder::keys`, `Request::Backfill` and `Records` changed shape**: [Key pages and backfill requests](#key-pages-and-backfill-requests).
-- **`Sink::backfill_writes` and `Observer::on_backfill_writes` are new**, both with defaults: [Backfill writes follow the cluster](#backfill-writes-follow-the-cluster).
+- **`Sink::backfill_capacity`, `Observer::on_backfill_writes` and `Observer::on_backfill_bulk` are new**, all with defaults; `stream::Hold::new` takes another guard type, and a sink can say it was answered busy: [Backfill writes are larger and ease off](#backfill-writes-are-larger-and-ease-off).
 - **`WalChangeCapture` takes the document builder's connection health**, so one heartbeat watches both: [Sharing the connection health](#sharing-the-connection-health).
 - **A binary that embeds the source adds the driver's log filter**: [Keeping row values out of the log](#keeping-row-values-out-of-the-log).
 
@@ -372,18 +373,51 @@ Wrapping text flusso adds (`failed to set REPLICA IDENTITY FULL on …`, `connec
 
 **What changed.** Up to 0.19 a sink ran `[concurrency] writes` bulk requests at once (4 by default) whatever it wrote. Now backfill pages have their own number. With neither `writes` nor `backfill_writes` set, an OpenSearch sink reads its data nodes' processors and runs twice those of the smallest node, at least 4 and at most 16; live changes still never take more than `writes`. A deployment that sets `writes` keeps that number for backfill pages too. On a rig with OpenSearch on 4 processors a backfill of 7.75M documents ran at 59,371 documents a second with 4 writes and about 81,000 with 8. The whole of it: [Backfill writes](../reference/config-toml.md#backfill-writes).
 
-**Who is affected.** Only a deployment that sets **neither** `writes` nor `backfill_writes` (no `[concurrency]` key of either name, no `--writes` or `--backfill-writes`, no `FLUSSO_WRITES` or `FLUSSO_BACKFILL_WRITES`), with an OpenSearch sink on a cluster whose smallest data node has more than 2 processors: its backfills and reindexes send up to 16 bulk requests at once, where they sent 4. A cluster of 1 or 2 processors keeps 4. Live indexing is unchanged. Such a deployment's sink sends one more request per staging, `GET /_nodes/data:true/os`, which needs `cluster:monitor/nodes/info`. A deployment that sets `writes`, to any value, is not affected: its backfill pages are written `writes` at once as on 0.19 and the request is not sent.
+**Who is affected.** A deployment that sets **neither** `writes` nor `backfill_writes` (no `[concurrency]` key of either name, no `--writes` or `--backfill-writes`, no `FLUSSO_WRITES` or `FLUSSO_BACKFILL_WRITES`), with an OpenSearch sink on a cluster whose smallest data node has more than 2 processors: its backfills and reindexes send up to 16 bulk requests at once, where they sent 4. A cluster of 1 or 2 processors keeps 4. Live indexing is unchanged. A deployment that sets `writes`, to any value, keeps `writes` bulk requests at once for backfill pages, as on 0.19. What each of those requests holds changes for both: [the next section](#backfill-writes-are-larger-and-ease-off).
 
 **What to do.**
 
 - **Nothing**, when the cluster has room: backfills get faster.
-- **To keep 0.19's behaviour**, set `writes` (`[concurrency] writes = 4`, `--writes 4` or `FLUSSO_WRITES=4`), or set `backfill_writes` to the same value. Do it when a backfill makes the cluster answer `429` (the sink then restarts with `… still refused as busy`), or when it shares the cluster with search traffic that a faster backfill slows.
-- **A role without `cluster:monitor/nodes/info`** keeps `writes` for backfill, with one warning naming the permission. Grant it, or set `backfill_writes`. A service that doesn't expose the request gets one warning saying so, with the status.
+- **To keep 0.19's number**, set `writes` (`[concurrency] writes = 4`, `--writes 4` or `FLUSSO_WRITES=4`), or set `backfill_writes` to the same value. Do it when a backfill shares the cluster with search traffic that a faster backfill slows. A backfill that makes the cluster answer `429` now [eases off](#backfill-writes-are-larger-and-ease-off) towards `writes` by itself, so that alone is no reason to pin it.
 - **A deployment that sets `writes` and wants more backfill writes** sets `backfill_writes` too.
-- **A cluster slow to answer** holds a start up by at most 2 seconds for this read, and keeps `writes` for backfill until a later staging reads it.
-- **Code that implements `Sink`** may answer `backfill_writes()` with what suits its destination; the default has no opinion. `SinkEngine::with_backfill_writes(Some(n))` sets the number and skips the question; `with_writes_set(true)` says `writes` was chosen, which skips it too and keeps `writes` for backfill.
 
 `/status` shows what each sink runs: `sinks.<name>.backfill_writes` (a stdout sink reads `ordered`: it writes one item at a time, as before).
+
+## Backfill writes are larger and ease off
+
+**What changed.** Two things, both for backfill pages only.
+
+- **A backfill write holds several pages.** Up to 0.19 a write held about one batch (`[batch] max_changes` documents, 256 by default). Now the pages of one index that are ready together go out as one write, up to a size in MiB of built documents. An OpenSearch sink takes the size from its smallest data node's heap, between 1 and 8 MiB a write; a write still holds at most `batch_size` documents. Pages merge only when more are ready than the sink has free write slots, so a sink that keeps up writes a page a write, as before. The whole of it: [Backfill write size](../reference/config-toml.md#backfill-write-size).
+- **Backfill writes ease off a busy cluster.** A sink that runs more backfill writes than `writes` halves them when OpenSearch answers `429` or `503`, never below `writes`, and takes one back for every 10 seconds without such an answer. The sink's own resends are unchanged. The whole of it: [When the destination is busy](../reference/config-toml.md#when-the-destination-is-busy).
+
+Live batching, live writes and their size are unchanged. So are the order of a document's versions, what a `/wait` covers and what a backfill's restart resumes from.
+
+**Who is affected.** Every deployment with an OpenSearch sink that backfills or reindexes, **including one that sets `writes` or `backfill_writes`**:
+
+- Its backfill and reindex bulk requests can hold more documents: up to `batch_size` (1,000 by default), where they held up to `max_changes`.
+- Its sink sends one more request per staging (at start, and when the sink restarts), `GET /_nodes/data:true/os,jvm`, which needs `cluster:monitor/nodes/info`. Only a deployment that sets **both** a number of writes (`writes` or `backfill_writes`) and `backfill_write_mib` doesn't send it.
+- With `on_error = "stop"`, a document refused inside a merged write parks its index with every page of that write. The pages ahead of the refused one are written once more before the lane settles on the refused page. Nothing is lost; a few pages are sent twice.
+
+A stdout sink, and a sink with `backfill = false`, are not affected.
+
+**What to do.**
+
+- **Nothing**, in most cases: a backfill sends fewer, fuller requests, and slows itself down when the cluster says it is busy.
+- **To keep 0.19's behaviour**, set `backfill_write_mib = 0` (`--backfill-write-mib 0` or `FLUSSO_BACKFILL_WRITE_MIB=0`) **beside** `writes`. With both set, backfill pages are written `writes` at once, each write sized as a live one, the nodes request is not sent and nothing eases (there is no backfill write past `writes` to give up).
+- **To write larger or smaller backfill requests**, set `backfill_write_mib` (1 to 1,024). A set value is not held to the 1–8 MiB of a suggestion. For small documents raise the sink's `batch_size` too, or a write stops at 1,000 documents first.
+- **A role without `cluster:monitor/nodes/info`** keeps `writes` backfill writes, each sized as a live one, with one warning naming the permission. Grant it, or set `backfill_writes` and `backfill_write_mib`. A service that doesn't expose the request gets one warning saying so, with the status.
+- **A cluster slow to answer** holds a start up by at most 2 seconds for this read, and keeps 0.19's numbers until a later staging reads it.
+- **A dashboard or alert on documents per write** (`flusso.flush.documents`, `flusso.flush.size`) sees larger `backfill` writes.
+
+`/status` shows both per sink: `sinks.<name>.backfill_write` (`bytes`, and where the number came from) and `in_use` in `sinks.<name>.backfill_writes`, which drops below `limit` while a backfill is eased. Each cut is one `info` line: `the destination answered busy: fewer backfill writes at once, one more every 10 s without a busy answer`.
+
+**Code that embeds the crates.**
+
+- **`Sink::backfill_capacity()`** is the one question a sink is asked: `Option<BackfillCapacity>`, its `writes` at once and, optionally, the `bytes_in_flight` its destination takes over all of them. The default has no opinion.
+- **`SinkEngine::with_backfill_writes(Some(n))` and `with_writes_set(true)`** keep the sink's writes from being taken. The sink is still asked, for its bytes, unless `with_backfill_write_bytes(Some(n))` is set too (`Some(0)`: sized as a live write).
+- **A sink reports a busy destination** as `WriteReport.busy` (how often it resent for a busy answer) or `SinkError::Busy` (its retries ran out on one; displayed as a failed write). A sink that reports neither is never eased.
+- **`stream::Hold::new` takes an `Arc<dyn stream::Held>`**; `Held::bytes` (default: none) and `Hold::sized(guard, bytes)` give an item the size a backfill write is filled by, read back with `Hold::bytes()`. An item with no size is never merged past the live limit.
+- **`Observer::on_backfill_bulk`** reports a sink's `BackfillBulk` (`bytes`, `source`) at each staging; `BackfillWrites` gains `in_use`, and `Observer::on_backfill_writes` is also called at every cut and step back.
 
 ## A backfill forces no refresh
 

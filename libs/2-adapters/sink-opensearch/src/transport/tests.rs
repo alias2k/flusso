@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kernel::{Envelope, GenericValue, IndexName, Position, SinkName};
-use sink::{Sink, Visibility};
+use sink::{Sink, SinkError, Visibility};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
 use super::request_error;
@@ -234,6 +234,12 @@ fn sink(url: &str, max_retries: u32) -> OpensearchSink {
 
 /// A sink whose bulk requests carry at most `batch_size` documents.
 fn sink_chunked(url: &str, max_retries: u32, batch_size: u32) -> OpensearchSink {
+    sink_capped(url, max_retries, batch_size, 10 * 1024 * 1024)
+}
+
+/// A sink whose bulk requests carry at most `batch_size` documents and
+/// `max_bytes` bytes.
+fn sink_capped(url: &str, max_retries: u32, batch_size: u32, max_bytes: u64) -> OpensearchSink {
     let config = OpensearchConfig {
         url: kernel::Secret::Value(url.to_owned()),
         username: None,
@@ -241,7 +247,7 @@ fn sink_chunked(url: &str, max_retries: u32, batch_size: u32) -> OpensearchSink 
         tls_verify: true,
         ca_file: None,
         batch_size,
-        max_bytes: 10 * 1024 * 1024,
+        max_bytes,
         timeout_secs: 5,
         max_retries,
         pipeline: None,
@@ -320,6 +326,185 @@ async fn items_still_busy_after_the_retries_fail_the_write() {
     assert!(error.contains("1 document"), "{error}");
     assert!(error.contains("429"), "{error}");
     assert_eq!(*stub.requests.lock().unwrap(), [vec!["1", "2"], vec!["2"]],);
+}
+
+/// A stand-in `_bulk` that answers its first requests with `refusals`, one
+/// status each, for the request as a whole, then accepts every item.
+async fn stub_refusing(refusals: Vec<u16>) -> StubBulk {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let requests: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
+    let lines: Arc<Mutex<Vec<String>>> = Arc::default();
+    let recorded = Arc::clone(&requests);
+    let recorded_lines = Arc::clone(&lines);
+    tokio::spawn(async move {
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let recorded = Arc::clone(&recorded);
+            let recorded_lines = Arc::clone(&recorded_lines);
+            let refusals = refusals.clone();
+            tokio::spawn(async move {
+                let mut socket = tokio::io::BufStream::new(socket);
+                while let Some((line, body)) = read_request(&mut socket).await {
+                    recorded_lines.lock().unwrap().push(line);
+                    let ids = bulk_ids(&body);
+                    let request = {
+                        let mut recorded = recorded.lock().unwrap();
+                        recorded.push(ids.clone());
+                        recorded.len() - 1
+                    };
+                    let (status, body) = match refusals.get(request) {
+                        Some(status) => (*status, "the cluster refused the request".to_owned()),
+                        None => {
+                            let items: Vec<serde_json::Value> =
+                                ids.iter().map(|id| bulk_item(id, 201)).collect();
+                            let body =
+                                serde_json::json!({ "took": 1, "errors": false, "items": items });
+                            (200, body.to_string())
+                        }
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                    socket.flush().await.unwrap();
+                }
+            });
+        }
+    });
+    StubBulk {
+        url,
+        requests,
+        lines,
+    }
+}
+
+/// Issue #665: a write says how often it sent documents again because
+/// OpenSearch was busy, so the sink engine can run fewer backfill writes.
+#[tokio::test]
+async fn a_write_whose_items_were_resent_as_busy_reports_how_often() {
+    let stub = stub_bulk(|request, id| match (request, id) {
+        (0, "2") => 429,
+        (0 | 1, "4") => 503,
+        _ => 201,
+    })
+    .await;
+    let report = sink(&stub.url, 3)
+        .write(&upserts(&["1", "2", "3", "4"]), false)
+        .await
+        .unwrap();
+    assert_eq!(report.busy, 2, "two answers held busy items");
+    assert!(report.is_clean());
+
+    let quiet = stub_bulk(|_, _| 201).await;
+    let report = sink(&quiet.url, 3)
+        .write(&upserts(&["1"]), false)
+        .await
+        .unwrap();
+    assert_eq!(report.busy, 0);
+}
+
+/// A whole request refused with `429` or `503` is busy too, counted once per
+/// refusal, over every request a write is split into.
+#[tokio::test]
+async fn a_request_refused_with_429_counts_as_busy() {
+    let stub = stub_refusing(vec![429, 503]).await;
+    let report = sink(&stub.url, 3)
+        .write(&upserts(&["1", "2"]), false)
+        .await
+        .unwrap();
+    assert_eq!(report.busy, 2);
+    assert_eq!(stub.requests.lock().unwrap().len(), 3);
+
+    let stub = stub_refusing(vec![429, 429]).await;
+    let error = sink(&stub.url, 1)
+        .write(&upserts(&["1"]), false)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, SinkError::Busy(_)), "{error:?}");
+    assert!(error.to_string().starts_with("write failed: "), "{error}");
+}
+
+/// Busy items past the retries fail the write as busy, not as any failure:
+/// what tells the sink engine to ease its backfill writes.
+#[tokio::test]
+async fn items_still_busy_after_the_retries_fail_the_write_as_busy() {
+    let stub = stub_bulk(|_, id| if id == "2" { 429 } else { 201 }).await;
+    let error = sink(&stub.url, 1)
+        .write(&upserts(&["1", "2"]), false)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, SinkError::Busy(_)), "{error:?}");
+    assert!(error.to_string().starts_with("write failed: "), "{error}");
+}
+
+/// A cluster nobody answers on is down, not busy.
+#[tokio::test]
+async fn a_transport_failure_is_not_busy() {
+    let error = sink("http://127.0.0.1:9", 0)
+        .write(&upserts(&["1"]), false)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, SinkError::Write(_)), "{error:?}");
+}
+
+/// Nor is a request the cluster refuses for what it holds, or a failure of
+/// its own: the last failure decides, so a `500` after a `429` is no busy.
+#[tokio::test]
+async fn a_request_refused_with_400_is_not_busy() {
+    for refusals in [vec![400], vec![500], vec![429, 500]] {
+        let retries = u32::try_from(refusals.len()).unwrap() - 1;
+        let stub = stub_refusing(refusals.clone()).await;
+        let error = sink(&stub.url, retries)
+            .write(&upserts(&["1"]), false)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, SinkError::Write(_)),
+            "{refusals:?}: {error:?}"
+        );
+    }
+    let stub = stub_refusing(vec![400]).await;
+    let report = sink(&stub.url, 1)
+        .write(&upserts(&["1"]), false)
+        .await
+        .unwrap();
+    assert_eq!(report.busy, 0, "a 400 retried is no busy answer");
+}
+
+/// A merged backfill write is sized in built bytes, not wire bytes (issue
+/// #665): one whose request would pass `max_bytes` goes out as several
+/// requests, one after another, every document once and in order.
+#[tokio::test]
+async fn a_merged_write_past_max_bytes_is_split_into_requests() {
+    let stub = stub_bulk(|_, _| 201).await;
+    let ids: Vec<String> = (0..12).map(|id| id.to_string()).collect();
+    let parts: Vec<Vec<Envelope>> = ids
+        .chunks(4)
+        .map(|part| part.iter().map(|id| upsert(id)).collect())
+        .collect();
+    let one = crate::bulk::bulk_action_fragment(&crate::bulk::BulkAction::Index {
+        index: "users".to_owned(),
+        id: "0".to_owned(),
+        doc: r#"{"name":"x"}"#.to_owned(),
+        require_alias: false,
+    })
+    .unwrap()
+    .len();
+    let sink = sink_capped(&stub.url, 0, 1000, 5 * one as u64 + 4);
+    let slices: Vec<&[Envelope]> = parts.iter().map(Vec::as_slice).collect();
+
+    let report = sink.write_parts(&slices, sink::CaughtUp::No).await.unwrap();
+
+    assert!(report.is_clean());
+    let requests = stub.requests.lock().unwrap().clone();
+    assert!(
+        requests.len() >= 3,
+        "twelve documents, at most five a request: {requests:?}"
+    );
+    assert!(requests.iter().all(|request| request.len() <= 5));
+    assert_eq!(requests.concat(), ids, "every document once, in order");
 }
 
 #[test]
