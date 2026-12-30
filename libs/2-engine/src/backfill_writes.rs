@@ -41,9 +41,9 @@
 //! assert_eq!(BackfillBulk::in_force(Some(0), Some(32 << 20), 8).bytes, None);
 //! ```
 
-/// The most backfill writes a sink's suggestion is followed to. On a
-/// 4-processor OpenSearch node a backfill ran fastest at 8 writes and no
-/// faster at 16 (issue #654); past 16 only a set value goes.
+/// The most backfill writes a sink's suggestion is followed to. On an
+/// 8-processor OpenSearch node a backfill ran only 2% faster at 16 writes than
+/// at 8 (issue #665); past 16 only a set value goes.
 pub const MAX_SUGGESTED_BACKFILL_WRITES: usize = 16;
 
 /// The backfill writes a sink engine runs at once, and where the number

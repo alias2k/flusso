@@ -2562,8 +2562,8 @@ is the one concrete piece.
   `debug` line, all `None`, never a failed staging. An ordered sink is `BackfillWrites::ordered()`:
   limit 1, source `ordered`, its own log line. Reported by `Observer::on_backfill_writes` (when the number in force changes, with an `info!`
   line) → `/status` `sinks.<s>.backfill_writes {limit, source, in_use}` (`set`/`suggested`/`writes`/`writes_set`/`ordered`). Rig
-  (OpenSearch on 4 processors, 7.75M documents): 59,371 documents a second at 4 writes, about 81,000 at
-  8, 77,710 at 16; more builds didn't help. Guards: `backfill_writes::tests`, `tests::concurrent`'s
+  (OpenSearch on its own processors, 7.75M documents; one write per processor against two): 54,481 to
+  58,430 documents a second on 4 processors, 87,918 to 90,022 on 8; more builds didn't help. Guards: `backfill_writes::tests`, `tests::concurrent`'s
   `backfill_writes_run_at_once_up_to_their_setting_and_live_keeps_writes`,
   `live_writes_alone_never_pass_writes_whatever_backfill_may_run`,
   `without_a_setting_or_a_suggestion_backfill_runs_writes_at_once`,
