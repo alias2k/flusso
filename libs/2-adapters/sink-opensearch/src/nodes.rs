@@ -1,9 +1,9 @@
 //! What the cluster takes while a backfill is written: how many writes at
 //! once, and how many bytes of documents in them together.
 //!
-//! **Writes**: twice the processors of the smallest data node. A backfill
-//! against a 4-processor node ran fastest at 8 concurrent bulks and no faster
-//! at 16 (issue #654). **Bytes in flight**: a fortieth of the smallest data
+//! **Writes**: twice the processors of the smallest data node. Against
+//! one write per processor, a backfill ran 7% faster on a 4-processor node and
+//! 2% faster on an 8-processor one (issue #665). **Bytes in flight**: a fortieth of the smallest data
 //! node's heap. OpenSearch refuses indexing once the bytes of the requests it
 //! is working on pass a tenth of a node's heap (`indexing_pressure.memory.limit`,
 //! its default); the sink suggests a quarter of that, a judgement that leaves

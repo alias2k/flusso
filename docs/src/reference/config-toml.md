@@ -109,7 +109,15 @@ A backfill is bounded by how many bulk requests the destination takes at once, a
 | 4 | 8 | 8 |
 | 8 or more | 16 or more | 16 |
 
-Measured on a rig with OpenSearch held to 4 processors (`reference`, 7.75M documents, 4 builds): 29,594 documents a second at 2 writes, 59,371 at 4, 81,008 and 81,867 at 8, 77,710 at 16. More builds didn't help. A cluster of 2 processors was not measured, and keeps 4.
+Measured on a rig with OpenSearch on its own processors (one node, `reference`, 7.75M documents, 4 builds), in documents a second:
+
+| OpenSearch's processors | One write each | Two each, or the least of 4 (the default) |
+| --- | ---: | ---: |
+| 2 | 28,841 (2 writes) | 33,901 (4 writes) |
+| 4 | 54,481 (4 writes) | 58,430 (8 writes) |
+| 8 | 87,918 (8 writes) | 90,022 (16 writes) |
+
+Each number is the mean of two runs, but the one at 2 writes, which ran once. OpenSearch refused no write in any of them. In an earlier session, 8 processors took 59,371 documents a second at 4 writes, and more builds didn't help.
 
 More backfill writes means more bulk requests reach the cluster at once during a backfill or a reindex, and a few more built batches wait in each sink, inside the half of [`max_built_mib`](#concurrency) a backfill may hold. To pin it, set `writes`, or set `backfill_writes` to the number wanted. `/status` shows the number in force per sink, how many of them are in use and where the number came from ([`sinks.<name>.backfill_writes`](http.md#get-status)), and a log line says so when each sink starts.
 
